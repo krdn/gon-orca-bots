@@ -49,6 +49,7 @@ gon-orca-bots/
 ├── package.json
 ├── profiles/
 │   ├── gon-stock03.json          # 금융·모의투자 6봇 프로파일 (기본값, 100% 하위 호환)
+│   ├── gon-stock03-rsi.json      # gon-stock03 도메인 RSI 등반용 Scope/Budget 가드레일 설정
 │   ├── standard-web-docker.json  # Docker + 운영 서버 배포형 풀스택 웹 5봇 프로파일
 │   └── minimal-3bot.json         # 소형 API·CLI·라이브러리용 3봇 경량 프로파일
 ├── src/
@@ -58,7 +59,8 @@ gon-orca-bots/
 │   ├── arbiter-eval.mjs          # decision-arbiter Stage 3 블라인드 합의 판정기 (tier0_auto 지원)
 │   ├── taste-ledger.mjs          # 인간의 5% 안목(Taste) 원장 & Jev noul 루브릭 변환기
 │   ├── eval-harness.mjs          # Hard Gate × 정량 지표 × Jev 확률 통합 채점기 (SHA-256 변조 차단)
-│   └── rsi-climber.mjs           # Scope/Budget/Holdout 가드레일 내장 Keep-or-Revert 등반 엔진
+│   ├── rsi-climber.mjs           # Scope/Budget/Holdout 가드레일 내장 Keep-or-Revert 등반 엔진
+│   └── gon-stock03-eval.mjs      # gon-stock03 장전 브리핑 & morning-replay 스칼라 평가 어댑터
 ├── templates/
 │   ├── decision-arbiter.SOUL.md  # 공용 의사결정 위원회 봇 SOUL 템플릿 (Phase 2 HOTL)
 │   └── multi-bot-factory.SKILL.md # 다중 봇 팩토리 설계·생성 스킬 표준
@@ -66,6 +68,7 @@ gon-orca-bots/
     ├── triage-router.test.mjs       # 라우터 & 다중 프로파일 단위 테스트 (15종)
     ├── decision-arbiter.test.mjs    # 의사결정 게이트 & 합의 판정 단위 테스트 (14종)
     ├── hotl-rsi.test.mjs            # Taste 원장 · Eval Harness · RSI 등반 실증 테스트 (6종)
+    ├── gon-stock03-eval.test.mjs    # gon-stock03 브리핑·리플레이·RSI 통합 테스트 (3종)
     └── automation-precheck.test.mjs # 자동화 사전 검사기 단위 테스트 (4종)
 ```
 

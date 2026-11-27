@@ -1,0 +1,38 @@
+{
+  "project": "gon-stock03",
+  "description": "gon-stock03 도메인 자율 개선(RSI Hill Climbing) 전용 Scope/Budget 가드레일 설정",
+  "budget": {
+    "maxIterations": 6,
+    "maxWallTimeMs": 900000,
+    "maxConsecutiveReverts": 3,
+    "minImprovement": 0.5,
+    "holdoutTolerance": 0
+  },
+  "scopeFence": {
+    "allowedPatterns": [
+      "^server/morning-analysis\\.ts$",
+      "^server/morning-news\\.ts$",
+      "^server/engine\\.ts$",
+      "^src/components/MorningPortfolio\\.tsx$",
+      "^docs/STATE\\.md$"
+    ],
+    "forbiddenPatterns": [
+      "^server/(kis|paper|store|realtime|http)\\.ts$",
+      "^shared/morning\\.ts$",
+      "^server/morning-replay\\.ts$",
+      "^scripts/infisical",
+      "(^|/)\\.env(\\.|$)",
+      "(^|/)\\.secrets(/|$)",
+      "(^|/)\\.local(/|$)",
+      "(^|/)vite\\.config\\.",
+      "^tests/",
+      "\\.(test|spec)\\.(ts|js|mjs)$"
+    ]
+  },
+  "replayThresholds": {
+    "maxAllowedDrawdown": 0.15,
+    "maxAllowedIntradayDrawdown": 0.08,
+    "minTrainDays": 20,
+    "minTestDays": 20
+  }
+}
