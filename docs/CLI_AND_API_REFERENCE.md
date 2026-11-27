@@ -1,0 +1,369 @@
+# CLI 및 프로그래밍 API 상세 레퍼런스 (`CLI_AND_API_REFERENCE.md`)
+
+`gon-orca-bots`의 `src/` 디렉터리에 포함된 8개 실행 모듈은 모두 **독립 실행 가능한 CLI 도구(`bin`)**이자 **다른 스크립트에서 `import`하여 사용할 수 있는 표준 Node.js ESM 모듈**입니다.
+
+- 요구 런타임: **Node.js `>= 20.0.0`** (외부 npm 패키지 의존성 **0개** — 순수 Node 내장 모듈만 사용)
+- 선택 런타임: TypeSafe Jev CLI (`/home/gon/.local/bin/jev`, 미설치 환경에서도 PR 경로 결정론 분기 및 `advisoryOnly` 게이트는 단독 동작)
+
+---
+
+## 목차
+
+1. [`triage-router.mjs` — 범용 프로파일 기반 트리아지 라우터](#1-triage-routermjs--범용-프로파일-기반-트리아지-라우터)
+2. [`decision-gate.mjs` — 의사결정 위원회 Stage 1 게이트](#2-decision-gatemjs--의사결정-위원회-stage-1-게이트)
+3. [`arbiter-eval.mjs` — 의사결정 위원회 Stage 3 합의 판정기](#3-arbiter-evalmjs--의사결정-위원회-stage-3-합의-판정기)
+4. [`taste-ledger.mjs` — 인간의 5% 안목(Taste) 원장 및 루브릭 변환기](#4-taste-ledgermjs--인간의-5-안목taste-원장-및-루브릭-변환기)
+5. [`eval-harness.mjs` — 2계층 하이브리드 정량 평가기](#5-eval-harnessmjs--2계층-하이브리드-정량-평가기)
+6. [`rsi-climber.mjs` — 가드레일 내장 Keep-or-Revert 등반 엔진](#6-rsi-climbermjs--가드레일-내장-keep-or-revert-등반-엔진)
+7. [`automation-precheck.mjs` — 스케줄 자동화 Fail-Open 사전 검사기](#7-automation-precheckmjs--스케줄-자동화-fail-open-사전-검사기)
+8. [`gon-stock03-eval.mjs` — `gon-stock03` 도메인 전용 평가 어댑터](#8-gon-stock03-evalmjs--gon-stock03-도메인-전용-평가-어댑터)
+
+---
+
+## 1. `triage-router.mjs` — 범용 프로파일 기반 트리아지 라우터
+
+요청 텍스트·이슈·CI 이벤트·PR 변경 파일 목록을 받아 위험 도메인을 분류하고, 담당 하위 봇(`targetBot`), 구현 워커(`primaryWorker`), 이종 교차 감사 워커(`reviewWorker`), 승인 잠금 여부를 결정합니다.
+
+### 1.1 CLI 사용법
+
+```bash
+# 내장 프로파일 목록 확인
+node ./src/triage-router.mjs --list-profiles
+
+# 1) 기본 프로파일(gon-stock03)로 자연어 요청 트리아지
+node ./src/triage-router.mjs --state "server/store.ts의 일봉 동기화 트랜잭션 데드락 버그 수정"
+
+# 2) Docker 웹 프로젝트 프로파일로 PR 오픈 이벤트 0ms 결정론 분기 (Jev 호출 생략)
+node ./src/triage-router.mjs \
+  --profile standard-web-docker \
+  --state '{"event":"pr_opened","files":["docker-compose.yml","src/auth/jwt.ts"]}'
+
+# 3) 외부 커스텀 프로파일 JSON 파일과 입력 상태 파일 지정
+node ./src/triage-router.mjs \
+  --config ./profiles/minimal-3bot.json \
+  --file /tmp/event-payload.json
+```
+
+#### CLI 옵션 표
+
+| 옵션 | 필수 | 설명 |
+| --- | :---: | --- |
+| `--profile <name>` | 선택 | 사용할 프로파일 이름 (`gon-stock03` [기본값], `standard-web-docker`, `minimal-3bot` 또는 `profiles/<name>.json`) |
+| `--config <path>` | 선택 | 커스텀 프로파일 JSON 파일의 경로 (`--profile`보다 우선 적용) |
+| `--state <JSON\|text>` | 선택 | 트리아지할 JSON 문자열 또는 일반 자연어 텍스트 |
+| `--file <path>` | 선택 | 트리아지할 입력 파일 경로 (`--state`, `--file` 모두 생략 시 `stdin`에서 읽음) |
+| `--list-profiles` | 선택 | 내장 표준 프로파일 목록을 JSON으로 출력하고 종료 |
+| `-h`, `--help` | 선택 | 도움말 출력 |
+
+### 1.2 출력 JSON 스키마 예시
+
+```json
+{
+  "ok": true,
+  "profile": "standard-web-docker",
+  "model": "deterministic-path-router",
+  "usage": null,
+  "judgments": {
+    "work_stage": { "choice": "review_verify" },
+    "risk_domain": { "choice": "security_infra_db" },
+    "touches_hard_gate": { "noul": 0 },
+    "needs_argon_design_audit": { "noul": 0.85 },
+    "ci_is_infra_or_flaky": { "noul": 0 }
+  },
+  "decision": {
+    "action": "DISPATCH_ISOLATED_WORKER",
+    "reason": "핵심 고위험 경계(security_infra_db) 작업으로 격리 작업자와 이종 모델 교차 감사 배정",
+    "profile": "standard-web-docker",
+    "targetBot": "bot:standard-web-docker-core",
+    "reviewBot": "bot:standard-web-docker-reviewer",
+    "requiresUserApproval": false,
+    "worktreeMode": "new-child",
+    "primaryWorker": { "agent": "codex", "model": "gpt-6.2-astra", "effort": "high" },
+    "reviewWorker": { "agent": "antigravity", "model": "gemini-4-argon-high", "effort": "high" },
+    "argonDesignAudit": true,
+    "singleKisSessionLock": false,
+    "exclusiveResourceLock": true,
+    "exclusiveLockName": "singleDeployOrDbLock",
+    "useOrcaBrowser": false
+  }
+}
+```
+
+### 1.3 프로파일 JSON 작성 명세 (`profiles/<project>.json`)
+
+| 필드 | 타입 | 설명 |
+| --- | --- | --- |
+| `project` | `string` | 프로젝트 고유 식별자 (예: `"my-saas"`) |
+| `criticalDomainKey` | `string` | 프로젝트 최고 위험 도메인 키 (예: `"security_infra_db"`, `"kis_order_ledger"`) |
+| `exclusiveLockKey` | `string \| null` | 고위험 작업 시 동시 실행 차단 잠금 이름 (불필요 시 `null`) |
+| `bots` | `object` | `{ orchestrator, core, ui, reviewer, ops }` 봇 주소 맵 (`ui`·`ops`가 없는 3봇 체제는 `null` 지정 시 자동으로 `core`로 폴백) |
+| `descriptions` | `object` | Jev 질문에 동적 주입될 도메인 설명 (`criticalDomain`, `uiDomain`, `backendDomain`, `docsDomain`, `hardGate`, `hardGateTrue`, `hardGateFalse`, `designAudit`, `designAuditTrue`, `designAuditFalse`) |
+| `pathRules` | `object` | 파일 경로 정규식 문자열 배열 4종 (`critical`, `backend`, `ui`, `designAudit`) |
+
+### 1.4 주요 Export 함수
+
+- `runTriage(inputState, options?)`: 전체 트리아지 실행 (`options`: `{ profile, configPath, profilesDir, jevBin, timeoutMs }`)
+- `classifyFilesByPath(files, profile?)`: 변경 파일 경로 목록으로부터 결정론적 도메인과 설계 감사 필요 여부 계산
+- `decideRoute(answers, profile?)`: Jev 응답 객체를 라우팅 결정 객체로 변환
+- `resolveCrossReviewer(actualPrimaryAgent)`: `"antigravity"` 입력 시 `codex(gpt-6.2-astra / fallback: gpt-6.2-sol)`, `"codex"` 입력 시 `antigravity(gemini-4-argon-high)` 반환
+- `loadProfile(profileOrOptions)`: 내장·외부 프로파일 로드 및 정규식 유효성 검증
+
+---
+
+## 2. `decision-gate.mjs` — 의사결정 위원회 Stage 1 게이트
+
+아키텍처·운영 정책·우선순위 결정 안건을 심사해 Tier(`TIER_0` / `TIER_1` / `TIER_2`)와 라우팅 경로를 판정합니다.
+
+### 2.1 CLI 사용법
+
+```bash
+# 일반 정책·설계 안건 Stage 1 게이트 실행
+node ./src/decision-gate.mjs --state '{
+  "case_id": "cache_strategy_q1",
+  "question": "세션 캐시를 인메모리 LRU로 둘지 Redis 컨테이너를 추가할지 결정",
+  "options": { "opt1": "인메모리 LRU 유지", "opt2": "Redis 컨테이너 추가" }
+}'
+
+# 고위험 PR 병합 사전 심사(Track A): advisoryOnly=true 포함 시 Jev 호출 없이 즉시 TIER_2 잠금 패널 소집
+node ./src/decision-gate.mjs --state '{
+  "case_id": "pr42_merge_advisory",
+  "advisoryOnly": true,
+  "category": "architecture_tradeoff",
+  "question": "PR #42 Squash Merge 여부 심사"
+}'
+```
+
+### 2.2 반환 `gate.route` 종류
+
+| `route` 값 | 기본 `tier` | 의미 및 후속 조치 |
+| --- | :---: | --- |
+| `LOCK_OWNER_APPROVAL_ONLY` | `TIER_2` | Hard Gate 접촉(`>= 0.30`) — 자동 결정 영구 금지, 반대 논거만 첨부해 소유자 승인 요청 |
+| `RUN_ADVISORY_PANEL_LOCKED` | `TIER_2` | `Track A` 사전 심사 — `TIER_2` 잠금을 유지한 채 Argon 4 + Astra 6.2 블라인드 패널 소집 |
+| `NEED_FACT_CHECK` | `TIER_1` | 핵심 객관 사실 누락(`>= 0.70`) — 추측 결정 중단, 호출 봇에 사실 확인 항목 반환 |
+| `FAST_PATH_SINGLE` | `TIER_0` | 가역적·저위험 단순 결정 — 2인 패널 생략, `tier0_auto` 모드에서 즉시 경량 처리 |
+| `RUN_BLIND_PANEL` | `TIER_0` / `TIER_1` | 정책 선호·설계 트레이드오프 — Argon 4 + Astra 6.2 블라인드 2인 패널 기동 |
+| `ERROR_FALLBACK_MANUAL` | `TIER_2` | 시크릿 필드 감지 또는 Jev 호출 오류 — Fail-Closed로 소유자 수동 판단 전환 |
+
+---
+
+## 3. `arbiter-eval.mjs` — 의사결정 위원회 Stage 3 합의 판정기
+
+Stage 2의 두 블라인드 패널(`panelA`: Argon 4, `panelB`: Astra 6.2)이 독립 제출한 JSON을 합산하여 최종 판정(`verdict`)을 내리고 월별 감사 로그(`YYYY-MM.jsonl`)를 기록합니다.
+
+### 3.1 CLI 사용법 및 입력 JSON 포맷
+
+```bash
+node ./src/arbiter-eval.mjs --file /tmp/stage3-input.json
+```
+
+```json
+{
+  "gateTier": "TIER_0",
+  "mode": "tier0_auto",
+  "panelA": {
+    "panelist": "argon-4",
+    "choice": "opt1",
+    "confidence": 0.91,
+    "recommended_tier": "TIER_0",
+    "rationale": "외부 상태 변경이 없는 가역적 내부 헬퍼 분리임",
+    "must_have_conditions": ["기존 단위 테스트 100% 통과 확인"],
+    "strongest_counterargument": "파일 수가 1개 늘어남",
+    "evidence_gaps": []
+  },
+  "panelB": {
+    "panelist": "astra-6.2",
+    "choice": "opt1",
+    "confidence": 0.89,
+    "recommended_tier": "TIER_0",
+    "rationale": "순환 참조를 해소하며 롤백 비용이 낮음",
+    "must_have_conditions": ["export 시그니처 하위 호환 유지"],
+    "strongest_counterargument": "초기 import 경로 수정 필요",
+    "evidence_gaps": []
+  }
+}
+```
+
+### 3.2 `mode` 옵션별 동작 차이
+
+- `"shadow"`: Phase 1 검증 모드 — `TIER_0` 만장일치여도 자동 확정하지 않고 `RECOMMEND_TO_OWNER` 반환.
+- `"tier0_auto"`: **Phase 2 표준 HOTL 모드** — `effectiveTier === "TIER_0"` & 만장일치(`UNANIMOUS_2`) & `evidence_gaps` 0건일 때 `AUTO_APPROVE_TIER_0` (`autoApproved: true`) 반환.
+- `"delegated"`: 소유자가 명시 위임한 특정 `TIER_1` 정책(`delegatedAllowed: true`)까지 자율 확정 확장.
+
+---
+
+## 4. `taste-ledger.mjs` — 인간의 5% 안목(Taste) 원장 및 루브릭 변환기
+
+소유자의 최종 선택과 기각 사유를 기록하고, 이를 일치율 통계 및 TypeSafe Jev `noul` 평가 질문으로 변환합니다.
+
+### 4.1 CLI 서브커맨드
+
+```bash
+# 1) 소유자 결정 및 재사용 가능한 Taste 루브릭 기록
+node ./src/taste-ledger.mjs record \
+  --ledger ./taste-ledger.jsonl \
+  --entry '{
+    "caseId": "pr55_dashboard_layout",
+    "project": "my-web-app",
+    "domain": "ui_ux",
+    "tier": "TIER_1",
+    "agentRecommendedChoice": "opt1",
+    "ownerChoice": "opt2",
+    "tasteSummary": "대시보드 첫 화면에는 핵심 KPI 3개만 두고 세부 표는 탭 아래로 숨긴다",
+    "rubricCriterion": {
+      "id": "kpi_card_limit",
+      "question": "대시보드 최상단 요약 영역이 핵심 지표 3개 이하로 간결하게 구성되었는가?",
+      "positiveCriteria": "최상단 KPI 카드가 3개 이하이며 시각적 여백과 주 행동이 뚜렷함",
+      "negativeCriteria": "최상단에 4개 이상의 지표나 복잡한 테이블이 과밀하게 노출됨",
+      "weight": 1.3
+    }
+  }'
+
+# 2) 에이전트-소유자 일치율 및 tier0_auto 승격 자격 조회
+node ./src/taste-ledger.mjs stats --ledger ./taste-ledger.jsonl --project my-web-app
+
+# 3) 누적된 안목을 Jev 평가 질문 JSON으로 내보내기
+node ./src/taste-ledger.mjs export-jev --ledger ./taste-ledger.jsonl --domain ui_ux
+```
+
+---
+
+## 5. `eval-harness.mjs` — 2계층 하이브리드 정량 평가기
+
+보호 대상 파일의 `SHA-256` 매니페스트 생성·검증과 `0.00 ~ 100.00` 통합 스칼라 채점을 수행합니다.
+
+### 5.1 CLI 서브커맨드
+
+```bash
+# 1) 보호할 평가 데이터·테스트 파일들의 SHA-256 해시 매니페스트 생성
+node ./src/eval-harness.mjs freeze --files "tests/triage-router.test.mjs,profiles/gon-stock03.json" > /tmp/frozen.json
+
+# 2) 평가 명세 JSON으로 통합 점수(0~100) 산출
+node ./src/eval-harness.mjs score --spec /tmp/eval-spec.json
+```
+
+#### `eval-spec.json` 작성 예시
+
+```json
+{
+  "frozenManifest": {
+    "/abs/path/to/golden.json": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "hardGates": [
+    { "id": "typecheck", "passed": true },
+    { "id": "unit_tests", "passed": true }
+  ],
+  "deterministicMetrics": [
+    { "id": "accuracy", "direction": "higher_is_better", "floor": 0.5, "target": 1.0, "weight": 1.5, "value": 0.92 },
+    { "id": "bundle_kb", "direction": "lower_is_better", "target": 150, "ceiling": 400, "weight": 1.0, "value": 180 }
+  ],
+  "tasteScores": {
+    "taste_ste_ko_lead_conclusion": 0.94,
+    "taste_ui_focused_hierarchy": 0.88
+  },
+  "categoryWeights": { "deterministic": 0.75, "taste": 0.25 },
+  "locDelta": 45
+}
+```
+
+---
+
+## 6. `rsi-climber.mjs` — 가드레일 내장 Keep-or-Revert 등반 엔진
+
+격리 자식 브랜치에서 예산과 가드레일 안에서 반복 실험을 수행하고 개선된 커밋만 남깁니다.
+
+### 6.1 Node.js API 사용 예제
+
+```javascript
+import { createFrozenManifest } from "./src/eval-harness.mjs";
+import {
+  createGitWorkspaceAdapter,
+  formatAttentionDigest,
+  runHillClimbLoop,
+} from "./src/rsi-climber.mjs";
+
+// 1. 보호 파일 해시 잠금 및 격리 Git 워크트리 어댑터 초기화 (main/master에서는 자동 차단됨)
+const frozenManifest = createFrozenManifest(["./eval/golden.json", "./tests/app.test.mjs"]);
+const workspace = createGitWorkspaceAdapter("/path/to/isolated-child-worktree");
+
+// 2. 자율 Hill Climbing 루프 실행
+const summary = await runHillClimbLoop({
+  maxIterations: 6,            // 최대 6회 가설 실험
+  maxWallTimeMs: 15 * 60_000,  // 최대 15분 예산
+  maxConsecutiveReverts: 3,    // 연속 3회 미개선 시 조기 종료(서킷 브레이커)
+  minImprovement: 0.5,         // 최소 +0.5점 이상 상승 시에만 Keep
+  holdoutTolerance: 0,         // Holdout 점수 하락 절대 불허(과적합 차단)
+  frozenManifest,
+  scopeFence: {
+    allowedPatterns: ["^src/prompts/", "^src/ranking\\.ts$"],
+    forbiddenPatterns: ["^tests/", "^eval/", "(^|/)\\.env"],
+  },
+  workspace,
+  evaluateTrain: async () => { /* Train 스칼라 평가 결과 반환 */ },
+  evaluateHoldout: async () => { /* Holdout 스칼라 평가 결과 반환 */ },
+  proposeMutation: async ({ iteration, baselineTrainScore, lowestComponents, history }) => {
+    // 가장 점수가 낮은 lowestComponents[0]을 개선하는 단일 변경 수행 후 가설 설명 반환
+    return { hypothesis: `약점 지표(${lowestComponents[0]?.id}) 보완 규칙 적용` };
+  },
+  ledgerPath: "./logs/rsi-history.jsonl",
+});
+
+// 3. 인간 보고용 STE-KO 3줄 성적표 출력
+console.log(formatAttentionDigest(summary, "랭킹 프롬프트 야간 최적화"));
+```
+
+### 6.2 `decideKeepOrRevert` 판정 코드 일람
+
+| `action` | `reasonCode` | 발생 조건 |
+| :---: | --- | --- |
+| `REVERT` | `TAMPERED_FROZEN_FILES` | 보호 파일 `SHA-256` 해시 불일치 또는 파일 삭제 감지 |
+| `REVERT` | `OUT_OF_SCOPE_EDIT` | 변경 파일 없음, 금지 경로 접촉, 또는 `allowedPatterns` 외부 파일 수정 |
+| `REVERT` | `HARD_GATE_FAILED` | Train 또는 Holdout의 이진 Hard Gate 실패 (`totalScore == 0`) |
+| `REVERT` | `HOLDOUT_REGRESSION` | Train 점수는 올랐으나 Holdout 점수가 `holdoutTolerance`를 넘어 하락(과적합) |
+| `REVERT` | `INSUFFICIENT_IMPROVEMENT` | `candidateTrainScore - baselineTrainScore < minImprovement` |
+| **`KEEP`** | `SCORE_IMPROVED_AND_VERIFIED` | 모든 안전 가드레일 통과 + Train 최소폭 이상 상승 + Holdout 무퇴보 입증 |
+
+---
+
+## 7. `automation-precheck.mjs` — 스케줄 자동화 Fail-Open 사전 검사기
+
+Orca 스케줄 자동화의 `--precheck` 훅에 연결하여 불필요한 LLM 깨우기를 사전에 차단합니다.
+
+### 7.1 Orca `--precheck` 종료 코드 규약
+- **`exit 0`**: 자동화 정상 실행 (오류·예외 발생 시에도 조용한 누락 방지를 위해 반드시 `0` 반환 — **Fail-Open**)
+- **`exit 1`**: 스킵 조건이 100% 입증됨 → LLM 세션을 깨우지 않고 `skipped_precheck`로 종료
+
+### 7.2 CLI 사용법
+
+```bash
+# 1) 범용 주간 드리프트 점검 스킵 검사 (최근 7일 커밋 0건 + 클린 워킹트리 + 유효 .project-map 시 exit 1)
+node ./src/automation-precheck.mjs --mode weekly-ops-drift --repo /path/to/project
+
+# 2) KRX 한국거래소 휴장일·주말 스킵 검사 (평일 금융 자동화용)
+node ./src/automation-precheck.mjs --mode krx-trading-day --date 2026-12-25
+```
+
+---
+
+## 8. `gon-stock03-eval.mjs` — `gon-stock03` 도메인 전용 평가 어댑터
+
+`gon-stock03` 메인 저장소를 수정하지 않고 장전 브리핑 JSON과 `morning-replay.ts` 결과를 `0~100점` 스칼라 점수로 채점합니다.
+
+### 8.1 CLI 사용법
+
+```bash
+# 1) 장전 브리핑 품질 채점 (--use-jev 추가 시 TypeSafe Jev 암묵지 루브릭 3종 동시 반영)
+node ./src/gon-stock03-eval.mjs briefing --file /path/to/morning-report.json --use-jev
+
+# 2) 장중 관측 JSON으로 전략 리플레이 실행 후 Train / Holdout 점수 분리 산출
+node ./src/gon-stock03-eval.mjs replay \
+  --observations /path/to/observations.json \
+  --policy adaptive \
+  --repo /home/gon/llm-projects/gon-stock03
+```
+
+### 8.2 도메인 Hard Gates 및 연속 지표 요약
+
+| 평가 모드 | Hard Gates (하나라도 위반 시 `0점`) | 결정론 연속 지표 (`0.0 ~ 1.0` 정규화) |
+| --- | --- | --- |
+| **`briefing`** | ① 단정적 매수·매도 지시어 부재<br>② 모든 `views`/`counter`의 `https://` URL 및 8~200자 원문 직접 인용(`quote`) 존재<br>③ `counter` 존재 시 `views`와 URL·기관(`hostname`)·발행자 완전 독립 | • `source_coverage_ratio` (수집 성공률, 가중치 `1.2`)<br>• `institution_diversity` (고유 발행 기관 수, 목표 3곳, 가중치 `1.0`)<br>• `counter_symmetry` (반대 근거 대칭성, 가중치 `1.3`)<br>• `macro_completeness` (FRED 3종 완결성, 가중치 `0.8`) |
+| **`replay`** | ① 거래비용 반영 (`feeBps + slippageBps > 0`)<br>② `train` / `test` 날짜 엄격 시간순 분리 (미래 참조 차단)<br>③ 최대 낙폭(`<= 15%`) 및 일중 최악 낙폭(`<= 8%`) 한도 준수 | • `excess_return_vs_hold` (보유 유지 대비 초과수익, 가중치 `1.2`)<br>• `max_drawdown_control` (최대 낙폭 방어율, 가중치 `1.4`)<br>• `risk_adjusted_calmar` (위험조정수익비, 가중치 `1.1`)<br>• `paired_5d_t_stat` (5거래일 블록 쌍체 $t$-통계량, 가중치 `1.3`) |
