@@ -55,13 +55,17 @@ gon-orca-bots/
 │   ├── triage-router.mjs         # 범용 프로파일 기반 Jev 트리아지 라우터
 │   ├── automation-precheck.mjs   # 주간 드리프트(--repo) & 거래일 Fail-Open 사전 검사기
 │   ├── decision-gate.mjs         # decision-arbiter Stage 1 게이트 (Track A 우회 지원)
-│   └── arbiter-eval.mjs          # decision-arbiter Stage 3 블라인드 합의 판정기
+│   ├── arbiter-eval.mjs          # decision-arbiter Stage 3 블라인드 합의 판정기 (tier0_auto 지원)
+│   ├── taste-ledger.mjs          # 인간의 5% 안목(Taste) 원장 & Jev noul 루브릭 변환기
+│   ├── eval-harness.mjs          # Hard Gate × 정량 지표 × Jev 확률 통합 채점기 (SHA-256 변조 차단)
+│   └── rsi-climber.mjs           # Scope/Budget/Holdout 가드레일 내장 Keep-or-Revert 등반 엔진
 ├── templates/
-│   ├── decision-arbiter.SOUL.md  # 공용 의사결정 위원회 봇 SOUL 템플릿
+│   ├── decision-arbiter.SOUL.md  # 공용 의사결정 위원회 봇 SOUL 템플릿 (Phase 2 HOTL)
 │   └── multi-bot-factory.SKILL.md # 다중 봇 팩토리 설계·생성 스킬 표준
 └── tests/
     ├── triage-router.test.mjs       # 라우터 & 다중 프로파일 단위 테스트 (15종)
     ├── decision-arbiter.test.mjs    # 의사결정 게이트 & 합의 판정 단위 테스트 (14종)
+    ├── hotl-rsi.test.mjs            # Taste 원장 · Eval Harness · RSI 등반 실증 테스트 (6종)
     └── automation-precheck.test.mjs # 자동화 사전 검사기 단위 테스트 (4종)
 ```
 

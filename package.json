@@ -1,14 +1,17 @@
 {
   "name": "gon-orca-bots",
-  "version": "1.0.0",
-  "description": "Orca 다중 봇(Antigravity + Codex 2원 체제) 범용 Jev 트리아지 라우터, 의사결정 위원회(decision-arbiter) 엔진 및 프로젝트 프로파일 템플릿",
+  "version": "1.1.0",
+  "description": "Orca 다중 봇(Antigravity + Codex 2원 체제) 범용 Jev 트리아지 라우터, HOTL 의사결정 위원회, Taste 원장, 하이브리드 Eval Harness 및 RSI Hill Climber 엔진",
   "type": "module",
   "license": "MIT",
   "bin": {
     "triage-router": "./src/triage-router.mjs",
     "automation-precheck": "./src/automation-precheck.mjs",
     "decision-gate": "./src/decision-gate.mjs",
-    "arbiter-eval": "./src/arbiter-eval.mjs"
+    "arbiter-eval": "./src/arbiter-eval.mjs",
+    "taste-ledger": "./src/taste-ledger.mjs",
+    "eval-harness": "./src/eval-harness.mjs",
+    "rsi-climber": "./src/rsi-climber.mjs"
   },
   "scripts": {
     "test": "node --test tests/*.test.mjs",
