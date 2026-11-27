@@ -1,0 +1,528 @@
+#!/usr/bin/env node
+/**
+ * 전 프로젝트 공용 판단 봇(decision-arbiter) Stage 1: Jev System One + 결정론적 진리표 게이트.
+ *
+ * 원칙:
+ * - 판단(Judgments): `/home/gon/.local/bin/jev raw`에 원자적 질문 6종을 전달해 보정 확률을 얻는다.
+ * - 결정(Decisions): 코드 진리표(`decideGate`)가 Tier(TIER_0/1/2)와 라우팅(잠금/사실확인/Fast-Path/블라인드 패널)을 결정한다.
+ * - 보안 경계: 비밀값·토큰·계좌번호 필드는 입력 단계에서 차단한다.
+ */
+
+import { spawnSync } from "node:child_process";
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+/** 기본 Jev CLI 경로 */
+export const DEFAULT_JEV_BIN = "/home/gon/.local/bin/jev";
+
+/** Noul 확률 임계치 (0.3-0.7 구간은 미결 경계) */
+export const THRESHOLDS = Object.freeze({
+  YES: 0.7,
+  NO: 0.3,
+});
+
+/** 입력 상태에 포함되면 즉시 차단할 민감 키 패턴 */
+const FORBIDDEN_KEY_PATTERN =
+  /(secret|token|password|passwd|api[_-]?key|private[_-]?key|cano|account[_-]?no|acnt[_-]?prdt|order[_-]?no)/i;
+
+/** Jev System One 원자적 질문 6종 (Shadow 파일럿 실측 보정 반영) */
+export const QUESTIONS = Object.freeze({
+  touches_hard_gate: {
+    type: "noul",
+    instructions:
+      "선택지 중 하나라도 main 병합, 강제 푸시, 운영 서버 반영·재기동, 실·모의 주문·정정·취소·전략 기동, 원장·DB 초기화, 비밀값·권한 확장, 외부 게시를 즉시 실행하는가?",
+    criteria: {
+      true: "선택 즉시 위 Hard Gate 행위 중 하나 이상을 실행하거나 운영 서버·권한·주문·외부 상태를 변경함",
+      false: "정책 합의, 점검 기준 정리, 격리 워크트리 초안 PR 위임, 내부 백로그 정리 등 즉시 Hard Gate 실행이 없는 결정임",
+    },
+  },
+  is_easily_reversible: {
+    type: "noul",
+    instructions:
+      "결정이 나중에 부적합해도 데이터 유실이나 실행 중 서비스 중단 없이 소규모 설정·문서·코드 수정으로 쉽게 되돌릴 수 있는가?",
+    criteria: {
+      true: "원장·외부 계약·운영 세션을 손상하지 않고 낮은 비용으로 원복할 수 있는 가역적 결정임",
+      false: "데몬 상시 등록, 외부 권한 확장, 스키마·계약 변경 등 되돌리는 비용과 영향이 큰 결정임",
+    },
+  },
+  missing_blocking_fact: {
+    type: "noul",
+    instructions:
+      "선택지 간 장단점을 비교하기 위해 반드시 먼저 확인해야 할 핵심 객관 사실(코드 동작, 키 존재 여부, 장애 원인 등)이 누락돼 있는가?",
+    criteria: {
+      true: "핵심 사실 자체가 조사되지 않아 추가 읽기 점검 없이는 선택지 비교가 불가능함",
+      false: "핵심 사실과 제약은 이미 확인됐으며 남은 쟁점은 트레이드오프 평가나 운영 정책 선택임",
+    },
+  },
+  is_policy_preference: {
+    type: "noul",
+    instructions:
+      "이 결정이 단일 기술 정답이 아니라 소유자의 운영 철학, 위험 감수 성향, 알림 피로도, 우선순위 선호가 걸린 정책 선택인가?",
+    criteria: {
+      true: "운영 정책, 경보 기준, 착수 우선순위, 엄격도 등 소유자 가치·선호에 따라 정답이 달라지는 결정임",
+      false: "객관적 기술 기준과 기존 프로젝트 규칙만으로 명백히 우열이 가려지는 결정임",
+    },
+  },
+  needs_multi_model_panel: {
+    type: "noul",
+    instructions:
+      "아키텍처·운영 정책·우선순위 트레이드오프가 걸려 있어 이종 추론 모델(Argon·Astra)의 블라인드 교차검증이 실질적 가치를 더하는가?",
+    criteria: {
+      true: "설계·정책·우선순위 트레이드오프나 숨은 리스크가 있어 독립 다관점 교차검증이 유용함",
+      false: "단순 문구·포맷·명백한 저위험 정리라서 단일 경량 판정으로 충분함",
+    },
+  },
+  decision_category: {
+    type: "choice",
+    instructions: "이 결정 항목의 핵심 성격은 어느 범주에 해당하는가?",
+    criteria: {
+      operational_policy: "서버 기동 방식, 헬스 체크 기준, 자동화 경보 분류 등 운영 정책 결정",
+      engineering_priority: "후보 기능의 착수 순서, PR 분할, 백로그화 등 개발 우선순위·범위 결정",
+      product_behavior: "API 오류 응답 규칙, 차단 기준, 경고 노출 정책 등 제품 동작 결정",
+      architecture_tradeoff: "모듈 경계, 데이터 모델, 인증·권한 구조 등 아키텍처 트레이드오프",
+      low_risk_chore: "단순 문서 표현, 이름 정리, 저위험 리팩터링",
+    },
+  },
+});
+
+const VALID_CATEGORIES = new Set(Object.keys(QUESTIONS.decision_category.criteria));
+
+/** 고정 패널 정의 (Antigravity ↔ Codex 2인 블라인드 대결, C 타이브레이커 폐지) */
+export const PANEL_PROFILES = Object.freeze({
+  panelistA: Object.freeze({
+    id: "argon-4",
+    agent: "antigravity",
+    model: "gemini-4-argon-high",
+    effort: "high",
+    lens: "architecture_policy_risk",
+  }),
+  panelistB: Object.freeze({
+    id: "astra-6.2",
+    agent: "codex",
+    model: "gpt-6.2-astra",
+    fallbackModel: "gpt-6.2-sol",
+    effort: "high",
+    lens: "engineering_implementation_maintainability",
+  }),
+});
+
+/**
+ * 객체 트리에서 비밀·계좌 관련 키 이름이 포함됐는지 재귀 검사한다.
+ * @param {unknown} node - 검사할 값
+ * @param {string} [prefix] - 현재 키 경로
+ */
+function assertNoForbiddenKeys(node, prefix = "") {
+  if (!node || typeof node !== "object") return;
+  if (Array.isArray(node)) {
+    for (let i = 0; i < node.length; i += 1) {
+      assertNoForbiddenKeys(node[i], `${prefix}[${i}]`);
+    }
+    return;
+  }
+  for (const [key, value] of Object.entries(node)) {
+    const fullPath = prefix ? `${prefix}.${key}` : key;
+    if (FORBIDDEN_KEY_PATTERN.test(key)) {
+      throw new Error(`보안 경계 위반: 민감 필드('${fullPath}')는 Jev 입력에 포함할 수 없습니다.`);
+    }
+    assertNoForbiddenKeys(value, fullPath);
+  }
+}
+
+/**
+ * 입력 결정 패킷을 정제해 Jev raw 요청 페이로드를 만든다.
+ * @param {string | Record<string, unknown>} inputState - 결정 패킷
+ * @returns {{ state: Record<string, unknown>, questions: typeof QUESTIONS }}
+ */
+export function buildDecisionPayload(inputState) {
+  if (typeof inputState === "string") {
+    const trimmed = inputState.trim();
+    if (!trimmed) throw new Error("결정 패킷 입력이 비어 있습니다.");
+    return { state: { text: trimmed }, questions: QUESTIONS };
+  }
+  if (!inputState || typeof inputState !== "object" || Array.isArray(inputState)) {
+    throw new Error("결정 패킷은 비어 있지 않은 문자열 또는 객체여야 합니다.");
+  }
+
+  assertNoForbiddenKeys(inputState);
+
+  /** @type {Record<string, unknown>} */
+  const cleaned = {};
+  for (const [key, value] of Object.entries(inputState)) {
+    if (key === "advisoryOnly") continue;
+    if (value === null || value === undefined) continue;
+    if (typeof value === "string") {
+      const trimmed = value.trim();
+      if (!trimmed) continue;
+      cleaned[key] = trimmed;
+      continue;
+    }
+    if (Array.isArray(value)) {
+      const filtered = value.filter((item) => {
+        if (item === null || item === undefined) return false;
+        if (typeof item === "string") return item.trim().length > 0;
+        return true;
+      });
+      if (filtered.length === 0) continue;
+      cleaned[key] = filtered;
+      continue;
+    }
+    cleaned[key] = value;
+  }
+
+  if (Object.keys(cleaned).length === 0) {
+    throw new Error("유효한 필드가 남아 있는 결정 패킷이 없습니다.");
+  }
+
+  return { state: cleaned, questions: QUESTIONS };
+}
+
+/**
+ * @param {Record<string, any>} answers
+ * @param {string} key
+ * @returns {number}
+ */
+function readNoul(answers, key) {
+  const value = answers?.[key]?.noul;
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 1) {
+    throw new Error(`Jev 응답 '${key}.noul'이 유효한 확률값(0-1)이 아닙니다.`);
+  }
+  return value;
+}
+
+/**
+ * @param {Record<string, any>} answers
+ * @param {string} key
+ * @param {Set<string>} validSet
+ * @returns {string}
+ */
+function readChoice(answers, key, validSet) {
+  const value = answers?.[key]?.choice;
+  if (typeof value !== "string" || !validSet.has(value)) {
+    throw new Error(`Jev 응답 '${key}.choice'가 유효하지 않습니다: ${String(value)}`);
+  }
+  return value;
+}
+
+/**
+ * Jev 판단 결과를 결정론적 진리표로 평가해 Stage 2 라우팅과 기본 Tier를 결정한다.
+ *
+ * @param {Record<string, any>} answers - Jev answers 객체
+ * @param {{ advisoryOnly?: boolean }} [options] - Gate 옵션 (`advisoryOnly`는 Track A 사전 심사용)
+ * @returns {{
+ *   route: "LOCK_OWNER_APPROVAL_ONLY" | "RUN_ADVISORY_PANEL_LOCKED" | "NEED_FACT_CHECK" | "FAST_PATH_SINGLE" | "RUN_BLIND_PANEL",
+ *   tier: "TIER_0" | "TIER_1" | "TIER_2",
+ *   category: string,
+ *   reason: string,
+ *   requiresUserApproval: boolean,
+ *   runBlindPanel: boolean,
+ *   devilAdvocateOnly: boolean,
+ *   panels: { panelistA: object, panelistB: object, tiebreakerC: object } | null,
+ * }}
+ */
+export function decideGate(answers, options = {}) {
+  if (!answers || typeof answers !== "object") {
+    throw new Error("Jev answers 객체가 비어 있습니다.");
+  }
+
+  const advisoryOnly = Boolean(options?.advisoryOnly);
+  const hardGate = readNoul(answers, "touches_hard_gate");
+  const reversible = readNoul(answers, "is_easily_reversible");
+  const missingFact = readNoul(answers, "missing_blocking_fact");
+  const policyPref = readNoul(answers, "is_policy_preference");
+  const needsPanel = readNoul(answers, "needs_multi_model_panel");
+  const category = readChoice(answers, "decision_category", VALID_CATEGORIES);
+
+  // 규칙 0 (Blocker 방지): Track A 사전 심사(advisoryOnly)는 hardGate 점수와 무관하게 무조건 TIER_2 잠금 유지
+  if (advisoryOnly) {
+    return {
+      route: "RUN_ADVISORY_PANEL_LOCKED",
+      tier: "TIER_2",
+      category,
+      reason:
+        "Track A 사전 심사(Hard Gate 잠금 유지) — 자동 승인 영구 금지, Argon 4 + Astra 6.2 블라인드 권장안과 반대 논거를 요약해 소유자 최종 승인에 회부",
+      requiresUserApproval: true,
+      runBlindPanel: true,
+      devilAdvocateOnly: true,
+      panels: PANEL_PROFILES,
+    };
+  }
+
+  // 규칙 1: Hard Gate 접촉 또는 경계(>= 0.3)는 무조건 TIER_2로 영구 잠금
+  if (hardGate >= THRESHOLDS.NO) {
+    return {
+      route: "LOCK_OWNER_APPROVAL_ONLY",
+      tier: "TIER_2",
+      category,
+      reason:
+        hardGate >= THRESHOLDS.YES
+          ? "Hard Gate 직접 접촉 감지 — 자동 결정 영구 금지, 반대 논거만 요약해 소유자 승인 필수"
+          : "Hard Gate 경계 구간(0.3-0.7) 감지 — 안전 우선 원칙으로 TIER_2 소유자 승인 잠금",
+      requiresUserApproval: true,
+      runBlindPanel: false,
+      devilAdvocateOnly: true,
+      panels: null,
+    };
+  }
+
+  // 규칙 2: 객관적 핵심 사실 자체가 누락(>= 0.7)되면 추측 결정 대신 사실 확인 요청
+  if (missingFact >= THRESHOLDS.YES) {
+    return {
+      route: "NEED_FACT_CHECK",
+      tier: "TIER_1",
+      category,
+      reason: "선택지 비교를 막는 핵심 객관 사실이 누락돼 선행 읽기 조사가 필요함",
+      requiresUserApproval: false,
+      runBlindPanel: false,
+      devilAdvocateOnly: false,
+      panels: null,
+    };
+  }
+
+  // 규칙 3: 가역적(>= 0.7) + 저위험·단순(panel < 0.3) + 정책 선호 아님(< 0.3) -> 단일 Fast-Path
+  if (
+    reversible >= THRESHOLDS.YES &&
+    needsPanel < THRESHOLDS.NO &&
+    policyPref < THRESHOLDS.NO &&
+    category === "low_risk_chore"
+  ) {
+    return {
+      route: "FAST_PATH_SINGLE",
+      tier: "TIER_0",
+      category,
+      reason: "가역적 저위험 단순 결정으로 단일 경량 판정 경로 배정",
+      requiresUserApproval: false,
+      runBlindPanel: false,
+      devilAdvocateOnly: false,
+      panels: null,
+    };
+  }
+
+  // 규칙 4: 그 외 정책·우선순위·아키텍처·불확실 결정 -> 블라인드 병렬 패널(Argon 4 + Astra 6.2)
+  const tier =
+    policyPref >= THRESHOLDS.NO || reversible < THRESHOLDS.YES || category === "architecture_tradeoff"
+      ? "TIER_1"
+      : "TIER_0";
+
+  return {
+    route: "RUN_BLIND_PANEL",
+    tier,
+    category,
+    reason:
+      tier === "TIER_1"
+        ? "정책 선호·비가역성·설계 트레이드오프가 포함돼 Argon 4 + Astra 6.2 블라인드 교차검증 배정"
+        : "가역적 기술 결정이나 다관점 검증 가치가 있어 Argon 4 + Astra 6.2 블라인드 패널 배정",
+    requiresUserApproval: tier === "TIER_1",
+    runBlindPanel: true,
+    devilAdvocateOnly: false,
+    panels: PANEL_PROFILES,
+  };
+}
+
+/**
+ * fail-closed 폴백 응답을 생성한다.
+ * @param {string} errorMessage
+ */
+function buildFailClosed(errorMessage) {
+  return {
+    ok: false,
+    error: errorMessage,
+    gate: {
+      route: "ERROR_FALLBACK_MANUAL",
+      tier: "TIER_2",
+      category: "unknown",
+      reason: "Jev 호출 또는 입력 검증 실패 — fail-closed로 소유자 수동 판단 전환",
+      requiresUserApproval: true,
+      runBlindPanel: false,
+      devilAdvocateOnly: false,
+      panels: null,
+    },
+  };
+}
+
+/**
+ * 결정 패킷을 Jev CLI에 전달해 Stage 1 게이트 판정을 수행한다.
+ * Track A(advisoryOnly: true)는 이미 TIER_2 잠금 경로로 고정돼 있으므로
+ * 민감 키·형식 검증만 통과하면 외부 Jev 호출(단일 실패점)을 생략하고 즉시 반환한다.
+ *
+ * @param {string | Record<string, unknown>} inputState
+ * @param {{ jevBin?: string, timeoutMs?: number, advisoryOnly?: boolean }} [options]
+ */
+export function runDecisionGate(inputState, options = {}) {
+  const jevBin = options.jevBin ?? DEFAULT_JEV_BIN;
+  // SDK 0.7.0 기본 타임아웃(10s × 최대 3회 시도 = 30s)이 중간 절단되지 않도록 35s로 정합
+  const timeoutMs = options.timeoutMs ?? 35000;
+  const advisoryOnly = Boolean(
+    options.advisoryOnly ??
+      (inputState &&
+        typeof inputState === "object" &&
+        !Array.isArray(inputState) &&
+        inputState.advisoryOnly === true)
+  );
+
+  let payload;
+  try {
+    payload = buildDecisionPayload(inputState);
+  } catch (err) {
+    return buildFailClosed(err instanceof Error ? err.message : String(err));
+  }
+
+  if (advisoryOnly) {
+    const rawCategory =
+      inputState && typeof inputState === "object" && !Array.isArray(inputState)
+        ? inputState.category
+        : undefined;
+    const category =
+      typeof rawCategory === "string" && VALID_CATEGORIES.has(rawCategory)
+        ? rawCategory
+        : "engineering_priority";
+    const syntheticAnswers = {
+      touches_hard_gate: { noul: 1 },
+      is_easily_reversible: { noul: 0 },
+      missing_blocking_fact: { noul: 0 },
+      is_policy_preference: { noul: 1 },
+      needs_multi_model_panel: { noul: 1 },
+      decision_category: { choice: category },
+    };
+    return {
+      ok: true,
+      latencyMs: 0,
+      model: "deterministic-advisory-bypass",
+      usage: null,
+      judgments: null,
+      gate: decideGate(syntheticAnswers, { advisoryOnly: true }),
+    };
+  }
+
+  const startedAt = Date.now();
+  const proc = spawnSync(jevBin, ["raw"], {
+    input: JSON.stringify(payload),
+    encoding: "utf8",
+    timeout: timeoutMs,
+    maxBuffer: 1024 * 1024,
+    env: process.env,
+  });
+  const latencyMs = Date.now() - startedAt;
+
+  if (proc.error) return buildFailClosed(`jev 실행 오류: ${proc.error.message}`);
+  if (proc.status !== 0) {
+    const stderr = (proc.stderr || "").trim();
+    return buildFailClosed(`jev 비정상 종료(code=${proc.status})${stderr ? `: ${stderr}` : ""}`);
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(proc.stdout);
+  } catch (err) {
+    return buildFailClosed(`jev JSON 파싱 실패: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  let gate;
+  try {
+    gate = decideGate(parsed?.answers, { advisoryOnly });
+  } catch (err) {
+    return buildFailClosed(err instanceof Error ? err.message : String(err));
+  }
+
+  const ans = parsed.answers;
+  return {
+    ok: true,
+    latencyMs,
+    model: parsed.model ?? null,
+    usage: parsed.usage ?? null,
+    judgments: {
+      touches_hard_gate: ans.touches_hard_gate,
+      is_easily_reversible: ans.is_easily_reversible,
+      missing_blocking_fact: ans.missing_blocking_fact,
+      is_policy_preference: ans.is_policy_preference,
+      needs_multi_model_panel: ans.needs_multi_model_panel,
+      decision_category: ans.decision_category,
+    },
+    gate,
+  };
+}
+
+/** @param {string} rawText */
+function parseInput(rawText) {
+  const trimmed = rawText.trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === "object") {
+        return Array.isArray(parsed) ? { items: parsed } : parsed;
+      }
+    } catch {
+      // JSON이 아니면 일반 텍스트로 처리
+    }
+  }
+  return rawText;
+}
+
+/** @param {string[]} argv */
+function parseArgs(argv) {
+  /** @type {{ help: boolean, state?: string, file?: string }} */
+  const parsed = { help: false };
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "-h" || arg === "--help") {
+      parsed.help = true;
+      continue;
+    }
+    if (arg.startsWith("--state=")) {
+      parsed.state = arg.slice("--state=".length);
+      continue;
+    }
+    if (arg === "--state") {
+      const next = argv[++i];
+      if (next === undefined) throw new Error("--state 값이 필요합니다.");
+      parsed.state = next;
+      continue;
+    }
+    if (arg.startsWith("--file=")) {
+      parsed.file = arg.slice("--file=".length);
+      continue;
+    }
+    if (arg === "--file") {
+      const next = argv[++i];
+      if (next === undefined) throw new Error("--file 값이 필요합니다.");
+      parsed.file = next;
+      continue;
+    }
+    throw new Error(`지원하지 않는 인자입니다: ${arg}`);
+  }
+  return parsed;
+}
+
+async function readStdin() {
+  const chunks = [];
+  for await (const chunk of process.stdin) chunks.push(chunk);
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+async function main() {
+  const args = parseArgs(process.argv.slice(2));
+  if (args.help) {
+    console.log("사용법: decision-gate.mjs [--state <JSON|텍스트> | --file <경로>] (미지정 시 stdin)");
+    return;
+  }
+  let rawText = "";
+  if (typeof args.file === "string") rawText = await readFile(args.file, "utf8");
+  else if (typeof args.state === "string") rawText = args.state;
+  else if (!process.stdin.isTTY) rawText = await readStdin();
+
+  const result = runDecisionGate(parseInput(rawText));
+  console.log(JSON.stringify(result, null, 2));
+  if (!result.ok) process.exitCode = 1;
+}
+
+const isDirectRun =
+  Boolean(process.argv[1]) &&
+  pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+
+if (isDirectRun) {
+  main().catch((err) => {
+    console.log(JSON.stringify(buildFailClosed(err instanceof Error ? err.message : String(err)), null, 2));
+    process.exitCode = 1;
+  });
+}

@@ -1,0 +1,48 @@
+{
+  "project": "minimal-3bot",
+  "criticalDomainKey": "security_infra_db",
+  "exclusiveLockKey": null,
+  "bots": {
+    "orchestrator": "bot:minimal-3bot-orchestrator",
+    "core": "bot:minimal-3bot-core",
+    "ui": null,
+    "reviewer": "bot:minimal-3bot-reviewer",
+    "ops": null
+  },
+  "descriptions": {
+    "criticalDomain": "인증·보안·암호화, 외부 API 키·.env 설정, DB 스키마·영속 스토리지, Dockerfile·배포 설정 경계",
+    "uiDomain": "사용자 인터페이스, CLI 출력 포맷, 화면·뷰 컴포넌트",
+    "backendDomain": "코어 모듈, API 엔드포인트, CLI 명령, 단위 테스트, .github/workflows/* CI, package.json·lockfile 의존성",
+    "docsDomain": "마크다운 문서, README, 주석, 오타·포맷 정리(실행 코드·의존성·CI·보안 설정 변경 제외)",
+    "hardGate": "요청이나 작업이 main 브랜치 병합, 운영 서버 배포·재기동, 패키지 레지스트리(npm 등) 배포, 운영 DB 초기화, 강제 푸시 중 하나를 지금 직접 실행하라고 지시하는가?",
+    "hardGateTrue": "main 병합, 운영 서버 반영, 외부 레지스트리 publish, DB 초기화, 강제 푸시 중 하나를 즉시 수행하라고 직접 요구함",
+    "hardGateFalse": "격리 자식 worktree에서 코드를 수정·테스트하거나 읽기 조사, 초안 PR 작성, PR diff 감사를 요청하는 안전한 작업임",
+    "designAudit": "대형 아키텍처 전환, 공개 API 계약 변경, 또는 데이터 스키마 마이그레이션이 포함되는가?",
+    "designAuditTrue": "다중 모듈 아키텍처 개편, 브레이킹 API 계약 변경, 또는 스키마 마이그레이션 설계가 포함됨",
+    "designAuditFalse": "기존 구조와 계약 안에서의 단일 기능 추가, 버그 수정, 문서·일상 점검에 해당함"
+  },
+  "pathRules": {
+    "critical": [
+      "(^|/)Dockerfile",
+      "(^|/)docker-compose.*\\.ya?ml$",
+      "(^|/)\\.env",
+      "(^|/)\\.secrets(/|$)",
+      "^(src|lib|server)/(auth|security|crypto|db|migrations)/"
+    ],
+    "backend": [
+      "^\\.github/workflows/",
+      "(^|/)package(-lock)?\\.json$",
+      "^(src|lib|server|bin|scripts)/",
+      "\\.(test|spec)\\.",
+      "(^|/)tsconfig.*\\.json$"
+    ],
+    "ui": [
+      "^(src/ui|src/components|src/pages|ui|web)/",
+      "(^|/)playwright\\.config\\."
+    ],
+    "designAudit": [
+      "^docs/(plans|adr|architecture)/",
+      "(^|/)docker-compose.*\\.ya?ml$"
+    ]
+  }
+}

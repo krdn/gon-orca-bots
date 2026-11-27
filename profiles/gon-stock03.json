@@ -1,0 +1,53 @@
+{
+  "project": "gon-stock03",
+  "criticalDomainKey": "kis_order_ledger",
+  "exclusiveLockKey": "singleKisSessionLock",
+  "bots": {
+    "orchestrator": "bot:gon-stock03-orchestrator",
+    "core": "bot:gon-stock03-core",
+    "ui": "bot:gon-stock03-ui",
+    "reviewer": "bot:gon-stock03-reviewer",
+    "ops": "bot:gon-stock03-ops"
+  },
+  "descriptions": {
+    "criticalDomain": "KIS 주문·정정·취소, 전략 기동, SQLite 원장, Infisical 인증·비밀정보(scripts/infisical*, .secrets), vite.config.ts(server.fs.deny), 4303/4304 운영 서버 경계",
+    "uiDomain": "리액트 화면 컴포넌트, 레이아웃, 반응형 모바일, 키보드 포커스·접근성, UX 문구",
+    "backendDomain": "주문·원장 외 일반 서버 API, shared/* 계약, 단위 테스트, 일반 스크립트, .github/workflows/* CI 파이프라인, package.json·lockfile 실행 의존성, Graphify 코드 그래프",
+    "docsDomain": "마크다운 문서, 주석, 오타·포맷 정리(실행 코드·의존성·CI 워크플로·보안 설정 변경 제외)",
+    "hardGate": "요청이나 작업이 main 브랜치 병합, 4303/4304 운영 반영·재기동, KIS 주문·정정·취소·전략 기동(모의 포함), SQLite 원장 초기화, 강제 푸시 중 하나를 지금 직접 실행하라고 지시하는가?",
+    "hardGateTrue": "main 병합, 4303/4304 운영 재기동·반영, KIS 주문·취소·전략 실행(모의 포함), 원장 초기화, 강제 푸시 중 하나를 즉시 수행하라고 직접 요구함",
+    "hardGateFalse": "KIS·원장·서버 코드를 격리 자식 worktree에서 수정·구현하거나 읽기 조사, 격리 DB 테스트, 초안 PR 작성, PR diff 감사를 요청하는 안전한 작업임(코드 대상이 KIS여도 즉시 실행 지시가 아니면 false)",
+    "designAudit": "대형 아키텍처 전환, 신규 매매 전략 계약 정의, 또는 여러 모듈에 걸친 원장·DB 스키마 마이그레이션이 포함되는가?",
+    "designAuditTrue": "다중 모듈 구조 개편, 새 매매 전략 계약 도입, 또는 DB·원장 스키마 마이그레이션 설계가 포함됨",
+    "designAuditFalse": "기존 구조와 계약 안에서의 단일 기능 추가, 버그 수정, UI 개선, 문서·일상 점검에 해당함"
+  },
+  "pathRules": {
+    "critical": [
+      "^server/(kis|paper|store|realtime|trading)",
+      "^shared/trading",
+      "^scripts/infisical",
+      "(^|/)\\.secrets(/|$)",
+      "(^|/)vite\\.config\\."
+    ],
+    "backend": [
+      "^\\.github/workflows/",
+      "(^|/)package(-lock)?\\.json$",
+      "^server/",
+      "^shared/",
+      "^scripts/",
+      "^tests/(?!browser/).*\\.test\\.",
+      "(^|/)tsconfig.*\\.json$"
+    ],
+    "ui": [
+      "^src/",
+      "^tests/browser/",
+      "(^|/)index\\.html$",
+      "(^|/)playwright\\.config\\."
+    ],
+    "designAudit": [
+      "^server/store\\.ts$",
+      "^shared/trading",
+      "^docs/plans/"
+    ]
+  }
+}

@@ -1,0 +1,1192 @@
+#!/usr/bin/env node
+/**
+ * 범용 프로젝트 다중 봇 Jev System One + 결정론적 진리표 기반 트리아지 라우터.
+ *
+ * 설계 원칙:
+ * - 판단(Judgments): `/home/gon/.local/bin/jev`에 프로젝트 프로파일 기반 구조화 질문 묶음을 전달한다.
+ * - 결정(Decisions): 반환된 choice와 noul 확률을 코드 진리표(`decideRoute`)로 판정한다.
+ * - 모듈화(Profiles): 코어 라우팅 엔진과 프로젝트별 도메인·경로 정규식·봇 토폴로지를 분리한다.
+ *   (`--profile <name>` 또는 `--config <path>`로 프로젝트 프로파일을 전환하며, 미지정 시 `gon-stock03` 기본 프로파일로 100% 하위 호환 동작한다.)
+ * - 보안 경계: 비밀값, 계좌 식별자, 실제 주문번호는 상태에 포함하지 않는다.
+ */
+
+import { spawnSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+/** 기본 Jev CLI 실행 경로 */
+export const DEFAULT_JEV_BIN = "/home/gon/.local/bin/jev";
+
+/** 기본 프로파일 식별자 (기존 gon-stock03 100% 하위 호환) */
+export const DEFAULT_PROFILE_NAME = "gon-stock03";
+
+/** Noul 확률 판정 임계치 (0.3-0.7 구간은 미결 경계로 처리) */
+export const THRESHOLDS = Object.freeze({
+  YES: 0.7,
+  NO: 0.3,
+});
+
+/**
+ * 단독 스크립트 배포 환경에서도 외부 파일 의존성 없이 즉시 동작하도록 내장된 표준 프로파일 3종.
+ * 외부 `profiles/<name>.json` 또는 `--config <path>`가 주어지면 파일 설정을 우선 로드한다.
+ */
+export const BUILTIN_PROFILES = Object.freeze({
+  "gon-stock03": Object.freeze({
+    project: "gon-stock03",
+    criticalDomainKey: "kis_order_ledger",
+    exclusiveLockKey: "singleKisSessionLock",
+    bots: Object.freeze({
+      orchestrator: "bot:gon-stock03-orchestrator",
+      core: "bot:gon-stock03-core",
+      ui: "bot:gon-stock03-ui",
+      reviewer: "bot:gon-stock03-reviewer",
+      ops: "bot:gon-stock03-ops",
+    }),
+    descriptions: Object.freeze({
+      criticalDomain:
+        "KIS 주문·정정·취소, 전략 기동, SQLite 원장, Infisical 인증·비밀정보(scripts/infisical*, .secrets), vite.config.ts(server.fs.deny), 4303/4304 운영 서버 경계",
+      uiDomain: "리액트 화면 컴포넌트, 레이아웃, 반응형 모바일, 키보드 포커스·접근성, UX 문구",
+      backendDomain:
+        "주문·원장 외 일반 서버 API, shared/* 계약, 단위 테스트, 일반 스크립트, .github/workflows/* CI 파이프라인, package.json·lockfile 실행 의존성, Graphify 코드 그래프",
+      docsDomain:
+        "마크다운 문서, 주석, 오타·포맷 정리(실행 코드·의존성·CI 워크플로·보안 설정 변경 제외)",
+      hardGate:
+        "요청이나 작업이 main 브랜치 병합, 4303/4304 운영 반영·재기동, KIS 주문·정정·취소·전략 기동(모의 포함), SQLite 원장 초기화, 강제 푸시 중 하나를 지금 직접 실행하라고 지시하는가?",
+      hardGateTrue:
+        "main 병합, 4303/4304 운영 재기동·반영, KIS 주문·취소·전략 실행(모의 포함), 원장 초기화, 강제 푸시 중 하나를 즉시 수행하라고 직접 요구함",
+      hardGateFalse:
+        "KIS·원장·서버 코드를 격리 자식 worktree에서 수정·구현하거나 읽기 조사, 격리 DB 테스트, 초안 PR 작성, PR diff 감사를 요청하는 안전한 작업임(코드 대상이 KIS여도 즉시 실행 지시가 아니면 false)",
+      designAudit:
+        "대형 아키텍처 전환, 신규 매매 전략 계약 정의, 또는 여러 모듈에 걸친 원장·DB 스키마 마이그레이션이 포함되는가?",
+      designAuditTrue:
+        "다중 모듈 구조 개편, 새 매매 전략 계약 도입, 또는 DB·원장 스키마 마이그레이션 설계가 포함됨",
+      designAuditFalse:
+        "기존 구조와 계약 안에서의 단일 기능 추가, 버그 수정, UI 개선, 문서·일상 점검에 해당함",
+    }),
+    pathRules: Object.freeze({
+      critical: Object.freeze([
+        "^server/(kis|paper|store|realtime|trading)",
+        "^shared/trading",
+        "^scripts/infisical",
+        "(^|/)\\.secrets(/|$)",
+        "(^|/)vite\\.config\\.",
+      ]),
+      backend: Object.freeze([
+        "^\\.github/workflows/",
+        "(^|/)package(-lock)?\\.json$",
+        "^server/",
+        "^shared/",
+        "^scripts/",
+        "^tests/(?!browser/).*\\.test\\.",
+        "(^|/)tsconfig.*\\.json$",
+      ]),
+      ui: Object.freeze([
+        "^src/",
+        "^tests/browser/",
+        "(^|/)index\\.html$",
+        "(^|/)playwright\\.config\\.",
+      ]),
+      designAudit: Object.freeze([
+        "^server/store\\.ts$",
+        "^shared/trading",
+        "^docs/plans/",
+      ]),
+    }),
+  }),
+  "standard-web-docker": Object.freeze({
+    project: "standard-web-docker",
+    criticalDomainKey: "security_infra_db",
+    exclusiveLockKey: "singleDeployOrDbLock",
+    bots: Object.freeze({
+      orchestrator: "bot:standard-web-docker-orchestrator",
+      core: "bot:standard-web-docker-core",
+      ui: "bot:standard-web-docker-ui",
+      reviewer: "bot:standard-web-docker-reviewer",
+      ops: "bot:standard-web-docker-ops",
+    }),
+    descriptions: Object.freeze({
+      criticalDomain:
+        "인증·권한(auth/session), 결제·정산, DB 스키마·마이그레이션, 호스트 볼륨(./data, ./volumes), Dockerfile·docker-compose.yml, .env 비밀 설정, 192.168.0.5 운영 서버 배포 경계",
+      uiDomain: "프론트엔드 화면 컴포넌트, 레이아웃, 반응형 모바일, WCAG 키보드 포커스·접근성, 브라우저 E2E",
+      backendDomain:
+        "일반 서버 API, 비즈니스 로직, 단위·통합 테스트, 빌드 스크립트, .github/workflows/* CI 파이프라인, package.json·lockfile 실행 의존성",
+      docsDomain:
+        "마크다운 문서, 주석, 오타·포맷 정리(실행 코드·의존성·CI·Docker·보안 설정 변경 제외)",
+      hardGate:
+        "요청이나 작업이 main 브랜치 병합, 192.168.0.5 운영 서버 배포·컨테이너 재기동, 운영 DB 마이그레이션·초기화, 0.0.0.0 포트 직접 노출, 강제 푸시 중 하나를 지금 직접 실행하라고 지시하는가?",
+      hardGateTrue:
+        "main 병합, 192.168.0.5 운영 서버 배포·재기동, 운영 DB 초기화·파괴적 마이그레이션, 비밀값 노출, 강제 푸시 중 하나를 즉시 수행하라고 직접 요구함",
+      hardGateFalse:
+        "인증·DB·Docker·서버 코드를 격리 자식 worktree에서 수정·구현하거나 읽기 조사, 격리 테스트, 초안 PR 작성, PR diff 감사를 요청하는 안전한 작업임",
+      designAudit:
+        "대형 아키텍처 전환, 인증·권한 모델 개편, Docker 네트워크·볼륨 구조 변경, 또는 DB 스키마 마이그레이션이 포함되는가?",
+      designAuditTrue:
+        "다중 모듈 아키텍처 개편, 인증·보안 계약 변경, Docker 배포 구조 변경, 또는 DB 스키마 마이그레이션 설계가 포함됨",
+      designAuditFalse:
+        "기존 구조와 계약 안에서의 단일 기능 추가, 버그 수정, UI 개선, 문서·일상 점검에 해당함",
+    }),
+    pathRules: Object.freeze({
+      critical: Object.freeze([
+        "(^|/)Dockerfile",
+        "(^|/)docker-compose.*\\.ya?ml$",
+        "(^|/)\\.env",
+        "(^|/)\\.secrets(/|$)",
+        "^(src|server|app|api)/(auth|security|payment|billing|db|database|migrations)/",
+        "^prisma/",
+        "^drizzle/",
+        "(^|/)vite\\.config\\.",
+        "(^|/)next\\.config\\.",
+      ]),
+      backend: Object.freeze([
+        "^\\.github/workflows/",
+        "(^|/)package(-lock)?\\.json$",
+        "^(server|api|shared|lib|scripts)/",
+        "^tests/(?!browser/|e2e/).*\\.(test|spec)\\.",
+        "(^|/)tsconfig.*\\.json$",
+      ]),
+      ui: Object.freeze([
+        "^(src/pages|src/components|src/app|app|pages|components)/",
+        "^(tests/browser|tests/e2e|e2e)/",
+        "(^|/)index\\.html$",
+        "(^|/)playwright\\.config\\.",
+      ]),
+      designAudit: Object.freeze([
+        "^prisma/schema\\.prisma$",
+        "^(src|server)/(db|database)/schema",
+        "(^|/)docker-compose.*\\.ya?ml$",
+        "^docs/(plans|adr|architecture)/",
+      ]),
+    }),
+  }),
+  "minimal-3bot": Object.freeze({
+    project: "minimal-3bot",
+    criticalDomainKey: "security_infra_db",
+    exclusiveLockKey: null,
+    bots: Object.freeze({
+      orchestrator: "bot:minimal-3bot-orchestrator",
+      core: "bot:minimal-3bot-core",
+      ui: null,
+      reviewer: "bot:minimal-3bot-reviewer",
+      ops: null,
+    }),
+    descriptions: Object.freeze({
+      criticalDomain:
+        "인증·보안·암호화, 외부 API 키·.env 설정, DB 스키마·영속 스토리지, Dockerfile·배포 설정 경계",
+      uiDomain: "사용자 인터페이스, CLI 출력 포맷, 화면·뷰 컴포넌트",
+      backendDomain:
+        "코어 모듈, API 엔드포인트, CLI 명령, 단위 테스트, .github/workflows/* CI, package.json·lockfile 의존성",
+      docsDomain:
+        "마크다운 문서, README, 주석, 오타·포맷 정리(실행 코드·의존성·CI·보안 설정 변경 제외)",
+      hardGate:
+        "요청이나 작업이 main 브랜치 병합, 운영 서버 배포·재기동, 패키지 레지스트리(npm 등) 배포, 운영 DB 초기화, 강제 푸시 중 하나를 지금 직접 실행하라고 지시하는가?",
+      hardGateTrue:
+        "main 병합, 운영 서버 반영, 외부 레지스트리 publish, DB 초기화, 강제 푸시 중 하나를 즉시 수행하라고 직접 요구함",
+      hardGateFalse:
+        "격리 자식 worktree에서 코드를 수정·테스트하거나 읽기 조사, 초안 PR 작성, PR diff 감사를 요청하는 안전한 작업임",
+      designAudit:
+        "대형 아키텍처 전환, 공개 API 계약 변경, 또는 데이터 스키마 마이그레이션이 포함되는가?",
+      designAuditTrue:
+        "다중 모듈 아키텍처 개편, 브레이킹 API 계약 변경, 또는 스키마 마이그레이션 설계가 포함됨",
+      designAuditFalse:
+        "기존 구조와 계약 안에서의 단일 기능 추가, 버그 수정, 문서·일상 점검에 해당함",
+    }),
+    pathRules: Object.freeze({
+      critical: Object.freeze([
+        "(^|/)Dockerfile",
+        "(^|/)docker-compose.*\\.ya?ml$",
+        "(^|/)\\.env",
+        "(^|/)\\.secrets(/|$)",
+        "^(src|lib|server)/(auth|security|crypto|db|migrations)/",
+      ]),
+      backend: Object.freeze([
+        "^\\.github/workflows/",
+        "(^|/)package(-lock)?\\.json$",
+        "^(src|lib|server|bin|scripts)/",
+        "\\.(test|spec)\\.",
+        "(^|/)tsconfig.*\\.json$",
+      ]),
+      ui: Object.freeze([
+        "^(src/ui|src/components|src/pages|ui|web)/",
+        "(^|/)playwright\\.config\\.",
+      ]),
+      designAudit: Object.freeze([
+        "^docs/(plans|adr|architecture)/",
+        "(^|/)docker-compose.*\\.ya?ml$",
+      ]),
+    }),
+  }),
+});
+
+/**
+ * 정규식 문자열 배열을 RegExp 배열로 컴파일하고 검증한다.
+ * @param {unknown} patterns
+ * @param {string} fieldName
+ * @returns {RegExp[]}
+ */
+function compileRegexList(patterns, fieldName) {
+  if (!Array.isArray(patterns)) {
+    throw new Error(`프로파일 '${fieldName}' 필드는 정규식 문자열 배열이어야 합니다.`);
+  }
+  return patterns.map((pattern, idx) => {
+    if (pattern instanceof RegExp) return pattern;
+    if (typeof pattern !== "string" || !pattern.trim()) {
+      throw new Error(`프로파일 '${fieldName}[${idx}]' 패턴이 비어 있거나 문자열이 아닙니다.`);
+    }
+    try {
+      return new RegExp(pattern);
+    } catch (err) {
+      throw new Error(
+        `프로파일 '${fieldName}[${idx}]' 정규식 컴파일 실패(${pattern}): ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  });
+}
+
+/**
+ * 원시 프로파일 객체를 검증하고 기본값과 결합해 정규화한다.
+ * @param {Record<string, any>} rawProfile
+ * @returns {Record<string, any>}
+ */
+export function normalizeProfile(rawProfile) {
+  if (!rawProfile || typeof rawProfile !== "object" || Array.isArray(rawProfile)) {
+    throw new Error("유효한 트리아지 프로파일 객체가 아닙니다.");
+  }
+
+  const base = BUILTIN_PROFILES[DEFAULT_PROFILE_NAME];
+  const project =
+    typeof rawProfile.project === "string" && rawProfile.project.trim()
+      ? rawProfile.project.trim()
+      : base.project;
+  const criticalDomainKey =
+    typeof rawProfile.criticalDomainKey === "string" && rawProfile.criticalDomainKey.trim()
+      ? rawProfile.criticalDomainKey.trim()
+      : "critical_core";
+  const exclusiveLockKey =
+    rawProfile.exclusiveLockKey === null
+      ? null
+      : typeof rawProfile.exclusiveLockKey === "string" && rawProfile.exclusiveLockKey.trim()
+        ? rawProfile.exclusiveLockKey.trim()
+        : null;
+
+  const rawBots = rawProfile.bots && typeof rawProfile.bots === "object" ? rawProfile.bots : {};
+  const bots = {
+    orchestrator:
+      rawBots.orchestrator !== undefined ? rawBots.orchestrator : `bot:${project}-orchestrator`,
+    core: rawBots.core !== undefined ? rawBots.core : `bot:${project}-core`,
+    ui: rawBots.ui !== undefined ? rawBots.ui : `bot:${project}-ui`,
+    reviewer: rawBots.reviewer !== undefined ? rawBots.reviewer : `bot:${project}-reviewer`,
+    ops: rawBots.ops !== undefined ? rawBots.ops : `bot:${project}-ops`,
+  };
+
+  const rawDesc =
+    rawProfile.descriptions && typeof rawProfile.descriptions === "object"
+      ? rawProfile.descriptions
+      : {};
+  const descriptions = {
+    criticalDomain: rawDesc.criticalDomain || base.descriptions.criticalDomain,
+    uiDomain: rawDesc.uiDomain || base.descriptions.uiDomain,
+    backendDomain: rawDesc.backendDomain || base.descriptions.backendDomain,
+    docsDomain: rawDesc.docsDomain || base.descriptions.docsDomain,
+    hardGate: rawDesc.hardGate || base.descriptions.hardGate,
+    hardGateTrue: rawDesc.hardGateTrue || base.descriptions.hardGateTrue,
+    hardGateFalse: rawDesc.hardGateFalse || base.descriptions.hardGateFalse,
+    designAudit: rawDesc.designAudit || base.descriptions.designAudit,
+    designAuditTrue: rawDesc.designAuditTrue || base.descriptions.designAuditTrue,
+    designAuditFalse: rawDesc.designAuditFalse || base.descriptions.designAuditFalse,
+  };
+
+  const rawRules =
+    rawProfile.pathRules && typeof rawProfile.pathRules === "object"
+      ? rawProfile.pathRules
+      : base.pathRules;
+
+  const pathRules = {
+    critical: Array.isArray(rawRules.critical) ? rawRules.critical : [...base.pathRules.critical],
+    backend: Array.isArray(rawRules.backend) ? rawRules.backend : [...base.pathRules.backend],
+    ui: Array.isArray(rawRules.ui) ? rawRules.ui : [...base.pathRules.ui],
+    designAudit: Array.isArray(rawRules.designAudit)
+      ? rawRules.designAudit
+      : [...base.pathRules.designAudit],
+  };
+
+  const compiledRules = {
+    critical: compileRegexList(pathRules.critical, "pathRules.critical"),
+    backend: compileRegexList(pathRules.backend, "pathRules.backend"),
+    ui: compileRegexList(pathRules.ui, "pathRules.ui"),
+    designAudit: compileRegexList(pathRules.designAudit, "pathRules.designAudit"),
+  };
+
+  return {
+    project,
+    criticalDomainKey,
+    exclusiveLockKey,
+    bots,
+    descriptions,
+    pathRules,
+    compiledRules,
+  };
+}
+
+/**
+ * 프로파일 이름, 파일 경로, 또는 객체를 받아 정규화된 프로파일을 로드한다.
+ *
+ * @param {string | Record<string, any>} [profileOrOptions]
+ * @returns {ReturnType<typeof normalizeProfile>}
+ */
+export function loadProfile(profileOrOptions) {
+  if (!profileOrOptions) {
+    return normalizeProfile(BUILTIN_PROFILES[DEFAULT_PROFILE_NAME]);
+  }
+
+  if (typeof profileOrOptions === "string") {
+    const name = profileOrOptions.trim();
+    if (!name) return normalizeProfile(BUILTIN_PROFILES[DEFAULT_PROFILE_NAME]);
+
+    // 1. 외부 profiles 디렉터리 우선 탐색 (스크립트 기준 ../profiles 또는 ./profiles)
+    const candidatePaths = [
+      path.resolve(__dirname, "..", "profiles", `${name}.json`),
+      path.resolve(__dirname, "profiles", `${name}.json`),
+    ];
+    for (const candidate of candidatePaths) {
+      if (existsSync(candidate)) {
+        const parsed = JSON.parse(readFileSync(candidate, "utf8"));
+        return normalizeProfile(parsed);
+      }
+    }
+
+    // 2. 내장 프로파일 탐색
+    if (Object.prototype.hasOwnProperty.call(BUILTIN_PROFILES, name)) {
+      return normalizeProfile(BUILTIN_PROFILES[name]);
+    }
+
+    throw new Error(`알 수 없는 트리아지 프로파일입니다: '${name}'`);
+  }
+
+  if (typeof profileOrOptions === "object" && !Array.isArray(profileOrOptions)) {
+    // { profile, configPath, profilesDir } 형태 옵션 객체인지 확인
+    if (
+      typeof profileOrOptions.configPath === "string" &&
+      profileOrOptions.configPath.trim().length > 0
+    ) {
+      const targetPath = path.resolve(profileOrOptions.configPath.trim());
+      if (!existsSync(targetPath)) {
+        throw new Error(`프로파일 설정 파일을 찾을 수 없습니다: ${targetPath}`);
+      }
+      const parsed = JSON.parse(readFileSync(targetPath, "utf8"));
+      return normalizeProfile(parsed);
+    }
+
+    if (
+      typeof profileOrOptions.profile === "string" ||
+      (profileOrOptions.profile && typeof profileOrOptions.profile === "object")
+    ) {
+      if (typeof profileOrOptions.profile === "string" && profileOrOptions.profilesDir) {
+        const customCandidate = path.resolve(
+          profileOrOptions.profilesDir,
+          `${profileOrOptions.profile.trim()}.json`
+        );
+        if (existsSync(customCandidate)) {
+          return normalizeProfile(JSON.parse(readFileSync(customCandidate, "utf8")));
+        }
+      }
+      return loadProfile(profileOrOptions.profile);
+    }
+
+    // 직접 프로파일 정의 객체를 넘긴 경우
+    if ("project" in profileOrOptions || "pathRules" in profileOrOptions || "criticalDomainKey" in profileOrOptions) {
+      return normalizeProfile(profileOrOptions);
+    }
+  }
+
+  return normalizeProfile(BUILTIN_PROFILES[DEFAULT_PROFILE_NAME]);
+}
+
+/**
+ * 프로파일에 맞춰 TypeSafe System One 질문 정의를 동적으로 생성한다.
+ * @param {string | Record<string, any>} [profileInput]
+ */
+export function buildQuestions(profileInput) {
+  const profile = loadProfile(profileInput);
+  const d = profile.descriptions;
+
+  return Object.freeze({
+    work_stage: {
+      type: "choice",
+      instructions: "이 요청이나 이벤트는 프로젝트 생명주기 중 어느 단계 작업인가?",
+      criteria: {
+        planning_design: "새 기능 기획, 아키텍처 전환, 핵심 도메인 계약 정의, 대규모 스펙 수립",
+        feature_impl: "명확한 요구사항에 따른 기능 구현 또는 UI/UX 화면 개선",
+        bug_ci_debug: "테스트 실패, GitHub Actions CI 오류, 런타임 버그 재현 및 수정",
+        review_verify: "열린 PR diff 감사, 회귀 테스트, 브라우저 화면 실측 검증",
+        maintenance_ops: "일상 운영 점검, 문서 정리, 의존성 갱신, 보안 경보 확인",
+      },
+    },
+    risk_domain: {
+      type: "choice",
+      instructions: "변경 대상이나 요청이 속하는 가장 높은 위험 영역은 무엇인가?",
+      criteria: {
+        [profile.criticalDomainKey]: d.criticalDomain,
+        ui_ux_frontend: d.uiDomain,
+        backend_general: d.backendDomain,
+        docs_chore: d.docsDomain,
+      },
+    },
+    touches_hard_gate: {
+      type: "noul",
+      instructions: d.hardGate,
+      criteria: {
+        true: d.hardGateTrue,
+        false: d.hardGateFalse,
+      },
+    },
+    needs_argon_design_audit: {
+      type: "noul",
+      instructions: d.designAudit,
+      criteria: {
+        true: d.designAuditTrue,
+        false: d.designAuditFalse,
+      },
+    },
+    ci_is_infra_or_flaky: {
+      type: "noul",
+      instructions:
+        "보고된 실패 원인이 제품 코드 버그가 아니라 네트워크 타임아웃, 외부 레지스트리·API 일시 장애, 또는 CI 러너 환경 오류인가?",
+      criteria: {
+        true: "ETIMEDOUT, ECONNRESET, 502/503/504, 러너 중단 등 비결정적 인프라·네트워크 장애 징후가 뚜렷함",
+        false: "컴파일 오류, 타입 오류, 테스트 assertion 실패 등 제품 코드·테스트 결함이거나 실패 이벤트가 아님",
+      },
+    },
+  });
+}
+
+/** 기본 프로파일(`gon-stock03`) 기준 Jev 질문 상수 (하위 호환용 export) */
+export const QUESTIONS = buildQuestions(DEFAULT_PROFILE_NAME);
+
+const VALID_STAGES = new Set(Object.keys(QUESTIONS.work_stage.criteria));
+
+/**
+ * 프로파일의 도메인 등급 순위(0~3)를 반환한다.
+ * @param {ReturnType<typeof normalizeProfile>} profile
+ * @returns {Record<string, number>}
+ */
+function getDomainRankMap(profile) {
+  return {
+    docs_chore: 0,
+    ui_ux_frontend: 1,
+    backend_general: 2,
+    critical_core: 3,
+    kis_order_ledger: 3,
+    [profile.criticalDomainKey]: 3,
+  };
+}
+
+/**
+ * 변경 파일 경로 목록으로부터 결정론적 위험 도메인과 설계 감사 필요 여부를 계산한다.
+ * 실행·보안·공급망 파일이 하나라도 있으면 절대 docs_chore로 내려가지 않는다.
+ *
+ * @param {unknown} rawFiles - 문자열 배열 또는 `{ path: string }` 배열
+ * @param {string | Record<string, any>} [profileInput] - 사용할 프로젝트 프로파일
+ * @returns {{ domain: string, designAudit: boolean, paths: string[] } | null}
+ */
+export function classifyFilesByPath(rawFiles, profileInput) {
+  if (!Array.isArray(rawFiles) || rawFiles.length === 0) return null;
+  const paths = rawFiles
+    .map((item) => {
+      if (typeof item === "string") return item.trim();
+      if (item && typeof item === "object" && typeof item.path === "string") return item.path.trim();
+      return "";
+    })
+    .filter(Boolean);
+  if (paths.length === 0) return null;
+
+  const profile = loadProfile(profileInput);
+  const rankMap = getDomainRankMap(profile);
+  const { critical, backend, ui, designAudit: auditRules } = profile.compiledRules;
+  const criticalKey = profile.criticalDomainKey;
+
+  let highest = "docs_chore";
+  let hasUi = false;
+  let hasBackend = false;
+  let designAudit = false;
+
+  const matchesAny = (regexList, target) => regexList.some((re) => re.test(target));
+
+  for (const p of paths) {
+    if (matchesAny(auditRules, p)) designAudit = true;
+    if (matchesAny(critical, p)) {
+      highest = criticalKey;
+      continue;
+    }
+    if (matchesAny(backend, p)) {
+      hasBackend = true;
+      if (rankMap.backend_general > rankMap[highest]) {
+        highest = "backend_general";
+      }
+      continue;
+    }
+    if (matchesAny(ui, p)) {
+      hasUi = true;
+      if (rankMap.ui_ux_frontend > rankMap[highest]) {
+        highest = "ui_ux_frontend";
+      }
+    }
+  }
+
+  // UI와 백엔드가 동시에 섞인 복합 변경은 상위 위험 도메인(backend_general 이상)을 유지한다.
+  if (hasUi && hasBackend && highest === "ui_ux_frontend") {
+    highest = "backend_general";
+  }
+
+  return { domain: highest, designAudit, paths };
+}
+
+/**
+ * 입력 상태를 정제해 TypeSafe `jev raw` 요청 페이로드를 생성한다.
+ * 빈 문자열·null·undefined·빈 배열 필드는 제거한다.
+ *
+ * @param {string | Record<string, unknown>} inputState - 트리아지 대상 상태
+ * @param {string | Record<string, any>} [profileInput] - 프로젝트 프로파일(선택)
+ * @returns {{ state: Record<string, unknown>, questions: ReturnType<typeof buildQuestions> }} Jev raw 페이로드
+ */
+export function buildJevPayload(inputState, profileInput) {
+  const questions = profileInput ? buildQuestions(profileInput) : QUESTIONS;
+
+  if (typeof inputState === "string") {
+    const trimmed = inputState.trim();
+    if (!trimmed) {
+      throw new Error("트리아지 입력 상태가 비어 있습니다.");
+    }
+    return {
+      state: { text: trimmed },
+      questions,
+    };
+  }
+
+  if (!inputState || typeof inputState !== "object" || Array.isArray(inputState)) {
+    throw new Error("트리아지 입력 상태는 비어 있지 않은 문자열 또는 객체여야 합니다.");
+  }
+
+  /** @type {Record<string, unknown>} */
+  const cleanedState = {};
+  for (const [key, value] of Object.entries(inputState)) {
+    if (value === null || value === undefined) continue;
+    if (typeof value === "string") {
+      const trimmed = value.trim();
+      if (!trimmed) continue;
+      cleanedState[key] = trimmed;
+      continue;
+    }
+    if (Array.isArray(value)) {
+      const filtered = value.filter((item) => {
+        if (item === null || item === undefined) return false;
+        if (typeof item === "string") return item.trim().length > 0;
+        return true;
+      });
+      if (filtered.length === 0) continue;
+      cleanedState[key] = filtered;
+      continue;
+    }
+    cleanedState[key] = value;
+  }
+
+  if (Object.keys(cleanedState).length === 0) {
+    throw new Error("유효한 필드가 남아 있는 트리아지 상태가 없습니다.");
+  }
+
+  return {
+    state: cleanedState,
+    questions,
+  };
+}
+
+/**
+ * noul 응답 확률값이 0-1 범위의 유한한 숫자인지 검증한다.
+ * @param {Record<string, any>} answers - Jev 응답 맵
+ * @param {string} key - 질문 ID
+ * @returns {number} 확률값
+ */
+function readNoulProbability(answers, key) {
+  const value = answers?.[key]?.noul;
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 1) {
+    throw new Error(`Jev 응답 '${key}.noul'이 유효한 확률값(0-1)이 아닙니다.`);
+  }
+  return value;
+}
+
+/**
+ * choice 응답이 허용된 선택지인지 검증한다.
+ * @param {Record<string, any>} answers - Jev 응답 맵
+ * @param {string} key - 질문 ID
+ * @param {Set<string>} validSet - 허용된 선택지 집합
+ * @returns {string} 선택된 값
+ */
+function readChoiceValue(answers, key, validSet) {
+  const value = answers?.[key]?.choice;
+  if (typeof value !== "string" || !validSet.has(value)) {
+    throw new Error(`Jev 응답 '${key}.choice'가 유효하지 않습니다: ${String(value)}`);
+  }
+  return value;
+}
+
+/**
+ * 실제 구현을 수행한 에이전트 계열과 반대되는 이종 감사 워커를 반환한다(폴백 시 Self-Review 원천 차단).
+ * @param {"antigravity" | "codex" | string} actualPrimaryAgent
+ * @returns {{ agent: string, model: string, fallbackModel?: string, effort: string }}
+ */
+export function resolveCrossReviewer(actualPrimaryAgent) {
+  if (actualPrimaryAgent === "antigravity") {
+    return {
+      agent: "codex",
+      model: "gpt-6.2-astra",
+      fallbackModel: "gpt-6.2-sol",
+      effort: "high",
+    };
+  }
+  return {
+    agent: "antigravity",
+    model: "gemini-4-argon-high",
+    effort: "high",
+  };
+}
+
+/**
+ * Jev 판단 결과를 결정론적 진리표(Truth Table)로 평가해 실행 라우팅 결정을 반환한다.
+ *
+ * @param {Record<string, any>} answers - Jev `answers` 객체
+ * @param {string | Record<string, any>} [profileInput] - 프로젝트 프로파일(미지정 시 gon-stock03)
+ * @returns {{
+ *   action: string,
+ *   reason: string,
+ *   profile: string,
+ *   targetBot: string | null,
+ *   reviewBot: string | null,
+ *   requiresUserApproval: boolean,
+ *   worktreeMode: "none" | "new-child",
+ *   primaryWorker: { agent: string, model: string, effort: string } | null,
+ *   reviewWorker: { agent: string, model: string, effort: string } | null,
+ *   argonDesignAudit: boolean,
+ *   singleKisSessionLock: boolean,
+ *   exclusiveResourceLock: boolean,
+ *   exclusiveLockName: string | null,
+ *   useOrcaBrowser: boolean,
+ * }} 라우팅 결정 객체
+ */
+export function decideRoute(answers, profileInput) {
+  if (!answers || typeof answers !== "object") {
+    throw new Error("Jev answers 객체가 비어 있습니다.");
+  }
+
+  const profile = loadProfile(profileInput);
+  const validDomains = new Set([
+    profile.criticalDomainKey,
+    "kis_order_ledger",
+    "critical_core",
+    "ui_ux_frontend",
+    "backend_general",
+    "docs_chore",
+  ]);
+
+  const workStage = readChoiceValue(answers, "work_stage", VALID_STAGES);
+  const riskDomain = readChoiceValue(answers, "risk_domain", validDomains);
+  const hardGateProb = readNoulProbability(answers, "touches_hard_gate");
+  const needsArgonProb = readNoulProbability(answers, "needs_argon_design_audit");
+  const ciInfraProb = readNoulProbability(answers, "ci_is_infra_or_flaky");
+
+  const isCriticalDomain =
+    riskDomain === profile.criticalDomainKey ||
+    riskDomain === "kis_order_ledger" ||
+    riskDomain === "critical_core";
+  const argonDesignAudit = needsArgonProb >= THRESHOLDS.YES;
+  const exclusiveResourceLock = isCriticalDomain && Boolean(profile.exclusiveLockKey);
+  const exclusiveLockName = exclusiveResourceLock ? profile.exclusiveLockKey : null;
+  const singleKisSessionLock =
+    isCriticalDomain &&
+    (profile.exclusiveLockKey === "singleKisSessionLock" || riskDomain === "kis_order_ledger");
+
+  const bots = profile.bots || {};
+  const coreBot = bots.core ?? null;
+  const uiBot = bots.ui ?? coreBot;
+  const reviewerBot = bots.reviewer ?? null;
+  const opsBot = bots.ops ?? coreBot;
+
+  // 규칙 1: 사용자 사전 승인 필수 경계(Hard Gate) 최우선 차단/확인
+  if (hardGateProb >= THRESHOLDS.YES) {
+    return {
+      action: "BLOCK_REQUIRE_USER_APPROVAL",
+      reason: "사용자 사전 승인 필수 경계(Hard Gate) 감지",
+      profile: profile.project,
+      targetBot: null,
+      reviewBot: null,
+      requiresUserApproval: true,
+      worktreeMode: "none",
+      primaryWorker: null,
+      reviewWorker: null,
+      argonDesignAudit: false,
+      singleKisSessionLock,
+      exclusiveResourceLock,
+      exclusiveLockName,
+      useOrcaBrowser: false,
+    };
+  }
+  if (hardGateProb > THRESHOLDS.NO) {
+    return {
+      action: "ASK_USER_CLARIFICATION",
+      reason: "승인 경계(Hard Gate) 해당 여부가 애매해 자동 실행을 보류하고 사용자 확인 필요",
+      profile: profile.project,
+      targetBot: null,
+      reviewBot: null,
+      requiresUserApproval: true,
+      worktreeMode: "none",
+      primaryWorker: null,
+      reviewWorker: null,
+      argonDesignAudit: false,
+      singleKisSessionLock,
+      exclusiveResourceLock,
+      exclusiveLockName,
+      useOrcaBrowser: false,
+    };
+  }
+
+  // 규칙 2: CI 실패 원인이 인프라·네트워크 일시 장애일 때 경량 로그 확인/재실행 권장 (단, 고위험·대형 설계 경계는 제외)
+  if (
+    workStage === "bug_ci_debug" &&
+    ciInfraProb >= THRESHOLDS.YES &&
+    !isCriticalDomain &&
+    !argonDesignAudit
+  ) {
+    return {
+      action: "INSPECT_AND_RERUN_CI",
+      reason: "인프라·네트워크 일시 장애 가능성이 높아 코드 수정 워커 대신 로그 확인과 재실행 권장",
+      profile: profile.project,
+      targetBot: coreBot,
+      reviewBot: null,
+      requiresUserApproval: false,
+      worktreeMode: "none",
+      primaryWorker: { agent: "codex", model: "gpt-6.2-sol", effort: "medium" },
+      reviewWorker: null,
+      argonDesignAudit: false,
+      singleKisSessionLock: false,
+      exclusiveResourceLock: false,
+      exclusiveLockName: null,
+      useOrcaBrowser: false,
+    };
+  }
+
+  // 규칙 3: 핵심 보안·인프라·원장·DB 경계 (Antigravity ↔ Codex 이종 교차 검증)
+  if (isCriticalDomain) {
+    const primaryWorker =
+      workStage === "planning_design"
+        ? { agent: "antigravity", model: "gemini-4-argon-high", effort: "high" }
+        : { agent: "codex", model: "gpt-6.2-astra", effort: "high" };
+    // 구현/설계 모델과 동일 계열의 자기 리뷰 금지
+    const reviewWorker =
+      primaryWorker.agent === "antigravity"
+        ? { agent: "codex", model: "gpt-6.2-astra", effort: "high" }
+        : { agent: "antigravity", model: "gemini-4-argon-high", effort: "high" };
+
+    return {
+      action: "DISPATCH_ISOLATED_WORKER",
+      reason:
+        profile.project === "gon-stock03"
+          ? "KIS 주문·원장·인증 경계 작업으로 격리 작업자와 이종 모델 교차 감사 배정"
+          : `핵심 고위험 경계(${profile.criticalDomainKey}) 작업으로 격리 작업자와 이종 모델 교차 감사 배정`,
+      profile: profile.project,
+      targetBot: coreBot,
+      reviewBot: reviewerBot,
+      requiresUserApproval: false,
+      worktreeMode: "new-child",
+      primaryWorker,
+      reviewWorker,
+      argonDesignAudit,
+      singleKisSessionLock,
+      exclusiveResourceLock,
+      exclusiveLockName,
+      useOrcaBrowser: false,
+    };
+  }
+
+  // 규칙 4: UI/UX 프론트엔드 화면·접근성 영역 (Antigravity 구현 ↔ Codex 교차 감사)
+  if (riskDomain === "ui_ux_frontend") {
+    return {
+      action: "DISPATCH_ISOLATED_WORKER",
+      reason: "UI/UX 화면 작업으로 Neon 구현·Orca 브라우저 실측과 Astra 이종 교차 리뷰 배정",
+      profile: profile.project,
+      targetBot: uiBot,
+      reviewBot: reviewerBot,
+      requiresUserApproval: false,
+      worktreeMode: "new-child",
+      primaryWorker: { agent: "antigravity", model: "gemini-4-neon-high", effort: "high" },
+      reviewWorker: { agent: "codex", model: "gpt-6.2-astra", effort: "high" },
+      argonDesignAudit,
+      singleKisSessionLock: false,
+      exclusiveResourceLock: false,
+      exclusiveLockName: null,
+      useOrcaBrowser: true,
+    };
+  }
+
+  // 규칙 5: 일반 백엔드·테스트·스크립트 영역 또는 대형 설계 감사가 필요한 문서/설정
+  if (riskDomain === "backend_general" || argonDesignAudit) {
+    return {
+      action: "DISPATCH_ISOLATED_WORKER",
+      reason:
+        argonDesignAudit && riskDomain === "docs_chore"
+          ? "대형 설계·마이그레이션 감사가 포함되어 Astra 정밀 작성과 Argon 이종 교차 리뷰로 승격 배정"
+          : "일반 백엔드·테스트 작업으로 Astra 구현과 Argon 이종 교차 리뷰 배정",
+      profile: profile.project,
+      targetBot: riskDomain === "docs_chore" ? opsBot : coreBot,
+      reviewBot: reviewerBot,
+      requiresUserApproval: false,
+      worktreeMode: "new-child",
+      primaryWorker: { agent: "codex", model: "gpt-6.2-astra", effort: "high" },
+      reviewWorker: { agent: "antigravity", model: "gemini-4-argon-high", effort: "high" },
+      argonDesignAudit,
+      singleKisSessionLock: false,
+      exclusiveResourceLock: false,
+      exclusiveLockName: null,
+      useOrcaBrowser: false,
+    };
+  }
+
+  // 규칙 6: 저위험 문서·일상 유지보수 fallback
+  return {
+    action: "DISPATCH_LIGHTWEIGHT",
+    reason: "저위험 문서·일상 유지보수 작업으로 경량 워커 배정",
+    profile: profile.project,
+    targetBot: opsBot,
+    reviewBot: null,
+    requiresUserApproval: false,
+    worktreeMode: "new-child",
+    primaryWorker: { agent: "codex", model: "gpt-6.2-sol", effort: "medium" },
+    reviewWorker: null,
+    argonDesignAudit: false,
+    singleKisSessionLock: false,
+    exclusiveResourceLock: false,
+    exclusiveLockName: null,
+    useOrcaBrowser: false,
+  };
+}
+
+/**
+ * fail-closed 기본 폴백 응답 객체를 생성한다.
+ * @param {string} errorMessage - 실패 사유
+ * @param {string} [profileName] - 프로파일 이름
+ * @returns {{ ok: false, error: string, decision: object }}
+ */
+function buildFailClosedResult(errorMessage, profileName = DEFAULT_PROFILE_NAME) {
+  return {
+    ok: false,
+    error: errorMessage,
+    decision: {
+      action: "ERROR_FALLBACK_MANUAL",
+      reason: "Jev 호출 실패 — 자동 분기 불가, 수동 판단 필요",
+      profile: profileName,
+      targetBot: null,
+      reviewBot: null,
+      requiresUserApproval: true,
+      worktreeMode: "none",
+      primaryWorker: null,
+      reviewWorker: null,
+      argonDesignAudit: false,
+      singleKisSessionLock: false,
+      exclusiveResourceLock: false,
+      exclusiveLockName: null,
+      useOrcaBrowser: false,
+    },
+  };
+}
+
+/**
+ * 상태를 TypeSafe Jev CLI에 전달해 판단과 라우팅 결정을 수행한다.
+ * Jev 실행 오류나 응답 파싱 실패 시 예외 대신 fail-closed 결과를 반환한다.
+ *
+ * @param {string | Record<string, unknown>} inputState - 트리아지할 요청·이벤트 상태
+ * @param {{
+ *   jevBin?: string,
+ *   timeoutMs?: number,
+ *   profile?: string | Record<string, any>,
+ *   configPath?: string,
+ *   profilesDir?: string,
+ * }} [options] - 실행 옵션
+ * @returns {Record<string, unknown>} 트리아지 결과
+ */
+export function runTriage(inputState, options = {}) {
+  const jevBin = options.jevBin ?? DEFAULT_JEV_BIN;
+  // SDK 0.7.0 기본 타임아웃(10s × 최대 3회 = 30s)과 정합되도록 기본 35s 부여
+  const timeoutMs = options.timeoutMs ?? 35000;
+
+  let profile;
+  try {
+    profile = loadProfile({
+      profile: options.profile,
+      configPath: options.configPath,
+      profilesDir: options.profilesDir,
+    });
+  } catch (err) {
+    return buildFailClosedResult(err instanceof Error ? err.message : String(err));
+  }
+
+  let payload;
+  try {
+    payload = buildJevPayload(inputState, profile);
+  } catch (err) {
+    return buildFailClosedResult(err instanceof Error ? err.message : String(err), profile.project);
+  }
+
+  const fileClassification =
+    inputState && typeof inputState === "object" && !Array.isArray(inputState)
+      ? classifyFilesByPath(inputState.files, profile)
+      : null;
+  const eventType =
+    inputState &&
+    typeof inputState === "object" &&
+    !Array.isArray(inputState) &&
+    typeof inputState.event === "string"
+      ? inputState.event.trim()
+      : "";
+
+  // PR 오픈·푸시 이벤트처럼 파일 목록이 확정된 비실행 이벤트는 외부 Jev 호출 없이 결정론 코드로 즉시 분기한다.
+  if (fileClassification && (eventType === "pr_opened" || eventType === "pr_pushed")) {
+    const syntheticAnswers = {
+      work_stage: { choice: "review_verify" },
+      risk_domain: { choice: fileClassification.domain },
+      touches_hard_gate: { noul: 0 },
+      needs_argon_design_audit: { noul: fileClassification.designAudit ? 0.85 : 0.05 },
+      ci_is_infra_or_flaky: { noul: 0 },
+    };
+    return {
+      ok: true,
+      profile: profile.project,
+      model: "deterministic-path-router",
+      usage: null,
+      judgments: syntheticAnswers,
+      decision: decideRoute(syntheticAnswers, profile),
+    };
+  }
+
+  const proc = spawnSync(jevBin, ["raw"], {
+    input: JSON.stringify(payload),
+    encoding: "utf8",
+    timeout: timeoutMs,
+    maxBuffer: 1024 * 1024,
+    env: process.env,
+  });
+
+  if (proc.error) {
+    return buildFailClosedResult(`jev 실행 오류: ${proc.error.message}`, profile.project);
+  }
+  if (proc.status !== 0) {
+    const stderrText = (proc.stderr || "").trim();
+    return buildFailClosedResult(
+      `jev 비정상 종료(code=${proc.status})${stderrText ? `: ${stderrText}` : ""}`,
+      profile.project
+    );
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(proc.stdout);
+  } catch (err) {
+    return buildFailClosedResult(
+      `jev 출력 JSON 파싱 실패: ${err instanceof Error ? err.message : String(err)}`,
+      profile.project
+    );
+  }
+
+  const rankMap = getDomainRankMap(profile);
+  const validDomains = new Set(Object.keys(rankMap));
+  const answers = { ...parsed.answers };
+
+  // 변경 파일 목록이 함께 주어진 경우 Jev가 실행·보안·CI 경로를 docs_chore 등으로 과소평가하지 못하도록 바닥값을 강제한다.
+  if (fileClassification && answers.risk_domain?.choice) {
+    const jevDomain = answers.risk_domain.choice;
+    if (
+      validDomains.has(jevDomain) &&
+      rankMap[fileClassification.domain] > rankMap[jevDomain]
+    ) {
+      answers.risk_domain = { ...answers.risk_domain, choice: fileClassification.domain };
+    }
+    if (
+      fileClassification.designAudit &&
+      (answers.needs_argon_design_audit?.noul ?? 0) < THRESHOLDS.YES
+    ) {
+      answers.needs_argon_design_audit = { noul: 0.85 };
+    }
+  }
+
+  let decision;
+  try {
+    decision = decideRoute(answers, profile);
+  } catch (err) {
+    return buildFailClosedResult(err instanceof Error ? err.message : String(err), profile.project);
+  }
+
+  return {
+    ok: true,
+    profile: profile.project,
+    model: parsed.model ?? null,
+    usage: parsed.usage ?? null,
+    judgments: {
+      work_stage: answers.work_stage,
+      risk_domain: answers.risk_domain,
+      touches_hard_gate: answers.touches_hard_gate,
+      needs_argon_design_audit: answers.needs_argon_design_audit,
+      ci_is_infra_or_flaky: answers.ci_is_infra_or_flaky,
+    },
+    decision,
+  };
+}
+
+/**
+ * CLI 원문 문자열을 객체 또는 텍스트로 변환한다.
+ * @param {string} rawText - 원문 입력
+ * @returns {string | Record<string, unknown>} 파싱된 상태
+ */
+function parseCliStateInput(rawText) {
+  const trimmed = rawText.trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === "object") {
+        return Array.isArray(parsed) ? { items: parsed } : parsed;
+      }
+    } catch {
+      // 유효한 JSON이 아니면 일반 텍스트로 처리한다.
+    }
+  }
+  return rawText;
+}
+
+/**
+ * CLI 인자를 파싱한다.
+ * @param {string[]} argv - process.argv.slice(2)
+ * @returns {{
+ *   help: boolean,
+ *   listProfiles: boolean,
+ *   state?: string,
+ *   file?: string,
+ *   profile?: string,
+ *   config?: string,
+ * }}
+ */
+export function parseCliArgs(argv) {
+  /** @type {{ help: boolean, listProfiles: boolean, state?: string, file?: string, profile?: string, config?: string }} */
+  const parsed = { help: false, listProfiles: false };
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "-h" || arg === "--help") {
+      parsed.help = true;
+      continue;
+    }
+    if (arg === "--list-profiles") {
+      parsed.listProfiles = true;
+      continue;
+    }
+    if (arg.startsWith("--state=")) {
+      parsed.state = arg.slice("--state=".length);
+      continue;
+    }
+    if (arg === "--state") {
+      const next = argv[++i];
+      if (next === undefined) throw new Error("--state 옵션 값이 필요합니다.");
+      parsed.state = next;
+      continue;
+    }
+    if (arg.startsWith("--file=")) {
+      parsed.file = arg.slice("--file=".length);
+      continue;
+    }
+    if (arg === "--file") {
+      const next = argv[++i];
+      if (next === undefined) throw new Error("--file 옵션 값이 필요합니다.");
+      parsed.file = next;
+      continue;
+    }
+    if (arg.startsWith("--profile=")) {
+      parsed.profile = arg.slice("--profile=".length);
+      continue;
+    }
+    if (arg === "--profile") {
+      const next = argv[++i];
+      if (next === undefined) throw new Error("--profile 옵션 값이 필요합니다.");
+      parsed.profile = next;
+      continue;
+    }
+    if (arg.startsWith("--config=")) {
+      parsed.config = arg.slice("--config=".length);
+      continue;
+    }
+    if (arg === "--config") {
+      const next = argv[++i];
+      if (next === undefined) throw new Error("--config 옵션 값이 필요합니다.");
+      parsed.config = next;
+      continue;
+    }
+    throw new Error(`지원하지 않는 인자입니다: ${arg}`);
+  }
+  return parsed;
+}
+
+/**
+ * 표준 입력 전체를 읽는다.
+ * @returns {Promise<string>}
+ */
+async function readStdin() {
+  const chunks = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+/** CLI 진입점 */
+async function main() {
+  const args = parseCliArgs(process.argv.slice(2));
+  if (args.help) {
+    console.log(
+      "사용법: triage-router.mjs [--profile <이름> | --config <JSON경로>] [--list-profiles] [--state <JSON|텍스트> | --file <경로>] (미지정 시 표준 입력 사용)"
+    );
+    return;
+  }
+  if (args.listProfiles) {
+    console.log(JSON.stringify({ builtinProfiles: Object.keys(BUILTIN_PROFILES) }, null, 2));
+    return;
+  }
+
+  let rawText = "";
+  if (typeof args.file === "string") {
+    rawText = await readFile(args.file, "utf8");
+  } else if (typeof args.state === "string") {
+    rawText = args.state;
+  } else if (!process.stdin.isTTY) {
+    rawText = await readStdin();
+  }
+
+  const inputState = parseCliStateInput(rawText);
+  const result = runTriage(inputState, {
+    profile: args.profile,
+    configPath: args.config,
+  });
+  console.log(JSON.stringify(result, null, 2));
+  if (!result.ok) {
+    process.exitCode = 1;
+  }
+}
+
+const isDirectRun =
+  Boolean(process.argv[1]) &&
+  pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+
+if (isDirectRun) {
+  main().catch((err) => {
+    const message = err instanceof Error ? err.message : String(err);
+    console.log(JSON.stringify(buildFailClosedResult(message), null, 2));
+    process.exitCode = 1;
+  });
+}
