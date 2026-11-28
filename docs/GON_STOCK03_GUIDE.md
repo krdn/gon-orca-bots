@@ -17,21 +17,21 @@ flowchart TB
         Arb["bot:decision-arbiter\n(Phase 3 Delegated · Argon 4 × Astra 6.2 블라인드 심사)"]
         Core["bot:gon-stock03-core\n(Codex GPT-6.2 Astra · 백엔드/KIS/원장/CI)"]
         UI["bot:gon-stock03-ui\n(Gemini 4 Neon High · 16화면/E2E/브라우저 실측)"]
-        Rev["bot:gon-stock03-reviewer\n(작성 계열 반전 독립 감사)"]
-        Ops["bot:gon-stock03-ops\n(Codex GPT-6.2 Sol · 장전 점검/시세 동기화/드리프트)"]
+        Rev["bot:gon-stock03-reviewer\n(작성 계열 반전 · 읽기 전용 정적 감사)"]
+        Ops["bot:gon-stock03-ops\n(Codex GPT-6.2 Sol · 장전 점검/post-close-sync/드리프트)"]
         Ana["bot:gon-stock03-analyst\n(Neon/Argon · 08:15 장전 브리핑 / 15:45 장후 평가)"]
     end
 
-    subgraph Runtime["⚙️ 로컬 런타임 엔진 (/home/gon/.local/opt/gon-stock03-bot/)"]
-        TR["triage-router.mjs\n(profiles/gon-stock03.json)"]
+    subgraph Runtime["⚙️ 로컬 런타임 엔진 (/home/gon/.local/opt/gon-stock03-bot/ · 총 10종 중 공용·도메인 모듈)"]
+        TR["triage-router.mjs\n(profiles/gon-stock03.json · Fail-Safe · --compact)"]
         EV["gon-stock03-eval.mjs\n(브리핑 & 리플레이 0~100 스칼라 채점)"]
         RSI["rsi-climber.mjs\n(profiles/gon-stock03-rsi.json 가드레일)"]
-        PRE["automation-precheck.mjs\n(krx-trading-day & weekly-ops-drift)"]
-        TL["taste-ledger.mjs\n(taste-ledger.jsonl → Jev noul 루브릭)"]
+        PRE["automation-precheck.mjs & post-close-sync.mjs\n(krx-trading-day 스킵 · 15:40 결정론 동기화)"]
+        AUD["token-audit.mjs & taste-ledger.mjs\n(0-토큰 실효 비용·위생 감사 · Taste 원장)"]
     end
 
     Owner <-->|"최종 병합 승인 / 불일치 결정"| Orch
-    Owner -->|"기각·취향 피드백"| TL
+    Owner -->|"기각·취향 피드백"| AUD
     Orch <-->|"선행 설계(TIER_1) & Track A(TIER_2) 심사"| Arb
     Orch --> TR & RSI
     Orch --> Core & UI & Ops & Ana
@@ -44,11 +44,12 @@ flowchart TB
 
 | 영역 | 런타임 경로 / 대상 봇 | 핵심 역할 및 안전 경계 |
 | --- | --- | --- |
-| **트리아지 프로파일** | [`profiles/gon-stock03.json`](../profiles/gon-stock03.json) | `kis_order_ledger` 고위험 경로(`server/kis\|paper\|store\|realtime\|trading`, `scripts/infisical`, `.secrets`, `vite.config.ts`) 자동 감지 및 `singleKisSessionLock: true` 강제 |
+| **트리아지 프로파일** | [`profiles/gon-stock03.json`](../profiles/gon-stock03.json) · [`src/triage-router.mjs`](../src/triage-router.mjs) | `kis_order_ledger` 고위험 경로 자동 감지·`singleKisSessionLock: true` 강제, `Dockerfile`/`.github/actions/*` 미분류 파일 `backend_general` Fail-Safe 격상, rename 전후 경로 검사, `planDocOnlyDesignAudit` 구분 및 `--compact` 출력 |
+| **읽기 전용 정적 감사** | `bot:gon-stock03-reviewer` | `--worktree current` 읽기 전용 환경에서 고정 OID diff·원문 조회와 GitHub CI 체크 대조만 수행(로컬 `npm ci`·빌드·전체 테스트·E2E 재실행 금지로 토큰·시간 절감) |
 | **도메인 평가 어댑터** | [`src/gon-stock03-eval.mjs`](../src/gon-stock03-eval.mjs) | 장전 브리핑(`briefing`)과 `morning-replay.ts`(`replay`) 결과를 `0.00 ~ 100.00` 연속 스칼라 점수와 최약점(`lowestComponents`)으로 변환 |
 | **RSI 안전 울타리** | [`profiles/gon-stock03-rsi.json`](../profiles/gon-stock03-rsi.json) | 최대 6회·15분·연속 3회 미개선 중단(`Budget Fence`), **`server/kis.ts` · `paper.ts` · `store.ts` · `.secrets` · `tests/` 영구 수정 차단(`Scope Fence`)** |
-| **HOTL 자율 위임 단계** | `bot:decision-arbiter` & `gon-stock03-orchestrator` (`Phase 3 — Delegated`) | • **`TIER_0`**: 즉시 자율 확정<br>• **`TIER_1` (설계·단계 분할)**: 사전 코드 실측 후 Argon 4 × Astra 6.2 **만장일치(`UNANIMOUS_2`) 시 중간 질문 없이 Draft PR 구현·독립 감사까지 자율 진행** (분열 `DISAGREE_2` 시에만 인간 회부)<br>• **`TIER_2` (Hard Gate)**: `main` 병합, 4303/4304 재기동, KIS 실·모의 주문은 **100% 소유자 사전 승인 유지** |
-| **정기 자동화 & 프리체크** | `gon-stock03-analyst` (`08:15` 장전 / `15:45` 장후)<br>`gon-stock03-ops` (`08:30` 장전 / `15:40` 시세 / 월 `08:00` 주간) | [`automation-precheck.mjs`](../src/automation-precheck.mjs)로 KRX 공휴일·주말 및 7일 무변경 시 LLM 기동 자체를 건너뛰어 토큰 낭비 차단 (`08:15` 장전 브리핑 시 당일 리포트 스칼라 점수 상단 자동 병기) |
+| **HOTL 자율 위임 & 멱등 캐시** | `bot:decision-arbiter` · [`src/decision-gate.mjs`](../src/decision-gate.mjs) · [`src/arbiter-eval.mjs`](../src/arbiter-eval.mjs) | • **`TIER_0`/`TIER_1`**: 만장일치 시 Draft PR·교차 감사까지 자율 주행 (`planDocOnlyDesignAudit` + 선행 원장 승인 시 중복 패널 생략)<br>• **`Track A`(`TIER_2`)**: `advisoryOnly` PR 식별자 필수 가드 + `--ledger` 기반 `patchId`/`headSha` 멱등 캐시(`CACHED_ADVISORY_LOCKED`), `arbiter-eval.mjs --append-log --compact`로 월별 원장 자동 기록 |
+| **정기 자동화 · 장후 동기화 · 0-토큰 감사** | `gon-stock03-analyst` (`08:15`/`15:45`)<br>`gon-stock03-ops` (`08:30`/`15:40`/월 `08:00`) | [`automation-precheck.mjs`](../src/automation-precheck.mjs)로 휴장일·무변경 스킵, `15:40` 장후 동기화는 [`post-close-sync.mjs`](../src/post-close-sync.mjs) 단일 호출로 압축(단발 `4304_DOWN` 비에스컬레이션, 연속 2거래일 이상만 총괄 보고), [`token-audit.mjs`](../src/token-audit.mjs)로 0-토큰 실효 비용·위생 상시 감사 |
 
 ---
 
@@ -185,6 +186,23 @@ node /home/gon/.local/opt/decision-arbiter/taste-ledger.mjs record \
 node /home/gon/.local/opt/decision-arbiter/taste-ledger.mjs export-jev \
   --ledger /home/gon/.orca/bots/decision-arbiter/memory/taste-ledger.jsonl \
   --project gon-stock03
+```
+
+---
+
+### 3.4 실시간 0-토큰 실효 비용·위생 감사 (`token-audit.mjs`)
+
+```bash
+# 최근 7일 다중 봇 실효 토큰 비용(캐시 0.1 가중치) 및 MEMORY.md(3KB)·결정 원장 위생 점검
+node /home/gon/.local/opt/gon-stock03-bot/token-audit.mjs --days 7 --compact
+```
+
+### 3.5 장후 시세·마스터 결정론 동기화 (`post-close-sync.mjs`)
+
+```bash
+# 4304 상태 확인 → 미캐시 시 /api/kis/check 1회(잔고 미노출) → POST /api/data/sync → 완료 폴링
+# 단발 4304_DOWN은 총괄 비에스컬레이션, 연속 2거래일 이상이면 escalateToOrchestrator=true 반환
+node /home/gon/.local/opt/gon-stock03-bot/post-close-sync.mjs --base-url http://127.0.0.1:4304 --limit 30
 ```
 
 ---

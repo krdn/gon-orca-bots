@@ -9,6 +9,7 @@
  */
 
 import { spawnSync } from "node:child_process";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -341,12 +342,181 @@ function buildFailClosed(errorMessage) {
 }
 
 /**
+ * 결정 패킷 객체에서 Track A PR 참조 목록과 텍스트 PR 힌트를 정규화해 추출한다.
+ * - 다양한 원장 스키마(`prs[]`, `prNumber`+`headSha`+`patchId`, `prNumbers`+`headShas`)를 모두 지원한다.
+ * - `main` strict update-branch로 headSha만 바뀐 경우 `patchId`가 주어지면 동일 코드 변경으로 매칭할 수 있다.
+ *
+ * @param {unknown} obj
+ * @returns {{
+ *   project: string,
+ *   entries: Array<{ prNumber: number, headSha: string, patchId: string }>,
+ *   hasLegacyPrTextHint: boolean,
+ * }}
+ */
+export function normalizeAdvisoryPrRefs(obj) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+    return { project: "", entries: [], hasLegacyPrTextHint: false };
+  }
+  const rec = /** @type {Record<string, any>} */ (obj);
+  const project = String(rec.project || rec.repo || "").trim().toLowerCase();
+  /** @type {Map<number, { prNumber: number, headSha: string, patchId: string }>} */
+  const map = new Map();
+
+  const upsert = (prNum, sha, patchId) => {
+    const n = Number(prNum);
+    if (!Number.isInteger(n) || n <= 0) return;
+    const prev = map.get(n) || { prNumber: n, headSha: "", patchId: "" };
+    const cleanSha = typeof sha === "string" ? sha.trim().toLowerCase() : "";
+    const cleanPatch = typeof patchId === "string" ? patchId.trim().toLowerCase() : "";
+    if (cleanSha) prev.headSha = cleanSha;
+    if (cleanPatch) prev.patchId = cleanPatch;
+    map.set(n, prev);
+  };
+
+  if (Array.isArray(rec.prs)) {
+    for (const item of rec.prs) {
+      if (item && typeof item === "object") {
+        upsert(item.prNumber ?? item.number ?? item.pr, item.headSha ?? item.sha, item.patchId);
+      }
+    }
+  }
+  if (rec.prNumber !== undefined) {
+    upsert(rec.prNumber, rec.headSha, rec.patchId);
+  }
+  if (Array.isArray(rec.prNumbers)) {
+    const shasObj = rec.headShas && typeof rec.headShas === "object" ? rec.headShas : {};
+    const patchesObj = rec.patchIds && typeof rec.patchIds === "object" ? rec.patchIds : {};
+    for (const n of rec.prNumbers) {
+      const keyStr = String(n);
+      upsert(
+        n,
+        shasObj[keyStr] ?? shasObj[`pr${keyStr}`] ?? "",
+        patchesObj[keyStr] ?? patchesObj[`pr${keyStr}`] ?? ""
+      );
+    }
+  }
+  // 레거시 `pr236HeadSha` 형태 키 보완
+  for (const [k, v] of Object.entries(rec)) {
+    const m = k.match(/^pr(\d+)HeadSha$/i);
+    if (m && typeof v === "string") {
+      upsert(Number(m[1]), v, "");
+    }
+  }
+
+  const entries = [...map.values()].sort((a, b) => a.prNumber - b.prNumber);
+  const textBlob = `${rec.case_id || ""} ${rec.caseId || ""} ${rec.subject || ""} ${rec.prRef || ""} ${rec.prUrl || ""}`;
+  const isDesignStageCase = /\bitem\d+[-_]stage/i.test(String(rec.caseId || rec.case_id || ""));
+  const hasLegacyPrTextHint =
+    !isDesignStageCase && /(?:\bpr[_-\s#]*\d+|\/pull\/\d+)/i.test(textBlob);
+
+  return { project, entries, hasLegacyPrTextHint };
+}
+
+/**
+ * 두 PR 항목 배열이 완전히 동일한 스택 구성과 버전(`patchId` 우선, 없으면 `headSha` 접두 일치)인지 판정한다.
+ * 단독 PR 결과로 상위 스택을 적중시키는 부분 일치는 엄격히 금지한다.
+ *
+ * @param {Array<{ prNumber: number, headSha: string, patchId: string }>} targetEntries
+ * @param {Array<{ prNumber: number, headSha: string, patchId: string }>} candidateEntries
+ * @returns {boolean}
+ */
+function matchesExactPrEntries(targetEntries, candidateEntries) {
+  if (targetEntries.length === 0 || targetEntries.length !== candidateEntries.length) {
+    return false;
+  }
+  for (let i = 0; i < targetEntries.length; i += 1) {
+    const t = targetEntries[i];
+    const c = candidateEntries[i];
+    if (t.prNumber !== c.prNumber) return false;
+    // 최소 하나의 검증 가능한 버전 지문(patchId >= 7자 또는 headSha >= 7자)이 양쪽에 있어야 함
+    if (t.patchId.length >= 7 && c.patchId.length >= 7) {
+      if (!t.patchId.startsWith(c.patchId) && !c.patchId.startsWith(t.patchId)) {
+        return false;
+      }
+      continue;
+    }
+    if (t.headSha.length >= 7 && c.headSha.length >= 7) {
+      if (!t.headSha.startsWith(c.headSha) && !c.headSha.startsWith(t.headSha)) {
+        return false;
+      }
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+/**
+ * 결정 원장(파일 또는 디렉터리)에서 동일 PR(스택) + 버전 지문의 완료된 만장일치 Track A 판정을 조회한다.
+ * `ESCALATE_OWNER_SPLIT`, `degradedPanel`, 불일치·오류 행은 절대 캐시 적중시키지 않는다.
+ *
+ * @param {Record<string, unknown>} inputState
+ * @param {string} ledgerPath
+ */
+export function findCachedAdvisoryDecision(inputState, ledgerPath) {
+  if (!ledgerPath || !existsSync(ledgerPath)) return null;
+  const target = normalizeAdvisoryPrRefs(inputState);
+  if (
+    target.entries.length === 0 ||
+    target.entries.some((e) => e.patchId.length < 7 && e.headSha.length < 7)
+  ) {
+    return null;
+  }
+
+  let files = [];
+  const st = statSync(ledgerPath);
+  if (st.isDirectory()) {
+    files = readdirSync(ledgerPath)
+      .filter((n) => n.endsWith(".jsonl"))
+      .sort()
+      .reverse()
+      .map((n) => path.join(ledgerPath, n));
+  } else if (st.isFile()) {
+    files = [ledgerPath];
+  }
+
+  for (const fp of files) {
+    const lines = readFileSync(fp, "utf8").split("\n").reverse();
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      let rec;
+      try {
+        rec = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (rec.degradedPanel === true) continue;
+      const cand = normalizeAdvisoryPrRefs(rec);
+      if (target.project && cand.project && target.project !== cand.project) continue;
+      if (!matchesExactPrEntries(target.entries, cand.entries)) continue;
+
+      const stage3 = rec.stage3 && typeof rec.stage3 === "object" ? rec.stage3 : rec;
+      const verdict = stage3.verdict ?? rec.finalVerdict ?? rec.verdict;
+      const consensus = stage3.consensus ?? rec.consensus;
+      if (verdict !== "LOCK_OWNER_APPROVAL_ONLY" || consensus !== "UNANIMOUS_2") {
+        continue;
+      }
+
+      return {
+        cachedFromCaseId: rec.caseId || rec.case_id || null,
+        loggedAtKst: rec.loggedAtKst || null,
+        recommendedChoice: stage3.recommendedChoice ?? rec.recommendedChoice ?? null,
+        mustHaveConditions: stage3.mustHaveConditions ?? rec.mustHaveConditions ?? [],
+        counterarguments: stage3.counterarguments ?? rec.counterarguments ?? [],
+        evidenceGaps: stage3.evidenceGaps ?? rec.evidenceGaps ?? [],
+      };
+    }
+  }
+  return null;
+}
+
+/**
  * 결정 패킷을 Jev CLI에 전달해 Stage 1 게이트 판정을 수행한다.
  * Track A(advisoryOnly: true)는 이미 TIER_2 잠금 경로로 고정돼 있으므로
- * 민감 키·형식 검증만 통과하면 외부 Jev 호출(단일 실패점)을 생략하고 즉시 반환한다.
+ * 민감 키·PR 범위 검증을 통과하면 외부 Jev 호출을 생략하고(원장 캐시 적중 시 패널 기동도 생략) 즉시 반환한다.
  *
  * @param {string | Record<string, unknown>} inputState
- * @param {{ jevBin?: string, timeoutMs?: number, advisoryOnly?: boolean }} [options]
+ * @param {{ jevBin?: string, timeoutMs?: number, advisoryOnly?: boolean, ledgerPath?: string }} [options]
  */
 export function runDecisionGate(inputState, options = {}) {
   const jevBin = options.jevBin ?? DEFAULT_JEV_BIN;
@@ -368,14 +538,49 @@ export function runDecisionGate(inputState, options = {}) {
   }
 
   if (advisoryOnly) {
-    const rawCategory =
-      inputState && typeof inputState === "object" && !Array.isArray(inputState)
-        ? inputState.category
-        : undefined;
+    if (!inputState || typeof inputState !== "object" || Array.isArray(inputState)) {
+      return buildFailClosed(
+        "입력 검증 오류: advisoryOnly(Track A)는 PR 식별자(prNumber 또는 prs)가 포함된 객체 패킷이어야 합니다."
+      );
+    }
+    const prRefs = normalizeAdvisoryPrRefs(inputState);
+    if (prRefs.entries.length === 0 && !prRefs.hasLegacyPrTextHint) {
+      return buildFailClosed(
+        "입력 검증 오류: advisoryOnly(Track A)는 PR 병합 사전 심사 전용입니다. 선행 설계(TIER_1) 질의에는 advisoryOnly를 제거하십시오."
+      );
+    }
+
+    const rawCategory = inputState.category;
     const category =
       typeof rawCategory === "string" && VALID_CATEGORIES.has(rawCategory)
         ? rawCategory
         : "engineering_priority";
+
+    if (options.ledgerPath) {
+      const cached = findCachedAdvisoryDecision(inputState, options.ledgerPath);
+      if (cached) {
+        return {
+          ok: true,
+          latencyMs: 0,
+          model: "deterministic-advisory-ledger-cache",
+          usage: null,
+          judgments: null,
+          cachedAdvisory: cached,
+          gate: {
+            route: "CACHED_ADVISORY_LOCKED",
+            tier: "TIER_2",
+            category,
+            reason: `동일 PR·버전 지문에 대한 완료된 만장일치 Track A 판정(${cached.cachedFromCaseId || "ledger"}) 재사용 — 패널 워커 재기동 생략, 소유자 사전 승인(TIER_2) 잠금 유지`,
+            requiresUserApproval: true,
+            autoApproved: false,
+            runBlindPanel: false,
+            devilAdvocateOnly: true,
+            panels: null,
+          },
+        };
+      }
+    }
+
     const syntheticAnswers = {
       touches_hard_gate: { noul: 1 },
       is_easily_reversible: { noul: 0 },
@@ -461,12 +666,26 @@ function parseInput(rawText) {
 
 /** @param {string[]} argv */
 function parseArgs(argv) {
-  /** @type {{ help: boolean, state?: string, file?: string }} */
-  const parsed = { help: false };
+  /** @type {{ help: boolean, compact: boolean, state?: string, file?: string, ledger?: string }} */
+  const parsed = { help: false, compact: false };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "-h" || arg === "--help") {
       parsed.help = true;
+      continue;
+    }
+    if (arg === "--compact") {
+      parsed.compact = true;
+      continue;
+    }
+    if (arg.startsWith("--ledger=")) {
+      parsed.ledger = arg.slice("--ledger=".length);
+      continue;
+    }
+    if (arg === "--ledger") {
+      const next = argv[++i];
+      if (next === undefined) throw new Error("--ledger 값이 필요합니다.");
+      parsed.ledger = next;
       continue;
     }
     if (arg.startsWith("--state=")) {
@@ -503,7 +722,9 @@ async function readStdin() {
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) {
-    console.log("사용법: decision-gate.mjs [--state <JSON|텍스트> | --file <경로>] (미지정 시 stdin)");
+    console.log(
+      "사용법: decision-gate.mjs [--state <JSON|텍스트> | --file <경로>] [--ledger <원장경로>] [--compact] (미지정 시 stdin)"
+    );
     return;
   }
   let rawText = "";
@@ -511,8 +732,8 @@ async function main() {
   else if (typeof args.state === "string") rawText = args.state;
   else if (!process.stdin.isTTY) rawText = await readStdin();
 
-  const result = runDecisionGate(parseInput(rawText));
-  console.log(JSON.stringify(result, null, 2));
+  const result = runDecisionGate(parseInput(rawText), { ledgerPath: args.ledger });
+  console.log(args.compact ? JSON.stringify(result) : JSON.stringify(result, null, 2));
   if (!result.ok) process.exitCode = 1;
 }
 

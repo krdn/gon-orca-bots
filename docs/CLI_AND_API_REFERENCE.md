@@ -1,9 +1,9 @@
 # CLI 및 프로그래밍 API 상세 레퍼런스 (`CLI_AND_API_REFERENCE.md`)
 
-`gon-orca-bots`의 `src/` 디렉터리에 포함된 8개 실행 모듈은 모두 **독립 실행 가능한 CLI 도구(`bin`)**이자 **다른 스크립트에서 `import`하여 사용할 수 있는 표준 Node.js ESM 모듈**입니다.
+`gon-orca-bots`의 `src/` 디렉터리에 포함된 10개 실행 모듈은 모두 **독립 실행 가능한 CLI 도구(`bin`)**이자 **다른 스크립트에서 `import`하여 사용할 수 있는 표준 Node.js ESM 모듈**입니다.
 
 - 요구 런타임: **Node.js `>= 20.0.0`** (외부 npm 패키지 의존성 **0개** — 순수 Node 내장 모듈만 사용)
-- 선택 런타임: TypeSafe Jev CLI (`/home/gon/.local/bin/jev`, 미설치 환경에서도 PR 경로 결정론 분기 및 `advisoryOnly` 게이트는 단독 동작)
+- 선택 런타임: TypeSafe Jev CLI (`/home/gon/.local/bin/jev`, 미설치 환경에서도 PR 경로 결정론 분기, `advisoryOnly` 게이트·원장 캐시, `token-audit`, `post-close-sync`는 단독 동작)
 
 ---
 
@@ -17,6 +17,8 @@
 6. [`rsi-climber.mjs` — 가드레일 내장 Keep-or-Revert 등반 엔진](#6-rsi-climbermjs--가드레일-내장-keep-or-revert-등반-엔진)
 7. [`automation-precheck.mjs` — 스케줄 자동화 Fail-Open 사전 검사기](#7-automation-precheckmjs--스케줄-자동화-fail-open-사전-검사기)
 8. [`gon-stock03-eval.mjs` — `gon-stock03` 도메인 전용 평가 어댑터](#8-gon-stock03-evalmjs--gon-stock03-도메인-전용-평가-어댑터)
+9. [`token-audit.mjs` — 실시간 0-토큰 실효 비용·컨텍스트 위생 감사기](#9-token-auditmjs--실시간-0-토큰-실효-비용컨텍스트-위생-감사기)
+10. [`post-close-sync.mjs` — `gon-stock03` 장후 시세·마스터 결정론 동기화 헬퍼](#10-post-close-syncmjs--gon-stock03-장후-시세마스터-결정론-동기화-헬퍼)
 
 ---
 
@@ -52,8 +54,11 @@ node ./src/triage-router.mjs \
 | `--config <path>` | 선택 | 커스텀 프로파일 JSON 파일의 경로 (`--profile`보다 우선 적용) |
 | `--state <JSON\|text>` | 선택 | 트리아지할 JSON 문자열 또는 일반 자연어 텍스트 |
 | `--file <path>` | 선택 | 트리아지할 입력 파일 경로 (`--state`, `--file` 모두 생략 시 `stdin`에서 읽음) |
+| `--compact` | 선택 | 공백·들여쓰기 없는 단일 행 JSON 출력 (봇 컨텍스트 토큰 절감) |
 | `--list-profiles` | 선택 | 내장 표준 프로파일 목록을 JSON으로 출력하고 종료 |
 | `-h`, `--help` | 선택 | 도움말 출력 |
+
+> **v1.3.0 경로 안전 강화**: `classifyFilesByPath()`는 `path`·`filename`뿐 아니라 rename 이전 경로(`previous_filename`, `previousFilename`, `oldPath`)까지 모두 검사하며, `Dockerfile`·`.github/actions/*`·쉘 스크립트 등 명시적 순수 문서 허용 패턴 밖의 미분류 파일은 Fail-Safe로 `backend_general`에 격상한다. 또한 `docs/plans|adr|architecture/*` 단독 매칭과 코드·스키마 매칭을 구분해 `planDocOnlyDesignAudit` 및 `designAuditReasons`(`["plan_doc"]` / `["code_or_schema"]`)를 함께 반환한다.
 
 ### 1.2 출력 JSON 스키마 예시
 
@@ -124,36 +129,52 @@ node ./src/decision-gate.mjs --state '{
   "options": { "opt1": "인메모리 LRU 유지", "opt2": "Redis 컨테이너 추가" }
 }'
 
-# 고위험 PR 병합 사전 심사(Track A): advisoryOnly=true 포함 시 Jev 호출 없이 즉시 TIER_2 잠금 패널 소집
-node ./src/decision-gate.mjs --state '{
-  "case_id": "pr42_merge_advisory",
-  "advisoryOnly": true,
-  "category": "architecture_tradeoff",
-  "question": "PR #42 Squash Merge 여부 심사"
-}'
+# 고위험 PR 병합 사전 심사(Track A): advisoryOnly=true + PR 식별자 필수, --ledger로 동일 PR·patchId/headSha 멱등 캐시 조회
+node ./src/decision-gate.mjs \
+  --ledger /home/gon/.orca/bots/decision-arbiter/memory/decisions \
+  --compact \
+  --state '{
+    "case_id": "pr42_merge_advisory",
+    "project": "krdn/gon-stock03",
+    "advisoryOnly": true,
+    "prNumber": 42,
+    "headSha": "c271514e0e203dac7fa0285cb61300ee7decfacb",
+    "patchId": "patch_pr42_v1",
+    "category": "architecture_tradeoff",
+    "question": "PR #42 Squash Merge 여부 심사"
+  }'
 ```
+
+#### CLI 옵션 및 Track A 불변식
+- `--ledger <경로>`: 월별 결정 원장 디렉터리 또는 `.jsonl` 파일 경로. `advisoryOnly: true` 요청 시 동일 PR(또는 동일 스택 PR 집합) + `patchId`(우선) 또는 `headSha` 접두가 일치하는 완료된 만장일치(`UNANIMOUS_2`) `LOCK_OWNER_APPROVAL_ONLY` 판정이 있으면 `CACHED_ADVISORY_LOCKED`를 반환해 패널 워커 재기동을 생략한다(단독 PR 결과로 스택 PR을 적중시키는 부분 일치와 `degradedPanel`/불일치 행은 엄격 차단).
+- `--compact`: 단일 행 JSON 출력.
+- **`advisoryOnly` PR 필수 가드**: `prNumber`, `prs[]`, `prNumbers[]` 또는 레거시 PR 힌트가 전혀 없는 선행 설계(`TIER_1`) 질의에 `advisoryOnly: true`가 오용되면 즉시 `ERROR_FALLBACK_MANUAL`(`TIER_2`)로 거부한다.
 
 ### 2.2 반환 `gate.route` 종류
 
 | `route` 값 | 기본 `tier` | 의미 및 후속 조치 |
 | --- | :---: | --- |
 | `LOCK_OWNER_APPROVAL_ONLY` | `TIER_2` | Hard Gate 접촉(`>= 0.30`) — 자동 결정 영구 금지, 반대 논거만 첨부해 소유자 승인 요청 |
+| `CACHED_ADVISORY_LOCKED` | `TIER_2` | `--ledger` 원장 멱등 캐시 적중 — 동일 PR/스택·`patchId`/`headSha` 기존 만장일치 판정(`cachedAdvisory`) 재사용, 패널 재기동 생략 및 `TIER_2` 잠금 유지 |
 | `RUN_ADVISORY_PANEL_LOCKED` | `TIER_2` | `Track A` 사전 심사 — `TIER_2` 잠금을 유지한 채 Argon 4 + Astra 6.2 블라인드 패널 소집 |
 | `NEED_FACT_CHECK` | `TIER_1` | 핵심 객관 사실 누락(`>= 0.70`) — 추측 결정 중단, 호출 봇에 사실 확인 항목 반환 |
 | `FAST_PATH_SINGLE` | `TIER_0` | 가역적·저위험 단순 결정 — 2인 패널 생략, `tier0_auto` 모드에서 즉시 경량 처리 |
 | `RUN_BLIND_PANEL` | `TIER_0` / `TIER_1` | 정책 선호·설계 트레이드오프 — Argon 4 + Astra 6.2 블라인드 2인 패널 기동 |
-| `ERROR_FALLBACK_MANUAL` | `TIER_2` | 시크릿 필드 감지 또는 Jev 호출 오류 — Fail-Closed로 소유자 수동 판단 전환 |
+| `ERROR_FALLBACK_MANUAL` | `TIER_2` | 시크릿 필드 감지, `advisoryOnly` PR 식별자 누락, 또는 Jev 호출 오류 — Fail-Closed로 소유자 수동 판단 전환 |
 
 ---
 
 ## 3. `arbiter-eval.mjs` — 의사결정 위원회 Stage 3 합의 판정기
 
-Stage 2의 두 블라인드 패널(`panelA`: Argon 4, `panelB`: Astra 6.2)이 독립 제출한 JSON을 합산하여 최종 판정(`verdict`)을 내리고 월별 감사 로그(`YYYY-MM.jsonl`)를 기록합니다.
+Stage 2의 두 블라인드 패널(`panelA`: Argon 4, `panelB`: Astra 6.2)이 독립 제출한 JSON을 합산하여 최종 판정(`verdict`)을 내리고, `--append-log` 지정 시 정규화 메타데이터(`caseId`, `project`, `advisoryOnly`, `prNumber`, `headSha`, `patchId`, `prs[]` 등)와 함께 월별 감사 로그(`YYYY-MM.jsonl`)를 자동 기록합니다.
 
 ### 3.1 CLI 사용법 및 입력 JSON 포맷
 
 ```bash
-node ./src/arbiter-eval.mjs --file /tmp/stage3-input.json
+node ./src/arbiter-eval.mjs \
+  --file /tmp/stage3-input.json \
+  --append-log /home/gon/.orca/bots/decision-arbiter/memory/decisions \
+  --compact
 ```
 
 ```json
@@ -367,3 +388,48 @@ node ./src/gon-stock03-eval.mjs replay \
 | --- | --- | --- |
 | **`briefing`** | ① 단정적 매수·매도 지시어 부재<br>② 모든 `views`/`counter`의 `https://` URL 및 8~200자 원문 직접 인용(`quote`) 존재<br>③ `counter` 존재 시 `views`와 URL·기관(`hostname`)·발행자 완전 독립 | • `source_coverage_ratio` (수집 성공률, 가중치 `1.2`)<br>• `institution_diversity` (고유 발행 기관 수, 목표 3곳, 가중치 `1.0`)<br>• `counter_symmetry` (반대 근거 대칭성, 가중치 `1.3`)<br>• `macro_completeness` (FRED 3종 완결성, 가중치 `0.8`) |
 | **`replay`** | ① 거래비용 반영 (`feeBps + slippageBps > 0`)<br>② `train` / `test` 날짜 엄격 시간순 분리 (미래 참조 차단)<br>③ 최대 낙폭(`<= 15%`) 및 일중 최악 낙폭(`<= 8%`) 한도 준수 | • `excess_return_vs_hold` (보유 유지 대비 초과수익, 가중치 `1.2`)<br>• `max_drawdown_control` (최대 낙폭 방어율, 가중치 `1.4`)<br>• `risk_adjusted_calmar` (위험조정수익비, 가중치 `1.1`)<br>• `paired_5d_t_stat` (5거래일 블록 쌍체 $t$-통계량, 가중치 `1.3`) |
+
+---
+
+## 9. `token-audit.mjs` — 실시간 0-토큰 실효 비용·컨텍스트 위생 감사기
+
+LLM을 전혀 호출하지 않고(`0 LLM Tokens`) 로컬 Codex 세션 JSONL(`~/.codex/sessions`), Antigravity 브레인 로그(`~/.gemini/antigravity-cli/brain`), 각 봇 `SOUL.md`/`MEMORY.md` 크기, `decision-arbiter` 결정 원장을 집계해 실효 토큰 비용과 위생 경보를 산출합니다. 전사 본문·비밀값·계좌 정보는 절대 출력하지 않습니다.
+
+### 9.1 CLI 사용법
+
+```bash
+# 최근 7일 전체 감사 보고서(JSON)
+node ./src/token-audit.mjs --days 7
+
+# 최근 3일 요약(--compact: 상위 8개 역할 및 hygiene 경보만 단일 행 출력)
+node ./src/token-audit.mjs --days 3 --compact
+```
+
+### 9.2 집계 원칙 및 주요 Export 함수
+
+- **실효 토큰 공식**: `effectiveTokens = uncachedInput + 0.1 * cachedInput + output`
+- **Codex 중복 제거**: 세션별 마지막 유효 `token_count.info.total_token_usage` 스냅샷만 채택하고 `reasoning_output_tokens`를 `output_tokens`에 이중 가산하지 않음.
+- **Antigravity 중복 제거**: `transcript.jsonl` 단일 소스만 집계(`transcript_full.jsonl`은 잘린 `Command Working Directory` 헤더 귀속 보조용으로만 참조)하고 동일 `step_index` 중복 라인을 제거.
+- **위생 경보(`hygiene`)**: `memoryWarnings`(`MEMORY.md > 3000B`), `coordinatorBloatWarnings`(총괄 세션 사용자 메시지 `>= 12`), `ledgerAudit`(PR 없는 `advisoryOnly` 오용 건수 및 중복 `PR@SHA` 키).
+- **주요 Export**: `runTokenAudit(options?)`, `parseCodexSessionFile(filePath)`, `parseAntigravitySessionDir(sessionDir)`, `auditBotPromptSizes(botsDir?, memoryWarnBytes?)`, `auditDecisionLedgers(decisionsDir?)`, `computeEffectiveTokens(...)`.
+
+---
+
+## 10. `post-close-sync.mjs` — `gon-stock03` 장후 시세·마스터 결정론 동기화 헬퍼
+
+`gon-stock03-ops` 평일 `15:40` 장후 동기화 작업에서 에이전트의 다중 턴 `curl`·폴링 루프를 단일 결정론 실행 1회로 압축하는 헬퍼입니다.
+
+### 10.1 CLI 사용법
+
+```bash
+# 기본 로컬 4304 서버 대상 장후 시세·마스터 동기화 (상위 30종목)
+node ./src/post-close-sync.mjs --base-url http://127.0.0.1:4304 --limit 30
+```
+
+### 10.2 실행 시퀀스 및 안전 규약
+
+1. `GET /api/state`로 로컬 4304 서버 기동 여부 및 `connection.configured`·`balance` 캐시 존재 확인 (미기동 시 자동 기동·DB 직접 접근 금지).
+2. `4304_DOWN` 발생 시 상태 파일(`post-close-sync-state.json`)에 날짜만 기록하고 **단발(1거래일)은 `escalateToOrchestrator: false`**, **연속 2거래일 이상일 때만 `escalateToOrchestrator: true`** 반환.
+3. `configured === true`이고 `balance`가 비어 있을 때만 `POST /api/kis/check`를 1회 호출(계좌번호·잔고 금액은 절대 출력·저장하지 않음).
+4. `POST /api/data/sync` (`{ trigger: "post_close", limit, includeMaster: true }`) 호출 후 `GET /api/data/sync?limit=5`를 `active === null`까지 폴링해 최종 상태(`succeeded`/`partial`/`failed`)와 `scopeNotice`를 단일 JSON으로 출력.
+5. **주요 Export**: `runPostCloseSync(options?)`, `updateDownStreakState(stateFile, isoDate, isDown)`.

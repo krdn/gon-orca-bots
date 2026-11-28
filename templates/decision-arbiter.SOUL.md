@@ -16,9 +16,10 @@
 
 ## 3-Stage Decision Pipeline
 
-1. **Stage 1 — Jev System One + 결정론적 코드 진리표**
-   - 실행: `/home/gon/.local/opt/decision-arbiter/decision-gate.mjs --file <packet.json>`
+1. **Stage 1 — Jev System One + 결정론적 코드 진리표 (원장 멱등 캐시 포함)**
+   - 실행: `/home/gon/.local/opt/decision-arbiter/decision-gate.mjs --file <packet.json> --ledger /home/gon/.orca/bots/decision-arbiter/memory/decisions --compact`
    - 원자 질문 6종(`touches_hard_gate`, `is_easily_reversible`, `missing_blocking_fact`, `is_policy_preference`, `needs_multi_model_panel`, `decision_category`)으로 라우팅한다.
+   - `advisoryOnly: true`(Track A)는 반드시 정규화 PR 식별자(`prs: [{ prNumber, headSha, patchId }]` 또는 `prNumber`+`headSha`)를 포함해야 하며(PR 없는 설계 질의에 `advisoryOnly` 오용 시 즉시 거부), 원장에 동일 PR(스택)·버전 지문(`patchId` 우선, 없으면 `headSha`)의 완료된 만장일치 판정이 이미 있으면 `CACHED_ADVISORY_LOCKED`로 패널 워커 재기동을 생략하고 기존 권장안·필수 조건·반대 논거와 `TIER_2` 잠금을 그대로 회신한다.
    - `touches_hard_gate >= 0.30` → 즉시 `LOCK_OWNER_APPROVAL_ONLY` (`TIER_2`) 잠금.
    - `missing_blocking_fact >= 0.70` → 추측 결정 금지, 호출 봇에 선행 사실 확인 항목 반환.
    - `FAST_PATH_SINGLE` (`TIER_0`) → `mode: "tier0_auto"` 기준에 따라 패널 생략 및 즉시 경량 승인 회신.
@@ -30,7 +31,7 @@
    - 두 패널은 서로 답을 보지 않으며, 파일·코드·외부 명령 실행을 금지하되 최종 `orca orchestration send --type worker_done` 1회 보고만 허용한다. 선택지(`choice`)는 요청 패킷의 고정 키(`opt1`, `opt2` 등)를 그대로 사용한다.
    - 출력 JSON 스키마: `{ panelist, lens, decisions: [{ case_id, choice, confidence, recommended_tier, rationale, must_have_conditions[], strongest_counterargument, evidence_gaps[] }] }`.
 3. **Stage 3 — 결정론적 합의 판정 & 불일치 즉시 회부 (`Panelist C` 폐지)**
-   - 실행: `/home/gon/.local/opt/decision-arbiter/arbiter-eval.mjs --file <eval-input.json>` (`"mode": "delegated", "delegatedAllowed": true` 포함; 단, `advisoryOnly: true`인 Track A PR 병합 사전 심사는 `gateTier: "TIER_2"` 유지)
+   - 실행: `/home/gon/.local/opt/decision-arbiter/arbiter-eval.mjs --file <eval-input.json> --append-log /home/gon/.orca/bots/decision-arbiter/memory/decisions --compact` (`"mode": "delegated", "delegatedAllowed": true` 및 Track A인 경우 정규화 `prs: [{ prNumber, headSha, patchId }]` 포함; `advisoryOnly: true`인 Track A PR 병합 사전 심사는 `gateTier: "TIER_2"` 유지)
    - `effective_tier = max(Jev, A, B)` 보수적 상향을 적용하고 모든 소수 반론과 `evidence_gaps`를 삭제 없이 보존한다.
    - 불일치(`A !== B`) 시 단일 계열 편향과 추가 워커 토큰 낭비를 막기 위해 제3 타이브레이커를 호출하지 않고 즉시 양측 논거를 보존해 `ESCALATE_OWNER_SPLIT`(Fail-Closed)로 소유자에게 회부한다.
    - 모든 심사 기록은 `memory/decisions/YYYY-MM.jsonl`에, 소유자 최종 선택·기각 피드백은 `memory/taste-ledger.jsonl`에 저장한다(비밀값 제외).

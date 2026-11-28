@@ -486,22 +486,47 @@ function getDomainRankMap(profile) {
 }
 
 /**
+ * 순수 문서·텍스트 파일로만 인정할 명시적 허용 정규식.
+ * `.github/` 하위 워크플로·액션·설정은 절대 순수 문서로 취급하지 않는다.
+ */
+const PURE_DOC_ALLOW_PATTERN =
+  /^(?!\.github\/)(?:(?:.*\/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS)(?:\.[a-z0-9]+)?|.*\.(?:md|mdx|txt|rst))$/i;
+
+/** 계획·아키텍처 마크다운 문서 경로 패턴 */
+const PLAN_DOC_PATH_PATTERN = /^docs\/(?:plans|adr|architecture)\/.*\.(?:md|mdx|txt)$/i;
+
+/**
  * 변경 파일 경로 목록으로부터 결정론적 위험 도메인과 설계 감사 필요 여부를 계산한다.
- * 실행·보안·공급망 파일이 하나라도 있으면 절대 docs_chore로 내려가지 않는다.
+ * 실행·보안·공급망·미분류 파일이 하나라도 있으면 절대 docs_chore로 내려가지 않는다.
  *
- * @param {unknown} rawFiles - 문자열 배열 또는 `{ path: string }` 배열
+ * @param {unknown} rawFiles - 문자열 배열 또는 `{ path, filename, previous_filename }` 배열
  * @param {string | Record<string, any>} [profileInput] - 사용할 프로젝트 프로파일
- * @returns {{ domain: string, designAudit: boolean, paths: string[] } | null}
+ * @returns {{
+ *   domain: string,
+ *   designAudit: boolean,
+ *   planDocOnlyDesignAudit: boolean,
+ *   designAuditReasons: string[],
+ *   paths: string[],
+ * } | null}
  */
 export function classifyFilesByPath(rawFiles, profileInput) {
   if (!Array.isArray(rawFiles) || rawFiles.length === 0) return null;
-  const paths = rawFiles
-    .map((item) => {
-      if (typeof item === "string") return item.trim();
-      if (item && typeof item === "object" && typeof item.path === "string") return item.path.trim();
-      return "";
-    })
-    .filter(Boolean);
+  /** @type {string[]} */
+  const paths = [];
+  for (const item of rawFiles) {
+    if (typeof item === "string") {
+      const t = item.trim();
+      if (t) paths.push(t);
+      continue;
+    }
+    if (item && typeof item === "object") {
+      for (const k of ["path", "filename", "previous_filename", "previousFilename", "oldPath"]) {
+        if (typeof item[k] === "string" && item[k].trim()) {
+          paths.push(item[k].trim());
+        }
+      }
+    }
+  }
   if (paths.length === 0) return null;
 
   const profile = loadProfile(profileInput);
@@ -513,11 +538,20 @@ export function classifyFilesByPath(rawFiles, profileInput) {
   let hasUi = false;
   let hasBackend = false;
   let designAudit = false;
+  let hasCodeDesignAudit = false;
+  let hasPlanDocDesignAudit = false;
 
   const matchesAny = (regexList, target) => regexList.some((re) => re.test(target));
 
   for (const p of paths) {
-    if (matchesAny(auditRules, p)) designAudit = true;
+    if (matchesAny(auditRules, p)) {
+      designAudit = true;
+      if (PLAN_DOC_PATH_PATTERN.test(p)) {
+        hasPlanDocDesignAudit = true;
+      } else {
+        hasCodeDesignAudit = true;
+      }
+    }
     if (matchesAny(critical, p)) {
       highest = criticalKey;
       continue;
@@ -534,6 +568,14 @@ export function classifyFilesByPath(rawFiles, profileInput) {
       if (rankMap.ui_ux_frontend > rankMap[highest]) {
         highest = "ui_ux_frontend";
       }
+      continue;
+    }
+    // 미분류 파일(예: Dockerfile, .github/actions/*, 쉘 스크립트 등)이 명시적 문서 허용 목록에 없으면 Fail-Safe로 backend_general 격상
+    if (!PURE_DOC_ALLOW_PATTERN.test(p)) {
+      hasBackend = true;
+      if (rankMap.backend_general > rankMap[highest]) {
+        highest = "backend_general";
+      }
     }
   }
 
@@ -542,7 +584,18 @@ export function classifyFilesByPath(rawFiles, profileInput) {
     highest = "backend_general";
   }
 
-  return { domain: highest, designAudit, paths };
+  const designAuditReasons = [];
+  if (hasCodeDesignAudit) designAuditReasons.push("code_or_schema");
+  if (hasPlanDocDesignAudit) designAuditReasons.push("plan_doc");
+  const planDocOnlyDesignAudit = designAudit && !hasCodeDesignAudit && hasPlanDocDesignAudit;
+
+  return {
+    domain: highest,
+    designAudit,
+    planDocOnlyDesignAudit,
+    designAuditReasons,
+    paths,
+  };
 }
 
 /**
@@ -959,13 +1012,19 @@ export function runTriage(inputState, options = {}) {
       needs_argon_design_audit: { noul: fileClassification.designAudit ? 0.85 : 0.05 },
       ci_is_infra_or_flaky: { noul: 0 },
     };
+    const decision = {
+      ...decideRoute(syntheticAnswers, profile),
+      planDocOnlyDesignAudit: fileClassification.planDocOnlyDesignAudit,
+      designAuditReasons: fileClassification.designAuditReasons,
+    };
     return {
       ok: true,
       profile: profile.project,
       model: "deterministic-path-router",
       usage: null,
       judgments: syntheticAnswers,
-      decision: decideRoute(syntheticAnswers, profile),
+      fileClassification,
+      decision,
     };
   }
 
@@ -1076,8 +1135,8 @@ function parseCliStateInput(rawText) {
  * }}
  */
 export function parseCliArgs(argv) {
-  /** @type {{ help: boolean, listProfiles: boolean, state?: string, file?: string, profile?: string, config?: string }} */
-  const parsed = { help: false, listProfiles: false };
+  /** @type {{ help: boolean, listProfiles: boolean, compact: boolean, state?: string, file?: string, profile?: string, config?: string }} */
+  const parsed = { help: false, listProfiles: false, compact: false };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "-h" || arg === "--help") {
@@ -1086,6 +1145,10 @@ export function parseCliArgs(argv) {
     }
     if (arg === "--list-profiles") {
       parsed.listProfiles = true;
+      continue;
+    }
+    if (arg === "--compact") {
+      parsed.compact = true;
       continue;
     }
     if (arg.startsWith("--state=")) {
@@ -1173,7 +1236,7 @@ async function main() {
     profile: args.profile,
     configPath: args.config,
   });
-  console.log(JSON.stringify(result, null, 2));
+  console.log(args.compact ? JSON.stringify(result) : JSON.stringify(result, null, 2));
   if (!result.ok) {
     process.exitCode = 1;
   }

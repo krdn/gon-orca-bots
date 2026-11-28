@@ -10,8 +10,8 @@ Orca 다중 에이전트 환경을 위한 **자율 에이전트 오케스트레�
 
 | 원칙 | 핵심 개념 | 구현 모듈 및 코드 가드레일 |
 | --- | --- | --- |
-| **1. Human on the Loop**<br>*(루프 위의 인간)* | 에이전트가 24시간 자율 구동하되, 명확한 목표(`Goal`)·트리거(`Automation`)·위임 한도(`Action`)·물리적 금지선(`Governance`) 안에서만 작동 | [`triage-router.mjs`](./src/triage-router.mjs) · [`decision-gate.mjs`](./src/decision-gate.mjs) · [`arbiter-eval.mjs`](./src/arbiter-eval.mjs)<br>(`TIER_0` 저위험 자율 확정 / `TIER_2` Hard Gate 영구 잠금) |
-| **2. Human Attention**<br>*(인간의 주의력 최적화)* | 가장 희소한 자원인 인간의 집중력을 아끼기 위해 95% 루틴 업무는 무음·다이제스트로 처리하고, **5%의 Taste(안목·매력도·방향성)**만 질문해 자산화 | [`taste-ledger.mjs`](./src/taste-ledger.mjs) · [`automation-precheck.mjs`](./src/automation-precheck.mjs)<br>(무변경·휴장일 토큰 0 스킵, 기각 사유 → Jev 평가 문항 자동 변환) |
+| **1. Human on the Loop**<br>*(루프 위의 인간)* | 에이전트가 24시간 자율 구동하되, 명확한 목표(`Goal`)·트리거(`Automation`)·위임 한도(`Action`)·물리적 금지선(`Governance`) 안에서만 작동 | [`triage-router.mjs`](./src/triage-router.mjs) · [`decision-gate.mjs`](./src/decision-gate.mjs) · [`arbiter-eval.mjs`](./src/arbiter-eval.mjs)<br>(`TIER_0` 저위험 자율 확정 / `TIER_2` Hard Gate 영구 잠금 / `--ledger` 멱등 캐시) |
+| **2. Human Attention**<br>*(인간의 주의력 최적화)* | 가장 희소한 자원인 인간의 집중력을 아끼기 위해 95% 루틴 업무는 무음·다이제스트로 처리하고, **5%의 Taste(안목·매력도·방향성)**만 질문해 자산화 | [`taste-ledger.mjs`](./src/taste-ledger.mjs) · [`automation-precheck.mjs`](./src/automation-precheck.mjs) · [`token-audit.mjs`](./src/token-audit.mjs) · [`post-close-sync.mjs`](./src/post-close-sync.mjs)<br>(무변경·휴장일 0토큰 스킵, 0토큰 실효 비용·위생 감사, 장후 동기화 단일 스크립트 압축) |
 | **3. Evaluation**<br>*(프로덕트 손실 함수)* | 이진 `PASS/FAIL` 절벽을 넘어 비즈니스 노하우와 암묵지를 **`0.00 ~ 100.00` 연속 스칼라 점수(Gradient)**와 시뮬레이션으로 수치화 | [`eval-harness.mjs`](./src/eval-harness.mjs) · [`gon-stock03-eval.mjs`](./src/gon-stock03-eval.mjs)<br>(`Hard Gate(0/1)` × `[정량 지표 + Jev 보정 확률]` - `LOC 복잡도 페널티`) |
 | **4. Hill Climbing**<br>*(재귀적 자가 개선 RSI)* | 평가 점수를 기준으로 격리 브랜치에서 가설 수정·채점을 반복해 점수를 단계적으로 끌어올리며, 지표 해킹과 과적합을 자동 롤백 | [`rsi-climber.mjs`](./src/rsi-climber.mjs)<br>(`Scope Fence` + `SHA-256 해시 잠금` + `Train/Holdout` 검증 기반 `Keep-or-Revert`) |
 
@@ -27,9 +27,10 @@ flowchart LR
         TL[("taste-ledger.jsonl\n(5% 인간 안목 원장)")]
     end
 
-    subgraph Core["gon-orca-bots 코어 엔진 (src/)"]
-        TR["triage-router.mjs\n(--profile / --config)"]
+    subgraph Core["gon-orca-bots 코어 엔진 (src/ · 10종)"]
+        TR["triage-router.mjs\n(--profile / --config / Fail-Safe)"]
         PRE["automation-precheck.mjs\n(Fail-Open 사전 검사)"]
+        AUD["token-audit.mjs & post-close-sync.mjs\n(0-토큰 감사 · 장후 결정론 동기화)"]
         EH["eval-harness.mjs\n(0~100 스칼라 채점 + SHA-256 잠금)"]
         RSI["rsi-climber.mjs\n(Keep-or-Revert 등반 엔진)"]
     end
@@ -54,24 +55,24 @@ flowchart LR
 | `<proj>-orchestrator` | `Antigravity` | `Gemini 4 Argon (High)` | Jev 1차 트리아지, 파일 소유권·독점 리소스 잠금 조율, 고위험 PR `Track A` 회부 |
 | `<proj>-core` | `Codex` | `gpt-6.2-astra` (`high`) | 백엔드·보안·DB·원장 구현 및 CI 디버깅 → **`Argon (High)`이 독립 감사** |
 | `<proj>-ui` | `Antigravity` | `Gemini 4 Neon (High)` | 프론트엔드·접근성 구현 및 Orca 브라우저 실측 → **`Codex Astra`가 독립 감사** |
-| `<proj>-reviewer` | `Antigravity` | `Argon (High)` + `Astra` 워커 | `PR 오픈 감지` 단일 트리거 기동, **작성 계열 반전 감사** 강제 |
-| `<proj>-ops` | `Codex` | `gpt-6.2-sol` (`medium`/`high`) | 일상 점검, 주간 코드·문서 드리프트 점검(`--precheck`), 선행 스펙(`Astra`) |
-| `decision-arbiter` *(공용)* | `Antigravity` | `Carbon (High)` + `Argon`·`Astra` 패널 | 전 프로젝트 정책·설계 블라인드 2인 심사 (`TIER_0` 자율 확정 / 불일치 시 즉시 소유자 회부) |
+| `<proj>-reviewer` | `Antigravity` | `Argon (High)` + `Astra` 워커 | `PR 오픈 감지` 단일 트리거 기동, **작성 계열 반전 · 읽기 전용 정적 감사(`--worktree current`, 로컬 재빌드·E2E 금지)** 강제 |
+| `<proj>-ops` | `Codex` | `gpt-6.2-sol` (`medium`/`high`) | 일상 점검, 장후 결정론 동기화(`post-close-sync.mjs`), 주간 드리프트 점검(`--precheck`), 선행 스펙(`Astra`) |
+| `decision-arbiter` *(공용)* | `Antigravity` | `Carbon (High)` + `Argon`·`Astra` 패널 | 전 프로젝트 정책·설계 블라인드 2인 심사 (`TIER_0` 자율 확정 · `--ledger` 멱등 캐시 · 불일치 시 즉시 소유자 회부) |
 
 ---
 
 ## 3. 상세 문서 가이드 (`docs/`)
 
-전체 설계 수식, 8개 모듈의 CLI/API 명세, 신규 프로젝트 도입 플레이북은 아래 전문 문서에 상세히 정리되어 있습니다.
+전체 설계 수식, 10개 모듈의 CLI/API 명세, 신규 프로젝트 도입 플레이북은 아래 전문 문서에 상세히 정리되어 있습니다.
 
 - 📐 **[아키텍처 및 핵심 설계 명세 (`docs/ARCHITECTURE.md`)](./docs/ARCHITECTURE.md)**
-  - 판단(Jev)과 결정(코드 진리표) 분리 구조, 라우터·위원회 결정 진리표, 하이브리드 Loss Function 수식, Goodhart's Law(지표 해킹·과적합) 4중 방어 시퀀스, 토큰 절감 통신 규약
+  - 판단(Jev)과 결정(코드 진리표) 분리 구조, 라우터·위원회 결정 진리표 및 멱등 캐시, 하이브리드 Loss Function 수식, Goodhart's Law 4중 방어 시퀀스, 토큰 최적화·읽기 전용 정적 감사 규약
 - 🛠️ **[CLI 및 프로그래밍 API 상세 레퍼런스 (`docs/CLI_AND_API_REFERENCE.md`)](./docs/CLI_AND_API_REFERENCE.md)**
-  - `src/` 하위 8개 모듈 전체의 CLI 플래그, 입력·출력 JSON 스키마 전문, 프로파일 작성 규격, Node.js `import` 함수 시그니처 및 판정 코드 일람
+  - `src/` 하위 10개 모듈 전체의 CLI 플래그, 입력·출력 JSON 스키마 전문, 프로파일 작성 규격, Node.js `import` 함수 시그니처 및 판정 코드 일람
 - 🚀 **[신규 프로젝트 온보딩 및 실전 운영 플레이북 (`docs/ONBOARDING_AND_PLAYBOOK.md`)](./docs/ONBOARDING_AND_PLAYBOOK.md)**
   - 3봇/5봇/6봇 토폴로지 선택 기준, 새 프로젝트 10분 온보딩 Step-by-Step, 자동화 등록 템플릿, 실전 시나리오 4선(표준 PR·Track A 심사·Taste 축적·야간 RSI 등반) 및 트러블슈팅
 - 📈 **[`gon-stock03` 금융 도메인 실전 적용 및 상세 사용 매뉴얼 (`docs/GON_STOCK03_GUIDE.md`)](./docs/GON_STOCK03_GUIDE.md)**
-  - `gon-stock03` 6봇 + `Phase 3(delegated)` 자율 주행 구조, Orca 채팅 자연어 지시 시나리오 3선, 장전 브리핑·`morning-replay` CLI 채점 기준표 및 성적표 4대 지표 해석법
+  - `gon-stock03` 6봇 + `Phase 3(delegated)` 자율 주행 구조, 읽기 전용 정적 감사·장후 동기화(`post-close-sync.mjs`)·0-토큰 감사(`token-audit.mjs`), 장전 브리핑·`morning-replay` CLI 채점 기준표
 
 ---
 
@@ -80,10 +81,10 @@ flowchart LR
 ```text
 gon-orca-bots/
 ├── README.md                         # 프로젝트 개요 및 빠른 시작 안내
-├── package.json                      # ESM 패키지 및 8종 CLI bin 등록 (외부 의존성 0개)
+├── package.json                      # ESM 패키지 및 10종 CLI bin 등록 (외부 의존성 0개)
 ├── docs/
-│   ├── ARCHITECTURE.md               # 4대 철학·진리표·평가 수식·안전 불변식 심층 설계서
-│   ├── CLI_AND_API_REFERENCE.md      # 8개 실행 모듈 입출력 스키마 및 CLI/Node API 매뉴얼
+│   ├── ARCHITECTURE.md               # 4대 철학·진리표·평가 수식·안전 불변식·토큰 위생 심층 설계서
+│   ├── CLI_AND_API_REFERENCE.md      # 10개 실행 모듈 입출력 스키마 및 CLI/Node API 매뉴얼
 │   ├── ONBOARDING_AND_PLAYBOOK.md    # 새 프로젝트 10분 온보딩 & 실전 운영 플레이북 4선
 │   └── GON_STOCK03_GUIDE.md          # gon-stock03 금융 도메인 실전 적용 현황 및 상세 사용 매뉴얼
 ├── profiles/
@@ -91,24 +92,28 @@ gon-orca-bots/
 │   ├── gon-stock03-rsi.json          # gon-stock03 도메인 RSI 등반 Scope/Budget 가드레일 설정
 │   ├── standard-web-docker.json      # Docker + 운영 서버 배포형 풀스택 웹 5봇 표준 프로파일
 │   └── minimal-3bot.json             # 소형 API·CLI·라이브러리용 3봇 경량 프로파일
-├── src/
-│   ├── triage-router.mjs             # 범용 프로파일 기반 Jev 트리아지 라우터 (PR 0ms 단락 지원)
-│   ├── decision-gate.mjs             # decision-arbiter Stage 1 게이트 (시크릿 차단 · Track A 우회)
-│   ├── arbiter-eval.mjs              # decision-arbiter Stage 3 블라인드 합의 판정기 (tier0_auto 지원)
+├── src/                              # 10종 코어·도메인 실행 모듈
+│   ├── triage-router.mjs             # 범용 프로파일 기반 Jev 트리아지 라우터 (미분류 Fail-Safe · rename 전후 검사 · planDocOnlyDesignAudit · --compact)
+│   ├── decision-gate.mjs             # decision-arbiter Stage 1 게이트 (시크릿·advisoryOnly PR 가드 · --ledger 멱등 캐시 · --compact)
+│   ├── arbiter-eval.mjs              # decision-arbiter Stage 3 블라인드 합의 판정기 (tier0_auto · --append-log · --compact)
 │   ├── taste-ledger.mjs              # 인간의 5% 안목(Taste) 원장 기록·통계·Jev noul 루브릭 변환기
 │   ├── eval-harness.mjs              # Hard Gate × 정량 지표 × Jev 확률 통합 채점기 (SHA-256 잠금)
 │   ├── rsi-climber.mjs               # Scope/Budget/Holdout 가드레일 내장 Keep-or-Revert 등반 엔진
 │   ├── automation-precheck.mjs       # 주간 무변경 드리프트(--repo) & KRX 거래일 Fail-Open 검사기
-│   └── gon-stock03-eval.mjs          # gon-stock03 장전 브리핑 & morning-replay 스칼라 평가 어댑터
+│   ├── gon-stock03-eval.mjs          # gon-stock03 장전 브리핑 & morning-replay 스칼라 평가 어댑터
+│   ├── token-audit.mjs               # 실시간 0-토큰 실효 비용·캐시 적중률·MEMORY/원장 위생 감사기
+│   └── post-close-sync.mjs           # gon-stock03 장후 시세·마스터 결정론 동기화 헬퍼 (연속 2거래일 4304_DOWN 에스컬레이션)
 ├── templates/
-│   ├── decision-arbiter.SOUL.md      # 공용 의사결정 위원회 봇 SOUL 템플릿 (Phase 2 HOTL)
-│   └── multi-bot-factory.SKILL.md    # 다중 봇 팩토리 설계·생성 스킬 표준
-└── tests/                            # 전체 단위·통합·Dogfooding 테스트 스위트 (총 42종)
-    ├── triage-router.test.mjs        # 라우터 & 다중 프로파일 테스트 (15종)
-    ├── decision-arbiter.test.mjs     # 의사결정 게이트 & 합의 판정 테스트 (14종)
+│   ├── decision-arbiter.SOUL.md      # 공용 의사결정 위원회 봇 SOUL 템플릿 (원장 멱등 캐시·--append-log 반영)
+│   └── multi-bot-factory.SKILL.md    # 다중 봇 팩토리 설계·생성 스킬 표준 (읽기 전용 정적 감사·토큰 위생 반영)
+└── tests/                            # 전체 단위·통합·Dogfooding 테스트 스위트 (총 49종)
+    ├── triage-router.test.mjs        # 라우터·다중 프로파일·미분류 Fail-Safe·rename·planDocOnly 테스트 (16종)
+    ├── decision-arbiter.test.mjs     # 의사결정 게이트·합의 판정·advisoryOnly 가드·--ledger 캐시 테스트 (15종)
     ├── hotl-rsi.test.mjs             # Taste 원장 · Eval Harness · RSI 해킹/과적합 차단 실증 (6종)
     ├── gon-stock03-eval.test.mjs     # gon-stock03 브리핑·리플레이·RSI 통합 테스트 (3종)
-    └── automation-precheck.test.mjs  # Fail-Open 사전 검사기 테스트 (4종)
+    ├── automation-precheck.test.mjs  # Fail-Open 사전 검사기 테스트 (4종)
+    ├── token-audit.test.mjs          # 0-토큰 실효 비용·중복 제거·원장/MEMORY 위생 감사 테스트 (3종)
+    └── post-close-sync.test.mjs      # 장후 시세·마스터 동기화 & 연속 4304_DOWN 에스컬레이션 테스트 (2종)
 ```
 
 ---
@@ -122,18 +127,22 @@ Node.js `20.0.0` 이상이면 별도 패키지 설치 없이 즉시 실행됩니
 git clone https://github.com/krdn/gon-orca-bots.git
 cd gon-orca-bots
 npm test
-# ✔ pass 42 / fail 0 (전체 42개 단위·통합·실증 테스트 실행)
+# ✔ pass 49 / fail 0 (전체 49개 단위·통합·실증 테스트 실행)
 ```
 
-### ② 프로파일별 트리아지 라우팅 실행
+### ② 프로파일별 트리아지 라우팅 및 0-토큰 위생 감사 실행
 ```bash
 # 내장 프로파일 목록 확인 (gon-stock03, standard-web-docker, minimal-3bot)
 node ./src/triage-router.mjs --list-profiles
 
-# Docker 풀스택 웹 프로젝트 PR 변경 파일 즉시 분기
+# Docker 풀스택 웹 프로젝트 PR 변경 파일 즉시 분기 (--compact 1줄 출력)
 node ./src/triage-router.mjs \
   --profile standard-web-docker \
+  --compact \
   --state '{"event":"pr_opened","files":["docker-compose.yml","src/auth/login.ts"]}'
+
+# 최근 7일 다중 봇 실효 토큰 비용 및 MEMORY·원장 위생 감사 (0 LLM Tokens)
+node ./src/token-audit.mjs --days 7 --compact
 ```
 
 ### ③ 인간 안목(Taste) 기록 및 정량 평가기 실행

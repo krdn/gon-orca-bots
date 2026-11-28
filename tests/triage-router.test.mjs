@@ -345,20 +345,56 @@ test("14. 존재하지 않는 프로파일이나 잘못된 정규식 프로파�
   assert.equal(badRegexRes.decision.action, "ERROR_FALLBACK_MANUAL");
 });
 
-test("15. parseCliArgs는 --profile, --config, --list-profiles 옵션을 정확히 파싱한다", () => {
+test("15. parseCliArgs는 --profile, --config, --list-profiles, --compact 옵션을 정확히 파싱한다", () => {
   const parsed = parseCliArgs([
     "--profile",
     "standard-web-docker",
     "--config=/tmp/custom.json",
     "--list-profiles",
+    "--compact",
     "--state",
     '{"event":"pr_opened"}',
   ]);
   assert.equal(parsed.profile, "standard-web-docker");
   assert.equal(parsed.config, "/tmp/custom.json");
   assert.equal(parsed.listProfiles, true);
+  assert.equal(parsed.compact, true);
   assert.equal(parsed.state, '{"event":"pr_opened"}');
   assert.ok(Object.keys(BUILTIN_PROFILES).includes("gon-stock03"));
   assert.ok(Object.keys(BUILTIN_PROFILES).includes("standard-web-docker"));
   assert.ok(Object.keys(BUILTIN_PROFILES).includes("minimal-3bot"));
+});
+
+test("16. 미분류 실행/인프라 파일(Dockerfile, .github/actions/*) 및 rename 이전 경로는 절대 docs_chore로 빠지지 않고, docs/plans 단독 매칭은 planDocOnlyDesignAudit으로 구분한다", () => {
+  // Astra 6.2 발굴 회귀 검증: Dockerfile, .github/actions/* 가 docs_chore 로 빠지면 안 됨
+  const dockerInStock = classifyFilesByPath(["Dockerfile"], "gon-stock03");
+  assert.equal(dockerInStock?.domain, "backend_general");
+  const ghActionInStock = classifyFilesByPath([".github/actions/setup/action.yml"], "gon-stock03");
+  assert.equal(ghActionInStock?.domain, "backend_general");
+
+  // rename 전후 경로 모두 검사
+  const renamedSecret = classifyFilesByPath(
+    [{ filename: "docs/notes.md", previous_filename: "scripts/infisical-dev.ts" }],
+    "gon-stock03"
+  );
+  assert.equal(renamedSecret?.domain, "kis_order_ledger");
+
+  // Opus 5.5 발굴 회귀 검증: docs/plans/strategy-rules.md 단독 매칭 vs server/store.ts 매칭 구분
+  const planOnly = classifyFilesByPath(
+    ["server/strategy-engine.ts", "docs/plans/strategy-rules.md"],
+    "gon-stock03"
+  );
+  assert.equal(planOnly?.domain, "backend_general");
+  assert.equal(planOnly?.designAudit, true);
+  assert.equal(planOnly?.planDocOnlyDesignAudit, true);
+  assert.deepEqual(planOnly?.designAuditReasons, ["plan_doc"]);
+
+  const storeChange = classifyFilesByPath(
+    ["server/store.ts", "docs/plans/strategy-rules.md"],
+    "gon-stock03"
+  );
+  assert.equal(storeChange?.domain, "kis_order_ledger");
+  assert.equal(storeChange?.designAudit, true);
+  assert.equal(storeChange?.planDocOnlyDesignAudit, false);
+  assert.deepEqual(storeChange?.designAuditReasons, ["code_or_schema", "plan_doc"]);
 });

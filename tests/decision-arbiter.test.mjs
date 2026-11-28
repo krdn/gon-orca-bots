@@ -104,63 +104,6 @@ test("7. Shadow 모드에서는 TIER_0 만장일치여도 자동 승인하지 �
   });
   assert.equal(verdict.verdict, "RECOMMEND_TO_OWNER");
   assert.equal(verdict.autoApproved, false);
-  // hardGate가 낮게(0.05) 나와도 advisoryOnly=true면 절대 FAST_PATH_SINGLE로 빠지지 않고 TIER_2 잠금을 유지해야 함
-  const lowHgAdvisory = decideGate(
-    makeGateAnswers({
-      touches_hard_gate: { noul: 0.05 },
-      is_easily_reversible: { noul: 0.95 },
-      is_policy_preference: { noul: 0.05 },
-      needs_multi_model_panel: { noul: 0.05 },
-      decision_category: { choice: "low_risk_chore" },
-    }),
-    { advisoryOnly: true }
-  );
-  assert.equal(lowHgAdvisory.route, "RUN_ADVISORY_PANEL_LOCKED");
-  assert.equal(lowHgAdvisory.tier, "TIER_2");
-  assert.equal(lowHgAdvisory.requiresUserApproval, true);
-
-  // mode 오타나 동일 패널 ID 중복 입력은 즉시 차단해야 함
-  assert.throws(
-    () =>
-      evaluatePanel({
-        gateTier: "TIER_0",
-        panelA: makePanel("argon-4", { recommended_tier: "TIER_0" }),
-        panelB: makePanel("astra-6.2", { recommended_tier: "TIER_0" }),
-        // @ts-expect-error 잘못된 mode 검증
-        mode: "shadow_typo",
-      }),
-    /유효하지 않은 mode/
-  );
-  assert.throws(
-    () =>
-      evaluatePanel({
-        gateTier: "TIER_0",
-        panelA: makePanel("argon-4", { recommended_tier: "TIER_0" }),
-        panelB: makePanel("argon-4", { recommended_tier: "TIER_0" }),
-        mode: "tier0_auto",
-      }),
-    /독립 패널 위반/
-  );
-});
-
-test("13. runDecisionGate는 advisoryOnly=true일 때 Jev 장애와 무관하게 즉시 잠금 패널을 반환하되 민감 키는 차단한다", () => {
-  const bypass = runDecisionGate(
-    { case_id: "pr228_merge", advisoryOnly: true },
-    { jevBin: "/nonexistent/jev-should-not-be-called" }
-  );
-  assert.equal(bypass.ok, true);
-  assert.equal(bypass.model, "deterministic-advisory-bypass");
-  assert.equal(bypass.gate.route, "RUN_ADVISORY_PANEL_LOCKED");
-  assert.equal(bypass.gate.tier, "TIER_2");
-  assert.equal(bypass.gate.requiresUserApproval, true);
-  assert.equal(bypass.gate.runBlindPanel, true);
-
-  const secretBlocked = runDecisionGate(
-    { case_id: "pr228_merge", advisoryOnly: true, api_key: "leaked" },
-    { jevBin: "/nonexistent/jev" }
-  );
-  assert.equal(secretBlocked.ok, false);
-  assert.equal(secretBlocked.gate.route, "ERROR_FALLBACK_MANUAL");
 });
 
 test("8. tier0_auto 모드에서 TIER_0 만장일치 + 근거 공백 0건이면 AUTO_APPROVE_TIER_0을 반환한다", () => {
@@ -301,4 +244,83 @@ test("13. runDecisionGate는 advisoryOnly=true일 때 Jev 장애와 무관하게
   );
   assert.equal(secretBlocked.ok, false);
   assert.equal(secretBlocked.gate.route, "ERROR_FALLBACK_MANUAL");
+});
+
+test("14. PR 식별자가 전혀 없는 선행 설계 질의에 advisoryOnly=true가 오용되면 즉시 거부한다", () => {
+  const misused = runDecisionGate(
+    {
+      caseId: "gon-stock03-item108-stage4-arch",
+      subject: "[Item #108] 전략 스튜디오 4단계 아키텍처 설계 심사",
+      advisoryOnly: true,
+    },
+    { jevBin: "/nonexistent/jev" }
+  );
+  assert.equal(misused.ok, false);
+  assert.equal(misused.gate.route, "ERROR_FALLBACK_MANUAL");
+  assert.equal(misused.gate.tier, "TIER_2");
+  assert.match(misused.error, /PR 병합 사전 심사 전용/);
+});
+
+test("15. 원장 멱등 캐시(--ledger)는 동일 PR/스택 + headSha 또는 patchId의 만장일치 Track A만 캐시 적중하고 단독→스택 부분 일치는 차단한다", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "arbiter-cache-"));
+  try {
+    await appendDecisionLog(
+      tmpDir,
+      {
+        caseId: "gon-stock03-pr247-solo",
+        project: "krdn/gon-stock03",
+        advisoryOnly: true,
+        prNumber: 247,
+        headSha: "c271514e0e203dac7fa0285cb61300ee7decfacb",
+        patchId: "patch_pr247_v1",
+        stage3: {
+          verdict: "LOCK_OWNER_APPROVAL_ONLY",
+          consensus: "UNANIMOUS_2",
+          recommendedChoice: "opt1",
+          mustHaveConditions: ["조건1"],
+          counterarguments: [{ panelist: "argon-4", choice: "opt1", text: "반론1" }],
+          evidenceGaps: [],
+        },
+      },
+      new Date("2026-11-28T01:00:00Z")
+    );
+
+    // 1) 정확히 동일한 PR #247 (update-branch로 headSha가 바뀌어도 patchId가 동일하면 캐시 적중!)
+    const hitByPatchId = runDecisionGate(
+      {
+        caseId: "gon-stock03-pr247-recheck",
+        project: "krdn/gon-stock03",
+        advisoryOnly: true,
+        prNumber: 247,
+        headSha: "9999999e0e203dac7fa0285cb61300ee7decfacb",
+        patchId: "patch_pr247_v1",
+      },
+      { ledgerPath: tmpDir, jevBin: "/nonexistent/jev" }
+    );
+    assert.equal(hitByPatchId.ok, true);
+    assert.equal(hitByPatchId.gate.route, "CACHED_ADVISORY_LOCKED");
+    assert.equal(hitByPatchId.gate.tier, "TIER_2");
+    assert.equal(hitByPatchId.gate.requiresUserApproval, true);
+    assert.equal(hitByPatchId.gate.runBlindPanel, false);
+    assert.equal(hitByPatchId.cachedAdvisory.recommendedChoice, "opt1");
+
+    // 2) 단독 PR #247 결과로 스택 PR(#247 + #248)을 적중시키면 절대 안 됨(부분 적중 차단)
+    const stackMiss = runDecisionGate(
+      {
+        caseId: "gon-stock03-pr247-248-stack",
+        project: "krdn/gon-stock03",
+        advisoryOnly: true,
+        prs: [
+          { prNumber: 247, headSha: "c271514e0e203dac7fa0285cb61300ee7decfacb" },
+          { prNumber: 248, headSha: "3151f04440cc8e6505616a8f85dcf1a11ce5f929" },
+        ],
+      },
+      { ledgerPath: tmpDir, jevBin: "/nonexistent/jev" }
+    );
+    assert.equal(stackMiss.ok, true);
+    assert.equal(stackMiss.gate.route, "RUN_ADVISORY_PANEL_LOCKED");
+    assert.equal(stackMiss.gate.runBlindPanel, true);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
 });

@@ -258,10 +258,16 @@ export async function appendDecisionLog(logDir, record, now = new Date()) {
 async function main() {
   const args = process.argv.slice(2);
   if (args.includes("-h") || args.includes("--help")) {
-    console.log("사용법: arbiter-eval.mjs --file <input.json> (또는 stdin JSON)");
+    console.log(
+      "사용법: arbiter-eval.mjs [--file <input.json>] [--append-log <결정원장디렉터리>] [--compact]"
+    );
     return;
   }
+  const compact = args.includes("--compact");
   const fileIdx = args.indexOf("--file");
+  const logIdx = args.indexOf("--append-log");
+  const appendLogDir = logIdx !== -1 && args[logIdx + 1] ? args[logIdx + 1] : null;
+
   let raw = "";
   if (fileIdx !== -1 && args[fileIdx + 1]) {
     raw = await readFile(args[fileIdx + 1], "utf8");
@@ -272,7 +278,30 @@ async function main() {
   }
   const parsed = JSON.parse(raw);
   const verdict = evaluatePanel(parsed);
-  console.log(JSON.stringify(verdict, null, 2));
+
+  if (appendLogDir) {
+    const meta = {};
+    for (const k of [
+      "caseId",
+      "case_id",
+      "project",
+      "sourceBot",
+      "sourceMessageId",
+      "sourceItemId",
+      "itemId",
+      "subject",
+      "advisoryOnly",
+      "prNumber",
+      "headSha",
+      "patchId",
+      "prs",
+    ]) {
+      if (parsed[k] !== undefined) meta[k] = parsed[k];
+    }
+    await appendDecisionLog(appendLogDir, { ...meta, stage3: verdict });
+  }
+
+  console.log(compact ? JSON.stringify(verdict) : JSON.stringify(verdict, null, 2));
 }
 
 const isDirectRun =

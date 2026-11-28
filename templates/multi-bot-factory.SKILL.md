@@ -59,12 +59,15 @@ description: 프로젝트별 역할 분담형 다중 봇(총괄·리뷰·CI/버�
 
 생성 완료 후 토큰 폭증과 문맥 오염을 막기 위해 아래 핵심 규약을 간결히 반영한다(여러 `SOUL.md`에 장문을 중복 복붙하지 않고 핵심 규칙만 적는다).
 
-- **PR 감사 단일 트리거 (자동화 우선 · 최초 수동 `handoff` 금지)**:
-  - `github.pr_opened` 자동화를 유일한 최초 감사 트리거로 두고, 구현 봇(`core`·`ui`·`ops`)은 PR 본문 상단에 `Author-Agent`와 `Orchestrator-Item: #<n>`만 기입하며 최초 수동 `[Review]` `handoff`를 보내지 않는다(후속 수정 커밋 재감사만 기존 감사 `--chat <id>`로 요청).
-- **3단 컨텍스트 라우팅 및 `--item <n>` 복귀 표준화**:
-  - 신규 독립 작업(`handoff|question`)은 기존 작업 Item에 연결된 채팅이 없을 때만 최초 1회 `--chat new`로 열고 생성 채팅 ID를 Item에 기록하며, 후속 지시는 기존 `--chat <id>` 또는 수신 봇 소유 `--item <n>`(택일)을 재사용한다.
-  - 닫힌 구 Home Chat 단절을 막기 위해 하위 봇 브리프의 결과 복귀 주소는 `chat:<id>` 대신 **총괄 소유 `--item <n>`**으로 일원화한다(`reviewer`도 총괄 `--item <n>`으로 `PR·head SHA·감사 모델·판정·근거`를 `--type status` 1회만 회신).
-- **인사성 `status` · 이중 보고 · 반복 `Poll` 금지**:
-  - *"착수했다"*, *"병합 완료 사후 인사"* 등 중간 `--type status` 발송과 워커 대기 중 반복 `Poll` 루프를 금지한다. 자동화(`resultsTo: chat`)는 이상·조치 필요 건만 총괄에 1회 전달해 이중 보고를 막는다.
+- **PR 감사 단일 트리거 및 읽기 전용 정적 감사 (CI 중복 빌드·E2E 금지)**:
+  - `github.pr_opened` 자동화를 유일한 최초 감사 트리거로 두고, 구현 봇(`core`·`ui`·`ops`)은 PR 본문 상단에 `Author-Agent`와 `Orchestrator-Item: #<n>`만 기입하며 최초 수동 `[Review]` `handoff`와 비-critical 일반 작업의 워커 내부 중복 외부 리뷰(`review-llm`)를 생략한다(후속 수정 커밋 재감사만 기존 감사 `--chat <id>`로 요청).
+  - 교차 감사 워커는 빈 `--worktree new-child` 대신 `--worktree current` 읽기 전용 환경에서 고정 OID diff·원문 조회와 GitHub CI 체크 대조만 수행하며, 로컬 `npm ci`·빌드·전체 테스트·E2E 재실행을 금지한다.
+- **스택 PR 1회 `Track A` · 원장 멱등 캐시(`--ledger`) · `plan_doc_only` 중복 면제**:
+  - 스택 PR은 하위 개별 PR마다 `Track A`를 부르지 않고 스택 전체 CI green + `reviewer` PASS 후 1회만 심사하며, `decision-gate.mjs --ledger ... --compact`로 동일 PR·버전 지문(`patchId`/`headSha`) 재심사를 차단하고 선행 `TIER_1` 만장일치 원장 승인이 있는 `plan_doc_only` 변경은 중복 패널을 생략한다.
+- **3단 컨텍스트 라우팅 · `--item <n>` 복귀 · 세션/메모리 상한**:
+  - 순차 단일 작업은 `Home Chat`(후속 `--item <n>`)을 재사용하되 누적 ~12메시지 또는 새 대형 이슈 묶음 진입 시 3점 점검 후 `--chat new`로 분리하고, 복귀 주소는 **총괄 소유 `--item <n>`**으로 일원화한다.
+  - 완료된 이슈/PR 장문 기록은 `memory/journal/YYYY-MM.md`로 아카이빙해 각 봇 `MEMORY.md`를 3KB 이하(불변 규칙 중심)로 유지하고, 필요 시 `token-audit.mjs`로 0토큰 실효 비용과 위생 경보를 점검한다.
+- **인사성 `status` · 이중 보고 · 수동 CI `Poll` 금지**:
+  - 중간 인사성 `--type status`, 워커 전체 테스트 통과 로그 무제한 출력(`> log 2>&1; tail -n 40` 사용), 수동 `gh pr checks` 반복 폴링 루프(`watch-pr` 이벤트 우선)를 금지하며, 단발 로컬 서버 미기동(`4304_DOWN`)은 연속 2거래일 이상일 때만 총괄에 전달한다.
 - **총괄 문맥 교체 안전 수칙**:
   - 총괄 Home Chat 누적 토큰이 약 15만 토큰을 넘거나 작업 묶음이 마감되면 소유자에게 전환을 안내하며, 소유자 요청으로 `orca bot new-chat` 실행 전 미결 Item·진행 중 위임·활성 `watch-pr` 대기를 먼저 확인한다.

@@ -33,13 +33,14 @@ flowchart TB
         Orch["<proj>-orchestrator\n(Gemini 4 Argon High 단일 추론 · 총괄 조율)"]
         Core["<proj>-core\n(Codex GPT-6.2 Astra · 백엔드/보안/CI)"]
         UI["<proj>-ui\n(Gemini 4 Neon High · 화면/접근성/E2E)"]
-        Rev["<proj>-reviewer\n(작성 계열 반전 독립 감사 · Self-Review 차단)"]
-        Ops["<proj>-ops\n(Codex GPT-6.2 Sol · 드리프트 점검/문서)"]
+        Rev["<proj>-reviewer\n(작성 계열 반전 · 읽기 전용 정적 감사)"]
+        Ops["<proj>-ops\n(Codex GPT-6.2 Sol · 장후 동기화/드리프트 점검)"]
     end
 
-    subgraph Engine["⚙️ 계층 3: 결정론적 코어 스크립트 엔진 (src/)"]
-        TR["triage-router.mjs\n(--profile / --config)"]
-        PRE["automation-precheck.mjs\n(Fail-Open 무변경/휴장일 스킵)"]
+    subgraph Engine["⚙️ 계층 3: 결정론적 코어 스크립트 엔진 (src/ · 10종)"]
+        TR["triage-router.mjs\n(--profile / --config / Fail-Safe)"]
+        PRE["automation-precheck.mjs & post-close-sync.mjs\n(Fail-Open 스킵 · 장후 결정론 동기화)"]
+        AUD["token-audit.mjs\n(0-토큰 실효 비용 · MEMORY/원장 위생 감사)"]
         EH["eval-harness.mjs\n(0~100 Loss Function + SHA-256 잠금)"]
         RSI["rsi-climber.mjs\n(Keep-or-Revert 등반 러너)"]
     end
@@ -87,7 +88,7 @@ flowchart TB
 | **8** | 순수 문서·일상 유지보수 (`docs_chore`) | `DISPATCH_LIGHTWEIGHT` | `codex / gpt-6.2-sol (medium)` | `null` | 경량 처리 (`ops` 봇 배정) |
 | **예외** | Jev 타임아웃(35s)·파싱 오류·잘못된 프로파일 | `ERROR_FALLBACK_MANUAL` | `null` (Fail-Closed) | `null` | 수동 판단 전환 |
 
-> **위험도 바닥값 강제 (Floor Clamp)**: 자연어 설명이 *"문서 오타 수정"*처럼 보이더라도 실제 변경 파일 목록(`files`)에 `Dockerfile`, `.github/workflows/ci.yml`, `package.json`, `.env` 등이 포함되어 있으면 코드가 Jev의 판단을 덮어써 강제로 상위 위험 도메인(`backend_general` 또는 `criticalDomainKey`)으로 격상합니다.
+> **위험도 바닥값 강제 (Floor Clamp & Fail-Safe 미분류 격상)**: 자연어 설명이 *"문서 오타 수정"*처럼 보이더라도 실제 변경 파일 목록(`files`, rename 전후 `previous_filename`/`oldPath` 포함)에 `Dockerfile`, `.github/workflows/*`, `.github/actions/*`, `package.json`, `.env` 등 명시적 순수 문서 허용 목록 밖 파일이 하나라도 포함되면 코드가 Jev 판단을 덮어써 강제로 `backend_general` 또는 `criticalDomainKey`로 격상합니다. 또한 `docs/plans|adr|architecture/*` 단독 변경은 `planDocOnlyDesignAudit: true`로 구분해 선행 원장 승인이 있는 경우 중복 패널을 생략할 수 있게 합니다(`--compact` 단일 행 출력 지원).
 
 ---
 
@@ -99,7 +100,7 @@ flowchart TB
 
 1. **Stage 1 (`decision-gate.mjs`)**:
    - **보안 입력 차단**: `secret`, `token`, `password`, `api_key`, `cano`, `account_no`, `order_no` 키가 패킷 어디에든 존재하면 Jev 호출 전에 즉시 `ERROR_FALLBACK_MANUAL`(`TIER_2`)로 차단합니다.
-   - **`Track A` 결정론 우회**: 고위험 PR 병합 사전 심사(`advisoryOnly: true`)는 Jev 네트워크 장애가 단일 실패점이 되지 않도록 외부 호출 없이 0ms 만에 `RUN_ADVISORY_PANEL_LOCKED`(`TIER_2` 영구 잠금 + 2인 블라인드 패널 소집)를 반환합니다.
+   - **`Track A` PR 필수 가드 및 `--ledger` 멱등 캐시**: `advisoryOnly: true`는 PR 식별자(`prNumber`/`prs[]`)가 포함된 PR 병합 사전 심사 패킷만 허용하며(PR 없는 선행 설계 질의 오용 시 즉시 차단), `--ledger` 경로에 동일 PR(또는 동일 스택 PR 전체) + `patchId`(우선)/`headSha`의 완료된 만장일치 판정이 이미 있으면 외부 Jev·블라인드 패널을 모두 생략하고 `CACHED_ADVISORY_LOCKED`(`TIER_2` 잠금 유지)를 반환합니다(단독 PR 결과의 스택 부분 적중 차단).
    - **일반 안건 분기**:
      - `touches_hard_gate >= 0.30` → `LOCK_OWNER_APPROVAL_ONLY` (`TIER_2`)
      - `missing_blocking_fact >= 0.70` → `NEED_FACT_CHECK` (추측 결정 금지, 선행 사실 조사 지시)
@@ -110,6 +111,7 @@ flowchart TB
    - **Panelist B**: `codex / gpt-6.2-astra` (구현 타당성·유지보수성·엣지 케이스 렌즈, 쿼터 한도 시 `gpt-6.2-sol`)
    - 두 워커는 서로의 의견을 볼 수 없으며 동일한 고정 선택지 키(`opt1`, `opt2`)에 대해 근거·필수 조건(`must_have_conditions`)·가장 강한 반대 논거(`strongest_counterargument`)·근거 공백(`evidence_gaps`)을 제출합니다.
 3. **Stage 3 (`arbiter-eval.mjs`)**:
+   - `--append-log <결정원장디렉터리>` 및 `--compact` 플래그로 합의 판정과 정규화 PR 메타데이터(`prs[]`, `patchId`, `headSha`)를 월별 원장(`YYYY-MM.jsonl`)에 단일 호출로 자동 기록합니다.
    - **보수적 등급 상향**: $\text{effectiveTier} = \max(\text{Stage1 Tier}, \text{Panel A Tier}, \text{Panel B Tier})$
    - **`TIER_2` 영구 잠금**: 만장일치 여부와 무관하게 무조건 `LOCK_OWNER_APPROVAL_ONLY` (`autoApproved: false`).
    - **`TIER_0` 자율 확정 (`mode: "tier0_auto"`)**: `A.choice === B.choice` 만장일치이고 `effectiveTier === "TIER_0"`이며 `evidenceGaps.length === 0`일 때만 `AUTO_APPROVE_TIER_0` (`autoApproved: true`)로 즉시 통과합니다.
@@ -185,9 +187,11 @@ sequenceDiagram
 
 ## 7. 컨텍스트 위생 및 토큰 최적화 규약
 
-다중 봇 운용 시 가장 흔한 비용 병목인 중계 토큰 누적을 막기 위해 4가지 통신 규약을 표준화했습니다:
+다중 봇 운용 시 가장 흔한 비용 병목인 중계·재빌드·중복 심사 토큰 누적을 막기 위해 6가지 통신·실행 규약을 표준화했습니다:
 
-1. **PR 감사 단일 트리거**: 구현 봇(`core`·`ui`)이 초안 PR을 열 때 수동으로 리뷰 봇에 메시지를 보내지 않고, GitHub `pr_opened` 이벤트 자동화 단 하나만 감사를 기동합니다(`PR 번호 + head SHA` 중복 검사로 이중 감사 0건 보장).
-2. **혼합 세션 프로토콜**: 진행 중인 다른 안건이 없는 순차 단일 작업은 하위 봇의 `Home Chat`을 재사용하고, **동일 봇에 2건 이상 병렬 위임할 때와 `decision-arbiter` 블라인드 심사일 때만 `--chat new` 격리 세션**을 엽니다.
-3. **복귀 주소 `--item <n>` 일원화**: 총괄 봇이 `new-chat`으로 문맥을 교체하더라도 하위 봇 보고가 유실되지 않도록 모든 결과 회신 주소는 채팅 ID 대신 **총괄 봇 소유 `--item <n>`**으로 고정합니다.
-4. **Fail-Open 스케줄 사전 검사 (`automation-precheck.mjs`)**: 휴장일이나 최근 7일간 커밋·워킹트리 변경이 0건인 주간 점검은 LLM 세션을 깨우기 전에 쉘 레벨에서 스킵(`exit 1`)하여 유휴 토큰 소모를 0으로 줄입니다. 단, 스크립트 오류나 달력 연도 만료 시에는 조용한 점검 누락을 막기 위해 반드시 정상 실행(`exit 0`, Fail-Open)합니다.
+1. **PR 감사 단일 트리거 및 읽기 전용 정적 감사 전환**: 구현 봇(`core`·`ui`)이 초안 PR을 열 때 수동 리뷰 `handoff`를 보내지 않고 GitHub `pr_opened` 자동화 단 하나만 감사를 기동합니다. 교차 감사 워커(`<proj>-reviewer`)는 빈 `--worktree new-child` 대신 **`--worktree current` 읽기 전용 환경**에서 고정 OID diff·원문 조회와 GitHub CI 체크 대조만 수행하며, 로컬 `npm ci`·빌드·전체 테스트·E2E 중복 실행을 금지합니다.
+2. **스택 PR 1회 `Track A` · 원장 멱등 캐시(`--ledger`) · `planDocOnly` 중복 면제**: 스택 PR은 전체 CI green + `reviewer` PASS 후 1회만 `Track A`를 수행하고, `decision-gate.mjs --ledger`가 `patchId`/`headSha` 일치 시 `CACHED_ADVISORY_LOCKED`로 패널 재기동을 차단합니다. `triage-router.mjs`가 판별한 `planDocOnlyDesignAudit` 변경은 선행 `TIER_1` 만장일치 원장 승인이 있으면 중복 패널을 생략합니다.
+3. **혼합 세션 프로토콜 & `MEMORY.md` 3KB 상한**: 순차 단일 작업은 `Home Chat`을 재사용하되 누적 ~12메시지 또는 대형 이슈 묶음 전환 시 `--chat new`로 분리하고, 완료 이력은 `memory/journal/YYYY-MM.md`로 아카이빙해 각 봇 `MEMORY.md`를 3KB 이하로 유지합니다.
+4. **복귀 주소 `--item <n>` 일원화**: 총괄 봇이 `new-chat`으로 문맥을 교체하더라도 하위 봇 보고가 유실되지 않도록 모든 결과 회신 주소는 채팅 ID 대신 **총괄 봇 소유 `--item <n>`**으로 고정합니다.
+5. **Fail-Open 사전 검사(`automation-precheck.mjs`) & 결정론 장후 동기화(`post-close-sync.mjs`)**: 휴장일·무변경 주간 점검은 쉘 레벨에서 스킵(`exit 1`)하고, 평일 장후 시세·마스터 동기화는 `post-close-sync.mjs` 단일 실행으로 압축해 단발 `4304_DOWN`은 총괄 세션을 깨우지 않고 연속 2거래일 이상일 때만 에스컬레이션합니다.
+6. **실시간 0-토큰 실효 비용·위생 감사 (`token-audit.mjs`)**: LLM 호출 없이 `effectiveTokens = uncachedInput + 0.1 * cachedInput + output` 실효 비용, 캐시 적중률, `MEMORY.md` 비대화, `advisoryOnly` 오용·중복 `PR@SHA` 원장 위생을 상시 점검합니다.
