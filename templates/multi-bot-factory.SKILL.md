@@ -65,9 +65,17 @@ description: 프로젝트별 역할 분담형 다중 봇(총괄·리뷰·CI/버�
 - **스택 PR 1회 `Track A` · 원장 멱등 캐시(`--ledger`) · `plan_doc_only` 중복 면제**:
   - 스택 PR은 하위 개별 PR마다 `Track A`를 부르지 않고 스택 전체 CI green + `reviewer` PASS 후 1회만 심사하며, `decision-gate.mjs --ledger ... --compact`로 동일 PR·버전 지문(`patchId`/`headSha`) 재심사를 차단하고 선행 `TIER_1` 만장일치 원장 승인이 있는 `plan_doc_only` 변경은 중복 패널을 생략한다.
 - **3단 컨텍스트 라우팅 · `--item <n>` 복귀 · 세션/메모리 상한**:
-  - 순차 단일 작업은 `Home Chat`(후속 `--item <n>`)을 재사용하되 누적 ~12메시지 또는 새 대형 이슈 묶음 진입 시 3점 점검 후 `--chat new`로 분리하고, 복귀 주소는 **총괄 소유 `--item <n>`**으로 일원화한다.
+  - `core`·`ui`·`ops`·`analyst`·`decision-arbiter` 모두 순차 단일 작업·심사는 `--chat new` 없이 기본 `Home Chat`(후속 `--item <n>`)을 재사용해 보조 탭 누적을 막고(블라인드 패널 독립성과 자동 회수는 `worker-start`가 전담), 동일 봇에 2건 이상 동시 병렬 진행이 겹칠 때만 `--chat new`로 분리하며 복귀 주소는 **총괄 소유 `--item <n>`**으로 일원화한다.
   - 완료된 이슈/PR 장문 기록은 `memory/journal/YYYY-MM.md`로 아카이빙해 각 봇 `MEMORY.md`를 3KB 이하(불변 규칙 중심)로 유지하고, 필요 시 `token-audit.mjs`로 0토큰 실효 비용과 위생 경보를 점검한다.
 - **인사성 `status` · 이중 보고 · 수동 CI `Poll` 금지**:
   - 중간 인사성 `--type status`, 워커 전체 테스트 통과 로그 무제한 출력(`> log 2>&1; tail -n 40` 사용), 수동 `gh pr checks` 반복 폴링 루프(`watch-pr` 이벤트 우선)를 금지하며, 단발 로컬 서버 미기동(`4304_DOWN`)은 연속 2거래일 이상일 때만 총괄에 전달한다.
 - **총괄 문맥 교체 안전 수칙**:
   - 총괄 Home Chat 누적 토큰이 약 15만 토큰을 넘거나 작업 묶음이 마감되면 소유자에게 전환을 안내하며, 소유자 요청으로 `orca bot new-chat` 실행 전 미결 Item·진행 중 위임·활성 `watch-pr` 대기를 먼저 확인한다.
+
+## 5단계: Orca 채팅 인라인 HTML 시각화 (`orca-chat-visuals`) 및 `gon-orca-bots` 운영 연동
+
+- **인라인 시각 카드(`::orca-visual`) 기본 제공**:
+  - `ORCA_CHAT_SCRATCH_DIR` 환경변수가 설정된 Orca 채팅에서 다중 봇 토폴로지 설계안, `token-audit.mjs` 토큰·위생 감사, `gon-stock03-eval.mjs` 스칼라 채점 리포트를 보고할 때는 `/opt/Orca/resources/native-chat-visuals/skills/orca-chat-visuals/SKILL.md` 규격에 따라 `$ORCA_CHAT_SCRATCH_DIR/<name>.html`을 생성하고 본문에 `::orca-visual{file="<name>.html" title="<제목>"}`을 함께 출력한다.
+  - 모든 색상은 Orca 라이브 테마 토큰(`var(--background,#fff)`, `var(--foreground,#171717)`, `var(--card,#f8fafc)`, `var(--border,#e2e8f0)`, `var(--chart-1)`-`var(--chart-5)`)과 폴백 값을 쌍으로 작성한다.
+- **`gon-orca-bots` 10종 모듈 연동**:
+  - 봇 생성 후 운영·감사·트리아지·의사결정 게이트·RSI 등반 요청은 공용 스킬 `gon-orca-bots`(`~/.agents/skills/gon-orca-bots/SKILL.md`)의 표준 CLI로 실행한다.

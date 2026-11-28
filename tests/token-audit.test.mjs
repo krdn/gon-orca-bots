@@ -152,6 +152,13 @@ test("3. 원장 및 MEMORY 위생 감사는 PR 없는 advisoryOnly 오용과 중
             { prNumber: 248, headSha: "3151f04440cc" },
           ],
         }),
+        JSON.stringify({
+          caseId: "pr257-single-with-prs-array",
+          advisoryOnly: true,
+          prNumber: 257,
+          headSha: "f4145395d04f",
+          prs: [{ prNumber: 257, headSha: "f4145395d04f" }],
+        }),
       ].join("\n"),
       "utf8"
     );
@@ -161,7 +168,7 @@ test("3. 원장 및 MEMORY 위생 감사는 PR 없는 advisoryOnly 오용과 중
     assert.equal(promptRes.memoryWarnings[0].botName, "orch");
 
     const ledgerRes = auditDecisionLedgers(decDir);
-    assert.equal(ledgerRes.totalRecords, 3);
+    assert.equal(ledgerRes.totalRecords, 4);
     assert.equal(ledgerRes.advisoryWithoutPrCount, 1);
     assert.equal(ledgerRes.duplicatePrShaCount, 1);
     assert.equal(ledgerRes.duplicatePrShaKeys[0].key, "247@c271514e0e20");

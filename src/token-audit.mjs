@@ -367,11 +367,15 @@ export function auditDecisionLedgers(decisionsDir = DEFAULT_DECISIONS_DIR) {
         advisoryWithoutPrCount += 1;
       }
 
+      /** @type {Set<string>} */
+      const rowPrShaKeys = new Set();
       for (const item of extracted) {
         if (item.pr && item.sha) {
-          const key = `${item.pr}@${item.sha.slice(0, 12)}`;
-          prShaSeen.set(key, (prShaSeen.get(key) || 0) + 1);
+          rowPrShaKeys.add(`${item.pr}@${item.sha.slice(0, 12)}`);
         }
+      }
+      for (const key of rowPrShaKeys) {
+        prShaSeen.set(key, (prShaSeen.get(key) || 0) + 1);
       }
     }
   }
