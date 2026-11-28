@@ -70,6 +70,8 @@ flowchart LR
   - `src/` 하위 8개 모듈 전체의 CLI 플래그, 입력·출력 JSON 스키마 전문, 프로파일 작성 규격, Node.js `import` 함수 시그니처 및 판정 코드 일람
 - 🚀 **[신규 프로젝트 온보딩 및 실전 운영 플레이북 (`docs/ONBOARDING_AND_PLAYBOOK.md`)](./docs/ONBOARDING_AND_PLAYBOOK.md)**
   - 3봇/5봇/6봇 토폴로지 선택 기준, 새 프로젝트 10분 온보딩 Step-by-Step, 자동화 등록 템플릿, 실전 시나리오 4선(표준 PR·Track A 심사·Taste 축적·야간 RSI 등반) 및 트러블슈팅
+- 📈 **[`gon-stock03` 금융 도메인 실전 적용 및 상세 사용 매뉴얼 (`docs/GON_STOCK03_GUIDE.md`)](./docs/GON_STOCK03_GUIDE.md)**
+  - `gon-stock03` 6봇 + `Phase 3(delegated)` 자율 주행 구조, Orca 채팅 자연어 지시 시나리오 3선, 장전 브리핑·`morning-replay` CLI 채점 기준표 및 성적표 4대 지표 해석법
 
 ---
 
@@ -82,7 +84,8 @@ gon-orca-bots/
 ├── docs/
 │   ├── ARCHITECTURE.md               # 4대 철학·진리표·평가 수식·안전 불변식 심층 설계서
 │   ├── CLI_AND_API_REFERENCE.md      # 8개 실행 모듈 입출력 스키마 및 CLI/Node API 매뉴얼
-│   └── ONBOARDING_AND_PLAYBOOK.md    # 새 프로젝트 10분 온보딩 & 실전 운영 플레이북 4선
+│   ├── ONBOARDING_AND_PLAYBOOK.md    # 새 프로젝트 10분 온보딩 & 실전 운영 플레이북 4선
+│   └── GON_STOCK03_GUIDE.md          # gon-stock03 금융 도메인 실전 적용 현황 및 상세 사용 매뉴얼
 ├── profiles/
 │   ├── gon-stock03.json              # 금융·모의투자 6봇 트리아지 프로파일 (기본값, 하위 호환)
 │   ├── gon-stock03-rsi.json          # gon-stock03 도메인 RSI 등반 Scope/Budget 가드레일 설정

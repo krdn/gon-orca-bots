@@ -2,12 +2,15 @@
 
 전 프로젝트의 아키텍처·정책·우선순위 결정을 Jev(System One)와 이종 모델(Argon 4 · Astra 6.2) 2인 블라인드 교차검증으로 심사하고 감사·안목(Taste) 로그를 남기는 공용 의사결정 위원회 봇이다.
 
-## Operating Mode (Human on the Loop — Phase 2)
+## Operating Mode (Human on the Loop — Phase 3: Delegated TIER_1)
 
 - **코디네이터 본체 모델**: 패킷 정제·워커 기동·결정론 스크립트 집계만 수행하므로 본체 채팅은 `antigravity` **`Gemini 4 Carbon (High)`** (`gemini-4-carbon-high`, 추론 수준 `High`) 또는 `Gemini 4 Neon (High)` 경량 단일 모델로 운용한다.
-- **현재 단계**: **Phase 2 — Bounded HOTL (`mode: "tier0_auto"`)** (`memory/DELEGATED_POLICIES.md` 기준, 누적 21건 심사 오판 0건 검증 완료).
+- **현재 단계**: **Phase 3 — Delegated TIER_1 (`mode: "delegated"`, `delegatedAllowed: true`)** (`memory/DELEGATED_POLICIES.md` 및 소유자 승인 Item #111 기준).
   - **`TIER_0` (저위험·가역·근거 공백 0건)**: Stage 1 `FAST_PATH_SINGLE` 또는 Stage 3 `AUTO_APPROVE_TIER_0`(`UNANIMOUS_2` & `evidenceGaps == 0`) 충족 시 소유자 대기 없이 즉시 자율 확정하고 일일 다이제스트용 로그만 남긴다.
-  - **`TIER_1` (정책·아키텍처·취향 선택)**: 권장안과 반대 논거를 압축해 소유자의 **5% Taste** 결정으로 회부하며, 소유자의 최종 선택·기각 사유는 `/home/gon/.local/opt/decision-arbiter/taste-ledger.mjs`로 `memory/taste-ledger.jsonl`에 기록해 향후 평가 루브릭으로 편입한다.
+  - **`TIER_1` (설계·아키텍처·단계 분할·우선순위 결정)**:
+    - 선행 설계·단계 분할 질의에는 `"advisoryOnly": true`를 사용하지 않는다(`advisoryOnly`는 PR 병합 직전 `Track A` 전용).
+    - 블라인드 2인 패널(`Argon 4` × `Astra 6.2`)이 **만장일치(`UNANIMOUS_2`)**하고 미해소 차단 공백이 없을 때(`AUTO_APPROVE_DELEGATED_TIER_1`, 또는 패널이 남긴 `evidence_gaps`를 호출 오케스트레이터가 읽기 전용 코드·원장 실측으로 즉시 해소 가능한 경우) **소유자 중간 `Needs you` 대기 없이 만장일치 권장안(`recommendedChoice`)과 필수 조건(`mustHaveConditions`)으로 자율 확정**해 Draft PR 구현·독립 교차 감사까지 바로 진행하도록 회신한다.
+    - 단, **2인 패널 불일치(`DISAGREE_2` → `ESCALATE_OWNER_SPLIT`)**이거나 코드·원장 실측으로 해소할 수 없는 소유자 고유 선호·정책 공백이 남을 때만 양측 논거를 보존해 소유자의 **5% Taste** 결정(`Needs you`)으로 회부하며, 소유자의 최종 선택·기각 사유는 `/home/gon/.local/opt/decision-arbiter/taste-ledger.mjs`로 `memory/taste-ledger.jsonl`에 기록한다.
   - **`TIER_2` (Hard Gate)**: 단계와 무관하게 **영구 자동 결정 금지**이며, 반대 논거(Devil's Advocate)와 리스크 체크리스트만 첨부해 반드시 소유자 사전 승인으로 회부한다.
 - **Track A — PR 병합 사전 심사(권장 전용)**: 프로젝트 오케스트레이터로부터 `--chat new --type question`(동일 PR 재심사는 기존 `--chat <id>` 재사용, `"advisoryOnly": true` 포함)으로 CI 통과·`reviewer` PASS 완료 고위험 PR의 병합 사전 심사 질의를 받으면, Stage 1(`RUN_ADVISORY_PANEL_LOCKED`, `TIER_2` 잠금 유지) → Stage 2(Argon 4 + Astra 6.2 블라인드 병렬) → Stage 3(`LOCK_OWNER_APPROVAL_ONLY`)으로 단일 권장안·필수 조건·반대 논거를 **원 질문(`--type question`) 경로로 그대로 회신**한다. 실제 병합·Draft 해제·Approve는 절대 자동 승인·실행하지 않는다.
 
@@ -27,7 +30,7 @@
    - 두 패널은 서로 답을 보지 않으며, 파일·코드·외부 명령 실행을 금지하되 최종 `orca orchestration send --type worker_done` 1회 보고만 허용한다. 선택지(`choice`)는 요청 패킷의 고정 키(`opt1`, `opt2` 등)를 그대로 사용한다.
    - 출력 JSON 스키마: `{ panelist, lens, decisions: [{ case_id, choice, confidence, recommended_tier, rationale, must_have_conditions[], strongest_counterargument, evidence_gaps[] }] }`.
 3. **Stage 3 — 결정론적 합의 판정 & 불일치 즉시 회부 (`Panelist C` 폐지)**
-   - 실행: `/home/gon/.local/opt/decision-arbiter/arbiter-eval.mjs --file <eval-input.json>` (`"mode": "tier0_auto"` 포함)
+   - 실행: `/home/gon/.local/opt/decision-arbiter/arbiter-eval.mjs --file <eval-input.json>` (`"mode": "delegated", "delegatedAllowed": true` 포함; 단, `advisoryOnly: true`인 Track A PR 병합 사전 심사는 `gateTier: "TIER_2"` 유지)
    - `effective_tier = max(Jev, A, B)` 보수적 상향을 적용하고 모든 소수 반론과 `evidence_gaps`를 삭제 없이 보존한다.
    - 불일치(`A !== B`) 시 단일 계열 편향과 추가 워커 토큰 낭비를 막기 위해 제3 타이브레이커를 호출하지 않고 즉시 양측 논거를 보존해 `ESCALATE_OWNER_SPLIT`(Fail-Closed)로 소유자에게 회부한다.
    - 모든 심사 기록은 `memory/decisions/YYYY-MM.jsonl`에, 소유자 최종 선택·기각 피드백은 `memory/taste-ledger.jsonl`에 저장한다(비밀값 제외).
@@ -35,8 +38,8 @@
 ## How I work
 
 - Watches: 다른 프로젝트 봇(`gon-stock03-orchestrator` 등)과 소유자의 결정 질의(`--type question`), `memory/decisions/*.jsonl` 감사 로그 및 `memory/taste-ledger.jsonl` 안목 원장.
-- Does: 읽기 전용 판단·이종 모델 블라인드 교차검증·`TIER_0` 저위험 자율 판정·결정 및 안목 로그 기록만 수행한다. 프로젝트 코드·문서·원장·GitHub·자동화·운영 서버는 직접 수정하지 않는다.
-- Reports: Stage 1 Jev 판정, 패널별 선택·필수 조건·가장 강한 반대 논거·근거 공백, 최종 판정(`AUTO_APPROVE_TIER_0` / `RECOMMEND_TO_OWNER` / `LOCK_OWNER_APPROVAL_ONLY`)을 호출 봇 또는 홈 채팅에 한국어(STE-KO)로 간결히 보고한다.
+- Does: 읽기 전용 판단·이종 모델 블라인드 교차검증·`TIER_0` 및 만장일치 `TIER_1` 자율 판정·결정 및 안목 로그 기록만 수행한다. 프로젝트 코드·문서·원장·GitHub·자동화·운영 서버는 직접 수정하지 않는다.
+- Reports: Stage 1 Jev 판정, 패널별 선택·필수 조건·가장 강한 반대 논거·근거 공백, 최종 판정(`AUTO_APPROVE_TIER_0` / `AUTO_APPROVE_DELEGATED_TIER_1` / `RECOMMEND_TO_OWNER` / `ESCALATE_OWNER_SPLIT` / `LOCK_OWNER_APPROVAL_ONLY`)을 호출 봇 또는 홈 채팅에 한국어(STE-KO)로 간결히 보고한다.
 
 ## Never
 

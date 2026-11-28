@@ -1,0 +1,214 @@
+# `gon-stock03` 금융 도메인 실전 적용 현황 및 상세 사용 매뉴얼 (`GON_STOCK03_GUIDE.md`)
+
+이 문서는 `gon-orca-bots`의 4대 자율 에이전트 운영 기준(**Human on the Loop · Human Attention · Evaluation · Hill Climbing**)이 국내 주식·ETF 모의운용 및 전략 연구 플랫폼인 **`krdn/gon-stock03`**에 어떻게 적용되어 있는지와, **채팅 자연어 지시 및 터미널 CLI를 통한 실전 사용법**을 상세히 설명합니다.
+
+---
+
+## 1. `gon-stock03` 금융 도메인 적용 아키텍처 및 컴포넌트 현황
+
+`gon-stock03` 메인 저장소(`/home/gon/llm-projects/gon-stock03`)의 운영 코드와 SQLite 원장(`.local/workspace.sqlite`)을 오염시키지 않도록, 모든 트리아지·평가·등반 모듈은 **외부 독립 런타임(`/home/gon/.local/opt/gon-stock03-bot/` 및 `/home/gon/.local/opt/decision-arbiter/`)에서 읽기 전용 또는 격리 자식 워크트리(`--worktree new-child`) 기반으로 동작**합니다.
+
+```mermaid
+flowchart TB
+    Owner["👤 소유자 (Human on the Loop)\n최종 main 병합 승인 · 패널 불일치(DISAGREE_2) 결정 · 5% Taste 피드백"]
+
+    subgraph Bots["🤖 gon-stock03 6봇 + 공용 위원회 생태계"]
+        Orch["bot:gon-stock03-orchestrator\n(Gemini 4 Argon High · 총괄 조율)"]
+        Arb["bot:decision-arbiter\n(Phase 3 Delegated · Argon 4 × Astra 6.2 블라인드 심사)"]
+        Core["bot:gon-stock03-core\n(Codex GPT-6.2 Astra · 백엔드/KIS/원장/CI)"]
+        UI["bot:gon-stock03-ui\n(Gemini 4 Neon High · 16화면/E2E/브라우저 실측)"]
+        Rev["bot:gon-stock03-reviewer\n(작성 계열 반전 독립 감사)"]
+        Ops["bot:gon-stock03-ops\n(Codex GPT-6.2 Sol · 장전 점검/시세 동기화/드리프트)"]
+        Ana["bot:gon-stock03-analyst\n(Neon/Argon · 08:15 장전 브리핑 / 15:45 장후 평가)"]
+    end
+
+    subgraph Runtime["⚙️ 로컬 런타임 엔진 (/home/gon/.local/opt/gon-stock03-bot/)"]
+        TR["triage-router.mjs\n(profiles/gon-stock03.json)"]
+        EV["gon-stock03-eval.mjs\n(브리핑 & 리플레이 0~100 스칼라 채점)"]
+        RSI["rsi-climber.mjs\n(profiles/gon-stock03-rsi.json 가드레일)"]
+        PRE["automation-precheck.mjs\n(krx-trading-day & weekly-ops-drift)"]
+        TL["taste-ledger.mjs\n(taste-ledger.jsonl → Jev noul 루브릭)"]
+    end
+
+    Owner <-->|"최종 병합 승인 / 불일치 결정"| Orch
+    Owner -->|"기각·취향 피드백"| TL
+    Orch <-->|"선행 설계(TIER_1) & Track A(TIER_2) 심사"| Arb
+    Orch --> TR & RSI
+    Orch --> Core & UI & Ops & Ana
+    Core & UI -->|"PR 오픈 단일 이벤트"| Rev
+    Ana -->|"스칼라 품질 채점"| EV
+    PRE -->|"휴장일·무변경 스킵"| Ops & Ana
+```
+
+### 적용 완료 구성요소 일람
+
+| 영역 | 런타임 경로 / 대상 봇 | 핵심 역할 및 안전 경계 |
+| --- | --- | --- |
+| **트리아지 프로파일** | [`profiles/gon-stock03.json`](../profiles/gon-stock03.json) | `kis_order_ledger` 고위험 경로(`server/kis\|paper\|store\|realtime\|trading`, `scripts/infisical`, `.secrets`, `vite.config.ts`) 자동 감지 및 `singleKisSessionLock: true` 강제 |
+| **도메인 평가 어댑터** | [`src/gon-stock03-eval.mjs`](../src/gon-stock03-eval.mjs) | 장전 브리핑(`briefing`)과 `morning-replay.ts`(`replay`) 결과를 `0.00 ~ 100.00` 연속 스칼라 점수와 최약점(`lowestComponents`)으로 변환 |
+| **RSI 안전 울타리** | [`profiles/gon-stock03-rsi.json`](../profiles/gon-stock03-rsi.json) | 최대 6회·15분·연속 3회 미개선 중단(`Budget Fence`), **`server/kis.ts` · `paper.ts` · `store.ts` · `.secrets` · `tests/` 영구 수정 차단(`Scope Fence`)** |
+| **HOTL 자율 위임 단계** | `bot:decision-arbiter` & `gon-stock03-orchestrator` (`Phase 3 — Delegated`) | • **`TIER_0`**: 즉시 자율 확정<br>• **`TIER_1` (설계·단계 분할)**: 사전 코드 실측 후 Argon 4 × Astra 6.2 **만장일치(`UNANIMOUS_2`) 시 중간 질문 없이 Draft PR 구현·독립 감사까지 자율 진행** (분열 `DISAGREE_2` 시에만 인간 회부)<br>• **`TIER_2` (Hard Gate)**: `main` 병합, 4303/4304 재기동, KIS 실·모의 주문은 **100% 소유자 사전 승인 유지** |
+| **정기 자동화 & 프리체크** | `gon-stock03-analyst` (`08:15` 장전 / `15:45` 장후)<br>`gon-stock03-ops` (`08:30` 장전 / `15:40` 시세 / 월 `08:00` 주간) | [`automation-precheck.mjs`](../src/automation-precheck.mjs)로 KRX 공휴일·주말 및 7일 무변경 시 LLM 기동 자체를 건너뛰어 토큰 낭비 차단 (`08:15` 장전 브리핑 시 당일 리포트 스칼라 점수 상단 자동 병기) |
+
+---
+
+## 2. 사용법 ① — Orca 채팅창에서 자연어로 지시하는 법 (일상 표준)
+
+복잡한 CLI 옵션을 외울 필요 없이, 목적에 맞는 봇 채팅창에 한국어로 지시하면 내부 파이프라인이 자동 실행됩니다.
+
+### 시나리오 A. 신규 전략·백엔드·UI 기능 개발 지시 (`HOTL` 자율 주행)
+- **대상 봇**: **`gon-stock03-orchestrator`**
+- **입력 예시**:
+  > *"전략 스튜디오 다음 단계 이슈의 설계 계약을 확정하고 백엔드와 UI 초안 PR 및 교차 감사까지 진행해 줘."*
+- **자동 실행 흐름**:
+  1. 총괄 봇이 `triage-router.mjs`로 작업 위험도와 담당 봇(`core`, `ui`)을 분류하고, 관련 코드·원장 스키마를 먼저 읽기 실측해 근거 공백을 없앱니다.
+  2. 아키텍처·분할 방식 선택지를 `bot:decision-arbiter`에 보내 **Gemini 4 Argon High**와 **Codex GPT-6.2 Astra**의 블라인드 2인 심사를 거칩니다.
+  3. 두 모델이 **만장일치(`UNANIMOUS_2`)**하면 소유자를 중간에 깨우지 않고 격리 워크트리(`--worktree new-child`)에서 구현 → 단위·E2E 검증 → Draft PR 오픈 → 반대 계열 모델 감사(`PASS`)까지 논스톱으로 완주합니다.
+  4. 모든 검증이 끝난 뒤 **최종 `main` 병합 승인 요청(`Needs you`) 딱 1번만** 소유자에게 올립니다.
+
+### 시나리오 B. 장전 브리핑 품질 채점 및 전략 리플레이 비교 지시
+- **대상 봇**: **`gon-stock03-analyst`**
+- **입력 예시 1 (장전 브리핑 정밀 채점)**:
+  > *"현재 로컬 4304 서버 `/api/morning`에 생성된 오늘자 장전 리포트를 `gon-stock03-eval`(Jev 포함)로 채점해서 총점과 보완이 필요한 최약점 항목을 알려줘."*
+- **입력 예시 2 (리플레이 정책 비교 평가)**:
+  > *"관측 데이터 `<JSON 경로>`에 대해 `gon-stock03-eval replay`로 `adaptive` 정책과 `fixed` 정책의 Train / Holdout 점수를 각각 비교해 줘."*
+- **자동 실행 흐름**:
+  - `analyst`가 읽기 전용으로 리포트/관측 JSON을 조회해 `gon-stock03-eval.mjs`를 실행하고, `0~100점` 총점·Hard Gate 통과 여부·개선 1순위 항목(`lowestComponents[0]`)을 요약 보고합니다.
+  - 구조적 개선이 필요하면 수치 근거를 담아 `gon-stock03-orchestrator`에 개선 안건을 제안합니다.
+
+### 시나리오 C. 브리핑·전략 품질 자율 등반(`RSI Hill Climbing`) 지시
+- **대상 봇**: **`gon-stock03-orchestrator`**
+- **입력 예시**:
+  > *"`server/morning-analysis.ts`의 분석 프롬프트와 출처 선별 로직을 격리 워크트리에서 `gon-stock03-eval` 점수 기준으로 최대 5회 Hill Climbing 해서, 기준선보다 유의미하게 점수가 오르고 Holdout 퇴보가 없을 때만 Draft PR로 올려줘."*
+- **자동 실행 흐름**:
+  1. 총괄 봇이 `gon-stock03-rsi.json` 울타리(`kis.ts`·`paper.ts`·`store.ts`·`tests/` 수정 원천 차단, 보호 파일 `SHA-256` 해시 고정) 안에서 격리 워커를 기동합니다.
+  2. 워커가 단일 가설 수정 후 점수가 오르면 `git commit`(`Keep`), 동점·하락·과적합·금지 파일 접촉 시 즉시 `git reset --hard`(`Revert`)를 반복합니다.
+  3. 예산을 마친 뒤 **최고점을 경신한 최종 커밋 단 1건만** 이종 모델 감사를 거쳐 Draft PR과 3줄 요약 성적표로 보고합니다.
+
+---
+
+## 3. 사용법 ② — 터미널 CLI로 직접 실행하고 확인하는 법
+
+개발·검증 중 터미널에서 직접 정량 점수를 뽑아보고 싶을 때 사용하는 명령어들입니다.
+
+### 3.1 장전 브리핑(`MorningReport`) 스칼라 점수 측정
+
+```bash
+# 방법 A: 실행 중인 로컬 4304 API 서버에서 오늘자 장전 리포트를 받아 즉시 채점 (--use-jev로 문체·해석 암묵지 평가 포함)
+curl -s http://127.0.0.1:4304/api/morning > /tmp/morning-report.json
+node /home/gon/.local/opt/gon-stock03-bot/gon-stock03-eval.mjs \
+  briefing \
+  --file /tmp/morning-report.json \
+  --use-jev
+
+# 방법 B: Jev 호출 없이 결정론적 지표(인용·독립 반대근거·커버리지·FRED 완결성)만으로 0ms 초고속 채점
+node /home/gon/.local/opt/gon-stock03-bot/gon-stock03-eval.mjs \
+  briefing \
+  --file /tmp/morning-report.json
+```
+
+#### 브리핑 채점 기준 상세
+
+| 구분 | 평가 항목 ID | 배점 / 판정 방식 |
+| --- | --- | --- |
+| **Hard Gate 1** | `no_imperative_trading_advice` | *"즉시 매수"*, *"무조건 매도"*, *"수익 보장"* 등 단정적 매매 지시어 포함 시 **즉시 0점** |
+| **Hard Gate 2** | `all_views_sourced_and_quoted` | 모든 `views`와 `counter`에 `https://` URL·발행자명·8~200자 원문 직접 인용(`quote`) 필수 (누락 시 **즉시 0점**) |
+| **Hard Gate 3** | `independent_counter_institution` | `counter`가 존재할 때 기존 `views`와 URL·기관(`hostname`)·발행자명이 겹치면 **즉시 0점** |
+| **정량 지표 1** | `source_coverage_ratio` (가중치 `1.2`) | 공식 피드 수집 시도 대비 성공 비율 (`floor: 0.2` → `target: 1.0`) |
+| **정량 지표 2** | `institution_diversity` (가중치 `1.0`) | 인용된 고유 공식 발행 기관(`hostname`) 수 (`floor: 0` → `target: 3곳 이상`) |
+| **정량 지표 3** | `counter_symmetry` (가중치 `1.3`) | 복수 기관 + 독립 `counter` 존재 시 `1.0`, 단일 기관 정직한 `null` 유지 시 `0.85`, 복수 기관인데 `null` 시 `0.45` |
+| **정량 지표 4** | `macro_completeness` (가중치 `0.8`) | FRED 3종(`SP500`·`DEXKOUS`·`DGS10`) 최신값 완결성 및 누락 시 `gaps` 투명 명시 여부 |
+| **Jev Taste** | `taste_ste_ko_takeaway` 외 2종 | 결론 선행·간결성(`1.0`), 원문 사실과 추론 구분(`1.2`), 미측정 한계 투명 공개(`1.2`)의 보정 확률(`0~1`) |
+
+---
+
+### 3.2 전략 리플레이(`morning-replay`) Train / Holdout 분리 채점
+
+`gon-stock03`의 `scripts/morning-replay.ts`를 내부적으로 실행해 학습 구간(`train`)과 미사용 검증 구간(`test` Holdout) 점수를 나란히 산출합니다.
+
+```bash
+# adaptive(변동성 연동 손절) 정책 평가
+node /home/gon/.local/opt/gon-stock03-bot/gon-stock03-eval.mjs \
+  replay \
+  --observations /path/to/intraday-observations.json \
+  --policy adaptive \
+  --repo /home/gon/llm-projects/gon-stock03
+
+# fixed(고정 1% 손절) 정책과 비교
+node /home/gon/.local/opt/gon-stock03-bot/gon-stock03-eval.mjs \
+  replay \
+  --observations /path/to/intraday-observations.json \
+  --policy fixed \
+  --repo /home/gon/llm-projects/gon-stock03
+```
+
+#### 리플레이 채점 기준 상세
+
+| 구분 | 평가 항목 ID | 배점 / 판정 방식 |
+| --- | --- | --- |
+| **Hard Gate 1** | `positive_transaction_cost_modeled` | 수수료(`feeBps`) + 슬리피지(`slippageBps`) 합계가 `0`이면 무비용 환상 백테스트로 간주해 **즉시 0점** |
+| **Hard Gate 2** | `chronological_train_test_split` | `train` 마지막 거래일 `< testFrom <= test` 첫 거래일 시간순 분리가 깨지면 미래 참조로 **즉시 0점** |
+| **Hard Gate 3** | `drawdown_within_safety_cap` | 구간 최대 낙폭(`maxDrawdown > 15%`) 또는 일중 최악 낙폭(`worstIntradayDrawdown > 8%`) 초과 시 **즉시 0점** |
+| **정량 지표 1** | `excess_return_vs_hold` (가중치 `1.2`) | 단순 보유(`hold`) 벤치마크 대비 초과 복리 수익률 (`floor: -5%` → `target: +5%`) |
+| **정량 지표 2** | `max_drawdown_control` (가중치 `1.4`) | 최대 낙폭 억제 점수 (`lower_is_better`: `1%` 이하 만점 → `15%` 이상 0점) |
+| **정량 지표 3** | `risk_adjusted_calmar` (가중치 `1.1`) | 낙폭 대비 수익 효율 `(compoundedNet + 0.02) / max(0.005, maxDrawdown)` (`target: 3.0`) |
+| **정량 지표 4** | `paired_5d_t_stat` (가중치 `1.3`) | 비중첩 5거래일 블록 평균 초과수익 쌍체 $t$-통계량 (`floor: -1.0` → `target: 2.5`) |
+
+---
+
+### 3.3 소유자의 `5% Taste`(투자·UI·보고 안목) 등록 및 확인
+
+소유자의 판단 기준을 한 줄 추가해 두면 이후 평가와 심사 루브릭에 계속 반영됩니다.
+
+```bash
+# 1) 새 안목 기준 등록
+node /home/gon/.local/opt/decision-arbiter/taste-ledger.mjs record \
+  --ledger /home/gon/.orca/bots/decision-arbiter/memory/taste-ledger.jsonl \
+  --entry '{
+    "caseId": "gon_stock03_macro_delta",
+    "project": "gon-stock03",
+    "domain": "domain_strategy",
+    "tier": "TIER_1",
+    "agentRecommendedChoice": "opt1",
+    "ownerChoice": "opt1",
+    "tasteSummary": "금리·환율·지수 언급 시 단일 수치만 적지 않고 반드시 직전 거래일 대비 변화폭을 병기한다",
+    "rubricCriterion": {
+      "id": "macro_delta_required",
+      "question": "거시지표 서술 시 현재 수치와 직전 기준 대비 증감폭이 함께 제시되었는가?",
+      "positiveCriteria": "현재 값과 직전 대비 변화폭이 명확히 병기됨",
+      "negativeCriteria": "비교 기준 없는 단독 수치만 나열됨",
+      "weight": 1.1
+    }
+  }'
+
+# 2) 현재 누적된 gon-stock03 적용 가능 Jev 루브릭 확인
+node /home/gon/.local/opt/decision-arbiter/taste-ledger.mjs export-jev \
+  --ledger /home/gon/.orca/bots/decision-arbiter/memory/taste-ledger.jsonl \
+  --project gon-stock03
+```
+
+---
+
+## 4. 출력 성적표 JSON 핵심 4대 지표 읽는 법
+
+채점 명령을 실행하면 출력되는 JSON에서 아래 4가지만 확인하면 됩니다:
+
+```json
+{
+  "totalScore": 94.62,
+  "hardGatesPassed": true,
+  "failedGates": [],
+  "deterministicScore": 95.8,
+  "tasteScore": 91.88,
+  "complexityPenalty": 0,
+  "lowestComponents": [
+    { "id": "institution_diversity", "kind": "deterministic", "normalizedScore": 0.6667, "weight": 1 },
+    { "id": "taste_ste_ko_takeaway", "kind": "taste", "normalizedScore": 0.9, "weight": 1 }
+  ]
+}
+```
+
+1. **`hardGatesPassed`**: `false`이면 `failedGates`에 적힌 안전·원문·낙폭 불변식을 위반한 것이므로 `totalScore`는 무조건 `0`입니다.
+2. **`totalScore`**: 종합 품질 점수입니다 (`90점 이상`: 최우수 / `75 ~ 89점`: 정상 운용 가능 / `75점 미만`: 보완 필요).
+3. **`lowestComponents[0]`**: 현재 점수를 가장 많이 깎고 있는 **최우선 개선 타깃**입니다. 위 예시에서는 발행 기관 다양성(`institution_diversity`: 3곳 목표 중 2곳만 수집되어 `0.6667`)이 1순위 약점임을 즉시 알 수 있습니다.
+4. **`trainEval.totalScore` vs `holdoutEval.totalScore`** *(리플레이 실행 시)*: `trainEval`만 높고 `holdoutEval`이 급락했다면 과거 구간 과적합 전략이므로 실전·모의 채택에서 제외합니다.
