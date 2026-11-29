@@ -26,6 +26,9 @@ node ~/orca/projects/gon-orca-bots/src/token-audit.mjs --days 7 --compact
 node ~/orca/projects/gon-orca-bots/src/token-audit.mjs --days 7
 ```
 
+- `coordinatorBloatWarnings[]`는 토큰 수가 아니라 사용자 메시지 12건 이상 기준(`coordinatorMsgWarn`)이다(총괄 `SOUL.md`의 15만 토큰 안내 기준과 별개).
+- 경고 감지 시 `orca bot new-chat`을 자동 실행하지 않고(소유자 요청 시 해당 봇 Home Chat에서만 실행), `orca bot item list`·`orca bot work list`·열린 PR을 30줄 이내로 요약해 소유자에게 새 채팅 전환을 안내한다.
+
 ### ② 프로파일 기반 트리아지 라우팅 (`triage-router.mjs`)
 이벤트와 변경 파일 목록을 프로파일(`gon-stock03`, `standard-web-docker`, `minimal-3bot`) 규칙과 Jev 보정 확률로 분류해 담당 봇과 `Track A`(`decision-arbiter`) 회부 여부를 결정한다.
 
@@ -53,16 +56,17 @@ node ~/orca/projects/gon-orca-bots/src/decision-gate.mjs \
 ```
 
 ### ④ 인간 안목 원장 (`taste-ledger.mjs`)
-소유자의 5% 안목(승인·기각·수정 사유)을 기록하고, 일치율 통계와 Jev `noul` 루브릭을 추출한다.
+소유자가 실제 밝힌 기각·수정 사유만 비식별화해 기록하고, 일치율 통계와 `rubricCriterion`이 포함된 항목의 Jev `noul` 루브릭을 추출한다(도메인 평가기 자동 입력 통합 검증 전까지 자동 루브릭 승격이나 야간 자동 Draft PR 기동을 전제하지 않는다).
 
 ```bash
 # 원장 통계 조회
-node ~/orca/projects/gon-orca-bots/src/taste-ledger.mjs stats \
+node ~/.local/opt/decision-arbiter/taste-ledger.mjs stats \
   --ledger ~/.orca/bots/decision-arbiter/memory/taste-ledger.jsonl
 
-# Jev 채점 루브릭 추출
-node ~/orca/projects/gon-orca-bots/src/taste-ledger.mjs export-jev \
-  --ledger ~/.orca/bots/decision-arbiter/memory/taste-ledger.jsonl
+# Jev 채점 루브릭 추출 (rubricCriterion 포함 항목 대상)
+node ~/.local/opt/decision-arbiter/taste-ledger.mjs export-jev \
+  --ledger ~/.orca/bots/decision-arbiter/memory/taste-ledger.jsonl \
+  --project gon-stock03
 ```
 
 ### ⑤ 스칼라 정량 평가 및 `gon-stock03` 도메인 채점 (`eval-harness.mjs` · `gon-stock03-eval.mjs`)
@@ -82,13 +86,12 @@ node ~/orca/projects/gon-orca-bots/src/gon-stock03-eval.mjs replay \
   --observations <observations.json> --policy adaptive
 ```
 
-### ⑥ RSI Keep-or-Revert 등반 러너 (`rsi-climber.mjs`)
-격리 워크트리에서 `Scope Fence`(허용 파일 화이트리스트), `SHA-256 평가기 잠금`, `Train/Holdout` 과적합 방어를 적용해 점수가 오른 커밋만 유지(`Keep`)하고 동점·하락 시 즉시 롤백(`Revert`)한다.
+### ⑥ RSI Keep-or-Revert 등반 엔진 (`rsi-climber.mjs` · ESM 라이브러리 모듈)
+격리 워크트리에서 `Scope Fence`(허용 파일 화이트리스트), `SHA-256 평가기 잠금`, `Train/Holdout` 과적합 방어를 적용해 점수가 오른 커밋만 유지(`Keep`)하고 동점·하락 시 즉시 롤백(`Revert`)한다. 단독 CLI가 아닌 Node.js ESM 모듈(`runHillClimbLoop`, `createGitWorkspaceAdapter`, `verifyScopeFence`, `decideKeepOrRevert`)로 호출한다.
 
-```bash
-node ~/orca/projects/gon-orca-bots/src/rsi-climber.mjs \
-  --config ~/orca/projects/gon-orca-bots/profiles/gon-stock03-rsi.json \
-  --dry-run
+```js
+import { runHillClimbLoop, createGitWorkspaceAdapter } from "~/orca/projects/gon-orca-bots/src/rsi-climber.mjs";
+// profiles/gon-stock03-rsi.json 설정과 고정 eval 함수를 주입해 격리 브랜치에서만 실행
 ```
 
 ### ⑦ 자동화 사전 검사 및 장후 결정론 동기화 (`automation-precheck.mjs` · `post-close-sync.mjs`)
