@@ -3,7 +3,7 @@
 `gon-orca-bots`의 `src/` 디렉터리에 포함된 10개 실행 모듈은 모두 **독립 실행 가능한 CLI 도구(`bin`)**이자 **다른 스크립트에서 `import`하여 사용할 수 있는 표준 Node.js ESM 모듈**입니다.
 
 - 요구 런타임: **Node.js `>= 20.0.0`** (외부 npm 패키지 의존성 **0개** — 순수 Node 내장 모듈만 사용)
-- 선택 런타임: TypeSafe Jev CLI (`/home/gon/.local/bin/jev`, 미설치 환경에서도 PR 경로 결정론 분기, `advisoryOnly` 게이트·원장 캐시, `token-audit`, `post-close-sync`는 단독 동작)
+- 선택 런타임: TypeSafe Jev CLI (`~/.local/bin/jev`, 미설치 환경에서도 PR 경로 결정론 분기, `advisoryOnly` 게이트·원장 캐시, `token-audit`, `post-close-sync`는 단독 동작)
 
 ---
 
@@ -24,7 +24,7 @@
 
 ## 1. `triage-router.mjs` — 범용 프로파일 기반 트리아지 라우터
 
-요청 텍스트·이슈·CI 이벤트·PR 변경 파일 목록을 받아 위험 도메인을 분류하고, 담당 하위 봇(`targetBot`), 구현 워커(`primaryWorker`), 이종 교차 감사 워커(`reviewWorker`), 승인 잠금 여부를 결정합니다.
+요청 텍스트·이슈·CI 이벤트·PR 변경 파일 목록을 받아 위험 도메인을 분류하고, 담당 하위 봇(`targetBot`), 순수 `Antigravity` 구현 워커(`primaryWorker` — Google Gemini 4), 이종 모델 가문 교차 감사 워커(`reviewWorker` — Anthropic Claude 5.5), 승인 잠금 여부를 결정합니다.
 
 ### 1.1 CLI 사용법
 
@@ -62,7 +62,7 @@ node ./src/triage-router.mjs \
 
 ### 1.2 출력 JSON 스키마 예시
 
-- **예시 A — 고위험 도메인 (`security_infra_db` / `argonDesignAudit: true` → `gemini-4-carbon-high` 감사 승격)**:
+- **예시 A — 고위험 도메인 (`security_infra_db` / `argonDesignAudit: true` → `gemini-4-carbon-high` 구현 + `claude-opus-5-5-high` 이종 가문 감사)**:
 
 ```json
 {
@@ -85,8 +85,8 @@ node ./src/triage-router.mjs \
     "reviewBot": "bot:standard-web-docker-reviewer",
     "requiresUserApproval": false,
     "worktreeMode": "new-child",
-    "primaryWorker": { "agent": "codex", "model": "gpt-6.2-astra", "effort": "high" },
-    "reviewWorker": { "agent": "antigravity", "model": "gemini-4-carbon-high", "effort": "high" },
+    "primaryWorker": { "agent": "antigravity", "model": "gemini-4-carbon-high", "effort": "high" },
+    "reviewWorker": { "agent": "antigravity", "model": "claude-opus-5-5-high", "effort": "high" },
     "argonDesignAudit": true,
     "singleKisSessionLock": false,
     "exclusiveResourceLock": true,
@@ -96,9 +96,9 @@ node ./src/triage-router.mjs \
 }
 ```
 
-- **예시 B — 일반 백엔드·테스트 (`backend_general` / `argonDesignAudit: false` → `gemini-4-neon-high` 비용 최적화 감사)**:
-  - `primaryWorker`: `{ "agent": "codex", "model": "gpt-6.2-astra", "effort": "high" }`
-  - `reviewWorker`: `{ "agent": "antigravity", "model": "gemini-4-neon-high", "effort": "high" }` (대형 설계 `needs_argon_design_audit >= 0.70`일 때만 `gemini-4-carbon-high`로 승격; 상세 모델 선정 기준은 [`docs/MODEL_SELECTION_GUIDE.md`](./MODEL_SELECTION_GUIDE.md) 참조)
+- **예시 B — 일반 백엔드·테스트 (`backend_general` / `argonDesignAudit: false` → `gemini-4-neon-high` 구현 + `claude-sonnet-5-5-high` 고속 이종 가문 감사)**:
+  - `primaryWorker`: `{ "agent": "antigravity", "model": "gemini-4-neon-high", "effort": "high" }`
+  - `reviewWorker`: `{ "agent": "antigravity", "model": "claude-sonnet-5-5-high", "effort": "high" }` (대형 설계 `needs_argon_design_audit >= 0.70`일 때는 `gemini-4-neon-xhigh` 구현 + `claude-opus-5-5-high` 감사로 승격; 상세 모델 선정 기준은 [`docs/MODEL_SELECTION_GUIDE.md`](./MODEL_SELECTION_GUIDE.md) 참조)
 
 ### 1.3 프로파일 JSON 작성 명세 (`profiles/<project>.json`)
 
@@ -116,10 +116,13 @@ node ./src/triage-router.mjs \
 - `runTriage(inputState, options?)`: 전체 트리아지 실행 (`options`: `{ profile, configPath, profilesDir, jevBin, timeoutMs }`)
 - `classifyFilesByPath(files, profile?)`: 변경 파일 경로 목록으로부터 결정론적 도메인과 설계 감사 필요 여부 계산
 - `decideRoute(answers, profile?)`: Jev 응답 객체를 라우팅 결정 객체로 변환
-- `resolveCrossReviewer(actualPrimaryAgent, options?)`: 실제 구현 계열과 반대되는 이종 감사 워커 스펙(`{ agent, model, fallbackModel, effort }`) 반환
-  - `actualPrimaryAgent === "antigravity"` → `{ agent: "codex", model: "gpt-6.2-astra", fallbackModel: "gpt-6.2-sol", effort: "high" }` *(Codex 한도 도달 시 독립 3P 버킷 `antigravity / claude-sonnet-5-5-high` 폴백 가능)*
-  - 그 외(`"codex"` 등, 기본 `options.highRisk !== false`) → `{ agent: "antigravity", model: "gemini-4-carbon-high", fallbackModel: "claude-opus-5-5-high", effort: "high" }`
-  - `options.highRisk === false` (일반 백엔드·테스트) → `{ agent: "antigravity", model: "gemini-4-neon-high", fallbackModel: "claude-opus-5-5-high", effort: "high" }`
+- `resolveCrossReviewer(actualModelOrFamily, options?)`: 실제 구현을 수행한 모델 가문과 반대되는 이종 가문 감사 워커 스펙(`{ agent: "antigravity", model, fallbackModel, effort }`)을 대칭 반환
+  - `Claude` 가문 구현물(소문자 정규화 후 `"claude"` 포함, 예: `"claude"`, `"claude-opus-5-5-high"`, `"antigravity|claude-sonnet-5-5-high"`):
+    - 기본 고위험 안전값(`options.highRisk !== false`): `{ agent: "antigravity", model: "gemini-4-carbon-high", fallbackModel: "gemini-4-neon-xhigh", effort: "high" }`
+    - 일반 작업(`options.highRisk === false`): `{ agent: "antigravity", model: "gemini-4-neon-high", fallbackModel: "gemini-4-neon-xhigh", effort: "high" }`
+  - 그 외 기본(`Gemini` 가문 구현물, 예: `"gemini"`, `"antigravity"`, `"antigravity|gemini-4-neon-high"`):
+    - 기본 고위험 안전값(`options.highRisk !== false`): `{ agent: "antigravity", model: "claude-opus-5-5-high", fallbackModel: "claude-sonnet-5-5-high", effort: "high" }`
+    - 일반 작업(`options.highRisk === false`): `{ agent: "antigravity", model: "claude-sonnet-5-5-high", fallbackModel: "gemini-4-carbon-high", effort: "high" }`
 - `loadProfile(profileOrOptions)`: 내장·외부 프로파일 로드 및 정규식 유효성 검증
 
 ---
@@ -140,7 +143,7 @@ node ./src/decision-gate.mjs --state '{
 
 # 고위험 PR 병합 사전 심사(Track A): advisoryOnly=true + PR 식별자 필수, --ledger로 동일 PR·patchId/headSha 멱등 캐시 조회
 node ./src/decision-gate.mjs \
-  --ledger /home/gon/.orca/bots/decision-arbiter/memory/decisions \
+  --ledger ~/.orca/bots/decision-arbiter/memory/decisions \
   --compact \
   --state '{
     "case_id": "pr42_merge_advisory",
@@ -165,15 +168,15 @@ node ./src/decision-gate.mjs \
 | --- | :---: | --- |
 | `LOCK_OWNER_APPROVAL_ONLY` | `TIER_2` | Hard Gate 접촉(`>= 0.30`) — 자동 결정 영구 금지, 반대 논거만 첨부해 소유자 승인 요청 |
 | `CACHED_ADVISORY_LOCKED` | `TIER_2` | `--ledger` 원장 멱등 캐시 적중 — 동일 PR/스택·`patchId`/`headSha` 기존 만장일치 판정(`cachedAdvisory`) 재사용, 패널 재기동 생략 및 `TIER_2` 잠금 유지 |
-| `RUN_ADVISORY_PANEL_LOCKED` | `TIER_2` | `Track A` 사전 심사 — `TIER_2` 잠금을 유지한 채 Carbon 4(폴백 Opus 5.5) + Astra 6.2 블라인드 패널 소집 |
+| `RUN_ADVISORY_PANEL_LOCKED` | `TIER_2` | `Track A` 사전 심사 — `TIER_2` 잠금을 유지한 채 Gemini 4 Carbon + Claude Opus 5.5 블라인드 패널 소집 |
 | `NEED_FACT_CHECK` | `TIER_1` | 핵심 객관 사실 누락(`>= 0.70`) — 추측 결정 중단, 호출 봇에 사실 확인 항목 반환 |
-| `FAST_PATH_SINGLE` | `TIER_0` | 가역적·저위험 단순 결정 — 2인 패널 생략, `tier0_auto` 모드에서 즉시 경량 처리 |
-| `RUN_BLIND_PANEL` | `TIER_0` / `TIER_1` | 정책 선호·설계 트레이드오프 — Carbon 4(일반 `TIER_1` Neon XHigh / 폴백 Opus 5.5) + Astra 6.2 블라인드 2인 패널 기동 |
+| `FAST_PATH_SINGLE` | `TIER_0` | 가역적·저위험 단순 결정 — 2인 패널 생략, `tier0_auto`/`delegated` 모드에서 즉시 경량 처리 |
+| `RUN_BLIND_PANEL` | `TIER_0` / `TIER_1` | 정책 선호·설계 트레이드오프 — Gemini 4 Carbon(일반 `TIER_1` Neon XHigh) × Claude Opus 5.5(폴백 Sonnet 5.5) 블라인드 2인 패널 기동 |
 | `ERROR_FALLBACK_MANUAL` | `TIER_2` | 시크릿 필드 감지, `advisoryOnly` PR 식별자 누락, 또는 Jev 호출 오류 — Fail-Closed로 소유자 수동 판단 전환 |
 
 ### 2.3 출력 JSON 예시 및 `PANEL_PROFILES` 기본 스펙
 
-`RUN_BLIND_PANEL` 또는 `RUN_ADVISORY_PANEL_LOCKED` 반환 시 `gate.panels`에는 코드 상수 `PANEL_PROFILES`가 그대로 포함됩니다(`Panelist C` 폐지, 2인 이종 블라인드 대결):
+`RUN_BLIND_PANEL` 또는 `RUN_ADVISORY_PANEL_LOCKED` 반환 시 `gate.panels`에는 코드 상수 `PANEL_PROFILES`가 그대로 포함됩니다(`Panelist C` 폐지, 순수 `Antigravity` 내 2인 이종 가문 블라인드 대결):
 
 ```json
 {
@@ -192,17 +195,16 @@ node ./src/decision-gate.mjs \
         "agent": "antigravity",
         "model": "gemini-4-carbon-high",
         "standardModel": "gemini-4-neon-xhigh",
-        "fallbackModel": "claude-opus-5-5-high",
         "effort": "high",
-        "lens": "architecture_policy_risk"
+        "lens": "아키텍처·정책 일관성·시스템 리스크"
       },
       "panelistB": {
-        "id": "astra-6.2",
-        "agent": "codex",
-        "model": "gpt-6.2-astra",
-        "fallbackModel": "gpt-6.2-sol",
+        "id": "opus-5.5",
+        "agent": "antigravity",
+        "model": "claude-opus-5-5-high",
+        "fallbackModel": "claude-sonnet-5-5-high",
         "effort": "high",
-        "lens": "engineering_implementation_maintainability"
+        "lens": "구현 타당성·보안 경계·엣지 케이스·반대 논거"
       }
     }
   }
@@ -213,14 +215,14 @@ node ./src/decision-gate.mjs \
 
 ## 3. `arbiter-eval.mjs` — 의사결정 위원회 Stage 3 합의 판정기
 
-Stage 2의 두 블라인드 패널(`panelA`: Carbon 4 / Neon XHigh / Opus 5.5, `panelB`: Astra 6.2; 레거시 `argon-4` 원장 호환)이 독립 제출한 JSON을 합산하여 최종 판정(`verdict`)을 내리고, `--append-log` 지정 시 정규화 메타데이터(`caseId`, `project`, `advisoryOnly`, `prNumber`, `headSha`, `patchId`, `prs[]` 등)와 함께 월별 감사 로그(`YYYY-MM.jsonl`)를 자동 기록합니다.
+Stage 2의 두 블라인드 패널(`panelA`: `carbon-4` / `neon-4`, `panelB`: `opus-5.5` / `sonnet-5.5`; 과거 `argon-4`·`astra-6.2` 레거시 원장 하위 호환)이 독립 제출한 JSON을 합산하여 최종 판정(`verdict`)을 내리고, `--append-log` 지정 시 정규화 메타데이터(`caseId`, `project`, `advisoryOnly`, `prNumber`, `headSha`, `patchId`, `prs[]` 등)와 함께 월별 감사 로그(`YYYY-MM.jsonl`)를 자동 기록합니다.
 
 ### 3.1 CLI 사용법 및 입력 JSON 포맷
 
 ```bash
 node ./src/arbiter-eval.mjs \
   --file /tmp/stage3-input.json \
-  --append-log /home/gon/.orca/bots/decision-arbiter/memory/decisions \
+  --append-log ~/.orca/bots/decision-arbiter/memory/decisions \
   --compact
 ```
 
@@ -239,7 +241,7 @@ node ./src/arbiter-eval.mjs \
     "evidence_gaps": []
   },
   "panelB": {
-    "panelist": "astra-6.2",
+    "panelist": "opus-5.5",
     "choice": "opt1",
     "confidence": 0.89,
     "recommended_tier": "TIER_0",
@@ -254,8 +256,8 @@ node ./src/arbiter-eval.mjs \
 ### 3.2 `mode` 옵션별 동작 차이
 
 - `"shadow"`: Phase 1 검증 모드 — `TIER_0` 만장일치여도 자동 확정하지 않고 `RECOMMEND_TO_OWNER` 반환.
-- `"tier0_auto"`: **Phase 2 표준 HOTL 모드** — `effectiveTier === "TIER_0"` & 만장일치(`UNANIMOUS_2`) & `evidence_gaps` 0건일 때 `AUTO_APPROVE_TIER_0` (`autoApproved: true`) 반환.
-- `"delegated"`: 소유자가 명시 위임한 특정 `TIER_1` 정책(`delegatedAllowed: true`)까지 자율 확정 확장.
+- `"tier0_auto"`: Phase 2 표준 HOTL 모드 — `effectiveTier === "TIER_0"` & 만장일치(`UNANIMOUS_2`) & `evidence_gaps` 0건일 때 `AUTO_APPROVE_TIER_0` (`autoApproved: true`) 반환.
+- `"delegated"`: **Phase 3 위임 모드** — 소유자가 명시 위임한 특정 `TIER_1` 정책(`delegatedAllowed: true`)까지 만장일치·근거 공백 0건 시 `AUTO_APPROVE_DELEGATED_TIER_1`로 자율 확정 확장.
 
 ---
 
@@ -426,7 +428,7 @@ node ./src/gon-stock03-eval.mjs briefing --file /path/to/morning-report.json --u
 node ./src/gon-stock03-eval.mjs replay \
   --observations /path/to/observations.json \
   --policy adaptive \
-  --repo /home/gon/llm-projects/gon-stock03
+  --repo ~/llm-projects/gon-stock03
 ```
 
 ### 8.2 도메인 Hard Gates 및 연속 지표 요약
@@ -440,7 +442,7 @@ node ./src/gon-stock03-eval.mjs replay \
 
 ## 9. `token-audit.mjs` — 실시간 0-토큰 실효 비용·컨텍스트 위생 감사기
 
-LLM을 전혀 호출하지 않고(`0 LLM Tokens`) 로컬 Codex 세션 JSONL(`~/.codex/sessions`), Antigravity 브레인 로그(`~/.gemini/antigravity-cli/brain`), 각 봇 `SOUL.md`/`MEMORY.md` 크기, `decision-arbiter` 결정 원장을 집계해 실효 토큰 비용과 위생 경보를 산출합니다. 전사 본문·비밀값·계좌 정보는 절대 출력하지 않습니다.
+LLM을 전혀 호출하지 않고(`0 LLM Tokens`) Antigravity 브레인 로그(`~/.gemini/antigravity-cli/brain` — `Gemini 4` 및 `Claude 5.5` 세션 포함), 각 봇 `SOUL.md`/`MEMORY.md` 크기, `decision-arbiter` 결정 원장(및 디스크에 남은 과거 히스토리 세션 로그 하위 호환)을 집계해 실효 토큰 비용과 위생 경보를 산출합니다. 전사 본문·비밀값·계좌 정보는 절대 출력하지 않습니다.
 
 ### 9.1 CLI 사용법
 
@@ -455,10 +457,10 @@ node ./src/token-audit.mjs --days 3 --compact
 ### 9.2 집계 원칙 및 주요 Export 함수
 
 - **실효 토큰 공식**: `effectiveTokens = uncachedInput + 0.1 * cachedInput + output`
-- **Codex 중복 제거**: 세션별 마지막 유효 `token_count.info.total_token_usage` 스냅샷만 채택하고 `reasoning_output_tokens`를 `output_tokens`에 이중 가산하지 않음.
-- **Antigravity 중복 제거**: `transcript.jsonl` 단일 소스만 집계(`transcript_full.jsonl`은 잘린 `Command Working Directory` 헤더 귀속 보조용으로만 참조)하고 동일 `step_index` 중복 라인을 제거.
+- **Antigravity 중복 제거 (주력)**: `transcript.jsonl` 단일 소스만 집계(`transcript_full.jsonl`은 잘린 `Command Working Directory` 헤더 귀속 보조용으로만 참조)하고 동일 `step_index` 중복 라인을 제거. `Panelist A`(`carbon-4`·`neon-4`)와 `Panelist B`(`opus-5.5`·`sonnet-5.5`) 워커를 모두 `panel:decision-arbiter-antigravity`로 정확히 귀속.
+- **과거 히스토리 로그 하위 호환**: 디스크의 레거시 세션 JSONL을 읽을 때도 마지막 누적 스냅샷만 채택해 에러 없이 통계에 병합.
 - **위생 경보(`hygiene`)**: `memoryWarnings`(`MEMORY.md > 3000B`), `coordinatorBloatWarnings`(총괄 세션 사용자 메시지 `>= 12`), `ledgerAudit`(PR 없는 `advisoryOnly` 오용 건수 및 중복 `PR@SHA` 키).
-- **주요 Export**: `runTokenAudit(options?)`, `parseCodexSessionFile(filePath)`, `parseAntigravitySessionDir(sessionDir)`, `auditBotPromptSizes(botsDir?, memoryWarnBytes?)`, `auditDecisionLedgers(decisionsDir?)`, `computeEffectiveTokens(...)`.
+- **주요 Export**: `runTokenAudit(options?)`, `parseAntigravitySessionDir(sessionDir)`, `parseCodexSessionFile(filePath)` *(레거시 호환)*, `auditBotPromptSizes(botsDir?, memoryWarnBytes?)`, `auditDecisionLedgers(decisionsDir?)`, `computeEffectiveTokens(...)`.
 
 ---
 
@@ -490,4 +492,4 @@ npm test
 # ✔ tests 50 / pass 50 / fail 0 (7개 테스트 스위트 전체 검증)
 ```
 
-- 역할·작업별 상세 모델 카탈로그, 쿼터 버킷 구조 및 폴백 정책은 **[`docs/MODEL_SELECTION_GUIDE.md`](./MODEL_SELECTION_GUIDE.md)**를 참조하세요.
+- 역할·작업별 상세 모델 카탈로그, 2원 쿼터 버킷 구조 및 폴백 정책은 **[`docs/MODEL_SELECTION_GUIDE.md`](./MODEL_SELECTION_GUIDE.md)**를 참조하세요.

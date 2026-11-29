@@ -80,7 +80,7 @@ test("1. Codex 세션 파서는 중간 스냅샷을 중복 합산하지 않고 �
   }
 });
 
-test("2. Antigravity 파서는 transcript_full을 이중 합산하지 않고 레거시(argon-4) 및 신규(carbon-4·opus-5-5·neon-4) Panelist A 워커를 모두 정확히 귀속한다", async () => {
+test("2. Antigravity 파서는 transcript_full을 이중 합산하지 않고 레거시(argon-4) 및 현행 Panelist A/B(carbon-4·neon-4·opus-5.5·sonnet-5.5) 워커를 모두 정확히 귀속한다", async () => {
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), "token-audit-ag-"));
   try {
     const cases = [
@@ -99,13 +99,19 @@ test("2. Antigravity 파서는 transcript_full을 이중 합산하지 않고 레
       {
         dir: "sess-opus",
         content:
-          'Command Working Directory: /home/gon/.orca/bots/decision-arbiter\nYour task ID is: t3\n{"panelist":"opus-5-5"}',
+          'Command Working Directory: /home/gon/.orca/bots/decision-arbiter\nYour task ID is: t3\nPanelist B {"panelist":"opus-5.5"}',
         model: "claude-opus-5-5-high",
+      },
+      {
+        dir: "sess-sonnet",
+        content:
+          'Command Working Directory: /home/gon/.orca/bots/decision-arbiter\nYour task ID is: t4\nPanelist B {"panelist":"sonnet-5.5"}',
+        model: "claude-sonnet-5-5-high",
       },
       {
         dir: "sess-neon",
         content:
-          'Command Working Directory: /home/gon/.orca/bots/decision-arbiter\nYour task ID is: t4\n{"panelist":"neon-4"}',
+          'Command Working Directory: /home/gon/.orca/bots/decision-arbiter\nYour task ID is: t5\n{"panelist":"neon-4"}',
         model: "gemini-4-neon-xhigh",
       },
     ];
@@ -165,8 +171,8 @@ test("2. Antigravity 파서는 transcript_full을 이중 합산하지 않고 레
       (b) => b.role === "panel:decision-arbiter-antigravity"
     );
     assert.ok(panelBucket);
-    assert.equal(panelBucket.sessions, 4);
-    assert.equal(panelBucket.effectiveTokens, 8500 * 4);
+    assert.equal(panelBucket.sessions, 5);
+    assert.equal(panelBucket.effectiveTokens, 8500 * 5);
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }

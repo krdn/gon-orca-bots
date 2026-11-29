@@ -2,11 +2,11 @@
 /**
  * 다중 봇 생태계 결정론적 토큰·캐시·컨텍스트 위생 감사기 (0 LLM Tokens).
  *
- * 설계 원칙 (Opus 5.5 × Astra 6.2 교차 검증 반영):
- * 1. Codex: 세션별 마지막 유효 `token_count.info.total_token_usage` 스냅샷만 채택해 중간 턴 중복 합산을 차단한다.
- *    `cached_input_tokens`는 `input_tokens`의 부분집합으로 처리하고 `reasoning_output_tokens`를 `output_tokens`에 이중 가산하지 않는다.
- * 2. Antigravity: `transcript.jsonl` 단일 소스만 집계(`transcript_full.jsonl` 이중 합산 금지, 헤더 귀속 확인에만 보조 참조)하며
+ * 설계 원칙 (이종 모델 가문 교차 검증 반영):
+ * 1. Antigravity (주력 — Google Gemini 4 · Anthropic Claude 5.5): `transcript.jsonl` 단일 소스만 집계(`transcript_full.jsonl` 이중 합산 금지, 헤더 귀속 확인에만 보조 참조)하며
  *    `step_index` 중복을 제거한 뒤 비캐시 `input_tokens`와 `cache_read_tokens`, `output_tokens`를 분리 합산한다.
+ * 2. Codex (과거 히스토리 로그 하위 호환): 세션별 마지막 유효 `token_count.info.total_token_usage` 스냅샷만 채택해 중간 턴 중복 합산을 차단한다.
+ *    `cached_input_tokens`는 `input_tokens`의 부분집합으로 처리하고 `reasoning_output_tokens`를 `output_tokens`에 이중 가산하지 않는다.
  * 3. 실효 토큰(`effectiveTokens`): 캐시 할인 가중치(`uncachedInput + 0.1 * cachedInput + output`)를 원시 총량과 병기해 과대평가를 방지한다.
  * 4. 보안: 전사 본문·쉘 인수·비밀값·계좌/잔고 정보는 절대 출력하지 않고 순수 통계·경보 코드만 반환한다.
  */
@@ -182,8 +182,9 @@ export function parseCodexSessionFile(filePath) {
   };
 }
 
-/** decision-arbiter Antigravity 패널 워커 식별자 패턴 (레거시 argon-4 및 현역 carbon-4·opus-5-5·neon-4 포함) */
-const ARBITER_PANELIST_ID_PATTERN = /\b(?:argon-4|carbon-4|opus-5[.-]5|neon-4|neon-xhigh)\b/i;
+/** decision-arbiter Antigravity 패널 워커 식별자 패턴 (현행 carbon-4·neon-4·opus-5.5·sonnet-5.5 및 레거시 argon-4 포함) */
+const ARBITER_PANELIST_ID_PATTERN =
+  /\b(?:argon-4|carbon-4|opus-5[.-]5|sonnet-5[.-]5|neon-4|neon-xhigh)\b/i;
 
 /**
  * Antigravity 헤더 텍스트로부터 정확한 역할을 분류한다(문자열 오탐 방지).
@@ -199,6 +200,7 @@ export function classifyAntigravityRole(headerText) {
     h.includes("Your task ID is:");
   const hasPanelistCue =
     h.includes("Panelist A") ||
+    h.includes("Panelist B") ||
     h.includes('"panelist"') ||
     ARBITER_PANELIST_ID_PATTERN.test(h);
 
@@ -206,6 +208,7 @@ export function classifyAntigravityRole(headerText) {
     isDispatchedWorker &&
     (cwd.includes("/.orca/bots/decision-arbiter") ||
       h.includes("Panelist A") ||
+      h.includes("Panelist B") ||
       (h.includes('"panelist"') && ARBITER_PANELIST_ID_PATTERN.test(h))) &&
     hasPanelistCue
   ) {

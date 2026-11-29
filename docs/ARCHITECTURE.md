@@ -8,7 +8,7 @@
 
 | 핵심 축 | 기존 방식의 한계 | `gon-orca-bots`의 엔지니어링 해법 |
 | --- | --- | --- |
-| **1. Human on the Loop**<br>*(루프 위의 인간)* | **Human-in-the-Loop(HITL)**: 사소한 문서·테스트 변경까지 매번 인간 승인을 기다려 작업이 멈추거나, 반대로 무제약 자율 실행 시 에이전트가 스펙을 벗어나 '산으로 가는' 드리프트 발생 | **Bounded Autonomy(경계 내 자율성)**: `Goal`(수용 기준) · `Automation`(이벤트/스케줄 트리거) · `Action`(`TIER_0` 자율 실행 한도) · `Governance`(코드 진리표 Hard Gate & 3중 물리 울타리)로 24시간 안전 가동 |
+| **1. Human on the Loop**<br>*(루프 위의 인간)* | **Human-in-the-Loop(HITL)**: 사소한 문서·테스트 변경까지 매번 인간 승인을 기다려 작업이 멈추거나, 반대로 무제약 자율 실행 시 에이전트가 스펙을 벗어나 '산으로 가는' 드리프트 발생 | **Bounded Autonomy(경계 내 자율성)**: `Goal`(수용 기준) · `Automation`(이벤트/스케줄 트리거) · `Action`(`TIER_0`·만장일치 `TIER_1` 자율 한도) · `Governance`(코드 진리표 Hard Gate & 3중 물리 울타리)로 24시간 안전 가동 |
 | **2. Human Attention**<br>*(인간의 주의력 최적화)* | 에이전트는 무한히 확장 가능하지만 **인간의 검토 시간은 가장 희소한 병목**임. 중간 인사 메일·루틴 승인 알림이 쌓이면 정작 중요한 의사결정 품질이 저하됨 | **95% 무개입 다이제스트 + 5% Taste 집중**: 객관적 기술 정답이 있는 95%는 자율 처리 후 3줄 요약으로 묶고, 인간은 **5%의 Taste(안목·매력도·정책 방향성·Hard Gate)**에만 개입 |
 | **3. Evaluation**<br>*(정량적 평가 체계)* | `PASS` / `FAIL` 이진 테스트만으로는 변경이 어제보다 나아졌는지 기울기(Gradient)를 알 수 없으며, 문체·UX·설계 품격 같은 인간의 암묵지가 프롬프트에만 머묾 | **Product-level Loss Function**: `Hard Gate(0/1)` 승수 위에 결정론 정량 지표와 **TypeSafe Jev 보정 확률(`noul` 0.0~1.0)**을 결합해 `0.00 ~ 100.00` 연속 스칼라 점수 산출 |
 | **4. Hill Climbing**<br>*(재귀적 자가 개선 RSI)* | 1회성 생성 후 사람이 직접 시행착오를 반복하며 프롬프트·파라미터를 수동 튜닝함. 에이전트 자율 튜닝 시 테스트 삭제·과적합(Goodhart's Law) 위험 존재 | **Keep-or-Revert + 4중 방어**: 격리 자식 브랜치에서 단일 가설 수정 후 평가기 `SHA-256` 해시·허용 경로·`Train/Holdout` 동반 통과 시에만 `Keep`, 아니면 즉시 `git reset --hard` `Revert` |
@@ -17,24 +17,24 @@
 
 ## 2. 전체 시스템 계층 및 상호작용 구조
 
-시스템은 **① 전 프로젝트 공용 계층(100% 공유)**과 **② 프로젝트별 인스턴스 계층(프로파일 기반 스캐폴딩)**의 2계층으로 분리됩니다.
+시스템은 **① 전 프로젝트 공용 계층(100% 공유)**과 **② 프로젝트별 인스턴스 계층(프로파일 기반 스캐폴딩)**의 2계층으로 분리되며, 모든 봇과 워커는 **순수 `Antigravity` 단일 런타임** 위에서 동작합니다.
 
 ```mermaid
 flowchart TB
     Owner["👤 소유자 (Human on the Loop)\n5% Taste 결정 · Tier 2 Hard Gate 최종 승인"]
 
     subgraph Global["🌐 계층 1: 전 프로젝트 공용 인프라 (재생성 불필요 · 100% 공유)"]
-        Factory["bot:생성봇\n(다중 봇 토폴로지 설계 · 생성 카드 발행)"]
-        Arbiter["bot:decision-arbiter\n(Hydrogen 본체 · Stage 1 Jev → Stage 2 Carbon/Neon/Opus + Astra 블라인드 → Stage 3 합의)"]
+        Factory["bot:생성봇\n(Antigravity · 다중 봇 토폴로지 설계 · 생성 카드 발행)"]
+        Arbiter["bot:decision-arbiter\n(Hydrogen 본체 · Stage 1 Jev → Stage 2 Gemini 4 Carbon/Neon × Claude Opus/Sonnet 5.5 블라인드 → Stage 3 합의)"]
         TasteDB[("taste-ledger.jsonl\n(소유자 선택·기각 사유 → Jev 루브릭 변환)")]
     end
 
-    subgraph Project["📦 계층 2: 프로젝트별 역할 분담 봇 세트 (3봇 ~ 6봇)"]
+    subgraph Project["📦 계층 2: 프로젝트별 역할 분담 봇 세트 (순수 Antigravity · 3봇 ~ 6봇)"]
         Orch["<proj>-orchestrator\n(Gemini 4 Neon XHigh 주력 / 초대형 Carbon High · 총괄 조율)"]
-        Core["<proj>-core\n(Codex GPT-6.2 Astra · 백엔드/보안/CI)"]
+        Core["<proj>-core\n(Gemini 4 Neon High/XHigh · 고위험 Carbon High · 백엔드/보안/CI)"]
         UI["<proj>-ui\n(Gemini 4 Neon High · 화면/접근성/E2E)"]
-        Rev["<proj>-reviewer\n(일반 Neon High/XHigh · 고위험 Carbon/Opus 5.5 · 문서 Hydrogen · 작성 계열 반전 정적 감사)"]
-        Ops["<proj>-ops\n(Codex GPT-6.2 Sol · 장후 동기화/드리프트 점검)"]
+        Rev["<proj>-reviewer\n(기동·문서 Hydrogen · 일반 Claude Sonnet 5.5 · 고위험 Claude Opus 5.5 · 작성 가문 반전 정적 감사)"]
+        Ops["<proj>-ops\n(Gemini 4 Hydrogen Medium/High · 장후 동기화/드리프트 점검)"]
     end
 
     subgraph Engine["⚙️ 계층 3: 결정론적 코어 스크립트 엔진 (src/ · 10종)"]
@@ -75,29 +75,28 @@ flowchart TB
 
 ### 3.1 트리아지 라우터 (`triage-router.mjs`) 진리표
 
-| 우선순위 | 조건 | 반환 `action` | 실행 에이전트 (`primaryWorker`) | 감사 에이전트 (`reviewWorker`) | 비고 |
+| 우선순위 | 조건 | 반환 `action` | 실행 워커 (`primaryWorker`) | 감사 워커 (`reviewWorker`) | 비고 |
 | :---: | --- | --- | --- | --- | --- |
-| **0** | `pr_opened` / `pr_pushed` + `files` 존재 | *(경로 결정론 단락)* | 파일 경로 정규식(`pathRules`)으로 도메인 즉시 확정 | 반대 계열 자동 배정 | **Jev 호출 생략 (0ms, 토큰 0)** |
+| **0** | `pr_opened` / `pr_pushed` + `files` 존재 | *(경로 결정론 단락)* | 파일 경로 정규식(`pathRules`)으로 도메인 즉시 확정 | 반대 가문 자동 배정 | **Jev 호출 생략 (0ms, 토큰 0)** |
 | **1** | `touches_hard_gate >= 0.70` | `BLOCK_REQUIRE_USER_APPROVAL` | `null` (기동 차단) | `null` | 소유자 사전 승인 필수 |
 | **2** | `0.30 < touches_hard_gate < 0.70` | `ASK_USER_CLARIFICATION` | `null` (기동 보류) | `null` | 경계 구간 안전 확인 |
-| **3** | `bug_ci_debug` & `ci_is_infra >= 0.70` & 비핵심 도메인 | `INSPECT_AND_RERUN_CI` | `codex / gpt-6.2-sol (medium)` | `null` | 코드 수정 워커 생성 방지 |
-| **4** | 핵심 고위험 도메인 (`criticalDomainKey`) + 설계 단계 (`planning_design`) | `DISPATCH_ISOLATED_WORKER` | `antigravity / gemini-4-carbon-high` | `codex / gpt-6.2-astra (high)` | 독점 리소스 잠금 활성화 (`triage-router.mjs` 규칙 3) |
-| **5** | 핵심 고위험 도메인 (`criticalDomainKey`) + 구현/디버깅 | `DISPATCH_ISOLATED_WORKER` | `codex / gpt-6.2-astra (high)` | `antigravity / gemini-4-carbon-high` | 독점 리소스 잠금 활성화 (`triage-router.mjs` 규칙 3) |
-| **6** | `ui_ux_frontend` 도메인 | `DISPATCH_ISOLATED_WORKER` | `antigravity / gemini-4-neon-high` | `codex / gpt-6.2-astra (high)` | `useOrcaBrowser: true` (`triage-router.mjs` 규칙 4) |
-| **7a** | `backend_general` 일반 백엔드·테스트 (`argonDesignAudit = false`) | `DISPATCH_ISOLATED_WORKER` | `codex / gpt-6.2-astra (high)` | `antigravity / gemini-4-neon-high` | 일반 백엔드 `Carbon` 대비 32% 쿼터 절감 (`triage-router.mjs` 규칙 5) |
-| **7b** | 대형 설계·마이그레이션 감사 포함 (`argonDesignAudit = true`) | `DISPATCH_ISOLATED_WORKER` | `codex / gpt-6.2-astra (high)` | `antigravity / gemini-4-carbon-high` | 스키마·매매계약·설계 변경 시 `Carbon` 적대적 감사 승격 (`triage-router.mjs` 규칙 5) |
-| **8** | 순수 문서·일상 유지보수 (`docs_chore`, 설계 감사 없음) | `DISPATCH_LIGHTWEIGHT` | `codex / gpt-6.2-sol (medium)` | `null` | 경량 처리 (`ops` 봇 배정, `triage-router.mjs` 규칙 6) |
+| **3** | `bug_ci_debug` & `ci_is_infra >= 0.70` & 비핵심 도메인 | `INSPECT_AND_RERUN_CI` | `antigravity / gemini-4-hydrogen-medium` | `null` | 코드 수정 워커 생성 방지 (`triage-router.mjs` 규칙 2) |
+| **4** | 핵심 고위험 도메인 (`criticalDomainKey`) — 설계·구현·디버깅 | `DISPATCH_ISOLATED_WORKER` | `antigravity / gemini-4-carbon-high` | `antigravity / claude-opus-5-5-high` | 독점 리소스 잠금 활성화 (`triage-router.mjs` 규칙 3) |
+| **5** | `ui_ux_frontend` 도메인 | `DISPATCH_ISOLATED_WORKER` | `antigravity / gemini-4-neon-high` | `antigravity / claude-sonnet-5-5-high` | `useOrcaBrowser: true` (`triage-router.mjs` 규칙 4) |
+| **6a** | `backend_general` 일반 백엔드·테스트 (`argonDesignAudit = false`) | `DISPATCH_ISOLATED_WORKER` | `antigravity / gemini-4-neon-high` | `antigravity / claude-sonnet-5-5-high` | 일반 백엔드 `Carbon` 대비 32% 쿼터 절감 + 3P 고속 감사 (`triage-router.mjs` 규칙 5) |
+| **6b** | 대형 설계·마이그레이션 감사 포함 (`argonDesignAudit = true`) | `DISPATCH_ISOLATED_WORKER` | `antigravity / gemini-4-neon-xhigh` | `antigravity / claude-opus-5-5-high` | 스키마·매매계약·설계 변경 시 `Neon XHigh` 정밀 구현 + `Claude Opus 5.5` 적대적 감사 승격 (`triage-router.mjs` 규칙 5) |
+| **7** | 순수 문서·일상 유지보수 (`docs_chore`, 설계 감사 없음) | `DISPATCH_LIGHTWEIGHT` | `antigravity / gemini-4-hydrogen-medium` | `null` | 경량 처리 (`ops` 봇 배정, `triage-router.mjs` 규칙 6) |
 | **예외** | Jev 타임아웃(35s)·파싱 오류·잘못된 프로파일 | `ERROR_FALLBACK_MANUAL` | `null` (Fail-Closed) | `null` | 수동 판단 전환 |
 
 > **위험도 바닥값 강제 (Floor Clamp & Fail-Safe 미분류 격상)**: 자연어 설명이 *"문서 오타 수정"*처럼 보이더라도 실제 변경 파일 목록(`files`, rename 전후 `previous_filename`/`oldPath` 포함)에 `Dockerfile`, `.github/workflows/*`, `.github/actions/*`, `package.json`, `.env` 등 명시적 순수 문서 허용 목록 밖 파일이 하나라도 포함되면 코드가 Jev 판단을 덮어써 강제로 `backend_general` 또는 `criticalDomainKey`로 격상합니다. 또한 `docs/plans|adr|architecture/*` 단독 변경은 `planDocOnlyDesignAudit: true`로 구분해 선행 원장 승인이 있는 경우 중복 패널을 생략할 수 있게 합니다(`--compact` 단일 행 출력 지원).
 
 ---
 
-## 4. `Antigravity + Codex` 2원 교차검증 및 의사결정 위원회 (`decision-arbiter`)
+## 4. 순수 `Antigravity` (`Gemini 4 ↔ Claude 5.5`) 이종 가문 교차검증 및 의사결정 위원회 (`decision-arbiter`)
 
-단일 모델 계열이 코드를 짜고 같은 계열 모델이 리뷰하면 동일한 맹점(Blind Spot)을 공유하는 **자기 검증 오류(Self-Review Bias)**가 발생합니다. 이를 막기 위해 전 생태계를 **Google `Antigravity`(Gemini 4 계열)**와 **OpenAI `Codex`(GPT-6.2 계열)**의 이종 대칭 구조로 운용합니다.
+단일 모델 가문이 코드를 짜고 같은 가문 모델이 리뷰하면 동일한 맹점(Blind Spot)을 공유하는 **자기 검증 오류(Self-Review Bias)**가 발생합니다. 이를 막기 위해 단일 런타임(`Antigravity`) 안에서 **Google `Gemini 4` 가문(공유 버킷)**과 **Anthropic `Claude 5.5` 가문(독립 3P 버킷)**의 이종 가문 대칭 반전 구조로 전 생태계를 운용합니다.
 
-### 4.1 3단계 의사결정 파이프라인 (`Phase 2 — Bounded HOTL: tier0_auto`)
+### 4.1 3단계 의사결정 파이프라인 (`Phase 3 — Delegated TIER_1`)
 
 1. **Stage 1 (`decision-gate.mjs`)**:
    - **보안 입력 차단**: `secret`, `token`, `password`, `api_key`, `cano`, `account_no`, `order_no` 키가 패킷 어디에든 존재하면 Jev 호출 전에 즉시 `ERROR_FALLBACK_MANUAL`(`TIER_2`)로 차단합니다.
@@ -108,30 +107,29 @@ flowchart TB
      - 가역적(`>= 0.70`) & 저위험(`low_risk_chore`) & 정책 선호 아님(`< 0.30`) & 패널 불필요(`< 0.30`) → `FAST_PATH_SINGLE` (`TIER_0`)
      - 그 외 → `RUN_BLIND_PANEL` (`TIER_0` 또는 `TIER_1`)
 2. **Stage 2 (블라인드 2인 독립 패널, 본체 `Gemini 4 Hydrogen High` 조율)**:
-   - **Panelist A**: 고위험·`Track A` `antigravity / gemini-4-carbon-high` (Gemini 쿼터 압박 시 독립 3P 버킷 `claude-opus-5-5-high`), 일반 `TIER_1` `antigravity / gemini-4-neon-xhigh` (아키텍처·정책 일관성·보안 리스크 렌즈)
-   - **Panelist B**: `codex / gpt-6.2-astra` (구현 타당성·유지보수성·엣지 케이스 렌즈, 쿼터 한도 시 `gpt-6.2-sol`)
+   - **Panelist A (`Google Gemini 4` 가문 · Gemini 공유 버킷)**: 고위험·`Track A` `antigravity / gemini-4-carbon-high`, 일반 `TIER_1` 표준 설계 `antigravity / gemini-4-neon-xhigh` (`아키텍처·정책 일관성·시스템 리스크` 렌즈)
+   - **Panelist B (`Anthropic Claude 5.5` 가문 · 독립 3P 버킷)**: 고위험·`Track A` 및 코드·계약·보안 `antigravity / claude-opus-5-5-high`, 일반 표준·경량 또는 쿼터 절약 폴백 `antigravity / claude-sonnet-5-5-high` (`구현 타당성·보안 경계·엣지 케이스·반대 논거` 렌즈)
    - 두 워커는 서로의 의견을 볼 수 없으며 동일한 고정 선택지 키(`opt1`, `opt2`)에 대해 근거·필수 조건(`must_have_conditions`)·가장 강한 반대 논거(`strongest_counterargument`)·근거 공백(`evidence_gaps`)을 제출합니다.
 3. **Stage 3 (`arbiter-eval.mjs`)**:
    - `--append-log <결정원장디렉터리>` 및 `--compact` 플래그로 합의 판정과 정규화 PR 메타데이터(`prs[]`, `patchId`, `headSha`)를 월별 원장(`YYYY-MM.jsonl`)에 단일 호출로 자동 기록합니다.
    - **보수적 등급 상향**: $\text{effectiveTier} = \max(\text{Stage1 Tier}, \text{Panel A Tier}, \text{Panel B Tier})$
    - **`TIER_2` 영구 잠금**: 만장일치 여부와 무관하게 무조건 `LOCK_OWNER_APPROVAL_ONLY` (`autoApproved: false`).
-   - **`TIER_0` 자율 확정 (`mode: "tier0_auto"`)**: `A.choice === B.choice` 만장일치이고 `effectiveTier === "TIER_0"`이며 `evidenceGaps.length === 0`일 때만 `AUTO_APPROVE_TIER_0` (`autoApproved: true`)로 즉시 통과합니다.
+   - **`TIER_0` 및 위임 `TIER_1` 자율 확정**: `A.choice === B.choice` 만장일치이고 `evidenceGaps.length === 0`일 때 `TIER_0`는 `AUTO_APPROVE_TIER_0`, `mode: "delegated"` & `delegatedAllowed: true`의 `TIER_1`은 `AUTO_APPROVE_DELEGATED_TIER_1`로 즉시 통과합니다.
    - **불일치 즉시 회부 (`Panelist C` 폐지)**: `A.choice !== B.choice`이면 제3 모델 다수결로 소수 의견을 덮지 않고, 양측 반대 논거를 모두 보존해 `ESCALATE_OWNER_SPLIT`으로 소유자에게 회부합니다.
 
-### 4.2 3원 독립 쿼터 버킷 분산 아키텍처 및 단일 추론 모델 원칙
+### 4.2 2원 독립 쿼터 버킷 분산 아키텍처 및 단일 추론 모델 원칙
 
-단일 프로바이더의 5시간·주간 쿼터 고갈로 전체 파이프라인이 정지하거나 자기 검증(Self-Review)으로 퇴행하는 문제를 막기 위해, 모델 배치는 **3개의 물리적으로 분리된 쿼터 버킷**을 기준으로 분산 설계합니다.
+단일 쿼터 풀의 5시간·주간 한도 고갈로 전체 파이프라인이 정지하거나 자기 검증(Self-Review)으로 퇴행하는 문제를 막기 위해, 순수 `Antigravity` 런타임 안에서 **물리적으로 분리된 2개의 독립 쿼터 버킷**을 대칭 운용합니다.
 
-1. **`Gemini Models` 공유 버킷 (`gemini-5h` + `gemini-weekly`)**:
+1. **`Gemini Models` 공유 버킷 (`gemini-5h` + `gemini-weekly` · Google 가문)**:
    - `Gemini 4 Carbon`(Tier S, 고단가 플래그십) · `Gemini 4 Neon`(Tier A+, `Carbon` 대비 비용 32% 절감 주력) · `Gemini 4 Hydrogen`(Tier B, 초저단가 고속 실행기)이 토큰 단가 비례로 동일 풀을 공유합니다.
-   - 따라서 패킷 중계 본체(`decision-arbiter`)는 `Hydrogen (High)`으로, 일상 조율·일반 PR 감사·UI·정기 분석은 `Neon (High/XHigh)`으로 분리하고, `Carbon (High)`은 고위험 KIS·원장·보안·`Track A` 적대적 감사에만 집중 배정합니다.
-2. **`Claude and GPT models` 파트너 3P 독립 버킷 (`3p-5h` + `3p-weekly`)**:
-   - `Antigravity`를 통해 호출되지만 `Gemini` 버킷을 **0% 소모**합니다. Gemini 한도 압박 시 고위험 감사·`Panelist A`를 `Claude Opus 5.5 (High)`로 전환하고, `Codex` 한도 도달 시 `Antigravity` 작성 PR의 이종 리뷰어로 `Claude Sonnet 5.5 (High)`를 투입해 **Self-Review 금지 불변식**을 유지합니다.
-3. **`Codex` 프로바이더 독립 버킷 (`gpt-6.2-astra` · `gpt-6.2-sol`)**:
-   - 백엔드·원장 구현(`core`), 일상 운영(`ops`), `Antigravity` 작성물 정적 감사(`Panelist B` 포함)를 독립 버킷으로 분담합니다.
+   - 총괄(`orchestrator`), 백엔드(`core`), UI(`ui`), 운영(`ops`), 분석(`analyst`), 위원회 본체(`decision-arbiter`) 및 `Panelist A`가 이 버킷을 역할별 적정 티어(`Hydrogen` / `Neon` / `Carbon`)로 분담합니다.
+2. **`Claude & GPT` 파트너 3P 독립 버킷 (`3p-5h` + `3p-weekly` · Anthropic 가문)**:
+   - 동일한 `Antigravity` 런타임에서 실행되지만 `Gemini` 버킷을 **0% 소모**합니다.
+   - 독립 PR 감사(`reviewer`: 일반 `Claude Sonnet 5.5 High` · 고위험/설계 `Claude Opus 5.5 High`)와 의사결정 위원회 `Panelist B`(`Claude Opus 5.5 High` / `Sonnet 5.5 High`)를 전담해 **이종 모델 가문 교차검증**과 **쿼터 풀 격리**를 동시에 보장합니다. 반대로 `Claude 5.5`가 폴백 구현을 수행한 PR은 `Gemini 4 Carbon/Neon`이 반전 감사합니다.
 
-> **코디네이터 단일 추론 모델 채택 근거 (`Orchestrator` 이원화 모드 지양)**: `Orchestrator (Neon/Carbon)` 2-Phase 모드는 `exit_plan_mode` 이후 경량 실행기로 제어권을 위임하며 실측 스텝의 59%가 강등 구간에서 실행됩니다. 다중 봇 코디네이터처럼 Hard Gate, 브랜치 보호, 정교한 `orca` CLI 플래그 제어가 필수인 역할에서는 강등 구간의 제약 누락과 플래너 역핸드오프 루프로 오히려 총 토큰이 증가하므로, **모든 Orca 코디네이터·감사·패널 워커는 단일 추론 모델(`Neon XHigh`, `Carbon High`, `Hydrogen High`) 직접 지정을 원칙**으로 합니다.  
-> 전체 27종 모델 카탈로그, 2026-11-30 단종 대응, 344세션 실측 통계 및 역할별 상세 폴백 체인은 **[모델 정밀 분석 및 최적 선택 가이드 (`docs/MODEL_SELECTION_GUIDE.md`)](./MODEL_SELECTION_GUIDE.md)**를 참조하세요.
+> **코디네이터 단일 추론 모델 채택 근거 (`Orchestrator` 이원화 모드 지양)**: `Orchestrator (Neon/Carbon)` 2-Phase 모드는 `exit_plan_mode` 이후 경량 실행기로 제어권을 위임하며 실측 스텝의 59%가 강등 구간에서 실행됩니다. 다중 봇 코디네이터처럼 Hard Gate, 브랜치 보호, 정교한 `orca` CLI 플래그 제어가 필수인 역할에서는 강등 구간의 제약 누락과 플래너 역핸드오프 루프로 오히려 총 토큰이 증가하므로, **모든 Orca 코디네이터·감사·패널 워커는 단일 추론 모델(`Neon XHigh`, `Carbon High`, `Hydrogen High`, `Claude Opus/Sonnet 5.5 High`) 직접 지정을 원칙**으로 합니다.  
+> 현역 19종 모델 카탈로그, 단종 8종 대응, Antigravity 런타임 실측 통계 및 역할별 상세 폴백 체인은 **[모델 정밀 분석 및 최적 선택 가이드 (`docs/MODEL_SELECTION_GUIDE.md`)](./MODEL_SELECTION_GUIDE.md)**를 참조하세요.
 
 ---
 

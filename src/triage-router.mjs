@@ -687,28 +687,30 @@ function readChoiceValue(answers, key, validSet) {
 }
 
 /**
- * 실제 구현을 수행한 에이전트 계열과 반대되는 이종 감사 워커를 반환한다(폴백 시 Self-Review 원천 차단).
- * - `antigravity` 구현물 → `codex / gpt-6.2-astra` (폴백 `gpt-6.2-sol`; Codex 쿼터 한도 시 독립 3P 버킷 `antigravity / claude-sonnet-5-5-high` 폴백 가능)
- * - `codex` 등 구현물 → 기본 고위험 안전값 `antigravity / gemini-4-carbon-high` (폴백 `claude-opus-5-5-high`),
- *   `options.highRisk === false`인 일반 백엔드·테스트 작업은 `gemini-4-neon-high` 반환
- * @param {"antigravity" | "codex" | string} actualPrimaryAgent
+ * 실제 구현을 수행한 모델 가문과 반대되는 이종 모델 가문 감사 워커를 반환한다(순수 Antigravity 단일 런타임 내 Self-Review 원천 차단).
+ * - `Claude` 가문 구현물(`"claude"`, `"claude-opus-5-5-high"`, `"antigravity|claude-sonnet-5-5-high"` 등) → 반대 가문 `Google Gemini 4` 반환:
+ *   기본 고위험 안전값 `gemini-4-carbon-high`, `options.highRisk === false`인 일반 작업은 `gemini-4-neon-high` (폴백 `gemini-4-neon-xhigh`)
+ * - 그 외 기본(`Gemini` 가문 구현물: `"gemini"`, `"antigravity"`, `"antigravity|gemini-4-neon-high"` 등) → 반대 가문 `Anthropic Claude 5.5`(독립 3P 버킷) 반환:
+ *   기본 고위험 안전값 `claude-opus-5-5-high` (폴백 `claude-sonnet-5-5-high`), `options.highRisk === false`인 일반 작업은 `claude-sonnet-5-5-high` (폴백 `gemini-4-carbon-high`)
+ * @param {string} actualModelOrFamily
  * @param {{ highRisk?: boolean }} [options]
  * @returns {{ agent: string, model: string, fallbackModel?: string, effort: string }}
  */
-export function resolveCrossReviewer(actualPrimaryAgent, options = {}) {
-  if (actualPrimaryAgent === "antigravity") {
-    // Codex 쿼터 한도 도달 시 독립 3P 버킷(antigravity / claude-sonnet-5-5-high) 폴백 가능
+export function resolveCrossReviewer(actualModelOrFamily, options = {}) {
+  const normalized = String(actualModelOrFamily ?? "").toLowerCase();
+  if (normalized.includes("claude")) {
     return {
-      agent: "codex",
-      model: "gpt-6.2-astra",
-      fallbackModel: "gpt-6.2-sol",
+      agent: "antigravity",
+      model: options?.highRisk === false ? "gemini-4-neon-high" : "gemini-4-carbon-high",
+      fallbackModel: "gemini-4-neon-xhigh",
       effort: "high",
     };
   }
   return {
     agent: "antigravity",
-    model: options?.highRisk === false ? "gemini-4-neon-high" : "gemini-4-carbon-high",
-    fallbackModel: "claude-opus-5-5-high",
+    model: options?.highRisk === false ? "claude-sonnet-5-5-high" : "claude-opus-5-5-high",
+    fallbackModel:
+      options?.highRisk === false ? "gemini-4-carbon-high" : "claude-sonnet-5-5-high",
     effort: "high",
   };
 }
@@ -826,7 +828,7 @@ export function decideRoute(answers, profileInput) {
       reviewBot: null,
       requiresUserApproval: false,
       worktreeMode: "none",
-      primaryWorker: { agent: "codex", model: "gpt-6.2-sol", effort: "medium" },
+      primaryWorker: { agent: "antigravity", model: "gemini-4-hydrogen-medium", effort: "medium" },
       reviewWorker: null,
       argonDesignAudit: false,
       singleKisSessionLock: false,
@@ -836,17 +838,11 @@ export function decideRoute(answers, profileInput) {
     };
   }
 
-  // 규칙 3: 핵심 보안·인프라·원장·DB 경계 (Antigravity ↔ Codex 이종 교차 검증)
+  // 규칙 3: 핵심 보안·인프라·원장·DB 경계 (Gemini 4 Carbon 설계·구현 ↔ Claude Opus 5.5 이종 가문 교차 검증)
   if (isCriticalDomain) {
-    const primaryWorker =
-      workStage === "planning_design"
-        ? { agent: "antigravity", model: "gemini-4-carbon-high", effort: "high" }
-        : { agent: "codex", model: "gpt-6.2-astra", effort: "high" };
-    // 구현/설계 모델과 동일 계열의 자기 리뷰 금지
-    const reviewWorker =
-      primaryWorker.agent === "antigravity"
-        ? { agent: "codex", model: "gpt-6.2-astra", effort: "high" }
-        : { agent: "antigravity", model: "gemini-4-carbon-high", effort: "high" };
+    const primaryWorker = { agent: "antigravity", model: "gemini-4-carbon-high", effort: "high" };
+    // 동일 모델 가문 자기 리뷰 금지 — 반대 가문(Anthropic Claude 5.5 독립 3P 버킷) 최상위 감사 배정
+    const reviewWorker = { agent: "antigravity", model: "claude-opus-5-5-high", effort: "high" };
 
     return {
       action: "DISPATCH_ISOLATED_WORKER",
@@ -869,18 +865,18 @@ export function decideRoute(answers, profileInput) {
     };
   }
 
-  // 규칙 4: UI/UX 프론트엔드 화면·접근성 영역 (Antigravity 구현 ↔ Codex 교차 감사)
+  // 규칙 4: UI/UX 프론트엔드 화면·접근성 영역 (Gemini 4 Neon 구현 ↔ Claude Sonnet 5.5 이종 가문 교차 감사)
   if (riskDomain === "ui_ux_frontend") {
     return {
       action: "DISPATCH_ISOLATED_WORKER",
-      reason: "UI/UX 화면 작업으로 Neon 구현·Orca 브라우저 실측과 Astra 이종 교차 리뷰 배정",
+      reason: "UI/UX 화면 작업으로 Neon 구현·Orca 브라우저 실측과 Claude Sonnet 5.5 이종 가문 교차 리뷰 배정",
       profile: profile.project,
       targetBot: uiBot,
       reviewBot: reviewerBot,
       requiresUserApproval: false,
       worktreeMode: "new-child",
       primaryWorker: { agent: "antigravity", model: "gemini-4-neon-high", effort: "high" },
-      reviewWorker: { agent: "codex", model: "gpt-6.2-astra", effort: "high" },
+      reviewWorker: { agent: "antigravity", model: "claude-sonnet-5-5-high", effort: "high" },
       argonDesignAudit,
       singleKisSessionLock: false,
       exclusiveResourceLock: false,
@@ -891,14 +887,17 @@ export function decideRoute(answers, profileInput) {
 
   // 규칙 5: 일반 백엔드·테스트·스크립트 영역 또는 대형 설계 감사가 필요한 문서/설정
   if (riskDomain === "backend_general" || argonDesignAudit) {
-    const reviewWorker = argonDesignAudit
-      ? { agent: "antigravity", model: "gemini-4-carbon-high", effort: "high" }
+    const primaryWorker = argonDesignAudit
+      ? { agent: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh" }
       : { agent: "antigravity", model: "gemini-4-neon-high", effort: "high" };
+    const reviewWorker = argonDesignAudit
+      ? { agent: "antigravity", model: "claude-opus-5-5-high", effort: "high" }
+      : { agent: "antigravity", model: "claude-sonnet-5-5-high", effort: "high" };
     const reason = argonDesignAudit
       ? riskDomain === "docs_chore"
-        ? "대형 설계·마이그레이션 감사가 포함되어 Astra 정밀 작성과 Carbon 이종 교차 리뷰로 승격 배정"
-        : "대형 설계·마이그레이션 감사가 포함된 백엔드 작업으로 Astra 구현과 Carbon 이종 교차 리뷰 배정"
-      : "일반 백엔드·테스트 작업으로 Astra 구현과 Neon 이종 교차 리뷰 배정";
+        ? "대형 설계·마이그레이션 감사가 포함되어 Neon XHigh 정밀 작성과 Claude Opus 5.5 이종 가문 교차 리뷰로 승격 배정"
+        : "대형 설계 감사가 포함된 백엔드 작업으로 Neon XHigh 구현과 Claude Opus 5.5 이종 가문 교차 리뷰 배정"
+      : "일반 백엔드·테스트 작업으로 Neon 구현과 Claude Sonnet 5.5 이종 가문 교차 리뷰 배정";
 
     return {
       action: "DISPATCH_ISOLATED_WORKER",
@@ -908,7 +907,7 @@ export function decideRoute(answers, profileInput) {
       reviewBot: reviewerBot,
       requiresUserApproval: false,
       worktreeMode: "new-child",
-      primaryWorker: { agent: "codex", model: "gpt-6.2-astra", effort: "high" },
+      primaryWorker,
       reviewWorker,
       argonDesignAudit,
       singleKisSessionLock: false,
@@ -927,7 +926,7 @@ export function decideRoute(answers, profileInput) {
     reviewBot: null,
     requiresUserApproval: false,
     worktreeMode: "new-child",
-    primaryWorker: { agent: "codex", model: "gpt-6.2-sol", effort: "medium" },
+    primaryWorker: { agent: "antigravity", model: "gemini-4-hydrogen-medium", effort: "medium" },
     reviewWorker: null,
     argonDesignAudit: false,
     singleKisSessionLock: false,

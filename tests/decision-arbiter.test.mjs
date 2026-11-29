@@ -65,17 +65,27 @@ test("3. 가역적 + 저위험 chore + 정책 선호 아님 + 패널 불필요�
   assert.equal(res.requiresUserApproval, false);
 });
 
-test("4. 정책 선호·설계 트레이드오프면 RUN_BLIND_PANEL(Carbon + Astra 2인 패널)을 배정한다", () => {
+test("4. 정책 선호·설계 트레이드오프면 RUN_BLIND_PANEL(Gemini 4 Carbon + Claude Opus 5.5 2인 이종 패널)을 배정한다", () => {
   const res = decideGate(makeGateAnswers());
   assert.equal(res.route, "RUN_BLIND_PANEL");
   assert.equal(res.tier, "TIER_1");
   assert.equal(res.runBlindPanel, true);
-  assert.equal(res.panels.panelistA.id, "carbon-4");
-  assert.equal(res.panels.panelistA.model, "gemini-4-carbon-high");
-  assert.equal(res.panels.panelistA.standardModel, "gemini-4-neon-xhigh");
-  assert.equal(res.panels.panelistA.fallbackModel, "claude-opus-5-5-high");
-  assert.equal(res.panels.panelistB.model, "gpt-6.2-astra");
-  assert.equal(res.panels.panelistB.fallbackModel, "gpt-6.2-sol");
+  assert.deepEqual(res.panels.panelistA, {
+    id: "carbon-4",
+    agent: "antigravity",
+    model: "gemini-4-carbon-high",
+    standardModel: "gemini-4-neon-xhigh",
+    effort: "high",
+    lens: "아키텍처·정책 일관성·시스템 리스크",
+  });
+  assert.deepEqual(res.panels.panelistB, {
+    id: "opus-5.5",
+    agent: "antigravity",
+    model: "claude-opus-5-5-high",
+    fallbackModel: "claude-sonnet-5-5-high",
+    effort: "high",
+    lens: "구현 타당성·보안 경계·엣지 케이스·반대 논거",
+  });
   assert.equal("tiebreakerC" in res.panels, false);
 });
 
@@ -101,8 +111,8 @@ test("6. 존재하지 않는 Jev 바이너리는 fail-closed TIER_2를 반환한
 test("7. Shadow 모드에서는 TIER_0 만장일치여도 자동 승인하지 않고 RECOMMEND_TO_OWNER를 반환한다", () => {
   const verdict = evaluatePanel({
     gateTier: "TIER_0",
-    panelA: makePanel("opus-5.5", { recommended_tier: "TIER_0", evidence_gaps: [] }),
-    panelB: makePanel("astra-6.2", { recommended_tier: "TIER_0", evidence_gaps: [] }),
+    panelA: makePanel("carbon-4", { recommended_tier: "TIER_0", evidence_gaps: [] }),
+    panelB: makePanel("opus-5.5", { recommended_tier: "TIER_0", evidence_gaps: [] }),
     mode: "shadow",
   });
   assert.equal(verdict.verdict, "RECOMMEND_TO_OWNER");
@@ -112,8 +122,8 @@ test("7. Shadow 모드에서는 TIER_0 만장일치여도 자동 승인하지 �
 test("8. tier0_auto 모드에서 TIER_0 만장일치 + 근거 공백 0건이면 AUTO_APPROVE_TIER_0을 반환한다", () => {
   const verdict = evaluatePanel({
     gateTier: "TIER_0",
-    panelA: makePanel("opus-5.5", { recommended_tier: "TIER_0", evidence_gaps: [] }),
-    panelB: makePanel("astra-6.2", { recommended_tier: "TIER_0", evidence_gaps: [] }),
+    panelA: makePanel("carbon-4", { recommended_tier: "TIER_0", evidence_gaps: [] }),
+    panelB: makePanel("opus-5.5", { recommended_tier: "TIER_0", evidence_gaps: [] }),
     mode: "tier0_auto",
   });
   assert.equal(verdict.verdict, "AUTO_APPROVE_TIER_0");
@@ -125,8 +135,8 @@ test("9. 보수적 maxTier: 어느 한 패널이라도 TIER_2면 만장일치여
   assert.equal(maxTier("TIER_0", "TIER_2", "TIER_1"), "TIER_2");
   const verdict = evaluatePanel({
     gateTier: "TIER_0",
-    panelA: makePanel("opus-5.5", { recommended_tier: "TIER_2" }),
-    panelB: makePanel("astra-6.2", { recommended_tier: "TIER_0" }),
+    panelA: makePanel("carbon-4", { recommended_tier: "TIER_2" }),
+    panelB: makePanel("opus-5.5", { recommended_tier: "TIER_0" }),
     mode: "tier0_auto",
   });
   assert.equal(verdict.verdict, "LOCK_OWNER_APPROVAL_ONLY");
@@ -136,8 +146,8 @@ test("9. 보수적 maxTier: 어느 한 패널이라도 TIER_2면 만장일치여
 test("10. 패널 불일치 시 3차 워커 없이 즉시 ESCALATE_OWNER_SPLIT(DISAGREE_2)로 소유자에게 회부한다", () => {
   const needOwner = evaluatePanel({
     gateTier: "TIER_1",
-    panelA: makePanel("argon-4", { choice: "opt1" }),
-    panelB: makePanel("astra-6.2", { choice: "opt2" }),
+    panelA: makePanel("carbon-4", { choice: "opt1" }),
+    panelB: makePanel("opus-5.5", { choice: "opt2" }),
     mode: "tier0_auto",
   });
   assert.equal(needOwner.verdict, "ESCALATE_OWNER_SPLIT");
@@ -147,16 +157,26 @@ test("10. 패널 불일치 시 3차 워커 없이 즉시 ESCALATE_OWNER_SPLIT(DI
   assert.equal(needOwner.recommendedChoice, null);
   assert.equal(needOwner.counterarguments.length, 2);
 
-  // 신규 carbon-4 / neon-4 / opus-5-5 및 레거시 argon-4 패널 ID 모두 정상 합의 판정
-  const carbonUnanimous = evaluatePanel({
+  // 현행 carbon-4 / neon-4 × opus-5.5 / sonnet-5.5 및 과거 레거시(argon-4 · astra-6.2) ID 모두 정상 합의 판정
+  const carbonOpusUnanimous = evaluatePanel({
     gateTier: "TIER_1",
     panelA: makePanel("carbon-4", { choice: "opt1", recommended_tier: "TIER_1" }),
+    panelB: makePanel("opus-5.5", { choice: "opt1", recommended_tier: "TIER_1" }),
+    mode: "delegated",
+    delegatedAllowed: true,
+  });
+  assert.equal(carbonOpusUnanimous.verdict, "AUTO_APPROVE_DELEGATED_TIER_1");
+  assert.equal(carbonOpusUnanimous.consensus, "UNANIMOUS_2");
+
+  const legacyUnanimous = evaluatePanel({
+    gateTier: "TIER_1",
+    panelA: makePanel("argon-4", { choice: "opt1", recommended_tier: "TIER_1" }),
     panelB: makePanel("astra-6.2", { choice: "opt1", recommended_tier: "TIER_1" }),
     mode: "delegated",
     delegatedAllowed: true,
   });
-  assert.equal(carbonUnanimous.verdict, "AUTO_APPROVE_DELEGATED_TIER_1");
-  assert.equal(carbonUnanimous.consensus, "UNANIMOUS_2");
+  assert.equal(legacyUnanimous.verdict, "AUTO_APPROVE_DELEGATED_TIER_1");
+  assert.equal(legacyUnanimous.consensus, "UNANIMOUS_2");
 });
 
 test("11. appendDecisionLog는 KST 월별 JSONL 파일에 결정 감사 로그를 기록한다", async () => {
@@ -191,13 +211,17 @@ test("12. Track A(advisoryOnly: true)는 Jev 상태에서 플래그를 제외하
   assert.equal(gate.runBlindPanel, true);
   assert.equal(gate.devilAdvocateOnly, true);
   assert.equal(gate.panels.panelistA.id, "carbon-4");
+  assert.equal(gate.panels.panelistA.agent, "antigravity");
   assert.equal(gate.panels.panelistA.model, "gemini-4-carbon-high");
-  assert.equal(gate.panels.panelistA.fallbackModel, "claude-opus-5-5-high");
+  assert.equal(gate.panels.panelistB.id, "opus-5.5");
+  assert.equal(gate.panels.panelistB.agent, "antigravity");
+  assert.equal(gate.panels.panelistB.model, "claude-opus-5-5-high");
+  assert.equal(gate.panels.panelistB.fallbackModel, "claude-sonnet-5-5-high");
 
   const verdict = evaluatePanel({
     gateTier: "TIER_2",
-    panelA: makePanel("opus-5.5", { choice: "opt1", recommended_tier: "TIER_1" }),
-    panelB: makePanel("astra-6.2", { choice: "opt1", recommended_tier: "TIER_1" }),
+    panelA: makePanel("carbon-4", { choice: "opt1", recommended_tier: "TIER_1" }),
+    panelB: makePanel("opus-5.5", { choice: "opt1", recommended_tier: "TIER_1" }),
     mode: "tier0_auto",
   });
   assert.equal(verdict.verdict, "LOCK_OWNER_APPROVAL_ONLY");
@@ -223,8 +247,8 @@ test("12. Track A(advisoryOnly: true)는 Jev 상태에서 플래그를 제외하
     () =>
       evaluatePanel({
         gateTier: "TIER_0",
-        panelA: makePanel("argon-4", { recommended_tier: "TIER_0" }),
-        panelB: makePanel("astra-6.2", { recommended_tier: "TIER_0" }),
+        panelA: makePanel("carbon-4", { recommended_tier: "TIER_0" }),
+        panelB: makePanel("opus-5.5", { recommended_tier: "TIER_0" }),
         // @ts-expect-error 잘못된 mode 검증
         mode: "shadow_typo",
       }),
@@ -234,8 +258,8 @@ test("12. Track A(advisoryOnly: true)는 Jev 상태에서 플래그를 제외하
     () =>
       evaluatePanel({
         gateTier: "TIER_0",
-        panelA: makePanel("argon-4", { recommended_tier: "TIER_0" }),
-        panelB: makePanel("argon-4", { recommended_tier: "TIER_0" }),
+        panelA: makePanel("carbon-4", { recommended_tier: "TIER_0" }),
+        panelB: makePanel("carbon-4", { recommended_tier: "TIER_0" }),
         mode: "tier0_auto",
       }),
     /독립 패널 위반/

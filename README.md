@@ -2,7 +2,7 @@
 
 Orca 다중 에이전트 환경을 위한 **자율 에이전트 오케스트레이션 · 교차검증 · 정량 평가 · 재귀적 자가 개선(RSI) 코어 프레임워크**입니다.
 
-단순히 프롬프트에 의존하는 챗봇 구성을 넘어, **판단(`TypeSafe Jev` 보정 확률)과 결정(`순수 코드 진리표`)의 물리적 분리**, **`Antigravity`(Gemini 4) ↔ `Codex`(GPT-6.2) 이종 모델 반전 감사**, 그리고 **4대 자율 에이전트 엔지니어링 원칙(HOTL · Human Attention · Evaluation · Hill Climbing)**을 외부 패키지 의존성 `0개`의 표준 Node.js 모듈로 구현했습니다.
+단순히 프롬프트에 의존하는 챗봇 구성을 넘어, **판단(`TypeSafe Jev` 보정 확률)과 결정(`순수 코드 진리표`)의 물리적 분리**, **순수 `Antigravity` 단일 런타임 내 `Google Gemini 4` ↔ `Anthropic Claude 5.5` 이종 모델 가문 반전 감사**, 그리고 **4대 자율 에이전트 엔지니어링 원칙(HOTL · Human Attention · Evaluation · Hill Climbing)**을 외부 패키지 의존성 `0개`의 표준 Node.js 모듈로 구현했습니다.
 
 ---
 
@@ -23,7 +23,7 @@ Orca 다중 에이전트 환경을 위한 **자율 에이전트 오케스트레�
 flowchart LR
     subgraph Global["전 프로젝트 100% 공용 인프라"]
         F["bot:생성봇\n(다중 봇 팩토리)"]
-        A["bot:decision-arbiter\n(Hydrogen 본체 · Carbon/Neon/Opus + Astra 블라인드 심사)"]
+        A["bot:decision-arbiter\n(Hydrogen 본체 · Gemini 4 Carbon/Neon × Claude Opus/Sonnet 5.5 블라인드 심사)"]
         TL[("taste-ledger.jsonl\n(5% 인간 안목 원장)")]
     end
 
@@ -45,20 +45,22 @@ flowchart LR
     Profiles --> TR & RSI
     TL -->|"Jev noul 루브릭"| EH
     RSI -->|"Train / Holdout 검증"| EH
-    A -->|"Phase 2: tier0_auto"| TR
+    A -->|"Phase 3: delegated"| TR
 ```
 
-### `Antigravity + Codex` 2원 교차검증 토폴로지 (Self-Review 원천 차단)
+### 순수 Antigravity 기반 Gemini 4 ↔ Claude 5.5 이종 가문 교차검증 토폴로지 (Self-Review 원천 차단)
 
-| 역할 봇 | 기본 에이전트 | 권장 모델 · 추론 수준 | 핵심 책임 및 교차 감사 원칙 |
+모든 봇과 워커의 런타임을 **`Antigravity`** 단일 에이전트로 일원화하고, **`Google Gemini 4` 가문(`gemini-5h`/`gemini-weekly` 공유 버킷)**과 **`Anthropic Claude 5.5` 가문(`3p-5h`/`3p-weekly` 독립 3P 버킷)**의 2원 모델 가문 · 2원 독립 쿼터 풀 반전 구조로 자기 검증(Self-Review)과 단일 쿼터 고갈을 동시에 차단합니다.
+
+| 역할 봇 | 기본 에이전트 | 권장 모델 · 추론 수준 | 핵심 책임 및 이종 가문 교차 감사 원칙 |
 | --- | :---: | --- | --- |
-| `<proj>-orchestrator` | `Antigravity` | **`Gemini 4 Neon (XHigh)`** 주력 / 초대형 `Carbon (High)` | Jev 1차 트리아지, 파일 소유권·독점 리소스 잠금 조율, 고위험 PR `Track A` 회부 (단일 모델 유지) |
-| `<proj>-core` | `Codex` | **`gpt-6.2-astra` (`high`)** / 읽기 조사 `gpt-6.2-sol` (`high`) · 한도 폴백 `Carbon (High)` / `Neon (XHigh)` | 백엔드·보안·DB·원장 구현 및 CI 디버깅 → **일반 `Neon (High)` · 고위험 `Carbon (High)` / `Opus 5.5 (High)`이 독립 감사** |
-| `<proj>-ui` | `Antigravity` | **`Gemini 4 Neon (High)`** / 대형 `Neon (XHigh)` · 단순 문구 `Hydrogen (High)` | 프론트엔드·접근성 구현 및 Orca 브라우저 실측 → **`Codex Astra`가 독립 감사** (한도 시 `Sol` / `Sonnet 5.5`) |
-| `<proj>-reviewer` | `Antigravity` | 일반 `Neon (High/XHigh)` · 고위험 `Carbon (High)` / `Claude Opus 5.5 (High)` · 순수 문서 `Hydrogen (Medium)` + `Astra` 워커 | `PR 오픈 감지` 단일 트리거 기동, **작성 계열 반전 · 읽기 전용 정적 감사(`--worktree current`, 로컬 재빌드·E2E 금지)** 강제 |
-| `<proj>-ops` | `Codex` | 일상 **`gpt-6.2-sol` (`medium`/`high`)** / 선행 설계 스펙 `gpt-6.2-astra` (`high`) · 한도 폴백 `Neon (XHigh)` / `Carbon (High)` | 일상 점검, 장후 결정론 동기화(`post-close-sync.mjs`), 주간 드리프트 점검(`--precheck`), 선행 설계 스펙 |
+| `<proj>-orchestrator` | `Antigravity` | **`Gemini 4 Neon (XHigh)`** 주력 / 초대형 `Carbon (High)` / 평시 `Neon (High)` | Jev 1차 트리아지, 파일 소유권·독점 리소스 잠금 조율, 고위험 PR `Track A` 회부 (단일 모델 유지) |
+| `<proj>-core` | `Antigravity` | 일반 **`Gemini 4 Neon (High/XHigh)`** · 고위험 **`Carbon (High)`** · 초동 CI `Hydrogen (Medium)` | 백엔드·보안·DB·원장 구현 및 CI 디버깅 → **일반 `Claude Sonnet 5.5 (High)` · 고위험/설계 `Claude Opus 5.5 (High)`이 독립 감사** |
+| `<proj>-ui` | `Antigravity` | **`Gemini 4 Neon (High)`** / 대형 `Neon (XHigh)` · 단순 문구 `Hydrogen (High)` | 프론트엔드·접근성 구현 및 Orca 브라우저 실측 → **`Claude Sonnet 5.5 (High)`이 독립 감사** (대형 설계 시 `Claude Opus 5.5`) |
+| `<proj>-reviewer` | `Antigravity` | 기동·문서 `Hydrogen (High/Medium)` + 일반 **`Claude Sonnet 5.5 (High)`** · 고위험 **`Claude Opus 5.5 (High)`** *(Claude 작성물은 `Carbon`/`Neon` 반전)* | `PR 오픈 감지` 단일 트리거 기동, **실제 작성 가문(`Gemini` ≠ `Claude`) 반전 · 읽기 전용 정적 감사(`--worktree current`, 로컬 재빌드·E2E 금지)** 강제 |
+| `<proj>-ops` | `Antigravity` | 일상 **`Gemini 4 Hydrogen (Medium)`** / 주간 `Hydrogen (High)` / 선행 설계 스펙 `Neon (XHigh)` · `Carbon (High)` | 일상 점검, 장후 결정론 동기화(`post-close-sync.mjs`), 주간 드리프트 점검(`--precheck`), 선행 설계 스펙 |
 | `<proj>-analyst` *(6봇)* | `Antigravity` | 정기 **`Gemini 4 Neon (High)`** / 심층·리플레이 `Neon (XHigh)` · 복합 인과 `Carbon (High)` | 공식 피드 원문 인용·독립 반대 근거 브리핑(`08:15`/`15:45`) 및 `morning-replay` 스칼라 성과 평가 |
-| `decision-arbiter` *(공용)* | `Antigravity` | 본체 **`Hydrogen (High)`** + Panelist A `Carbon (High)` / `Neon (XHigh)` / `Opus 5.5 (High)` × Panelist B `Codex Astra` | 전 프로젝트 정책·설계 블라인드 2인 심사 (`TIER_0` 자율 확정 · `--ledger` 멱등 캐시 · 불일치 시 즉시 소유자 회부) |
+| `decision-arbiter` *(공용)* | `Antigravity` | 본체 **`Gemini 4 Hydrogen (High)`** + Panelist A `Carbon (High)` / `Neon (XHigh)` × Panelist B `Claude Opus 5.5 (High)` / `Sonnet 5.5 (High)` | 전 프로젝트 정책·설계 블라인드 2인 심사 (`TIER_0`·만장일치 `TIER_1` 자율 확정 · `--ledger` 멱등 캐시 · 불일치 시 즉시 소유자 회부) |
 
 ---
 
@@ -67,7 +69,7 @@ flowchart LR
 전체 설계 수식, 10개 모듈의 CLI/API 명세, 신규 프로젝트 도입 플레이북은 아래 전문 문서에 상세히 정리되어 있습니다.
 
 - 📐 **[아키텍처 및 핵심 설계 명세 (`docs/ARCHITECTURE.md`)](./docs/ARCHITECTURE.md)**
-  - 판단(Jev)과 결정(코드 진리표) 분리 구조, 라우터·위원회 결정 진리표 및 멱등 캐시, 하이브리드 Loss Function 수식, Goodhart's Law 4중 방어 시퀀스, 토큰 최적화·읽기 전용 정적 감사 규약
+  - 판단(Jev)과 결정(코드 진리표) 분리 구조, 순수 `Antigravity` (`Gemini 4 ↔ Claude 5.5`) 라우터·위원회 진리표 및 멱등 캐시, 2원 독립 쿼터 풀 구조, 하이브리드 Loss Function 수식, Goodhart's Law 4중 방어 시퀀스, 토큰 최적화·읽기 전용 정적 감사 규약
 - 🛠️ **[CLI 및 프로그래밍 API 상세 레퍼런스 (`docs/CLI_AND_API_REFERENCE.md`)](./docs/CLI_AND_API_REFERENCE.md)**
   - `src/` 하위 10개 모듈 전체의 CLI 플래그, 입력·출력 JSON 스키마 전문, 프로파일 작성 규격, Node.js `import` 함수 시그니처 및 판정 코드 일람
 - 🚀 **[신규 프로젝트 온보딩 및 실전 운영 플레이북 (`docs/ONBOARDING_AND_PLAYBOOK.md`)](./docs/ONBOARDING_AND_PLAYBOOK.md)**
@@ -75,7 +77,7 @@ flowchart LR
 - 📈 **[`gon-stock03` 금융 도메인 실전 적용 및 상세 사용 매뉴얼 (`docs/GON_STOCK03_GUIDE.md`)](./docs/GON_STOCK03_GUIDE.md)**
   - `gon-stock03` 6봇 + `Phase 3(delegated)` 자율 주행 구조, 읽기 전용 정적 감사·장후 동기화(`post-close-sync.mjs`)·0-토큰 감사(`token-audit.mjs`), 장전 브리핑·`morning-replay` CLI 채점 기준표
 - 🧠 **[Orca 다중 봇 모델 정밀 분석 및 최적 선택 가이드 (`docs/MODEL_SELECTION_GUIDE.md`)](./docs/MODEL_SELECTION_GUIDE.md)**
-  - Antigravity 27종·Codex 2종 카탈로그와 2026-11-30 단종 대응, 3원 독립 쿼터 버킷·`Orchestrator` 이원화 모드 실전 비교, 344세션·2.86억 실효 토큰 실측 통계, 8개 봇·8개 자동화·라우터 작업별 최적 모델 매핑 및 폴백 체크리스트
+  - `Antigravity` 현역 19종(6개 패밀리) 카탈로그와 단종 8종 대응, 2원 독립 쿼터 버킷(`Gemini Models` vs `Claude & GPT` 3P)·`Orchestrator` 이원화 모드 실전 비교, Antigravity 모델 런타임 실측 통계, 8개 봇·8개 자동화·라우터 작업별 최적 모델 매핑 및 폴백 체크리스트
 
 ---
 
@@ -90,16 +92,16 @@ gon-orca-bots/
 │   ├── CLI_AND_API_REFERENCE.md      # 10개 실행 모듈 입출력 스키마 및 CLI/Node API 매뉴얼
 │   ├── ONBOARDING_AND_PLAYBOOK.md    # 새 프로젝트 10분 온보딩 & 실전 운영 플레이북 4선
 │   ├── GON_STOCK03_GUIDE.md          # gon-stock03 금융 도메인 실전 적용 현황 및 상세 사용 매뉴얼
-│   └── MODEL_SELECTION_GUIDE.md      # Antigravity·Codex 모델 정밀 분석·실측 통계 및 최적 선택 가이드
+│   └── MODEL_SELECTION_GUIDE.md      # 순수 Antigravity(Gemini 4 · Claude 5.5) 모델 정밀 분석 및 최적 선택 가이드
 ├── profiles/
 │   ├── gon-stock03.json              # 금융·모의투자 6봇 트리아지 프로파일 (기본값, 하위 호환)
 │   ├── gon-stock03-rsi.json          # gon-stock03 도메인 RSI 등반 Scope/Budget 가드레일 설정
 │   ├── standard-web-docker.json      # Docker + 운영 서버 배포형 풀스택 웹 5봇 표준 프로파일
 │   └── minimal-3bot.json             # 소형 API·CLI·라이브러리용 3봇 경량 프로파일
 ├── src/                              # 10종 코어·도메인 실행 모듈
-│   ├── triage-router.mjs             # 범용 프로파일 기반 Jev 트리아지 라우터 (미분류 Fail-Safe · rename 전후 검사 · planDocOnlyDesignAudit · --compact)
+│   ├── triage-router.mjs             # 범용 프로파일 기반 Jev 트리아지 라우터 (순수 Antigravity Gemini 4 ↔ Claude 5.5 반전 · --compact)
 │   ├── decision-gate.mjs             # decision-arbiter Stage 1 게이트 (시크릿·advisoryOnly PR 가드 · --ledger 멱등 캐시 · --compact)
-│   ├── arbiter-eval.mjs              # decision-arbiter Stage 3 블라인드 합의 판정기 (tier0_auto · --append-log · --compact)
+│   ├── arbiter-eval.mjs              # decision-arbiter Stage 3 블라인드 합의 판정기 (delegated/tier0_auto · --append-log · --compact)
 │   ├── taste-ledger.mjs              # 인간의 5% 안목(Taste) 원장 기록·통계·Jev noul 루브릭 변환기
 │   ├── eval-harness.mjs              # Hard Gate × 정량 지표 × Jev 확률 통합 채점기 (SHA-256 잠금)
 │   ├── rsi-climber.mjs               # Scope/Budget/Holdout 가드레일 내장 Keep-or-Revert 등반 엔진
@@ -108,10 +110,11 @@ gon-orca-bots/
 │   ├── token-audit.mjs               # 실시간 0-토큰 실효 비용·캐시 적중률·MEMORY/원장 위생 감사기
 │   └── post-close-sync.mjs           # gon-stock03 장후 시세·마스터 결정론 동기화 헬퍼 (연속 2거래일 4304_DOWN 에스컬레이션)
 ├── templates/
-│   ├── decision-arbiter.SOUL.md      # 공용 의사결정 위원회 봇 SOUL 템플릿 (원장 멱등 캐시·--append-log 반영)
-│   └── multi-bot-factory.SKILL.md    # 다중 봇 팩토리 설계·생성 스킬 표준 (읽기 전용 정적 감사·토큰 위생 반영)
+│   ├── decision-arbiter.SOUL.md      # 공용 의사결정 위원회 봇 SOUL 템플릿 (Gemini 4 × Claude 5.5 · 원장 멱등 캐시)
+│   ├── multi-bot-factory.SKILL.md    # 다중 봇 팩토리 설계·생성 스킬 표준 (순수 Antigravity · 읽기 전용 정적 감사)
+│   └── gon-orca-bots.SKILL.md        # gon-orca-bots 10종 모듈 통합 운영 스킬 템플릿
 └── tests/                            # 전체 단위·통합·Dogfooding 테스트 스위트 (총 50종)
-    ├── triage-router.test.mjs        # 라우터·다중 프로파일·미분류 Fail-Safe·rename·planDocOnly·Carbon/Neon 분기 테스트 (17종)
+    ├── triage-router.test.mjs        # 라우터·다중 프로파일·미분류 Fail-Safe·rename·planDocOnly·Gemini↔Claude 분기 테스트 (17종)
     ├── decision-arbiter.test.mjs     # 의사결정 게이트·합의 판정·advisoryOnly 가드·--ledger 캐시 테스트 (15종)
     ├── hotl-rsi.test.mjs             # Taste 원장 · Eval Harness · RSI 해킹/과적합 차단 실증 (6종)
     ├── gon-stock03-eval.test.mjs     # gon-stock03 브리핑·리플레이·RSI 통합 테스트 (3종)

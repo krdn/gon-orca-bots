@@ -21,17 +21,17 @@ description: 프로젝트별 역할 분담형 다중 봇(총괄·리뷰·CI/버�
 - 대상 프로젝트의 `worktree` 식별자(`id:<repo-id>::<path>` 또는 `name:<displayName>`)를 확보한다.
   - 주의: 기존에 활성 에이전트가 열린 워크트리를 새 봇에 넘길 경우 소유자 의도를 확인한다.
 
-## 2단계: 역할별 다중 봇 토폴로지 및 `Antigravity + Codex` 2원 모델 표준
+## 2단계: 역할별 다중 봇 토폴로지 및 순수 `Antigravity` (`Gemini 4 ↔ Claude 5.5` 이종 가문) 표준
 
-프로젝트 특성에 맞게 2-6개의 전문 봇 조합을 설계하고, 중계 토큰 낭비와 동일 계열 자기 검증(Self-Review)을 막기 위해 **`Antigravity`(Gemini 4) + `Codex`(GPT-6.2) 2원 체제**를 기본 적용한다.
+프로젝트 특성에 맞게 2-6개의 전문 봇 조합을 설계하고, 단일 런타임(`Antigravity`) 안에서 동일 모델 가문 자기 검증(Self-Review)과 단일 쿼터 풀 고갈을 동시에 막기 위해 **`Google Gemini 4` (공유 버킷) ↔ `Anthropic Claude 5.5` (독립 3P 버킷) 2원 가문 교차 체제**를 기본 적용한다.
 
 | 역할 | 권장 이름 예시 | 기본 에이전트 (`bot.json`) | 권장 모델 · 추론 수준 | 핵심 책임 및 교차 검증 규칙 |
 | --- | --- | --- | --- | --- |
-| 총괄 오케스트레이터 | `<proj>-orchestrator` | `Antigravity` | `Gemini 4 Neon (XHigh)` 주력 / 초대형 `Carbon (High)` | Jev 1차 분류, 파일 소유권 조율, 고위험 PR `Track A` 회부 및 Hard Gate 관리 |
-| 코어 백엔드·CI | `<proj>-core` | `Codex` | `gpt-6.2-astra` (`high`) / 조사·초동 CI `gpt-6.2-sol` (`medium`/`high`) · 한도 폴백 `Carbon (High)` / `Neon (XHigh)` | 백엔드·보안·원장 구현 및 CI 버그 수정 (`PR 오픈 감지` 자동화로 일반 `Neon` · 고위험 `Carbon`/`Opus 5.5`가 감사) |
-| 프론트엔드·E2E | `<proj>-ui` | `Antigravity` | `Gemini 4 Neon (High)` / 대형 `Neon (XHigh)` · 단순 문구 `Hydrogen (High)` | 화면·접근성 구현 및 브라우저 실측 (감사 시 `Codex Astra`로 교차 위임, 한도 시 `Sol`/`Sonnet 5.5`) |
-| PR·보안 독립 감사 | `<proj>-reviewer` | `Antigravity` | 일반 `Neon (High/XHigh)` · 고위험 `Carbon (High)` / `Opus 5.5 (High)` · 문서 `Hydrogen (Medium)` + `Antigravity` 작성물은 `gpt-6.2-astra`/`sol` (`high`) | **실제 작성 계열 ≠ 감사 계열 반전 원칙** 적용, `PR+head SHA` 중복 감사 억제 |
-| 운영·문서·드리프트 | `<proj>-ops` | `Codex` | 일상 `gpt-6.2-sol` (`medium`/`high`) / 선행 설계 스펙 `gpt-6.2-astra` (`high`) · 폴백 `Neon (XHigh)` / `Carbon (High)` | 장전·주간 드리프트 점검, 문서 현행화, 이슈·의존성 트리아지 |
+| 총괄 오케스트레이터 | `<proj>-orchestrator` | `Antigravity` | `Gemini 4 Neon (XHigh)` / 초대형 `Carbon (High)` / 평시 `Neon (High)` | Jev 1차 분류, 파일 소유권 조율, 고위험 PR `Track A` 회부 및 Hard Gate 관리 |
+| 코어 백엔드·CI | `<proj>-core` | `Antigravity` | 일반 `Neon (High/XHigh)` · 고위험 `Carbon (High)` · 초동 CI `Hydrogen (Medium)` | 백엔드·보안·원장 구현 및 CI 버그 수정 (`PR 오픈 감지`로 `Claude Sonnet/Opus 5.5`가 교차 감사) |
+| 프론트엔드·E2E | `<proj>-ui` | `Antigravity` | `Gemini 4 Neon (High)` / 대형 `Neon (XHigh)` / 단순 `Hydrogen (High)` | 화면·접근성 구현 및 브라우저 실측 (`Claude Sonnet/Opus 5.5`로 이종 가문 교차 감사) |
+| PR·보안 독립 감사 | `<proj>-reviewer` | `Antigravity` | 기동·문서 `Hydrogen (High)` + 일반 `Claude Sonnet 5.5 (High)` · 고위험 `Claude Opus 5.5 (High)` (`Claude` 작성물은 `Carbon/Neon` 반전) | **실제 작성 가문(`Gemini` ≠ `Claude`) 반전 원칙** 및 위험도 3단 분기 적용, `PR+head SHA` 중복 감사 억제 |
+| 운영·문서·드리프트 | `<proj>-ops` | `Antigravity` | 일상 `Hydrogen (Medium)` · 주간 `Hydrogen (High)` · 선행 설계 스펙 `Neon (XHigh)` / `Carbon (High)` | 장전·장후·주간 드리프트 점검, 문서 현행화, 이슈·의존성 트리아지 |
 | 도메인 분석·브리핑 | `<proj>-analyst` | `Antigravity` | 정기 `Gemini 4 Neon (High)` / 심층 `Neon (XHigh)` · `Carbon (High)` | 공식 데이터 원문 인용·반대 근거 대칭 분석 및 성과 리플레이 평가 |
 
 - 모든 봇은 기본적으로 읽기·보고(`Never` 규칙)로 시작하며, 외부 변경(병합, 댓글 게시, 배포)은 소유자 승인 게이트를 명시하도록 안내한다. 상세 모델 카탈로그·단종 대응·폴백 체인은 `docs/MODEL_SELECTION_GUIDE.md`를 따른다.

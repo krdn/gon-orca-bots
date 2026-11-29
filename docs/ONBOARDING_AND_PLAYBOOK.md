@@ -6,13 +6,13 @@
 
 ## Part 1. 프로젝트 규모별 다중 봇 토폴로지 선택 가이드
 
-모든 프로젝트에 6개 봇을 만들 필요는 없습니다. 프로젝트의 복잡도와 화면 유무에 맞춰 아래 3가지 표준 프리셋 중 하나를 선택합니다.
+모든 프로젝트에 6개 봇을 만들 필요는 없습니다. 프로젝트의 복잡도와 화면 유무에 맞춰 아래 3가지 표준 프리셋 중 하나를 선택합니다(전원 순수 **`Antigravity`** 단일 런타임 기반 `Gemini 4 ↔ Claude 5.5` 이종 가문 교차 체제).
 
 | 구분 | **3봇 경량 체제**<br>(`minimal-3bot.json`) | **5봇 표준 풀스택 체제**<br>(`standard-web-docker.json`) | **6봇 도메인 분석 체제**<br>(`gon-stock03.json`) |
 | --- | --- | --- | --- |
-| **적합 대상** | CLI 도구, NPM 라이브러리, 소형 API 백엔드, 마이크로서비스 | Docker + 운영 서버(`192.168.0.5`) 배포형 React/Next.js 풀스택 웹 서비스 | 금융·데이터 수집·리플레이 등 상시 외부 원문 분석 파이프라인이 있는 시스템 |
+| **적합 대상** | CLI 도구, NPM 라이브러리, 소형 API 백엔드, 마이크로서비스 | Docker + 운영 서버 배포형 React/Next.js 풀스택 웹 서비스 | 금융·데이터 수집·리플레이 등 상시 외부 원문 분석 파이프라인이 있는 시스템 |
 | **공용 공유 봇**<br>*(신규 생성 0개)* | `bot:생성봇` + `bot:decision-arbiter` | `bot:생성봇` + `bot:decision-arbiter` | `bot:생성봇` + `bot:decision-arbiter` |
-| **프로젝트 전용 봇** | 1. `<proj>-orchestrator` (`Neon XHigh` 주력 / 초대형 `Carbon High`)<br>2. `<proj>-core` (`Codex Astra`)<br>3. `<proj>-reviewer` (일반 `Neon High/XHigh` · 고위험 `Carbon High`/`Opus 5.5 High` · 문서 `Hydrogen Medium` + 반전 감사) | 3봇 체제 +<br>4. `<proj>-ui` (`Neon High`, 브라우저 실측)<br>5. `<proj>-ops` (`Codex Sol`, 주간 드리프트) | 5봇 체제 +<br>6. `<proj>-analyst` (정기 `Neon High` · 심층 `Neon XHigh`/`Carbon High`, 정기 브리핑·리플레이 성과 평가) |
+| **프로젝트 전용 봇** | 1. `<proj>-orchestrator` (`Neon XHigh` 주력 / 초대형 `Carbon High`)<br>2. `<proj>-core` (일반 `Neon High/XHigh` · 고위험 `Carbon High` · 초동 CI `Hydrogen Medium`)<br>3. `<proj>-reviewer` (기동·문서 `Hydrogen` + 일반 `Claude Sonnet 5.5` · 고위험 `Claude Opus 5.5` 반전 감사) | 3봇 체제 +<br>4. `<proj>-ui` (`Neon High`, 브라우저 실측)<br>5. `<proj>-ops` (`Hydrogen Medium/High`, 주간 드리프트) | 5봇 체제 +<br>6. `<proj>-analyst` (정기 `Neon High` · 심층 `Neon XHigh`/`Carbon High`, 정기 브리핑·리플레이 성과 평가) |
 | **폴백 동작** | `ui`·`ops`가 `null`이므로 프론트·문서 작업도 라우터가 자동으로 `core` 봇에 배정 | 파일 소유권 비겹침(`server/*` vs `src/*` vs `docs/*`)으로 병렬 충돌 원천 차단 | 코드 개발 5봇과 도메인 데이터 분석 봇을 물리적으로 분리해 원장·주문 경계 보호 |
 
 ---
@@ -64,18 +64,18 @@ node ./src/triage-router.mjs \
 1. Orca에서 **`생성봇`** 채팅을 열고 다음과 같이 요청합니다:
    > *"`billing-portal` 저장소에 맞춰 5봇 표준 체제 생성 카드를 발행하고 표준 SOUL.md를 구성해 줘."*
 2. 채팅에 표시된 **Create bot** 카드를 눌러 봇을 생성합니다.
-3. Orca UI의 **Bots 설정** 및 각 봇의 열린 **Home Chat 모델 셀렉터**를 아래 최신 4단 표준에 맞춰 세팅합니다:
+3. Orca UI의 **Bots 설정** 및 각 봇의 열린 **Home Chat 모델 셀렉터**를 아래 순수 `Antigravity` 표준에 맞춰 세팅합니다:
    - GitHub 커넥터 연결: `orchestrator`, `core`, `reviewer` 3개 봇에 대상 리포지토리 연결
 
 | 봇 Home Chat | 기본 에이전트 | UI 모델 셀렉터 초기 권장값 | 추론 수준 | 비고 |
 | --- | :---: | --- | :---: | --- |
 | `<proj>-orchestrator` | `Antigravity` | **`Gemini 4 Neon (XHigh)`** | `XHigh` | 초대형 마이그레이션 시 `Carbon (High)` 상향 |
-| `decision-arbiter` *(공용)* | `Antigravity` | **`Gemini 4 Hydrogen (High)`** | `High` | 본체 비용 최소화, 심사는 `Carbon`/`Neon XHigh`/`Opus 5.5` × `Astra` 패널에 위임 |
-| `<proj>-reviewer` | `Antigravity` | **`Gemini 4 Neon (High)`** | `High` | 고위험 PR은 `Carbon (High)`/`Opus 5.5 (High)`, 문서는 `Hydrogen (Medium)`, AG 작성물은 `Astra` 분기 |
+| `decision-arbiter` *(공용)* | `Antigravity` | **`Gemini 4 Hydrogen (High)`** | `High` | 본체 비용 최소화, 심사는 `Carbon`/`Neon XHigh` × `Claude Opus/Sonnet 5.5` 패널에 위임 |
+| `<proj>-core` | `Antigravity` | **`Gemini 4 Neon (High)`** | `High` | 대형 설계 `Neon (XHigh)`, 고위험 보안·DB `Carbon (High)`, 초동 CI `Hydrogen (Medium)` |
 | `<proj>-ui` | `Antigravity` | **`Gemini 4 Neon (High)`** | `High` | 대형 다중 화면 리팩터링 `Neon (XHigh)` · 단순 문구 `Hydrogen (High)` |
+| `<proj>-reviewer` | `Antigravity` | **`Gemini 4 Hydrogen (High)`** | `High` | 본체 분기 후 일반 PR `Claude Sonnet 5.5 (High)`, 고위험 PR `Claude Opus 5.5 (High)`, `Claude` 작성물은 `Carbon/Neon` 반전 |
+| `<proj>-ops` | `Antigravity` | **`Gemini 4 Hydrogen (Medium)`** | `Medium` | 주간 점검 `Hydrogen (High)`, 선행 설계 스펙(`docs/plans/*`) 작성 시 `Neon (XHigh)` / `Carbon (High)` 승격 |
 | `<proj>-analyst` *(6봇)* | `Antigravity` | **`Gemini 4 Neon (High)`** | `High` | 심층 리플레이·거시 이벤트 `Neon (XHigh)` / `Carbon (High)` |
-| `<proj>-core` | `Codex` | **`GPT-6.2 Astra`** | `High` | 읽기 조사 폴백 `Sol (High)`, 고위험 대체 구현 시 소유자 확인 후 `Carbon (High)` |
-| `<proj>-ops` | `Codex` | **`GPT-6.2 Sol`** | `Medium` | 주간 점검 `High`, 선행 설계 스펙(`docs/plans/*`) 작성 시 `Astra (High)` 승격 |
 
 ### Step 3. 필수 이벤트·스케줄 자동화 3종 등록 (3분)
 
@@ -86,22 +86,22 @@ node ./src/triage-router.mjs \
 orca automations create --bot billing-portal-reviewer \
   --name "billing-portal PR 오픈 감지" \
   --on "github.pr_opened repo=github:<owner>/<repo> from=me" \
-  --agent antigravity --model gemini-4-neon-high \
-  --prompt "열린 PR의 Author-Agent와 변경 파일을 확인해 동일 PR+head SHA 중복이면 NO_REPLY로 종료하고, 작성 계열과 반대 계열 모델(Codex 작성->일반 백엔드 Neon High/XHigh · 고위험 Carbon High/Opus 5.5 High · 문서 Hydrogen Medium, Antigravity 작성->Codex Astra 워커 감사)로 독립 교차 감사한 뒤 총괄 Item에 1회 보고하라."
+  --agent antigravity --model gemini-4-hydrogen-high \
+  --prompt "열린 PR의 Author-Agent와 변경 파일을 확인해 동일 PR+head SHA 중복이면 NO_REPLY로 종료하고, 작성 가문과 반대 가문 모델(Gemini 작성->일반 백엔드/UI Claude Sonnet 5.5 High · 고위험/대형 설계 Claude Opus 5.5 High · 순수 문서 Hydrogen Medium, Claude 작성->Gemini 4 Carbon/Neon 반전)로 읽기 전용 독립 교차 감사한 뒤 총괄 Item에 1회 보고하라."
 
-# 2) CI 실패 초동 감시 -> core 봇 (경량 Sol 모델로 인프라 장애 선별 후 코드 버그만 Astra 승격)
+# 2) CI 실패 초동 감시 -> core 봇 (경량 Hydrogen 모델로 인프라 장애 선별 후 코드 버그만 Neon/Carbon 승격)
 orca automations create --bot billing-portal-core \
   --name "billing-portal CI 실패 감시" \
   --on "github.ci_failed repo=github:<owner>/<repo>" \
-  --agent codex --model gpt-6.2-sol --effort medium \
-  --prompt "이미 총괄 watch-pr이 걸린 PR이면 중복 개입 없이 NO_REPLY로 종료하고, 인프라 일시 장애면 재실행을 권고하며, 제품 코드 결함이면 격리 worktree에서 수정 워커(gpt-6.2-astra)를 기동하라."
+  --agent antigravity --model gemini-4-hydrogen-medium \
+  --prompt "이미 총괄 watch-pr이 걸린 PR이면 중복 개입 없이 NO_REPLY로 종료하고, 인프라 일시 장애면 재실행을 권고하며, 제품 코드 결함이면 격리 worktree에서 수정 워커(일반 gemini-4-neon-high / 고위험 gemini-4-carbon-high)를 기동하라."
 
 # 3) 주간 코드·문서 드리프트 점검 -> ops 봇 (7일간 무변경 시 토큰 0 소모 Fail-Open precheck 포함)
 orca automations create --bot billing-portal-ops \
   --name "billing-portal 주간 구조·산출물 점검" \
   --cron "0 8 * * 1" --tz "Asia/Seoul" \
-  --precheck "node /home/gon/orca/projects/gon-orca-bots/src/automation-precheck.mjs --mode weekly-ops-drift --repo /path/to/billing-portal" \
-  --agent codex --model gpt-6.2-sol --effort high \
+  --precheck "node ~/orca/projects/gon-orca-bots/src/automation-precheck.mjs --mode weekly-ops-drift --repo /path/to/billing-portal" \
+  --agent antigravity --model gemini-4-hydrogen-high \
   --prompt "최근 7일 병합 커밋 대비 STATE.md 및 아키텍처 문서 드리프트를 점검하고 이상이 있을 때만 보고하라."
 ```
 
@@ -115,9 +115,9 @@ orca automations create --bot billing-portal-ops \
 2. **격리 구현 (`core` 또는 `ui`)**:
    - 총괄 봇이 `targetBot`에 **6대 필수 브리프(① 목적 ② 이슈 번호 ③ 허용·금지 경로 ④ 참조 라인 ⑤ 검증 명령 ⑥ 복귀 주소 `--item 12`)**를 전달합니다.
    - 담당 봇은 메인 브랜치를 절대 건드리지 않고 `--worktree new-child`에서 테스트 통과 후 **초안(Draft) PR**을 엽니다.
-   - PR 본문 최상단에 `Author-Agent: codex|gpt-6.2-astra` 및 `Orchestrator-Item: #12`를 기입하며, **수동 리뷰 요청 메시지는 보내지 않습니다.**
-3. **자동 반전 감사 (`reviewer`)**:
-   - `PR 오픈 감지` 자동화가 깨어나 `Codex` 작성물은 일반 백엔드 `Gemini 4 Neon High/XHigh` · 고위험 `Gemini 4 Carbon High` (또는 `Claude Opus 5.5 High`) · 문서 `Gemini 4 Hydrogen Medium`이, `Antigravity` 작성물은 `Codex GPT-6.2 Astra`가 교차 감사한 뒤 총괄 `--item 12`에 `PASS` / `REQUEST_CHANGES` 판정을 1회 남깁니다.
+   - PR 본문 최상단에 `Author-Agent: antigravity|gemini-4-neon-high` (고위험 시 `antigravity|gemini-4-carbon-high`) 및 `Orchestrator-Item: #12`를 기입하며, **수동 리뷰 요청 메시지는 보내지 않습니다.**
+3. **자동 이종 가문 반전 감사 (`reviewer`)**:
+   - `PR 오픈 감지` 자동화가 깨어나 `Gemini 4` 작성물은 일반 백엔드·UI `Claude Sonnet 5.5 (High)` · 고위험/대형 설계 `Claude Opus 5.5 (High)` · 순수 문서 `Gemini 4 Hydrogen (Medium)`이, `Claude 5.5` 폴백 작성물은 `Gemini 4 Carbon (High)` / `Neon (High)`이 교차 감사한 뒤 총괄 `--item 12`에 `PASS` / `REQUEST_CHANGES` 판정을 1회 남깁니다.
 4. **최종 승인 요청 (`orchestrator` → 소유자)**:
    - 일반 PR은 즉시 Orca `Needs you` 카드로 소유자 병합 승인을 요청하고, 고위험(`criticalDomainKey` · `argonDesignAudit` · CI/보안 설정 변경) PR은 **시나리오 B(`Track A`)**를 거친 뒤 올립니다.
 
@@ -128,10 +128,9 @@ orca automations create --bot billing-portal-ops \
 DB 스키마, 인증·결제·원장, Docker 네트워크, `.github/workflows/*`가 변경된 고위험 PR은 소유자에게 올리기 전 `bot:decision-arbiter`의 2인 블라인드 심사를 거칩니다.
 
 ```bash
-# 총괄 봇이 decision-arbiter에 격리 질문(--chat new --type question) 발송
+# 총괄 봇이 decision-arbiter에 질문(--type question; 동시 병렬 시에만 --chat new) 발송
 orca orchestration send \
   --to bot:decision-arbiter \
-  --chat new \
   --type question \
   --subject "Track A: PR #48 DB 마이그레이션 및 인덱스 변경 병합 사전 심사" \
   --body '{
@@ -149,8 +148,8 @@ orca orchestration send \
     }
   }'
 ```
-- `decision-arbiter`는 `advisoryOnly: true`에 의해 **`TIER_2` 소유자 잠금을 100% 유지**한 상태로 Carbon 4(폴백 Opus 5.5)와 Astra 6.2의 독립 찬반 논거·필수 선행 조건을 취합해 총괄 봇에 회신합니다.
-- 덕분에 소유자는 긴 코드 diff를 처음부터 다 읽지 않아도 **양측 모델이 찾아낸 가장 날카로운 반대 논거 2줄과 체크리스트만 보고 10초 만에 승인 여부**를 결정할 수 있습니다.
+- `decision-arbiter`는 `advisoryOnly: true`에 의해 **`TIER_2` 소유자 잠금을 100% 유지**한 상태로 `Google Gemini 4 Carbon`과 `Anthropic Claude Opus 5.5`의 독립 찬반 논거·필수 선행 조건을 취합해 총괄 봇에 회신합니다.
+- 덕분에 소유자는 긴 코드 diff를 처음부터 다 읽지 않아도 **양측 모델 가문이 찾아낸 가장 날카로운 반대 논거 2줄과 체크리스트만 보고 10초 만에 승인 여부**를 결정할 수 있습니다.
 
 ---
 
@@ -161,7 +160,7 @@ orca orchestration send \
 ```bash
 # 1) 소유자의 안목 피드백을 원장에 1줄 추가
 node ./src/taste-ledger.mjs record \
-  --ledger /home/gon/.orca/bots/decision-arbiter/memory/taste-ledger.jsonl \
+  --ledger ~/.orca/bots/decision-arbiter/memory/taste-ledger.jsonl \
   --entry '{
     "caseId": "pr61_error_toast_tone",
     "project": "global",
@@ -181,7 +180,7 @@ node ./src/taste-ledger.mjs record \
 
 # 2) 다음 평가부터 Jev noul 질문 세트로 즉시 추출되어 점수에 반영됨
 node ./src/taste-ledger.mjs export-jev \
-  --ledger /home/gon/.orca/bots/decision-arbiter/memory/taste-ledger.jsonl \
+  --ledger ~/.orca/bots/decision-arbiter/memory/taste-ledger.jsonl \
   --domain ui_ux
 ```
 
@@ -196,7 +195,7 @@ node ./src/taste-ledger.mjs export-jev \
 git checkout -b rsi/briefing-quality-climb
 
 # 2) 수정 금지 파일(평가기·테스트·핵심 보안 모듈)의 SHA-256 해시 매니페스트 생성
-node /home/gon/orca/projects/gon-orca-bots/src/eval-harness.mjs freeze \
+node ~/orca/projects/gon-orca-bots/src/eval-harness.mjs freeze \
   --files "shared/morning.ts,server/kis.ts,tests/morning.test.ts" > /tmp/frozen-manifest.json
 ```
 
@@ -210,7 +209,7 @@ node /home/gon/orca/projects/gon-orca-bots/src/eval-harness.mjs freeze \
 
 | 증상 / 상황 | 원인 및 즉시 해결 방법 |
 | --- | --- |
-| `triage-router` 또는 `decision-gate`가 `ERROR_FALLBACK_MANUAL`을 반환함 | ① 입력 JSON에 `token`, `secret`, `api_key`, `cano` 등 금지된 민감 키가 포함되었거나 ② `/home/gon/.local/bin/jev` 바이너리 미설치/네트워크 타임아웃 발생. 출력의 `"error"` 메시지를 확인하고 민감 필드를 제거하세요. |
+| `triage-router` 또는 `decision-gate`가 `ERROR_FALLBACK_MANUAL`을 반환함 | ① 입력 JSON에 `token`, `secret`, `api_key`, `cano` 등 금지된 민감 키가 포함되었거나 ② `~/.local/bin/jev` 바이너리 미설치/네트워크 타임아웃 발생. 출력의 `"error"` 메시지를 확인하고 민감 필드를 제거하세요. |
 | `rsi-climber` 실행 시 시작 즉시 예외 발생 (`안전 차단: ... 현재 브랜치: main`) | 메인 브랜치 직접 오염 방지 가드레일이 정상 작동한 것입니다. 격리 자식 워크트리(`--worktree new-child`) 또는 `rsi/*` 피처 브랜치에서 실행하세요. |
 | 모든 가설이 `OUT_OF_SCOPE_EDIT`으로 `Revert`됨 | `scopeFence.allowedPatterns` 정규식이 저장소 루트 기준 상대 경로(예: `^src/prompts/`)와 일치하는지 `git status --porcelain=v1` 출력 기준으로 확인하세요. |
 | `Train` 점수는 크게 올랐는데 `HOLDOUT_REGRESSION`으로 계속 기각됨 | 가설이 학습 케이스에만 맞춘 과적합(Overfitting) 상태입니다. 특정 파일명·날짜 하드코딩을 피하고 일반화된 규칙으로 가설을 수정해야 통과합니다. |
@@ -218,11 +217,10 @@ node /home/gon/orca/projects/gon-orca-bots/src/eval-harness.mjs freeze \
 
 ### 쿼터 한도 도달 시 안전 폴백 플레이북 (Self-Review 금지 불변식 유지)
 
-5시간·주간 쿼터 한도에 도달하더라도 **구현 모델 계열이 자기 PR을 직접 승인(Self-Review)하는 행위는 절대 금지**됩니다. 아래 3원 독립 쿼터 버킷 폴백 순서를 따르고, 폴백 감사 PR은 `Track A` 사전 심사 대상에 포함하세요(전체 매트릭스는 **[`docs/MODEL_SELECTION_GUIDE.md`](./MODEL_SELECTION_GUIDE.md)** 참조).
+5시간·주간 쿼터 한도에 도달하더라도 **구현 모델 가문(`Google Gemini 4` vs `Anthropic Claude 5.5`)이 자기 PR을 직접 승인(Self-Review)하는 행위는 절대 금지**됩니다. 아래 2원 독립 쿼터 버킷 폴백 순서를 따르고, 폴백 감사 PR은 `Track A` 사전 심사 대상에 포함하세요(전체 매트릭스는 **[`docs/MODEL_SELECTION_GUIDE.md`](./MODEL_SELECTION_GUIDE.md)** 참조).
 
 | 한도 도달 버킷 | 대상 작업 | 안전한 폴백 전환 경로 | 금지 행위 |
 | --- | --- | --- | --- |
-| **Gemini 공유 버킷 (`5h`/`weekly`)** | 고위험 PR 감사 · `Panelist A` | 독립 3P 버킷 **`antigravity / claude-opus-5-5-high`** (Gemini 한도 0% 차감) | `Codex` 작성 PR을 `Codex`로 자가 감사 |
-| **Gemini 공유 버킷** | 일반 백엔드 PR 감사 · 총괄/UI | 감사 `claude-sonnet-5-5-high` / 본체 `gemini-4-neon-high` → `gemini-4-hydrogen-high` | `Orchestrator (...)` 이원화 모드 강등 |
-| **Codex 버킷 (`Astra` 한도)** | 읽기 조사 · `AG` 작성 PR 감사 | 1차 **`codex / gpt-6.2-sol (high)`** → 2차 3P 버킷 **`antigravity / claude-sonnet-5-5-high`** | `Gemini` 작성 UI PR을 `Gemini`가 직접 `PASS` |
-| **Codex 버킷 (`Astra` 한도)** | 고위험 백엔드·원장 구현 | 한도 해제 대기 또는 소유자 확인 후 `antigravity / gemini-4-carbon-high` 대체 구현 → 감사는 반드시 `gpt-6.2-sol (high)` 또는 `claude-opus-5-5-high` 교차 | 대체 구현 직후 `Antigravity` 계열이 자가 감사 |
+| **`Claude & GPT` 3P 버킷 (`5h`/`weekly`)** | 고위험 PR 감사 · `Panelist B` | 1차 동일 3P 내 **`antigravity / claude-sonnet-5-5-high`** → 3P 완전 소진 시 한도 리셋 대기 또는 소유자 명시 승인 하에 `Track A` 강화 수동 검토 | `Gemini 4` 작성 PR을 `Gemini 4`가 자가 `PASS` |
+| **`Gemini` 공유 버킷 (`5h`/`weekly`)** | 총괄 · 일반 구현 · UI | 1차 **`gemini-4-neon-high`** → **`gemini-4-hydrogen-high`** | `Orchestrator (...)` 이원화 모드 강등 |
+| **`Gemini` 공유 버킷 (`5h`/`weekly`)** | 고위험 백엔드·원장 구현 | 한도 해제 대기 또는 소유자 확인 후 3P 버킷 **`antigravity / claude-opus-5-5-high`** / **`claude-sonnet-5-5-high`** 대체 구현 → **감사는 반드시 `Gemini 4 Carbon/Neon` 반전** | 대체 구현 직후 `Claude 5.5` 가문이 자가 감사 |
