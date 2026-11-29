@@ -81,11 +81,12 @@ flowchart TB
 | **1** | `touches_hard_gate >= 0.70` | `BLOCK_REQUIRE_USER_APPROVAL` | `null` (기동 차단) | `null` | 소유자 사전 승인 필수 |
 | **2** | `0.30 < touches_hard_gate < 0.70` | `ASK_USER_CLARIFICATION` | `null` (기동 보류) | `null` | 경계 구간 안전 확인 |
 | **3** | `bug_ci_debug` & `ci_is_infra >= 0.70` & 비핵심 도메인 | `INSPECT_AND_RERUN_CI` | `codex / gpt-6.2-sol (medium)` | `null` | 코드 수정 워커 생성 방지 |
-| **4** | 핵심 고위험 도메인 (`criticalDomainKey`) + 설계 단계 | `DISPATCH_ISOLATED_WORKER` | `antigravity / gemini-4-carbon-high` | `codex / gpt-6.2-astra` | 독점 리소스 잠금 활성화 |
-| **5** | 핵심 고위험 도메인 (`criticalDomainKey`) + 구현/디버깅 | `DISPATCH_ISOLATED_WORKER` | `codex / gpt-6.2-astra (high)` | `antigravity / gemini-4-carbon-high` | 독점 리소스 잠금 활성화 |
-| **6** | `ui_ux_frontend` 도메인 | `DISPATCH_ISOLATED_WORKER` | `antigravity / gemini-4-neon-high` | `codex / gpt-6.2-astra` | `useOrcaBrowser: true` |
-| **7** | `backend_general` (일반) / `needs_argon_design_audit >= 0.70` (설계 감사 승격) | `DISPATCH_ISOLATED_WORKER` | `codex / gpt-6.2-astra (high)` | 일반 `antigravity / gemini-4-neon-high` · 설계 감사 `antigravity / gemini-4-carbon-high` | 일반 백엔드 32% 쿼터 절감 · 대형 설계 Carbon 승격 |
-| **8** | 순수 문서·일상 유지보수 (`docs_chore`) | `DISPATCH_LIGHTWEIGHT` | `codex / gpt-6.2-sol (medium)` | `null` | 경량 처리 (`ops` 봇 배정) |
+| **4** | 핵심 고위험 도메인 (`criticalDomainKey`) + 설계 단계 (`planning_design`) | `DISPATCH_ISOLATED_WORKER` | `antigravity / gemini-4-carbon-high` | `codex / gpt-6.2-astra (high)` | 독점 리소스 잠금 활성화 (`triage-router.mjs` 규칙 3) |
+| **5** | 핵심 고위험 도메인 (`criticalDomainKey`) + 구현/디버깅 | `DISPATCH_ISOLATED_WORKER` | `codex / gpt-6.2-astra (high)` | `antigravity / gemini-4-carbon-high` | 독점 리소스 잠금 활성화 (`triage-router.mjs` 규칙 3) |
+| **6** | `ui_ux_frontend` 도메인 | `DISPATCH_ISOLATED_WORKER` | `antigravity / gemini-4-neon-high` | `codex / gpt-6.2-astra (high)` | `useOrcaBrowser: true` (`triage-router.mjs` 규칙 4) |
+| **7a** | `backend_general` 일반 백엔드·테스트 (`argonDesignAudit = false`) | `DISPATCH_ISOLATED_WORKER` | `codex / gpt-6.2-astra (high)` | `antigravity / gemini-4-neon-high` | 일반 백엔드 `Carbon` 대비 32% 쿼터 절감 (`triage-router.mjs` 규칙 5) |
+| **7b** | 대형 설계·마이그레이션 감사 포함 (`argonDesignAudit = true`) | `DISPATCH_ISOLATED_WORKER` | `codex / gpt-6.2-astra (high)` | `antigravity / gemini-4-carbon-high` | 스키마·매매계약·설계 변경 시 `Carbon` 적대적 감사 승격 (`triage-router.mjs` 규칙 5) |
+| **8** | 순수 문서·일상 유지보수 (`docs_chore`, 설계 감사 없음) | `DISPATCH_LIGHTWEIGHT` | `codex / gpt-6.2-sol (medium)` | `null` | 경량 처리 (`ops` 봇 배정, `triage-router.mjs` 규칙 6) |
 | **예외** | Jev 타임아웃(35s)·파싱 오류·잘못된 프로파일 | `ERROR_FALLBACK_MANUAL` | `null` (Fail-Closed) | `null` | 수동 판단 전환 |
 
 > **위험도 바닥값 강제 (Floor Clamp & Fail-Safe 미분류 격상)**: 자연어 설명이 *"문서 오타 수정"*처럼 보이더라도 실제 변경 파일 목록(`files`, rename 전후 `previous_filename`/`oldPath` 포함)에 `Dockerfile`, `.github/workflows/*`, `.github/actions/*`, `package.json`, `.env` 등 명시적 순수 문서 허용 목록 밖 파일이 하나라도 포함되면 코드가 Jev 판단을 덮어써 강제로 `backend_general` 또는 `criticalDomainKey`로 격상합니다. 또한 `docs/plans|adr|architecture/*` 단독 변경은 `planDocOnlyDesignAudit: true`로 구분해 선행 원장 승인이 있는 경우 중복 패널을 생략할 수 있게 합니다(`--compact` 단일 행 출력 지원).
@@ -116,6 +117,21 @@ flowchart TB
    - **`TIER_2` 영구 잠금**: 만장일치 여부와 무관하게 무조건 `LOCK_OWNER_APPROVAL_ONLY` (`autoApproved: false`).
    - **`TIER_0` 자율 확정 (`mode: "tier0_auto"`)**: `A.choice === B.choice` 만장일치이고 `effectiveTier === "TIER_0"`이며 `evidenceGaps.length === 0`일 때만 `AUTO_APPROVE_TIER_0` (`autoApproved: true`)로 즉시 통과합니다.
    - **불일치 즉시 회부 (`Panelist C` 폐지)**: `A.choice !== B.choice`이면 제3 모델 다수결로 소수 의견을 덮지 않고, 양측 반대 논거를 모두 보존해 `ESCALATE_OWNER_SPLIT`으로 소유자에게 회부합니다.
+
+### 4.2 3원 독립 쿼터 버킷 분산 아키텍처 및 단일 추론 모델 원칙
+
+단일 프로바이더의 5시간·주간 쿼터 고갈로 전체 파이프라인이 정지하거나 자기 검증(Self-Review)으로 퇴행하는 문제를 막기 위해, 모델 배치는 **3개의 물리적으로 분리된 쿼터 버킷**을 기준으로 분산 설계합니다.
+
+1. **`Gemini Models` 공유 버킷 (`gemini-5h` + `gemini-weekly`)**:
+   - `Gemini 4 Carbon`(Tier S, 고단가 플래그십) · `Gemini 4 Neon`(Tier A+, `Carbon` 대비 비용 32% 절감 주력) · `Gemini 4 Hydrogen`(Tier B, 초저단가 고속 실행기)이 토큰 단가 비례로 동일 풀을 공유합니다.
+   - 따라서 패킷 중계 본체(`decision-arbiter`)는 `Hydrogen (High)`으로, 일상 조율·일반 PR 감사·UI·정기 분석은 `Neon (High/XHigh)`으로 분리하고, `Carbon (High)`은 고위험 KIS·원장·보안·`Track A` 적대적 감사에만 집중 배정합니다.
+2. **`Claude and GPT models` 파트너 3P 독립 버킷 (`3p-5h` + `3p-weekly`)**:
+   - `Antigravity`를 통해 호출되지만 `Gemini` 버킷을 **0% 소모**합니다. Gemini 한도 압박 시 고위험 감사·`Panelist A`를 `Claude Opus 5.5 (High)`로 전환하고, `Codex` 한도 도달 시 `Antigravity` 작성 PR의 이종 리뷰어로 `Claude Sonnet 5.5 (High)`를 투입해 **Self-Review 금지 불변식**을 유지합니다.
+3. **`Codex` 프로바이더 독립 버킷 (`gpt-6.2-astra` · `gpt-6.2-sol`)**:
+   - 백엔드·원장 구현(`core`), 일상 운영(`ops`), `Antigravity` 작성물 정적 감사(`Panelist B` 포함)를 독립 버킷으로 분담합니다.
+
+> **코디네이터 단일 추론 모델 채택 근거 (`Orchestrator` 이원화 모드 지양)**: `Orchestrator (Neon/Carbon)` 2-Phase 모드는 `exit_plan_mode` 이후 경량 실행기로 제어권을 위임하며 실측 스텝의 59%가 강등 구간에서 실행됩니다. 다중 봇 코디네이터처럼 Hard Gate, 브랜치 보호, 정교한 `orca` CLI 플래그 제어가 필수인 역할에서는 강등 구간의 제약 누락과 플래너 역핸드오프 루프로 오히려 총 토큰이 증가하므로, **모든 Orca 코디네이터·감사·패널 워커는 단일 추론 모델(`Neon XHigh`, `Carbon High`, `Hydrogen High`) 직접 지정을 원칙**으로 합니다.  
+> 전체 27종 모델 카탈로그, 2026-11-30 단종 대응, 344세션 실측 통계 및 역할별 상세 폴백 체인은 **[모델 정밀 분석 및 최적 선택 가이드 (`docs/MODEL_SELECTION_GUIDE.md`)](./MODEL_SELECTION_GUIDE.md)**를 참조하세요.
 
 ---
 
@@ -191,7 +207,7 @@ sequenceDiagram
 
 1. **PR 감사 단일 트리거 및 읽기 전용 정적 감사 전환**: 구현 봇(`core`·`ui`)이 초안 PR을 열 때 수동 리뷰 `handoff`를 보내지 않고 GitHub `pr_opened` 자동화 단 하나만 감사를 기동합니다. 교차 감사 워커(`<proj>-reviewer`)는 빈 `--worktree new-child` 대신 **`--worktree current` 읽기 전용 환경**에서 고정 OID diff·원문 조회와 GitHub CI 체크 대조만 수행하며, 로컬 `npm ci`·빌드·전체 테스트·E2E 중복 실행을 금지합니다.
 2. **스택 PR 1회 `Track A` · 원장 멱등 캐시(`--ledger`) · `planDocOnly` 중복 면제**: 스택 PR은 전체 CI green + `reviewer` PASS 후 1회만 `Track A`를 수행하고, `decision-gate.mjs --ledger`가 `patchId`/`headSha` 일치 시 `CACHED_ADVISORY_LOCKED`로 패널 재기동을 차단합니다. `triage-router.mjs`가 판별한 `planDocOnlyDesignAudit` 변경은 선행 `TIER_1` 만장일치 원장 승인이 있으면 중복 패널을 생략합니다.
-3. **혼합 세션 프로토콜 & `MEMORY.md` 3KB 상한**: 순차 단일 작업은 `Home Chat`을 재사용하되 누적 ~12메시지 또는 대형 이슈 묶음 전환 시 `--chat new`로 분리하고, 완료 이력은 `memory/journal/YYYY-MM.md`로 아카이빙해 각 봇 `MEMORY.md`를 3KB 이하로 유지합니다.
+3. **혼합 세션 프로토콜 & `MEMORY.md` 3KB 상한**: 순차 단일 작업은 `Home Chat`을 재사용하되 누적 약 12메시지 또는 대형 이슈 묶음 전환 시 `--chat new`로 분리하고, 완료 이력은 `memory/journal/YYYY-MM.md`로 아카이빙해 각 봇 `MEMORY.md`를 3KB 이하로 유지합니다.
 4. **복귀 주소 `--item <n>` 일원화**: 총괄 봇이 `new-chat`으로 문맥을 교체하더라도 하위 봇 보고가 유실되지 않도록 모든 결과 회신 주소는 채팅 ID 대신 **총괄 봇 소유 `--item <n>`**으로 고정합니다.
 5. **Fail-Open 사전 검사(`automation-precheck.mjs`) & 결정론 장후 동기화(`post-close-sync.mjs`)**: 휴장일·무변경 주간 점검은 쉘 레벨에서 스킵(`exit 1`)하고, 평일 장후 시세·마스터 동기화는 `post-close-sync.mjs` 단일 실행으로 압축해 단발 `4304_DOWN`은 총괄 세션을 깨우지 않고 연속 2거래일 이상일 때만 에스컬레이션합니다.
 6. **실시간 0-토큰 실효 비용·위생 감사 (`token-audit.mjs`)**: LLM 호출 없이 `effectiveTokens = uncachedInput + 0.1 * cachedInput + output` 실효 비용, 캐시 적중률, `MEMORY.md` 비대화, `advisoryOnly` 오용·중복 `PR@SHA` 원장 위생을 상시 점검합니다.

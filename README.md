@@ -52,12 +52,13 @@ flowchart LR
 
 | 역할 봇 | 기본 에이전트 | 권장 모델 · 추론 수준 | 핵심 책임 및 교차 감사 원칙 |
 | --- | :---: | --- | --- |
-| `<proj>-orchestrator` | `Antigravity` | `Gemini 4 Neon (XHigh)` 주력 / 초대형 `Carbon (High)` | Jev 1차 트리아지, 파일 소유권·독점 리소스 잠금 조율, 고위험 PR `Track A` 회부 |
-| `<proj>-core` | `Codex` | `gpt-6.2-astra` (`high`) | 백엔드·보안·DB·원장 구현 및 CI 디버깅 → **일반 `Neon (High)` · 고위험 `Carbon (High)` / `Opus 5.5 (High)`이 독립 감사** |
-| `<proj>-ui` | `Antigravity` | `Gemini 4 Neon (High)` | 프론트엔드·접근성 구현 및 Orca 브라우저 실측 → **`Codex Astra`가 독립 감사** |
-| `<proj>-reviewer` | `Antigravity` | 일반 `Neon (High/XHigh)` · 고위험 `Carbon (High)` / `Opus 5.5 (High)` · 문서 `Hydrogen (Medium)` + `Astra` 워커 | `PR 오픈 감지` 단일 트리거 기동, **작성 계열 반전 · 읽기 전용 정적 감사(`--worktree current`, 로컬 재빌드·E2E 금지)** 강제 |
-| `<proj>-ops` | `Codex` | `gpt-6.2-sol` (`medium`/`high`) | 일상 점검, 장후 결정론 동기화(`post-close-sync.mjs`), 주간 드리프트 점검(`--precheck`), 선행 스펙(`Astra`) |
-| `decision-arbiter` *(공용)* | `Antigravity` | 본체 `Hydrogen (High)` + `Carbon (High)` / `Neon (XHigh)` / `Opus 5.5 (High)` · `Astra` 패널 | 전 프로젝트 정책·설계 블라인드 2인 심사 (`TIER_0` 자율 확정 · `--ledger` 멱등 캐시 · 불일치 시 즉시 소유자 회부) |
+| `<proj>-orchestrator` | `Antigravity` | **`Gemini 4 Neon (XHigh)`** 주력 / 초대형 `Carbon (High)` | Jev 1차 트리아지, 파일 소유권·독점 리소스 잠금 조율, 고위험 PR `Track A` 회부 (단일 모델 유지) |
+| `<proj>-core` | `Codex` | **`gpt-6.2-astra` (`high`)** / 읽기 조사 `gpt-6.2-sol` (`high`) · 한도 폴백 `Carbon (High)` / `Neon (XHigh)` | 백엔드·보안·DB·원장 구현 및 CI 디버깅 → **일반 `Neon (High)` · 고위험 `Carbon (High)` / `Opus 5.5 (High)`이 독립 감사** |
+| `<proj>-ui` | `Antigravity` | **`Gemini 4 Neon (High)`** / 대형 `Neon (XHigh)` · 단순 문구 `Hydrogen (High)` | 프론트엔드·접근성 구현 및 Orca 브라우저 실측 → **`Codex Astra`가 독립 감사** (한도 시 `Sol` / `Sonnet 5.5`) |
+| `<proj>-reviewer` | `Antigravity` | 일반 `Neon (High/XHigh)` · 고위험 `Carbon (High)` / `Claude Opus 5.5 (High)` · 순수 문서 `Hydrogen (Medium)` + `Astra` 워커 | `PR 오픈 감지` 단일 트리거 기동, **작성 계열 반전 · 읽기 전용 정적 감사(`--worktree current`, 로컬 재빌드·E2E 금지)** 강제 |
+| `<proj>-ops` | `Codex` | 일상 **`gpt-6.2-sol` (`medium`/`high`)** / 선행 설계 스펙 `gpt-6.2-astra` (`high`) · 한도 폴백 `Neon (XHigh)` / `Carbon (High)` | 일상 점검, 장후 결정론 동기화(`post-close-sync.mjs`), 주간 드리프트 점검(`--precheck`), 선행 설계 스펙 |
+| `<proj>-analyst` *(6봇)* | `Antigravity` | 정기 **`Gemini 4 Neon (High)`** / 심층·리플레이 `Neon (XHigh)` · 복합 인과 `Carbon (High)` | 공식 피드 원문 인용·독립 반대 근거 브리핑(`08:15`/`15:45`) 및 `morning-replay` 스칼라 성과 평가 |
+| `decision-arbiter` *(공용)* | `Antigravity` | 본체 **`Hydrogen (High)`** + Panelist A `Carbon (High)` / `Neon (XHigh)` / `Opus 5.5 (High)` × Panelist B `Codex Astra` | 전 프로젝트 정책·설계 블라인드 2인 심사 (`TIER_0` 자율 확정 · `--ledger` 멱등 캐시 · 불일치 시 즉시 소유자 회부) |
 
 ---
 

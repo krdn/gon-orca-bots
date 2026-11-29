@@ -62,6 +62,8 @@ node ./src/triage-router.mjs \
 
 ### 1.2 출력 JSON 스키마 예시
 
+- **예시 A — 고위험 도메인 (`security_infra_db` / `argonDesignAudit: true` → `gemini-4-carbon-high` 감사 승격)**:
+
 ```json
 {
   "ok": true,
@@ -94,6 +96,10 @@ node ./src/triage-router.mjs \
 }
 ```
 
+- **예시 B — 일반 백엔드·테스트 (`backend_general` / `argonDesignAudit: false` → `gemini-4-neon-high` 비용 최적화 감사)**:
+  - `primaryWorker`: `{ "agent": "codex", "model": "gpt-6.2-astra", "effort": "high" }`
+  - `reviewWorker`: `{ "agent": "antigravity", "model": "gemini-4-neon-high", "effort": "high" }` (대형 설계 `needs_argon_design_audit >= 0.70`일 때만 `gemini-4-carbon-high`로 승격; 상세 모델 선정 기준은 [`docs/MODEL_SELECTION_GUIDE.md`](./MODEL_SELECTION_GUIDE.md) 참조)
+
 ### 1.3 프로파일 JSON 작성 명세 (`profiles/<project>.json`)
 
 | 필드 | 타입 | 설명 |
@@ -110,7 +116,10 @@ node ./src/triage-router.mjs \
 - `runTriage(inputState, options?)`: 전체 트리아지 실행 (`options`: `{ profile, configPath, profilesDir, jevBin, timeoutMs }`)
 - `classifyFilesByPath(files, profile?)`: 변경 파일 경로 목록으로부터 결정론적 도메인과 설계 감사 필요 여부 계산
 - `decideRoute(answers, profile?)`: Jev 응답 객체를 라우팅 결정 객체로 변환
-- `resolveCrossReviewer(actualPrimaryAgent, options?)`: `"antigravity"` 입력 시 `codex(gpt-6.2-astra / fallback: gpt-6.2-sol)`(Codex 쿼터 한도 시 독립 3P `claude-sonnet-5-5-high` 폴백 가능), `"codex"` 입력 시 기본 고위험 `antigravity(gemini-4-carbon-high / fallback: claude-opus-5-5-high)` 반환(`options.highRisk === false`일 때 `gemini-4-neon-high`)
+- `resolveCrossReviewer(actualPrimaryAgent, options?)`: 실제 구현 계열과 반대되는 이종 감사 워커 스펙(`{ agent, model, fallbackModel, effort }`) 반환
+  - `actualPrimaryAgent === "antigravity"` → `{ agent: "codex", model: "gpt-6.2-astra", fallbackModel: "gpt-6.2-sol", effort: "high" }` *(Codex 한도 도달 시 독립 3P 버킷 `antigravity / claude-sonnet-5-5-high` 폴백 가능)*
+  - 그 외(`"codex"` 등, 기본 `options.highRisk !== false`) → `{ agent: "antigravity", model: "gemini-4-carbon-high", fallbackModel: "claude-opus-5-5-high", effort: "high" }`
+  - `options.highRisk === false` (일반 백엔드·테스트) → `{ agent: "antigravity", model: "gemini-4-neon-high", fallbackModel: "claude-opus-5-5-high", effort: "high" }`
 - `loadProfile(profileOrOptions)`: 내장·외부 프로파일 로드 및 정규식 유효성 검증
 
 ---
@@ -161,6 +170,44 @@ node ./src/decision-gate.mjs \
 | `FAST_PATH_SINGLE` | `TIER_0` | 가역적·저위험 단순 결정 — 2인 패널 생략, `tier0_auto` 모드에서 즉시 경량 처리 |
 | `RUN_BLIND_PANEL` | `TIER_0` / `TIER_1` | 정책 선호·설계 트레이드오프 — Carbon 4(일반 `TIER_1` Neon XHigh / 폴백 Opus 5.5) + Astra 6.2 블라인드 2인 패널 기동 |
 | `ERROR_FALLBACK_MANUAL` | `TIER_2` | 시크릿 필드 감지, `advisoryOnly` PR 식별자 누락, 또는 Jev 호출 오류 — Fail-Closed로 소유자 수동 판단 전환 |
+
+### 2.3 출력 JSON 예시 및 `PANEL_PROFILES` 기본 스펙
+
+`RUN_BLIND_PANEL` 또는 `RUN_ADVISORY_PANEL_LOCKED` 반환 시 `gate.panels`에는 코드 상수 `PANEL_PROFILES`가 그대로 포함됩니다(`Panelist C` 폐지, 2인 이종 블라인드 대결):
+
+```json
+{
+  "ok": true,
+  "model": "deterministic-advisory-bypass",
+  "gate": {
+    "route": "RUN_ADVISORY_PANEL_LOCKED",
+    "tier": "TIER_2",
+    "category": "architecture_tradeoff",
+    "requiresUserApproval": true,
+    "runBlindPanel": true,
+    "devilAdvocateOnly": true,
+    "panels": {
+      "panelistA": {
+        "id": "carbon-4",
+        "agent": "antigravity",
+        "model": "gemini-4-carbon-high",
+        "standardModel": "gemini-4-neon-xhigh",
+        "fallbackModel": "claude-opus-5-5-high",
+        "effort": "high",
+        "lens": "architecture_policy_risk"
+      },
+      "panelistB": {
+        "id": "astra-6.2",
+        "agent": "codex",
+        "model": "gpt-6.2-astra",
+        "fallbackModel": "gpt-6.2-sol",
+        "effort": "high",
+        "lens": "engineering_implementation_maintainability"
+      }
+    }
+  }
+}
+```
 
 ---
 
@@ -433,3 +480,14 @@ node ./src/post-close-sync.mjs --base-url http://127.0.0.1:4304 --limit 30
 3. `configured === true`이고 `balance`가 비어 있을 때만 `POST /api/kis/check`를 1회 호출(계좌번호·잔고 금액은 절대 출력·저장하지 않음).
 4. `POST /api/data/sync` (`{ trigger: "post_close", limit, includeMaster: true }`) 호출 후 `GET /api/data/sync?limit=5`를 `active === null`까지 폴링해 최종 상태(`succeeded`/`partial`/`failed`)와 `scopeNotice`를 단일 JSON으로 출력.
 5. **주요 Export**: `runPostCloseSync(options?)`, `updateDownStreakState(stateFile, isoDate, isDown)`.
+
+---
+
+## 11. 전체 테스트 검증 및 관련 문서
+
+```bash
+npm test
+# ✔ tests 50 / pass 50 / fail 0 (7개 테스트 스위트 전체 검증)
+```
+
+- 역할·작업별 상세 모델 카탈로그, 쿼터 버킷 구조 및 폴백 정책은 **[`docs/MODEL_SELECTION_GUIDE.md`](./MODEL_SELECTION_GUIDE.md)**를 참조하세요.

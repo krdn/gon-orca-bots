@@ -56,15 +56,26 @@ node ./src/triage-router.mjs \
   --state '{"event":"pr_opened","files":["prisma/schema.prisma","src/pages/Plans.tsx"]}'
 ```
 
-### Step 2. `bot:생성봇`으로 봇 생성 카드 일괄 발행 및 에이전트 연결 (5분)
+### Step 2. `bot:생성봇`으로 봇 생성 카드 일괄 발행 및 에이전트·모델 초기 세팅 (5분)
+
+> [!WARNING]
+> **2026-11-30 공식 단종 모델 사용 금지**: `Gemini 4 Argon`(`gemini-4-argon-*`, `gemini-pro-orchestrator-argon`), `Gemini 3.8 Flash`(`gemini-3.8-flash-*`), `GPT-OSS 120B`(`gpt-oss-120b-medium`)은 2026-11-30부로 제거되므로 신규 봇·자동화·UI 셀렉터에 절대 지정하지 마세요. 또한 모든 코디네이터 봇에는 `Orchestrator (...)` 이원화 모드 대신 **단일 추론 모델**을 직접 지정합니다. 상세 기준은 **[`docs/MODEL_SELECTION_GUIDE.md`](./MODEL_SELECTION_GUIDE.md)**를 참조하세요.
 
 1. Orca에서 **`생성봇`** 채팅을 열고 다음과 같이 요청합니다:
    > *"`billing-portal` 저장소에 맞춰 5봇 표준 체제 생성 카드를 발행하고 표준 SOUL.md를 구성해 줘."*
 2. 채팅에 표시된 **Create bot** 카드를 눌러 봇을 생성합니다.
-3. Orca UI의 **Bots 설정**에서 `Antigravity + Codex` 2원 체제를 맞춥니다:
-   - `orchestrator`, `ui`, `reviewer` → 기본 에이전트 **`Antigravity`** 유지
-   - `core`, `ops` → 기본 에이전트 **`Codex`** 지정
+3. Orca UI의 **Bots 설정** 및 각 봇의 열린 **Home Chat 모델 셀렉터**를 아래 최신 4단 표준에 맞춰 세팅합니다:
    - GitHub 커넥터 연결: `orchestrator`, `core`, `reviewer` 3개 봇에 대상 리포지토리 연결
+
+| 봇 Home Chat | 기본 에이전트 | UI 모델 셀렉터 초기 권장값 | 추론 수준 | 비고 |
+| --- | :---: | --- | :---: | --- |
+| `<proj>-orchestrator` | `Antigravity` | **`Gemini 4 Neon (XHigh)`** | `XHigh` | 초대형 마이그레이션 시 `Carbon (High)` 상향 |
+| `decision-arbiter` *(공용)* | `Antigravity` | **`Gemini 4 Hydrogen (High)`** | `High` | 본체 비용 최소화, 심사는 `Carbon`/`Neon XHigh`/`Opus 5.5` × `Astra` 패널에 위임 |
+| `<proj>-reviewer` | `Antigravity` | **`Gemini 4 Neon (High)`** | `High` | 고위험 PR은 `Carbon (High)`/`Opus 5.5 (High)`, 문서는 `Hydrogen (Medium)`, AG 작성물은 `Astra` 분기 |
+| `<proj>-ui` | `Antigravity` | **`Gemini 4 Neon (High)`** | `High` | 대형 다중 화면 리팩터링 `Neon (XHigh)` · 단순 문구 `Hydrogen (High)` |
+| `<proj>-analyst` *(6봇)* | `Antigravity` | **`Gemini 4 Neon (High)`** | `High` | 심층 리플레이·거시 이벤트 `Neon (XHigh)` / `Carbon (High)` |
+| `<proj>-core` | `Codex` | **`GPT-6.2 Astra`** | `High` | 읽기 조사 폴백 `Sol (High)`, 고위험 대체 구현 시 소유자 확인 후 `Carbon (High)` |
+| `<proj>-ops` | `Codex` | **`GPT-6.2 Sol`** | `Medium` | 주간 점검 `High`, 선행 설계 스펙(`docs/plans/*`) 작성 시 `Astra (High)` 승격 |
 
 ### Step 3. 필수 이벤트·스케줄 자동화 3종 등록 (3분)
 
@@ -125,7 +136,11 @@ orca orchestration send \
   --subject "Track A: PR #48 DB 마이그레이션 및 인덱스 변경 병합 사전 심사" \
   --body '{
     "case_id": "pr48_track_a_merge",
+    "project": "owner/billing-portal",
     "advisoryOnly": true,
+    "prNumber": 48,
+    "headSha": "a1b2c3d4e5f67890",
+    "patchId": "patch_pr48_v1",
     "category": "architecture_tradeoff",
     "question": "PR #48의 비차단 Minor 1건을 수용해 Squash Merge할지(opt1), 마이그레이션 롤백 스크립트 보강 후 재감사할지(opt2) 판정",
     "options": {
@@ -200,3 +215,14 @@ node /home/gon/orca/projects/gon-orca-bots/src/eval-harness.mjs freeze \
 | 모든 가설이 `OUT_OF_SCOPE_EDIT`으로 `Revert`됨 | `scopeFence.allowedPatterns` 정규식이 저장소 루트 기준 상대 경로(예: `^src/prompts/`)와 일치하는지 `git status --porcelain=v1` 출력 기준으로 확인하세요. |
 | `Train` 점수는 크게 올랐는데 `HOLDOUT_REGRESSION`으로 계속 기각됨 | 가설이 학습 케이스에만 맞춘 과적합(Overfitting) 상태입니다. 특정 파일명·날짜 하드코딩을 피하고 일반화된 규칙으로 가설을 수정해야 통과합니다. |
 | 주간 점검 자동화가 실행되지 않고 `skipped_precheck`로 표시됨 | 정상 동작입니다. `automation-precheck.mjs`가 최근 7일간 신규 커밋과 미커밋 변경이 0건임을 확인해 불필요한 LLM 토큰 소모를 절약한 결과입니다. |
+
+### 쿼터 한도 도달 시 안전 폴백 플레이북 (Self-Review 금지 불변식 유지)
+
+5시간·주간 쿼터 한도에 도달하더라도 **구현 모델 계열이 자기 PR을 직접 승인(Self-Review)하는 행위는 절대 금지**됩니다. 아래 3원 독립 쿼터 버킷 폴백 순서를 따르고, 폴백 감사 PR은 `Track A` 사전 심사 대상에 포함하세요(전체 매트릭스는 **[`docs/MODEL_SELECTION_GUIDE.md`](./MODEL_SELECTION_GUIDE.md)** 참조).
+
+| 한도 도달 버킷 | 대상 작업 | 안전한 폴백 전환 경로 | 금지 행위 |
+| --- | --- | --- | --- |
+| **Gemini 공유 버킷 (`5h`/`weekly`)** | 고위험 PR 감사 · `Panelist A` | 독립 3P 버킷 **`antigravity / claude-opus-5-5-high`** (Gemini 한도 0% 차감) | `Codex` 작성 PR을 `Codex`로 자가 감사 |
+| **Gemini 공유 버킷** | 일반 백엔드 PR 감사 · 총괄/UI | 감사 `claude-sonnet-5-5-high` / 본체 `gemini-4-neon-high` → `gemini-4-hydrogen-high` | `Orchestrator (...)` 이원화 모드 강등 |
+| **Codex 버킷 (`Astra` 한도)** | 읽기 조사 · `AG` 작성 PR 감사 | 1차 **`codex / gpt-6.2-sol (high)`** → 2차 3P 버킷 **`antigravity / claude-sonnet-5-5-high`** | `Gemini` 작성 UI PR을 `Gemini`가 직접 `PASS` |
+| **Codex 버킷 (`Astra` 한도)** | 고위험 백엔드·원장 구현 | 한도 해제 대기 또는 소유자 확인 후 `antigravity / gemini-4-carbon-high` 대체 구현 → 감사는 반드시 `gpt-6.2-sol (high)` 또는 `claude-opus-5-5-high` 교차 | 대체 구현 직후 `Antigravity` 계열이 자가 감사 |

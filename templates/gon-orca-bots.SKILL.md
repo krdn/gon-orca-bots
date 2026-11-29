@@ -47,9 +47,9 @@ node /home/gon/orca/projects/gon-orca-bots/src/triage-router.mjs \
 ```bash
 # Stage 1 게이트 (--ledger 멱등 캐시 포함)
 node /home/gon/orca/projects/gon-orca-bots/src/decision-gate.mjs \
-  --ledger /home/gon/.orca/bots/bot-8/memory/decision-log.jsonl \
+  --ledger /home/gon/.orca/bots/decision-arbiter/memory/decisions \
   --compact \
-  --proposal '{"id":"prop-1","title":"설계 변경","tier":"TIER_1","prNumber":101,"headSha":"abc1234"}'
+  --state '{"case_id":"prop-1","project":"krdn/gon-stock03","advisoryOnly":true,"prNumber":101,"headSha":"abc1234","question":"PR #101 병합 사전 심사"}'
 ```
 
 ### ④ 인간 안목 원장 (`taste-ledger.mjs`)
@@ -92,8 +92,9 @@ node /home/gon/orca/projects/gon-orca-bots/src/rsi-climber.mjs \
 ```
 
 ### ⑦ 자동화 사전 검사 및 장후 결정론 동기화 (`automation-precheck.mjs` · `post-close-sync.mjs`)
-- `automation-precheck.mjs`: KRX 휴장일(`--krx-trading-day`) 또는 7일 무변경 저장소(`--repo <path> --since-days 7`)일 때 LLM 기동 없이 0토큰으로 종료한다.
+- `automation-precheck.mjs`: KRX 휴장일(`--mode krx-trading-day`) 또는 7일 무변경 저장소(`--mode weekly-ops-drift --repo <path>`)일 때 LLM 기동 없이 0토큰으로 종료한다.
 - `post-close-sync.mjs`: 장후 시세·마스터 동기화를 단일 스크립트로 수행하고 연속 2거래일 이상 로컬 서버 미기동(`4304_DOWN`)일 때만 총괄 에스컬레이션 플래그를 세운다.
+- 역할·작업별 최적 모델 선정 및 쿼터 폴백 기준은 `docs/MODEL_SELECTION_GUIDE.md`를 참조한다.
 
 ### ⑧ 전체 테스트 스위트 검증
 코드나 프로파일을 수정한 뒤에는 반드시 50종 단위·통합 테스트를 실행한다.

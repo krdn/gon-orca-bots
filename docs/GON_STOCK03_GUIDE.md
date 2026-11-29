@@ -51,6 +51,35 @@ flowchart TB
 | **HOTL 자율 위임 & 멱등 캐시** | `bot:decision-arbiter` · [`src/decision-gate.mjs`](../src/decision-gate.mjs) · [`src/arbiter-eval.mjs`](../src/arbiter-eval.mjs) | • **`TIER_0`/`TIER_1`**: 만장일치 시 Draft PR·교차 감사까지 자율 주행 (`planDocOnlyDesignAudit` + 선행 원장 승인 시 중복 패널 생략)<br>• **`Track A`(`TIER_2`)**: `advisoryOnly` PR 식별자 필수 가드 + `--ledger` 기반 `patchId`/`headSha` 멱등 캐시(`CACHED_ADVISORY_LOCKED`), `arbiter-eval.mjs --append-log --compact`로 월별 원장 자동 기록 |
 | **정기 자동화 · 장후 동기화 · 0-토큰 감사** | `gon-stock03-analyst` (`08:15`/`15:45`)<br>`gon-stock03-ops` (`08:30`/`15:40`/월 `08:00`) | [`automation-precheck.mjs`](../src/automation-precheck.mjs)로 휴장일·무변경 스킵, `15:40` 장후 동기화는 [`post-close-sync.mjs`](../src/post-close-sync.mjs) 단일 호출로 압축(단발 `4304_DOWN` 비에스컬레이션, 연속 2거래일 이상만 총괄 보고), [`token-audit.mjs`](../src/token-audit.mjs)로 0-토큰 실효 비용·위생 상시 감사 |
 
+### 1.1 `gon-stock03` 6봇 + 공용 위원회 · 8개 자동화 최신 모델 운영 매트릭스
+
+2026-11-30 모델 단종 대응 및 344세션 실측 결과를 반영한 현재 운영 모델 구성표입니다(전체 27종 카탈로그·벤치마크·폴백 체인은 **[`docs/MODEL_SELECTION_GUIDE.md`](./MODEL_SELECTION_GUIDE.md)** 참조).
+
+#### 전용 6봇 + 공용 `decision-arbiter` 모델 배치
+
+| 봇 이름 | 기본 에이전트 | 주력 모델 · 추론 수준 | 상황별 승격 · 경량화 · 안전 폴백 |
+| --- | :---: | --- | --- |
+| `gon-stock03-orchestrator` | `Antigravity` | **`Gemini 4 Neon (XHigh)`** | 초대형 마이그레이션·복합 장애 `Carbon (High)` · 단순 트리아지 `Neon (High)` / `Hydrogen (High)` (단일 모델 유지) |
+| `gon-stock03-core` | `Codex` | **`gpt-6.2-astra` (`high`)** | 읽기 조사 폴백 `gpt-6.2-sol (high)` · 한도 시 소유자 확인 후 고위험 `Carbon (High)` / 일반 `Neon (XHigh)` |
+| `gon-stock03-ui` | `Antigravity` | **`Gemini 4 Neon (High)`** | 다중 화면 대형 리팩터링 `Neon (XHigh)` · 단순 문구/스타일 `Hydrogen (High)` |
+| `gon-stock03-reviewer` | `Antigravity` | **위험도 3단 분기** (`Neon High/XHigh` 주력) | • `Codex` 일반 백엔드 PR: `Neon (High)` / 복합 `Neon (XHigh)`<br>• `Codex` 고위험 KIS·원장·보안·설계 PR: **`Carbon (High)`** *(쿼터 압박 시 3P **`Claude Opus 5.5 High`**)*<br>• 순수 문서 PR: **`Hydrogen (Medium)`**<br>• `Antigravity` 작성 PR: **`Codex Astra (High)`** *(폴백 `Sol High` / 3P `Claude Sonnet 5.5 High`)* |
+| `gon-stock03-ops` | `Codex` | **`gpt-6.2-sol` (`medium`)** | 주간 구조 드리프트 `Sol (high)` · 선행 설계 스펙(`docs/plans/*`) `Astra (high)` *(폴백 `Neon XHigh` / `Carbon High`)* |
+| `gon-stock03-analyst` | `Antigravity` | **`Gemini 4 Neon (High)`** | 거시·공시 심층·`morning-replay` `Neon (XHigh)` · 복합 수리/인과 추론 `Carbon (High)` |
+| `decision-arbiter` *(공용)* | `Antigravity` | 본체 **`Gemini 4 Hydrogen (High)`** | Panelist A: 고위험·`Track A` `Carbon (High)` *(폴백 3P `Opus 5.5 High`)* / 표준 `TIER_1` `Neon (XHigh)`<br>Panelist B: `Codex Astra (High)` *(폴백 `Sol High`)* |
+
+#### 8개 자동화(이벤트 3종 · 스케줄 5종) 런치 모델 및 `precheck` 현황
+
+| 자동화 이름 | 트리거 (이벤트 / KST 스케줄) | 대상 봇 | 런치 에이전트 · 모델 (`effort`) | `precheck` 사전 검사 |
+| --- | --- | --- | --- | --- |
+| `gon-stock03 PR 오픈 감지` | Event: `github.pr_opened` (owner) | `reviewer` | `antigravity` · `gemini-4-neon-high` | 없음 *(유일한 최초 감사 트리거)* |
+| `gon-stock03 보안 경보 감시` | Event: `github.security_alert` | `reviewer` | `antigravity` · `gemini-4-neon-high` | 없음 *(기존 Item 중복 시 `NO_REPLY`)* |
+| `gon-stock03 CI 실패 감시` | Event: `github.ci_failed` | `core` | `codex` · `gpt-6.2-sol` (`medium`) | 없음 *(`watch-pr` 중복 위임 차단)* |
+| `gon-stock03 주간 구조·산출물 점검` | 매주 월 `08:00` | `ops` | `codex` · `gpt-6.2-sol` (`high`) | `automation-precheck.mjs --mode weekly-ops-drift` *(15s)* |
+| `gon-stock03 평일 장전 시장·공시 브리핑` | 평일 `08:15` | `analyst` | `antigravity` · `gemini-4-neon-high` | `automation-precheck.mjs --mode krx-trading-day` *(15s)* |
+| `gon-stock03 평일 장전 점검` | 평일 `08:30` | `ops` | `codex` · `gpt-6.2-sol` (`medium`) | `automation-precheck.mjs --mode krx-trading-day` *(15s)* |
+| `gon-stock03 평일 장후 시세 동기화` | 평일 `15:40` | `ops` | `codex` · `gpt-6.2-sol` (`medium`) | `automation-precheck.mjs --mode krx-trading-day` *(60s)* |
+| `gon-stock03 평일 장후 마감·성과 평가` | 평일 `15:45` | `analyst` | `antigravity` · `gemini-4-neon-high` | `automation-precheck.mjs --mode krx-trading-day` *(15s)* |
+
 ---
 
 ## 2. 사용법 ① — Orca 채팅창에서 자연어로 지시하는 법 (일상 표준)
