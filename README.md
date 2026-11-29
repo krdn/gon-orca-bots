@@ -73,6 +73,8 @@ flowchart LR
   - 3봇/5봇/6봇 토폴로지 선택 기준, 새 프로젝트 10분 온보딩 Step-by-Step, 자동화 등록 템플릿, 실전 시나리오 4선(표준 PR·Track A 심사·Taste 축적·야간 RSI 등반) 및 트러블슈팅
 - 📈 **[`gon-stock03` 금융 도메인 실전 적용 및 상세 사용 매뉴얼 (`docs/GON_STOCK03_GUIDE.md`)](./docs/GON_STOCK03_GUIDE.md)**
   - `gon-stock03` 6봇 + `Phase 3(delegated)` 자율 주행 구조, 읽기 전용 정적 감사·장후 동기화(`post-close-sync.mjs`)·0-토큰 감사(`token-audit.mjs`), 장전 브리핑·`morning-replay` CLI 채점 기준표
+- 🧠 **[Orca 다중 봇 모델 정밀 분석 및 최적 선택 가이드 (`docs/MODEL_SELECTION_GUIDE.md`)](./docs/MODEL_SELECTION_GUIDE.md)**
+  - Antigravity 27종·Codex 2종 카탈로그와 2026-11-30 단종 대응, 3원 독립 쿼터 버킷·`Orchestrator` 이원화 모드 실전 비교, 344세션·2.86억 실효 토큰 실측 통계, 8개 봇·8개 자동화·라우터 작업별 최적 모델 매핑 및 폴백 체크리스트
 
 ---
 
@@ -86,7 +88,8 @@ gon-orca-bots/
 │   ├── ARCHITECTURE.md               # 4대 철학·진리표·평가 수식·안전 불변식·토큰 위생 심층 설계서
 │   ├── CLI_AND_API_REFERENCE.md      # 10개 실행 모듈 입출력 스키마 및 CLI/Node API 매뉴얼
 │   ├── ONBOARDING_AND_PLAYBOOK.md    # 새 프로젝트 10분 온보딩 & 실전 운영 플레이북 4선
-│   └── GON_STOCK03_GUIDE.md          # gon-stock03 금융 도메인 실전 적용 현황 및 상세 사용 매뉴얼
+│   ├── GON_STOCK03_GUIDE.md          # gon-stock03 금융 도메인 실전 적용 현황 및 상세 사용 매뉴얼
+│   └── MODEL_SELECTION_GUIDE.md      # Antigravity·Codex 모델 정밀 분석·실측 통계 및 최적 선택 가이드
 ├── profiles/
 │   ├── gon-stock03.json              # 금융·모의투자 6봇 트리아지 프로파일 (기본값, 하위 호환)
 │   ├── gon-stock03-rsi.json          # gon-stock03 도메인 RSI 등반 Scope/Budget 가드레일 설정
