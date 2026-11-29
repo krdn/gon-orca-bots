@@ -18,6 +18,7 @@ description: 프로젝트별 역할 분담형 다중 봇(총괄·리뷰·CI/버�
 ```
 
 - 이미 동일 역할의 봇이 존재하면 중복 생성하지 않고 역할 조정이나 통합을 제안한다.
+  - **`gon-orca-bots v2.0` 공유 군단 우선 원칙**: 특수 도메인 전담 분석기(`analyst`)나 완전 분리 운영 요청이 없는 일반 웹·백엔드·CLI 프로젝트(TS/React, Rust/Cargo/Axum/SQLx, Docker)는 봇 5개를 중복 생성하는 대신 기존 정예 공유 군단(`gon-stock03-orchestrator·core·ui·reviewer·ops` + `decision-arbiter` + `orca-optimizer`)을 `--chat new` + `[<slug>]` 격리 세션으로 재사용하도록 우선 제안한다.
 - 대상 프로젝트의 `worktree` 식별자(`id:<repo-id>::<path>` 또는 `name:<displayName>`)를 확보한다.
   - 주의: 기존에 활성 에이전트가 열린 워크트리를 새 봇에 넘길 경우 소유자 의도를 확인한다.
 
@@ -34,7 +35,7 @@ description: 프로젝트별 역할 분담형 다중 봇(총괄·리뷰·CI/버�
 | 운영·문서·드리프트 | `<proj>-ops` | `Antigravity` | 일상 `Hydrogen (Medium)` · 주간 `Hydrogen (High)` · 선행 설계 스펙 `Neon (XHigh)` / `Carbon (High)` | 장전·장후·주간 드리프트 점검, 문서 현행화, 이슈·의존성 트리아지 |
 | 도메인 분석·브리핑 | `<proj>-analyst` | `Antigravity` | 정기 `Gemini 4 Neon (High)` / 심층 `Neon (XHigh)` · `Carbon (High)` | 공식 데이터 원문 인용·반대 근거 대칭 분석 및 성과 리플레이 평가 |
 
-- 모든 봇은 기본적으로 읽기·보고(`Never` 규칙)로 시작하며, 외부 변경(병합, 댓글 게시, 배포)은 소유자 승인 게이트를 명시하도록 안내한다. 상세 모델 카탈로그·단종 대응·폴백 체인은 `docs/MODEL_SELECTION_GUIDE.md`를 따른다.
+- 모든 봇은 기본적으로 읽기·보고(`Never` 규칙)로 시작하며, 외부 변경(병합, 댓글 게시, 배포)은 소유자 승인 게이트를 명시하도록 안내한다.
 
 ## 3단계: `orca bot create --offer` 연속 실행으로 생성 카드 제안
 

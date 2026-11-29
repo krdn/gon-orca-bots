@@ -15,9 +15,15 @@
 
 ---
 
-## 2. 전체 시스템 계층 및 상호작용 구조
+## 2. 전체 시스템 계층 및 상호작용 구조 (v2.0 Shared Elite Fleet 확장)
 
-시스템은 **① 전 프로젝트 공용 계층(100% 공유)**과 **② 프로젝트별 인스턴스 계층(프로파일 기반 스캐폴딩)**의 2계층으로 분리되며, 모든 봇과 워커는 **순수 `Antigravity` 단일 런타임** 위에서 동작합니다.
+시스템은 **① 전 프로젝트 공용 정예 군단(v2.0 기본 권장: 신규 프로젝트마다 봇 5개를 중복 복제하지 않고 기존 5개 코어 봇 + `decision-arbiter` + `orca-optimizer`를 `--chat new` + `[<slug>]` 세션으로 공유)**과 **② Zero-Config 스택 레지스트리 및 12종 결정론 코어 엔진**으로 구성되며, 모든 봇과 워커는 **순수 `Antigravity` 단일 런타임** 위에서 동작합니다.
+
+> **[v2.0 멀티프로젝트 4대 안전 불변식 (Opus 5.5 × Astra 6.2 교차 검증 반영)]**
+> 1. **무실행(`Zero-Exec`) 스택 스캔 & 오프라인 검증(`SQLX_OFFLINE=true`)**: `project-registry.mjs`는 심볼릭 링크를 거부하고 필요 시 `--base-ref`(`git show`)로 커밋된 매니페스트만 읽으며, `buildSafeExecEnv`로 `DATABASE_URL`·토큰을 모두 제거해 `192.168.0.5` 운영 DB 접촉과 라이프사이클 스크립트 자기 인증을 차단합니다.
+> 2. **구조화 단서 전용 & 단일 잠금 상수 불변**: 자유 텍스트 URL은 라우팅에 쓰지 않고 단서 충돌 시 즉시 `ASK_USER_CLARIFICATION`으로 중단합니다. `gon-stock03` 4종 표기 모두 `/tmp/gon-stock03-kis.lock` 상수로 귀속되고 타 저장소는 `/tmp/orca-lock-<slug>-<lockKey>.lock`을 사용합니다.
+> 3. **원장 네임스페이스 격리 & 2단계 계층형 Taste**: `decision-gate.mjs`·`arbiter-eval.mjs`·`token-audit.mjs`는 정규 `owner/repo` 키로 캐시·중복 집계를 분리하며, `taste-ledger.mjs`는 원장 기록 순서와 무관하게 `global → <project>` 2단계로 병합합니다(`locked` 보호, `disabled` 툼스톤, `[0.1, 3.0]` 클램프).
+> 4. **범용 스칼라 평가 & Anti-Suppression Hard Gate (`universal-eval.mjs`)**: 빈 증거·테스트 개수 감소, 신규 억제 주석(`@ts-ignore`, `eslint-disable`, `#[allow]`, `.skip`, `#[ignore]`), 비-루프백 Docker 포트(`0.0.0.0`, `network_mode: host`, 미해석 `${}`), DB 호스트 볼륨(`./data`, `./volumes`) 누락을 모두 `0점` 실격 처리합니다.
 
 ```mermaid
 flowchart TB

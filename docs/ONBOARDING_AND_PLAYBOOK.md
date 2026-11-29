@@ -1,6 +1,11 @@
 # 신규 프로젝트 온보딩 및 실전 운영 플레이북 (`ONBOARDING_AND_PLAYBOOK.md`)
 
-이 문서는 새로운 소프트웨어 프로젝트에 `gon-orca-bots` 다중 봇 체제를 **10분 안에 도입하는 절차**와, 일상 개발·고위험 심사·안목 축적·야간 자율 등반(RSI)의 **4대 실전 운영 시나리오**를 안내합니다.
+이 문서는 새로운 소프트웨어 프로젝트에 `gon-orca-bots` (`v2.0.0`) 다중 봇 체제를 도입하는 **Zero-Config 즉시 공유 방식(0분, 기본 권장)** 및 커스텀 프로파일 절차와, 일상 개발·고위험 심사·안목 축적·야간 자율 등반(RSI)의 **4대 실전 운영 시나리오**를 안내합니다.
+
+> **[v2.0 Zero-Config 즉시 온보딩 (별도 봇·프로파일 생성 불필요)]**
+> `v2.0`부터는 새 프로젝트(TS/React, Rust/Cargo/Axum/SQLx, Docker 웹 서비스 등)를 위해 봇 5개를 새로 만들지 않아도 됩니다.
+> 1. `orca repo list`에 저장소가 등록되어 있거나 신뢰 루트(`~/orca/workspaces`, `~/orca/projects`, `~/dev`) 아래에 위치하면 `project-registry.mjs`가 매니페스트를 무실행 자동 스캔합니다.
+> 2. 기존 정예 공유 5봇(`gon-stock03-orchestrator`, `core`, `ui`, `reviewer`, `ops`) + `decision-arbiter` + `orca-optimizer`에 **`--chat new`와 제목·Item 접두사 `[<slug>]`**로 요청하면 세션·잠금·원장 충돌 없이 즉시 동시 작업이 수행됩니다.
 
 ---
 

@@ -11,10 +11,18 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import {
+  GON_STOCK03_KIS_LOCK_PATH,
+  SHARED_FLEET_BOTS,
+  resolveExclusiveLockPath,
+  resolveProjectContext,
+  resolveSafeProfileFile,
+  validateProjectSlug,
+} from "./project-registry.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -257,15 +265,22 @@ export function normalizeProfile(rawProfile) {
     throw new Error("유효한 트리아지 프로파일 객체가 아닙니다.");
   }
 
-  const base = BUILTIN_PROFILES[DEFAULT_PROFILE_NAME];
   const project =
     typeof rawProfile.project === "string" && rawProfile.project.trim()
       ? rawProfile.project.trim()
-      : base.project;
+      : DEFAULT_PROFILE_NAME;
+  const isStock03 = project === "gon-stock03";
+  // 타 프로젝트에 KIS 주식 문구·경로가 오염되지 않도록 중립 기본 프로파일(standard-web-docker)을 상속한다.
+  const base = isStock03
+    ? BUILTIN_PROFILES[DEFAULT_PROFILE_NAME]
+    : BUILTIN_PROFILES["standard-web-docker"];
+
   const criticalDomainKey =
     typeof rawProfile.criticalDomainKey === "string" && rawProfile.criticalDomainKey.trim()
       ? rawProfile.criticalDomainKey.trim()
-      : "critical_core";
+      : isStock03
+        ? "kis_order_ledger"
+        : "security_infra_db";
   const exclusiveLockKey =
     rawProfile.exclusiveLockKey === null
       ? null
@@ -273,15 +288,34 @@ export function normalizeProfile(rawProfile) {
         ? rawProfile.exclusiveLockKey.trim()
         : null;
 
-  const rawBots = rawProfile.bots && typeof rawProfile.bots === "object" ? rawProfile.bots : {};
-  const bots = {
-    orchestrator:
-      rawBots.orchestrator !== undefined ? rawBots.orchestrator : `bot:${project}-orchestrator`,
-    core: rawBots.core !== undefined ? rawBots.core : `bot:${project}-core`,
-    ui: rawBots.ui !== undefined ? rawBots.ui : `bot:${project}-ui`,
-    reviewer: rawBots.reviewer !== undefined ? rawBots.reviewer : `bot:${project}-reviewer`,
-    ops: rawBots.ops !== undefined ? rawBots.ops : `bot:${project}-ops`,
-  };
+  const hasExplicitBots = Boolean(
+    rawProfile.bots && typeof rawProfile.bots === "object" && !Array.isArray(rawProfile.bots)
+  );
+  const rawBots = hasExplicitBots ? rawProfile.bots : {};
+  const bots = hasExplicitBots
+    ? {
+        orchestrator:
+          rawBots.orchestrator !== undefined ? rawBots.orchestrator : `bot:${project}-orchestrator`,
+        core: rawBots.core !== undefined ? rawBots.core : `bot:${project}-core`,
+        ui: rawBots.ui !== undefined ? rawBots.ui : `bot:${project}-ui`,
+        reviewer: rawBots.reviewer !== undefined ? rawBots.reviewer : `bot:${project}-reviewer`,
+        ops: rawBots.ops !== undefined ? rawBots.ops : `bot:${project}-ops`,
+        optimizer:
+          rawBots.optimizer !== undefined ? rawBots.optimizer : SHARED_FLEET_BOTS.optimizer,
+      }
+    : isStock03
+      ? {
+          ...BUILTIN_PROFILES["gon-stock03"].bots,
+          optimizer: SHARED_FLEET_BOTS.optimizer,
+        }
+      : {
+          orchestrator: SHARED_FLEET_BOTS.orchestrator,
+          core: SHARED_FLEET_BOTS.core,
+          ui: SHARED_FLEET_BOTS.ui,
+          reviewer: SHARED_FLEET_BOTS.reviewer,
+          ops: SHARED_FLEET_BOTS.ops,
+          optimizer: SHARED_FLEET_BOTS.optimizer,
+        };
 
   const rawDesc =
     rawProfile.descriptions && typeof rawProfile.descriptions === "object"
@@ -321,10 +355,37 @@ export function normalizeProfile(rawProfile) {
     designAudit: compileRegexList(pathRules.designAudit, "pathRules.designAudit"),
   };
 
+  let exclusiveLockPath = null;
+  if (isStock03) {
+    exclusiveLockPath = GON_STOCK03_KIS_LOCK_PATH;
+  } else if (
+    typeof rawProfile.exclusiveLockPath === "string" &&
+    rawProfile.exclusiveLockPath.trim()
+  ) {
+    exclusiveLockPath = rawProfile.exclusiveLockPath.trim();
+  } else if (exclusiveLockKey) {
+    try {
+      exclusiveLockPath = resolveExclusiveLockPath(project, exclusiveLockKey);
+    } catch {
+      exclusiveLockPath = null;
+    }
+  }
+
   return {
     project,
+    canonicalRepoKey:
+      typeof rawProfile.canonicalRepoKey === "string" && rawProfile.canonicalRepoKey.trim()
+        ? rawProfile.canonicalRepoKey.trim()
+        : isStock03
+          ? "krdn/gon-stock03"
+          : null,
+    repoPath: typeof rawProfile.repoPath === "string" ? rawProfile.repoPath : null,
+    detectedStacks: Array.isArray(rawProfile.detectedStacks) ? rawProfile.detectedStacks : [],
+    composeFiles: Array.isArray(rawProfile.composeFiles) ? rawProfile.composeFiles : [],
+    verifyCommands: Array.isArray(rawProfile.verifyCommands) ? rawProfile.verifyCommands : [],
     criticalDomainKey,
     exclusiveLockKey,
+    exclusiveLockPath,
     bots,
     descriptions,
     pathRules,
@@ -347,21 +408,26 @@ export function loadProfile(profileOrOptions) {
     const name = profileOrOptions.trim();
     if (!name) return normalizeProfile(BUILTIN_PROFILES[DEFAULT_PROFILE_NAME]);
 
+    // 경로 탈출(../../ 등) 및 심볼릭 링크 프로파일 우회 원천 차단
+    const safeName = validateProjectSlug(name);
+
     // 1. 외부 profiles 디렉터리 우선 탐색 (스크립트 기준 ../profiles 또는 ./profiles)
-    const candidatePaths = [
-      path.resolve(__dirname, "..", "profiles", `${name}.json`),
-      path.resolve(__dirname, "profiles", `${name}.json`),
+    const candidateDirs = [
+      path.resolve(__dirname, "..", "profiles"),
+      path.resolve(__dirname, "profiles"),
     ];
-    for (const candidate of candidatePaths) {
-      if (existsSync(candidate)) {
-        const parsed = JSON.parse(readFileSync(candidate, "utf8"));
+    for (const dir of candidateDirs) {
+      const candidate = path.join(dir, `${safeName}.json`);
+      const safeFile = resolveSafeProfileFile(candidate, dir);
+      if (safeFile) {
+        const parsed = JSON.parse(readFileSync(safeFile, "utf8"));
         return normalizeProfile(parsed);
       }
     }
 
     // 2. 내장 프로파일 탐색
-    if (Object.prototype.hasOwnProperty.call(BUILTIN_PROFILES, name)) {
-      return normalizeProfile(BUILTIN_PROFILES[name]);
+    if (Object.prototype.hasOwnProperty.call(BUILTIN_PROFILES, safeName)) {
+      return normalizeProfile(BUILTIN_PROFILES[safeName]);
     }
 
     throw new Error(`알 수 없는 트리아지 프로파일입니다: '${name}'`);
@@ -377,6 +443,9 @@ export function loadProfile(profileOrOptions) {
       if (!existsSync(targetPath)) {
         throw new Error(`프로파일 설정 파일을 찾을 수 없습니다: ${targetPath}`);
       }
+      if (lstatSync(targetPath).isSymbolicLink()) {
+        throw new Error(`보안 차단: 심볼릭 링크 프로파일 설정 파일은 허용되지 않습니다: ${targetPath}`);
+      }
       const parsed = JSON.parse(readFileSync(targetPath, "utf8"));
       return normalizeProfile(parsed);
     }
@@ -386,12 +455,12 @@ export function loadProfile(profileOrOptions) {
       (profileOrOptions.profile && typeof profileOrOptions.profile === "object")
     ) {
       if (typeof profileOrOptions.profile === "string" && profileOrOptions.profilesDir) {
-        const customCandidate = path.resolve(
-          profileOrOptions.profilesDir,
-          `${profileOrOptions.profile.trim()}.json`
-        );
-        if (existsSync(customCandidate)) {
-          return normalizeProfile(JSON.parse(readFileSync(customCandidate, "utf8")));
+        const safeName = validateProjectSlug(profileOrOptions.profile);
+        const allowedDir = path.resolve(profileOrOptions.profilesDir);
+        const customCandidate = path.join(allowedDir, `${safeName}.json`);
+        const safeCustom = resolveSafeProfileFile(customCandidate, allowedDir);
+        if (safeCustom) {
+          return normalizeProfile(JSON.parse(readFileSync(safeCustom, "utf8")));
         }
       }
       return loadProfile(profileOrOptions.profile);
@@ -774,10 +843,24 @@ export function decideRoute(answers, profileInput) {
   const uiBot = bots.ui ?? coreBot;
   const reviewerBot = bots.reviewer ?? null;
   const opsBot = bots.ops ?? coreBot;
+  const optimizerBot = bots.optimizer ?? SHARED_FLEET_BOTS.optimizer;
+  const canonicalRepoKey =
+    profile.canonicalRepoKey ?? (profile.project === "gon-stock03" ? "krdn/gon-stock03" : null);
+  const verifyCommands = Array.isArray(profile.verifyCommands) ? profile.verifyCommands : [];
+
+  const withMeta = (baseDecision) => ({
+    ...baseDecision,
+    canonicalRepoKey,
+    optimizerBot,
+    exclusiveLockPath: baseDecision.exclusiveResourceLock
+      ? (profile.exclusiveLockPath ?? null)
+      : null,
+    verifyCommands,
+  });
 
   // 규칙 1: 사용자 사전 승인 필수 경계(Hard Gate) 최우선 차단/확인
   if (hardGateProb >= THRESHOLDS.YES) {
-    return {
+    return withMeta({
       action: "BLOCK_REQUIRE_USER_APPROVAL",
       reason: "사용자 사전 승인 필수 경계(Hard Gate) 감지",
       profile: profile.project,
@@ -792,10 +875,10 @@ export function decideRoute(answers, profileInput) {
       exclusiveResourceLock,
       exclusiveLockName,
       useOrcaBrowser: false,
-    };
+    });
   }
   if (hardGateProb > THRESHOLDS.NO) {
-    return {
+    return withMeta({
       action: "ASK_USER_CLARIFICATION",
       reason: "승인 경계(Hard Gate) 해당 여부가 애매해 자동 실행을 보류하고 사용자 확인 필요",
       profile: profile.project,
@@ -810,7 +893,7 @@ export function decideRoute(answers, profileInput) {
       exclusiveResourceLock,
       exclusiveLockName,
       useOrcaBrowser: false,
-    };
+    });
   }
 
   // 규칙 2: CI 실패 원인이 인프라·네트워크 일시 장애일 때 경량 로그 확인/재실행 권장 (단, 고위험·대형 설계 경계는 제외)
@@ -820,7 +903,7 @@ export function decideRoute(answers, profileInput) {
     !isCriticalDomain &&
     !argonDesignAudit
   ) {
-    return {
+    return withMeta({
       action: "INSPECT_AND_RERUN_CI",
       reason: "인프라·네트워크 일시 장애 가능성이 높아 코드 수정 워커 대신 로그 확인과 재실행 권장",
       profile: profile.project,
@@ -835,7 +918,7 @@ export function decideRoute(answers, profileInput) {
       exclusiveResourceLock: false,
       exclusiveLockName: null,
       useOrcaBrowser: false,
-    };
+    });
   }
 
   // 규칙 3: 핵심 보안·인프라·원장·DB 경계 (Gemini 4 Carbon 설계·구현 ↔ Claude Opus 5.5 이종 가문 교차 검증)
@@ -844,7 +927,7 @@ export function decideRoute(answers, profileInput) {
     // 동일 모델 가문 자기 리뷰 금지 — 반대 가문(Anthropic Claude 5.5 독립 3P 버킷) 최상위 감사 배정
     const reviewWorker = { agent: "antigravity", model: "claude-opus-5-5-high", effort: "high" };
 
-    return {
+    return withMeta({
       action: "DISPATCH_ISOLATED_WORKER",
       reason:
         profile.project === "gon-stock03"
@@ -862,12 +945,12 @@ export function decideRoute(answers, profileInput) {
       exclusiveResourceLock,
       exclusiveLockName,
       useOrcaBrowser: false,
-    };
+    });
   }
 
   // 규칙 4: UI/UX 프론트엔드 화면·접근성 영역 (Gemini 4 Neon 구현 ↔ Claude Sonnet 5.5 이종 가문 교차 감사)
   if (riskDomain === "ui_ux_frontend") {
-    return {
+    return withMeta({
       action: "DISPATCH_ISOLATED_WORKER",
       reason: "UI/UX 화면 작업으로 Neon 구현·Orca 브라우저 실측과 Claude Sonnet 5.5 이종 가문 교차 리뷰 배정",
       profile: profile.project,
@@ -882,7 +965,7 @@ export function decideRoute(answers, profileInput) {
       exclusiveResourceLock: false,
       exclusiveLockName: null,
       useOrcaBrowser: true,
-    };
+    });
   }
 
   // 규칙 5: 일반 백엔드·테스트·스크립트 영역 또는 대형 설계 감사가 필요한 문서/설정
@@ -899,7 +982,7 @@ export function decideRoute(answers, profileInput) {
         : "대형 설계 감사가 포함된 백엔드 작업으로 Neon XHigh 구현과 Claude Opus 5.5 이종 가문 교차 리뷰 배정"
       : "일반 백엔드·테스트 작업으로 Neon 구현과 Claude Sonnet 5.5 이종 가문 교차 리뷰 배정";
 
-    return {
+    return withMeta({
       action: "DISPATCH_ISOLATED_WORKER",
       reason,
       profile: profile.project,
@@ -914,11 +997,11 @@ export function decideRoute(answers, profileInput) {
       exclusiveResourceLock: false,
       exclusiveLockName: null,
       useOrcaBrowser: false,
-    };
+    });
   }
 
   // 규칙 6: 저위험 문서·일상 유지보수 fallback
-  return {
+  return withMeta({
     action: "DISPATCH_LIGHTWEIGHT",
     reason: "저위험 문서·일상 유지보수 작업으로 경량 워커 배정",
     profile: profile.project,
@@ -933,7 +1016,7 @@ export function decideRoute(answers, profileInput) {
     exclusiveResourceLock: false,
     exclusiveLockName: null,
     useOrcaBrowser: false,
-  };
+  });
 }
 
 /**
@@ -950,8 +1033,10 @@ function buildFailClosedResult(errorMessage, profileName = DEFAULT_PROFILE_NAME)
       action: "ERROR_FALLBACK_MANUAL",
       reason: "Jev 호출 실패 — 자동 분기 불가, 수동 판단 필요",
       profile: profileName,
+      canonicalRepoKey: null,
       targetBot: null,
       reviewBot: null,
+      optimizerBot: SHARED_FLEET_BOTS.optimizer,
       requiresUserApproval: true,
       worktreeMode: "none",
       primaryWorker: null,
@@ -960,6 +1045,8 @@ function buildFailClosedResult(errorMessage, profileName = DEFAULT_PROFILE_NAME)
       singleKisSessionLock: false,
       exclusiveResourceLock: false,
       exclusiveLockName: null,
+      exclusiveLockPath: null,
+      verifyCommands: [],
       useOrcaBrowser: false,
     },
   };
@@ -976,6 +1063,11 @@ function buildFailClosedResult(errorMessage, profileName = DEFAULT_PROFILE_NAME)
  *   profile?: string | Record<string, any>,
  *   configPath?: string,
  *   profilesDir?: string,
+ *   requireExplicitProject?: boolean,
+ *   allowDynamicScan?: boolean,
+ *   enforceTrustedRoot?: boolean,
+ *   trustedRoots?: string[],
+ *   baseRef?: string,
  * }} [options] - 실행 옵션
  * @returns {Record<string, unknown>} 트리아지 결과
  */
@@ -985,12 +1077,94 @@ export function runTriage(inputState, options = {}) {
   const timeoutMs = options.timeoutMs ?? 35000;
 
   let profile;
+  const hasExplicitProfileArg = Boolean(
+    (typeof options.configPath === "string" && options.configPath.trim()) ||
+      options.profile !== undefined
+  );
+
   try {
-    profile = loadProfile({
-      profile: options.profile,
-      configPath: options.configPath,
-      profilesDir: options.profilesDir,
-    });
+    if (hasExplicitProfileArg) {
+      profile = loadProfile({
+        profile: options.profile,
+        configPath: options.configPath,
+        profilesDir: options.profilesDir,
+      });
+    } else {
+      const resolvedCtx = resolveProjectContext(inputState, {
+        requireExplicitProject: options.requireExplicitProject,
+        allowDynamicScan: options.allowDynamicScan ?? true,
+        enforceTrustedRoot: options.enforceTrustedRoot ?? true,
+        trustedRoots: options.trustedRoots,
+        baseRef: options.baseRef,
+      });
+
+      if (!resolvedCtx.ok) {
+        if (resolvedCtx.conflict || resolvedCtx.missingHint) {
+          return {
+            ok: false,
+            error: resolvedCtx.error,
+            decision: {
+              action: "ASK_USER_CLARIFICATION",
+              reason: resolvedCtx.error,
+              profile: "unverified",
+              canonicalRepoKey: null,
+              targetBot: null,
+              reviewBot: null,
+              optimizerBot: SHARED_FLEET_BOTS.optimizer,
+              requiresUserApproval: true,
+              worktreeMode: "none",
+              primaryWorker: null,
+              reviewWorker: null,
+              argonDesignAudit: false,
+              singleKisSessionLock: false,
+              exclusiveResourceLock: false,
+              exclusiveLockName: null,
+              exclusiveLockPath: null,
+              verifyCommands: [],
+              useOrcaBrowser: false,
+            },
+          };
+        }
+        return buildFailClosedResult(resolvedCtx.error, "unverified");
+      }
+
+      if (!resolvedCtx.explicit || resolvedCtx.slug === "gon-stock03") {
+        profile = loadProfile({ profile: "gon-stock03", profilesDir: options.profilesDir });
+      } else {
+        // 사용자 정의 profiles/<slug>.json 파일이 있으면 우선 사용하고, 없으면 동적 스캔 프로파일 또는 중립 공유 프로파일을 사용한다.
+        let customLoaded = null;
+        const candidateDirs = [
+          ...(options.profilesDir ? [path.resolve(options.profilesDir)] : []),
+          path.resolve(__dirname, "..", "profiles"),
+          path.resolve(__dirname, "profiles"),
+        ];
+        for (const dir of candidateDirs) {
+          const safeFile = resolveSafeProfileFile(path.join(dir, `${resolvedCtx.slug}.json`), dir);
+          if (safeFile) {
+            const rawJson = JSON.parse(readFileSync(safeFile, "utf8"));
+            customLoaded = normalizeProfile({
+              canonicalRepoKey: resolvedCtx.canonicalRepoKey,
+              repoPath: resolvedCtx.repoPath,
+              ...rawJson,
+            });
+            break;
+          }
+        }
+
+        if (customLoaded) {
+          profile = customLoaded;
+        } else if (resolvedCtx.scannedProfile) {
+          profile = normalizeProfile(resolvedCtx.scannedProfile);
+        } else {
+          profile = normalizeProfile({
+            project: resolvedCtx.slug,
+            canonicalRepoKey: resolvedCtx.canonicalRepoKey,
+            repoPath: resolvedCtx.repoPath,
+            exclusiveLockKey: "singleDeployOrDbLock",
+          });
+        }
+      }
+    }
   } catch (err) {
     return buildFailClosedResult(err instanceof Error ? err.message : String(err));
   }
@@ -1031,6 +1205,7 @@ export function runTriage(inputState, options = {}) {
     return {
       ok: true,
       profile: profile.project,
+      canonicalRepoKey: profile.canonicalRepoKey ?? null,
       model: "deterministic-path-router",
       usage: null,
       judgments: syntheticAnswers,
@@ -1099,6 +1274,7 @@ export function runTriage(inputState, options = {}) {
   return {
     ok: true,
     profile: profile.project,
+    canonicalRepoKey: profile.canonicalRepoKey ?? null,
     model: parsed.model ?? null,
     usage: parsed.usage ?? null,
     judgments: {
@@ -1146,8 +1322,13 @@ function parseCliStateInput(rawText) {
  * }}
  */
 export function parseCliArgs(argv) {
-  /** @type {{ help: boolean, listProfiles: boolean, compact: boolean, state?: string, file?: string, profile?: string, config?: string }} */
-  const parsed = { help: false, listProfiles: false, compact: false };
+  /** @type {{ help: boolean, listProfiles: boolean, compact: boolean, requireExplicitProject: boolean, state?: string, file?: string, profile?: string, config?: string, baseRef?: string }} */
+  const parsed = {
+    help: false,
+    listProfiles: false,
+    compact: false,
+    requireExplicitProject: false,
+  };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "-h" || arg === "--help") {
@@ -1160,6 +1341,20 @@ export function parseCliArgs(argv) {
     }
     if (arg === "--compact") {
       parsed.compact = true;
+      continue;
+    }
+    if (arg === "--require-explicit-project") {
+      parsed.requireExplicitProject = true;
+      continue;
+    }
+    if (arg.startsWith("--base-ref=")) {
+      parsed.baseRef = arg.slice("--base-ref=".length);
+      continue;
+    }
+    if (arg === "--base-ref") {
+      const next = argv[++i];
+      if (next === undefined) throw new Error("--base-ref 옵션 값이 필요합니다.");
+      parsed.baseRef = next;
       continue;
     }
     if (arg.startsWith("--state=")) {
@@ -1246,6 +1441,8 @@ async function main() {
   const result = runTriage(inputState, {
     profile: args.profile,
     configPath: args.config,
+    requireExplicitProject: args.requireExplicitProject,
+    baseRef: args.baseRef,
   });
   console.log(args.compact ? JSON.stringify(result) : JSON.stringify(result, null, 2));
   if (!result.ok) {

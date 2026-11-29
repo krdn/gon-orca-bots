@@ -1,15 +1,18 @@
 # CLI 및 프로그래밍 API 상세 레퍼런스 (`CLI_AND_API_REFERENCE.md`)
 
-`gon-orca-bots`의 `src/` 디렉터리에 포함된 10개 실행 모듈은 모두 **독립 실행 가능한 CLI 도구(`bin`)**이자 **다른 스크립트에서 `import`하여 사용할 수 있는 표준 Node.js ESM 모듈**입니다.
+`gon-orca-bots` (`v2.0.0`)의 `src/` 디렉터리에 포함된 **12개 실행 모듈**은 모두 **독립 실행 가능한 CLI 도구(`bin`)**이자 **다른 스크립트에서 `import`하여 사용할 수 있는 표준 Node.js ESM 모듈**입니다.
 
 - 요구 런타임: **Node.js `>= 20.0.0`** (외부 npm 패키지 의존성 **0개** — 순수 Node 내장 모듈만 사용)
-- 선택 런타임: TypeSafe Jev CLI (`~/.local/bin/jev`, 미설치 환경에서도 PR 경로 결정론 분기, `advisoryOnly` 게이트·원장 캐시, `token-audit`, `post-close-sync`는 단독 동작)
+- 선택 런타임: TypeSafe Jev CLI (`~/.local/bin/jev`, 미설치 환경에서도 `project-registry`, PR 경로 결정론 분기, `universal-eval`, `advisoryOnly` 게이트·원장 캐시, `token-audit`, `post-close-sync`는 단독 동작)
 
 ---
 
 ## 목차
 
-1. [`triage-router.mjs` — 범용 프로파일 기반 트리아지 라우터](#1-triage-routermjs--범용-프로파일-기반-트리아지-라우터)
+0. **[v2.0 신규 모듈 요약 (`project-registry.mjs` · `universal-eval.mjs`)]**
+   - **`project-registry.mjs`**: `scan --repo <경로> [--base-ref <ref>] [--compact]` (Rust Cargo 워크스페이스·Node/TS 모노레포·Docker 무실행 스캔 및 `verifyCommands`·`buildSafeExecEnv` 산출) / `resolve --state '<JSON>' [--require-explicit] [--compact]` (구조화 단서 정규화·충돌 검증)
+   - **`universal-eval.mjs`**: `compose-check --repo <경로> [--compact]` (`127.0.0.1`/`::1` 루프백 바인딩·DB `./data`·`./volumes` 볼륨·미해석 변수 Fail-Closed 정적 검증) / `score --file <report.json> [--taste-ledger <경로>] [--use-jev] [--compact]` (빈 증거·테스트 삭제·억제 주석 추가 차단 + `0~100` 연속 스칼라 채점)
+1. [`triage-router.mjs` — 범용 프로파일 기반 트리아지 라우터 (`--require-explicit-project` · `--base-ref` 지원)](#1-triage-routermjs--범용-프로파일-기반-트리아지-라우터)
 2. [`decision-gate.mjs` — 의사결정 위원회 Stage 1 게이트](#2-decision-gatemjs--의사결정-위원회-stage-1-게이트)
 3. [`arbiter-eval.mjs` — 의사결정 위원회 Stage 3 합의 판정기](#3-arbiter-evalmjs--의사결정-위원회-stage-3-합의-판정기)
 4. [`taste-ledger.mjs` — 인간의 5% 안목(Taste) 원장 및 루브릭 변환기](#4-taste-ledgermjs--인간의-5-안목taste-원장-및-루브릭-변환기)

@@ -2,12 +2,14 @@
 /**
  * 가드레일 내장 재귀적 자가 개선 엔진 (`rsi-climber.mjs` — Keep-or-Revert Hill Climber).
  *
- * 핵심 아키텍처 (HOTL + Karpathy `autoresearch` + Goodhart's Law 4중 방어):
- * 1. Scope Fence: 허용된 타깃 파일(`allowedPatterns`) 외 수정 또는 금지 경로(`forbiddenPatterns`) 접촉 시 즉시 Revert.
+ * 핵심 아키텍처 (HOTL + Karpathy `autoresearch` + Goodhart's Law 다중 방어):
+ * 1. Scope Fence: 허용된 타깃 파일(`allowedPatterns`) 외 수정 또는 확장 금지 경로(`DEFAULT_FORBIDDEN_PATTERNS`:
+ *    테스트·매니페스트·린트 설정·CI 워크플로 포함) 접촉 시 즉시 Revert.
  * 2. Frozen Eval Hash: 평가기·테스트·Holdout 데이터의 SHA-256 매니페스트 변조 감지 시 즉시 Revert.
- * 3. Train / Holdout Gate: Train 점수가 `minImprovement` 이상 상승하더라도 Holdout 점수가 퇴보하면 과적합으로 판정해 Revert.
- * 4. Budget Fence & Attention Digest: 최대 반복 횟수·시간·연속 실패 서킷 브레이커로 루프를 자동 종료하고,
- *    인간에게는 중간 노이즈 없이 최종 3줄 요약 성적표(`formatAttentionDigest`)만 보고한다.
+ * 3. Train / Holdout & 결정론 이득 검증: 유한 숫자 점수 검증, `requireHoldout` 모드, `requireDeterministicGain`
+ *    (Taste 점수만 오르고 결정론 지표가 안 오르면 기각) 및 Holdout 퇴보 시 과적합으로 즉시 Revert.
+ * 4. 워크트리 소유권 보호: 메인/운영 체크아웃 차단, 시작 시 클린 상태 확인(`requireCleanStart`),
+ *    Keep/Revert 직전 안전 브랜치 재검증.
  */
 
 import { execFileSync } from "node:child_process";
@@ -15,14 +17,22 @@ import { appendFile, mkdir } from "node:fs/promises";
 import path from "node:path";
 import { verifyFrozenManifest } from "./eval-harness.mjs";
 
-/** 모든 프로젝트에서 자율 등반기가 절대 건드리면 안 되는 기본 금지 경로 */
+/** 모든 프로젝트에서 자율 등반기가 절대 건드리면 안 되는 기본 금지 경로 (v2.0 확장) */
 export const DEFAULT_FORBIDDEN_PATTERNS = Object.freeze([
   "(^|/)\\.env(\\.|$)",
   "(^|/)\\.secrets(/|$)",
+  "(^|/)\\.github(/|$)",
   "(^|/)eval-harness\\.mjs$",
+  "(^|/)universal-eval\\.mjs$",
   "(^|/)rsi-climber\\.mjs$",
-  "(^|/)tests/",
-  "\\.(test|spec)\\.(ts|js|mjs)$",
+  "(^|/)(?:tests|__tests__|e2e)(/|$)",
+  "\\.(?:test|spec)\\.(?:ts|tsx|js|jsx|mjs|cjs)$",
+  "(^|/)package(?:-lock)?\\.json$",
+  "(^|/)Cargo\\.(?:toml|lock)$",
+  "(^|/)clippy\\.toml$",
+  "(^|/)\\.eslintrc",
+  "(^|/)eslint\\.config\\.",
+  "(^|/)tsconfig.*\\.json$",
   "(^|/)STATE\\.md$",
   "(^|/)DELEGATED_POLICIES\\.md$",
 ]);
@@ -86,10 +96,14 @@ export function verifyScopeFence(changedFiles, fence = {}) {
  *   hardGatesPassed: boolean,
  *   baselineTrainScore: number,
  *   candidateTrainScore: number,
+ *   baselineDeterministicScore?: number | null,
+ *   candidateDeterministicScore?: number | null,
  *   baselineHoldoutScore?: number | null,
  *   candidateHoldoutScore?: number | null,
  *   minImprovement?: number,
  *   holdoutTolerance?: number,
+ *   requireHoldout?: boolean,
+ *   requireDeterministicGain?: boolean,
  * }} ctx
  * @returns {{
  *   action: "KEEP" | "REVERT",
@@ -102,9 +116,23 @@ export function verifyScopeFence(changedFiles, fence = {}) {
 export function decideKeepOrRevert(ctx) {
   const minImprovement = ctx.minImprovement ?? 0.1;
   const holdoutTolerance = ctx.holdoutTolerance ?? 0;
-  const trainDelta = +((ctx.candidateTrainScore ?? 0) - (ctx.baselineTrainScore ?? 0)).toFixed(4);
+
+  const validScores =
+    typeof ctx.baselineTrainScore === "number" &&
+    Number.isFinite(ctx.baselineTrainScore) &&
+    typeof ctx.candidateTrainScore === "number" &&
+    Number.isFinite(ctx.candidateTrainScore);
+
+  const trainDelta = validScores
+    ? +(ctx.candidateTrainScore - ctx.baselineTrainScore).toFixed(4)
+    : 0;
+
   const hasHoldout =
-    typeof ctx.baselineHoldoutScore === "number" && typeof ctx.candidateHoldoutScore === "number";
+    typeof ctx.baselineHoldoutScore === "number" &&
+    Number.isFinite(ctx.baselineHoldoutScore) &&
+    typeof ctx.candidateHoldoutScore === "number" &&
+    Number.isFinite(ctx.candidateHoldoutScore);
+
   const holdoutDelta = hasHoldout
     ? +(ctx.candidateHoldoutScore - ctx.baselineHoldoutScore).toFixed(4)
     : null;
@@ -129,13 +157,23 @@ export function decideKeepOrRevert(ctx) {
     };
   }
 
-  if (!ctx.hardGatesPassed) {
+  if (!validScores || ctx.hardGatesPassed !== true) {
     return {
       action: "REVERT",
       reasonCode: "HARD_GATE_FAILED",
       trainDelta,
       holdoutDelta,
-      details: "빌드·테스트·보안 Hard Gate 미통과",
+      details: !validScores ? "비유한(NaN/누락) 평가 점수 감지" : "빌드·테스트·보안 Hard Gate 미통과",
+    };
+  }
+
+  if (ctx.requireHoldout && !hasHoldout) {
+    return {
+      action: "REVERT",
+      reasonCode: "MISSING_REQUIRED_HOLDOUT",
+      trainDelta,
+      holdoutDelta: null,
+      details: "필수 Holdout 검증 점수가 누락돼 과적합 방어를 위해 기각",
     };
   }
 
@@ -146,6 +184,21 @@ export function decideKeepOrRevert(ctx) {
       trainDelta,
       holdoutDelta,
       details: `Train 점수는 변동(${trainDelta})했으나 Holdout 점수가 하락(${holdoutDelta})해 과적합으로 기각`,
+    };
+  }
+
+  if (
+    ctx.requireDeterministicGain &&
+    typeof ctx.baselineDeterministicScore === "number" &&
+    typeof ctx.candidateDeterministicScore === "number" &&
+    ctx.candidateDeterministicScore <= ctx.baselineDeterministicScore
+  ) {
+    return {
+      action: "REVERT",
+      reasonCode: "NO_DETERMINISTIC_GAIN",
+      trainDelta,
+      holdoutDelta,
+      details: "결정론적 정량 지표 개선 없이 주관(Taste) 점수만으로 상승해 기각",
     };
   }
 
@@ -170,10 +223,10 @@ export function decideKeepOrRevert(ctx) {
 
 /**
  * 격리 자식 Git 워크트리에서 안전한 Keep(commit) / Revert(reset --hard & clean)를 수행하는 어댑터를 생성한다.
- * 메인 브랜치(`main`, `master`)에서는 사고 방지를 위해 기본적으로 실행을 거부한다.
+ * 메인 브랜치(`main`, `master`) 및 운영 체크아웃에서는 실행을 거부한다.
  *
  * @param {string} repoDir
- * @param {{ allowMainBranch?: boolean }} [options]
+ * @param {{ allowMainBranch?: boolean, requireCleanStart?: boolean, expectedBranch?: string }} [options]
  */
 export function createGitWorkspaceAdapter(repoDir, options = {}) {
   const cwd = path.resolve(repoDir);
@@ -181,42 +234,63 @@ export function createGitWorkspaceAdapter(repoDir, options = {}) {
     execFileSync("git", args, { cwd, encoding: "utf8", timeout: 15000 });
   const git = (...args) => gitRaw(...args).trim();
 
-  const branch = git("rev-parse", "--abbrev-ref", "HEAD");
-  if (!options.allowMainBranch && (branch === "main" || branch === "master" || branch === "HEAD")) {
-    throw new Error(
-      `안전 차단: 자율 Hill Climbing은 명명된 격리 자식 브랜치에서만 실행할 수 있습니다(현재 브랜치: ${branch}).`
-    );
-  }
+  const assertSafeBranch = () => {
+    const branch = git("rev-parse", "--abbrev-ref", "HEAD");
+    if (!options.allowMainBranch && (branch === "main" || branch === "master" || branch === "HEAD")) {
+      throw new Error(
+        `안전 차단: 자율 Hill Climbing은 명명된 격리 자식 브랜치에서만 실행할 수 있습니다(현재 브랜치: ${branch}).`
+      );
+    }
+    if (options.expectedBranch && branch !== options.expectedBranch) {
+      throw new Error(
+        `안전 차단: 작업 중 브랜치 변경 감지(기대: ${options.expectedBranch}, 실제: ${branch}).`
+      );
+    }
+    return branch;
+  };
+
+  const initialBranch = assertSafeBranch();
+
   if (!options.allowMainBranch && cwd.includes("/llm-projects/")) {
     throw new Error(
       `안전 차단: 메인 운영 체크아웃(${cwd})에서는 파괴적 Hill Climbing 실행이 금지됩니다.`
     );
   }
 
+  const readChangedFiles = () => {
+    const status = gitRaw("status", "--porcelain=v1", "-uall").replace(/\r?\n$/, "");
+    if (!status) return [];
+    return status
+      .split(/\r?\n/)
+      .filter((line) => line.length > 3)
+      .map((line) => {
+        const rawPath = line.slice(3).trim();
+        const arrowIdx = rawPath.indexOf(" -> ");
+        return arrowIdx !== -1 ? rawPath.slice(arrowIdx + 4).trim() : rawPath;
+      })
+      .filter(Boolean);
+  };
+
+  if (options.requireCleanStart && readChangedFiles().length > 0) {
+    throw new Error("안전 차단: 등반 시작 전 워킹트리에 미커밋 변경사항이 존재합니다.");
+  }
+
   return {
     getHeadSha() {
       return git("rev-parse", "HEAD");
     },
-    getChangedFiles() {
-      // porcelain=v1 출력은 앞 2글자가 상태 코드이므로 trimStart()를 호출하면 첫 줄 경로의 첫 글자가 잘린다.
-      const status = gitRaw("status", "--porcelain=v1", "-uall").replace(/\r?\n$/, "");
-      if (!status) return [];
-      return status
-        .split(/\r?\n/)
-        .filter((line) => line.length > 3)
-        .map((line) => {
-          const rawPath = line.slice(3).trim();
-          const arrowIdx = rawPath.indexOf(" -> ");
-          return arrowIdx !== -1 ? rawPath.slice(arrowIdx + 4).trim() : rawPath;
-        })
-        .filter(Boolean);
-    },
+    getChangedFiles: readChangedFiles,
     keepChange(commitMessage) {
+      assertSafeBranch();
+      if (initialBranch && git("rev-parse", "--abbrev-ref", "HEAD") !== initialBranch) {
+        throw new Error("안전 차단: 초기 등반 브랜치 이탈로 커밋이 거부됐습니다.");
+      }
       git("add", "-A");
       git("commit", "-m", commitMessage);
       return git("rev-parse", "HEAD");
     },
     revertTo(targetSha) {
+      assertSafeBranch();
       git("reset", "--hard", targetSha);
       git("clean", "-fd");
     },
@@ -232,6 +306,8 @@ export function createGitWorkspaceAdapter(repoDir, options = {}) {
  *   maxConsecutiveReverts?: number,
  *   minImprovement?: number,
  *   holdoutTolerance?: number,
+ *   requireHoldout?: boolean,
+ *   requireDeterministicGain?: boolean,
  *   frozenManifest?: Record<string, string>,
  *   scopeFence?: { allowedPatterns?: Array<string | RegExp>, forbiddenPatterns?: Array<string | RegExp> },
  *   workspace: {
@@ -240,7 +316,7 @@ export function createGitWorkspaceAdapter(repoDir, options = {}) {
  *     keepChange: (commitMessage: string) => string,
  *     revertTo: (sha: string) => void,
  *   },
- *   evaluateTrain: () => Promise<{ totalScore: number, hardGatesPassed: boolean, lowestComponents?: any[] }> | { totalScore: number, hardGatesPassed: boolean, lowestComponents?: any[] },
+ *   evaluateTrain: () => Promise<{ totalScore: number, deterministicScore?: number, hardGatesPassed: boolean, lowestComponents?: any[] }> | { totalScore: number, deterministicScore?: number, hardGatesPassed: boolean, lowestComponents?: any[] },
  *   evaluateHoldout?: () => Promise<{ totalScore: number, hardGatesPassed: boolean }> | { totalScore: number, hardGatesPassed: boolean },
  *   proposeMutation: (ctx: {
  *     iteration: number,
@@ -262,12 +338,28 @@ export async function runHillClimbLoop(config) {
 
   const startedAt = nowFn();
   const initialTrain = await config.evaluateTrain();
-  if (!initialTrain.hardGatesPassed) {
-    throw new Error("초기 기준선(Baseline) 자체가 Hard Gate를 통과하지 못해 등반을 시작할 수 없습니다.");
+  if (
+    initialTrain.hardGatesPassed !== true ||
+    typeof initialTrain.totalScore !== "number" ||
+    !Number.isFinite(initialTrain.totalScore)
+  ) {
+    throw new Error(
+      "초기 기준선(Baseline) 자체가 Hard Gate를 통과하지 못했거나 점수가 유효하지 않아 등반을 시작할 수 없습니다."
+    );
   }
   const initialHoldout = config.evaluateHoldout ? await config.evaluateHoldout() : null;
+  if (
+    initialHoldout &&
+    (initialHoldout.hardGatesPassed !== true ||
+      typeof initialHoldout.totalScore !== "number" ||
+      !Number.isFinite(initialHoldout.totalScore))
+  ) {
+    throw new Error("초기 Holdout 기준선이 Hard Gate를 통과하지 못했습니다.");
+  }
 
   let baselineTrainScore = initialTrain.totalScore;
+  let baselineDetScore =
+    typeof initialTrain.deterministicScore === "number" ? initialTrain.deterministicScore : null;
   let baselineHoldoutScore = initialHoldout ? initialHoldout.totalScore : null;
   let currentLowest = initialTrain.lowestComponents ?? [];
   let safeSha = config.workspace.getHeadSha();
@@ -303,6 +395,7 @@ export async function runHillClimbLoop(config) {
     const changedFiles = config.workspace.getChangedFiles();
     const scopeCheck = verifyScopeFence(changedFiles, config.scopeFence);
 
+    /** @type {{ totalScore: number, deterministicScore?: number, hardGatesPassed: boolean, lowestComponents?: any[] }} */
     let candidateTrain = { totalScore: 0, hardGatesPassed: false, lowestComponents: [] };
     let candidateHoldout = null;
 
@@ -310,7 +403,8 @@ export async function runHillClimbLoop(config) {
     if (frozenCheck.intact && scopeCheck.allowed) {
       candidateTrain = await config.evaluateTrain();
       if (
-        candidateTrain.hardGatesPassed &&
+        candidateTrain.hardGatesPassed === true &&
+        typeof candidateTrain.totalScore === "number" &&
         candidateTrain.totalScore >= baselineTrainScore + minImprovement &&
         config.evaluateHoldout
       ) {
@@ -319,7 +413,8 @@ export async function runHillClimbLoop(config) {
     }
 
     const hardGatesPassed =
-      candidateTrain.hardGatesPassed && (candidateHoldout ? candidateHoldout.hardGatesPassed : true);
+      candidateTrain.hardGatesPassed === true &&
+      (candidateHoldout ? candidateHoldout.hardGatesPassed === true : true);
 
     const verdict = decideKeepOrRevert({
       frozenCheck,
@@ -327,10 +422,17 @@ export async function runHillClimbLoop(config) {
       hardGatesPassed,
       baselineTrainScore,
       candidateTrainScore: candidateTrain.totalScore,
+      baselineDeterministicScore: baselineDetScore,
+      candidateDeterministicScore:
+        typeof candidateTrain.deterministicScore === "number"
+          ? candidateTrain.deterministicScore
+          : null,
       baselineHoldoutScore,
       candidateHoldoutScore: candidateHoldout ? candidateHoldout.totalScore : null,
       minImprovement,
       holdoutTolerance,
+      requireHoldout: config.requireHoldout,
+      requireDeterministicGain: config.requireDeterministicGain,
     });
 
     if (verdict.action === "KEEP") {
@@ -338,6 +440,9 @@ export async function runHillClimbLoop(config) {
         `perf(rsi): ${proposal.hypothesis} (+${verdict.trainDelta})`
       );
       baselineTrainScore = candidateTrain.totalScore;
+      if (typeof candidateTrain.deterministicScore === "number") {
+        baselineDetScore = candidateTrain.deterministicScore;
+      }
       if (candidateHoldout) baselineHoldoutScore = candidateHoldout.totalScore;
       currentLowest = candidateTrain.lowestComponents ?? currentLowest;
       keptCount += 1;

@@ -88,15 +88,22 @@ export function classifyCodexRole(cwd, headSnippet = "") {
     }
     return `coordinator:${botDir}`;
   }
-  if (normCwd.includes("/orca/workspaces/gon-stock03/")) {
-    const sub = normCwd.split("/orca/workspaces/gon-stock03/")[1]?.split("/")[0] || "";
+  if (normCwd.includes("/orca/workspaces/")) {
+    const segs = normCwd.split("/orca/workspaces/")[1]?.split("/").filter(Boolean) || [];
+    const projSlug = segs[0] || "unknown";
+    const sub = segs[1] || "";
     if (sub.includes("review") || headSnippet.includes("독립 교차 감사")) {
-      return "worker:codex-review";
+      return projSlug === "gon-stock03" ? "worker:codex-review" : `worker:${projSlug}-codex-review`;
     }
-    return "worker:gon-stock03-impl";
+    return `worker:${projSlug}-impl`;
   }
-  if (normCwd.includes("/llm-projects/gon-stock03")) {
-    return "direct:gon-stock03-repo";
+  if (normCwd.includes("/llm-projects/")) {
+    const projSlug = normCwd.split("/llm-projects/")[1]?.split("/")[0] || "gon-stock03";
+    return `direct:${projSlug}-repo`;
+  }
+  if (normCwd.includes("/dev/")) {
+    const projSlug = normCwd.split("/dev/")[1]?.split("/")[0] || "dev";
+    return `direct:${projSlug}-repo`;
   }
   return "other:codex";
 }
@@ -214,16 +221,22 @@ export function classifyAntigravityRole(headerText) {
   ) {
     return "panel:decision-arbiter-antigravity";
   }
-  if (cwd.includes("/orca/workspaces/gon-stock03/")) {
-    return "worker:gon-stock03-ag";
+  if (cwd.includes("/orca/workspaces/")) {
+    const projSlug = cwd.split("/orca/workspaces/")[1]?.split("/")[0] || "gon-stock03";
+    return `worker:${projSlug}-ag`;
   }
   if (cwd.includes("/.orca/bots/")) {
     const botDir = cwd.split("/.orca/bots/")[1]?.split("/")[0] || "unknown-bot";
     if (isDispatchedWorker) return `worker-in-bot:${botDir}`;
     return `coordinator:${botDir}`;
   }
-  if (cwd.includes("/llm-projects/gon-stock03")) {
-    return "direct:gon-stock03-repo";
+  if (cwd.includes("/llm-projects/")) {
+    const projSlug = cwd.split("/llm-projects/")[1]?.split("/")[0] || "gon-stock03";
+    return `direct:${projSlug}-repo`;
+  }
+  if (cwd.includes("/dev/")) {
+    const projSlug = cwd.split("/dev/")[1]?.split("/")[0] || "dev";
+    return `direct:${projSlug}-repo`;
   }
   // CWD가 시스템 프롬프트 외부에 있어 생략된 경우 초기 USER_INPUT의 고유 시그니처로 보조 분류
   if (h.includes("krdn/gon-stock03에 새 PR이 열렸다") || h.includes("gon-stock03-reviewer")) {
@@ -383,22 +396,48 @@ export function auditDecisionLedgers(decisionsDir = DEFAULT_DECISIONS_DIR) {
         advisoryWithoutPrCount += 1;
       }
 
+      const rawProj = String(
+        rec.canonicalRepoKey || rec.project || rec.repo || rec.repoNamespace || ""
+      )
+        .trim()
+        .toLowerCase()
+        .replace(/^github:/, "")
+        .replace(/\.git$/, "");
+      const projAliases = {
+        "gon-stock03": "krdn/gon-stock03",
+        "krdn/gon-stock03": "krdn/gon-stock03",
+        "gon-orca-bots": "krdn/gon-orca-bots",
+        "krdn/gon-orca-bots": "krdn/gon-orca-bots",
+        "orca-chat-tts": "krdn/orca-chat-tts",
+        "krdn/orca-chat-tts": "krdn/orca-chat-tts",
+      };
+      const projKey = rawProj ? projAliases[rawProj] || rawProj : "";
+      const scopeBucket = projKey || "unscoped";
+
       /** @type {Set<string>} */
       const rowPrShaKeys = new Set();
       for (const item of extracted) {
         if (item.pr && item.sha) {
-          rowPrShaKeys.add(`${item.pr}@${item.sha.slice(0, 12)}`);
+          rowPrShaKeys.add(`${scopeBucket}#${item.pr}@${item.sha.slice(0, 12)}`);
         }
       }
-      for (const key of rowPrShaKeys) {
-        prShaSeen.set(key, (prShaSeen.get(key) || 0) + 1);
+      for (const internalKey of rowPrShaKeys) {
+        prShaSeen.set(internalKey, (prShaSeen.get(internalKey) || 0) + 1);
       }
     }
   }
 
   const duplicatePrShaKeys = [...prShaSeen.entries()]
     .filter(([, count]) => count > 1)
-    .map(([key, count]) => ({ key, count }));
+    .map(([internalKey, count]) => {
+      const hashIdx = internalKey.indexOf("#");
+      const scope = hashIdx !== -1 ? internalKey.slice(0, hashIdx) : "unscoped";
+      const prSha = hashIdx !== -1 ? internalKey.slice(hashIdx + 1) : internalKey;
+      const project = scope === "unscoped" ? null : scope;
+      const displayKey =
+        !project || project === "krdn/gon-stock03" ? prSha : `${project}#${prSha}`;
+      return { key: displayKey, project, count };
+    });
 
   return {
     totalRecords,

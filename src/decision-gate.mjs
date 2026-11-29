@@ -342,6 +342,34 @@ function buildFailClosed(errorMessage) {
   };
 }
 
+/** 알려진 단일 프로젝트 별칭을 정규 `owner/repo` 키로 통일한다. */
+const KNOWN_PROJECT_ALIASES = Object.freeze({
+  "gon-stock03": "krdn/gon-stock03",
+  "krdn/gon-stock03": "krdn/gon-stock03",
+  "gon-orca-bots": "krdn/gon-orca-bots",
+  "krdn/gon-orca-bots": "krdn/gon-orca-bots",
+  "orca-chat-tts": "krdn/orca-chat-tts",
+  "krdn/orca-chat-tts": "krdn/orca-chat-tts",
+});
+
+/**
+ * 레코드의 프로젝트·저장소 식별자를 정규 소문자 네임스페이스 키로 변환한다.
+ * @param {Record<string, any>} rec
+ * @returns {string}
+ */
+export function normalizeCanonicalProjectKey(rec) {
+  if (!rec || typeof rec !== "object") return "";
+  const raw = String(
+    rec.canonicalRepoKey || rec.project || rec.repo || rec.repoNamespace || ""
+  )
+    .trim()
+    .toLowerCase()
+    .replace(/^github:/, "")
+    .replace(/\.git$/, "");
+  if (!raw) return "";
+  return KNOWN_PROJECT_ALIASES[raw] || raw;
+}
+
 /**
  * 결정 패킷 객체에서 Track A PR 참조 목록과 텍스트 PR 힌트를 정규화해 추출한다.
  * - 다양한 원장 스키마(`prs[]`, `prNumber`+`headSha`+`patchId`, `prNumbers`+`headShas`)를 모두 지원한다.
@@ -359,7 +387,7 @@ export function normalizeAdvisoryPrRefs(obj) {
     return { project: "", entries: [], hasLegacyPrTextHint: false };
   }
   const rec = /** @type {Record<string, any>} */ (obj);
-  const project = String(rec.project || rec.repo || "").trim().toLowerCase();
+  const project = normalizeCanonicalProjectKey(rec);
   /** @type {Map<number, { prNumber: number, headSha: string, patchId: string }>} */
   const map = new Map();
 
@@ -487,7 +515,8 @@ export function findCachedAdvisoryDecision(inputState, ledgerPath) {
         continue;
       }
       const cand = normalizeAdvisoryPrRefs(rec);
-      if ((target.project || cand.project) && target.project !== cand.project) continue;
+      // 멀티프로젝트 격리: 양쪽 모두 정규 프로젝트 키가 명시되어 있고 정확히 일치할 때만 캐시 후보로 인정
+      if (!target.project || !cand.project || target.project !== cand.project) continue;
       if (!matchesExactPrEntries(target.entries, cand.entries)) continue;
 
       // Fail-Closed: 동일 PR·지문의 가장 최신 판정이 degradedPanel이거나 비만장일치(DISAGREE_2 등)면
