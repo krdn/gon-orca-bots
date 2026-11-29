@@ -65,12 +65,15 @@ test("3. 가역적 + 저위험 chore + 정책 선호 아님 + 패널 불필요�
   assert.equal(res.requiresUserApproval, false);
 });
 
-test("4. 정책 선호·설계 트레이드오프면 RUN_BLIND_PANEL(Argon + Astra 2인 패널)을 배정한다", () => {
+test("4. 정책 선호·설계 트레이드오프면 RUN_BLIND_PANEL(Carbon + Astra 2인 패널)을 배정한다", () => {
   const res = decideGate(makeGateAnswers());
   assert.equal(res.route, "RUN_BLIND_PANEL");
   assert.equal(res.tier, "TIER_1");
   assert.equal(res.runBlindPanel, true);
-  assert.equal(res.panels.panelistA.model, "gemini-4-argon-high");
+  assert.equal(res.panels.panelistA.id, "carbon-4");
+  assert.equal(res.panels.panelistA.model, "gemini-4-carbon-high");
+  assert.equal(res.panels.panelistA.standardModel, "gemini-4-neon-xhigh");
+  assert.equal(res.panels.panelistA.fallbackModel, "claude-opus-5-5-high");
   assert.equal(res.panels.panelistB.model, "gpt-6.2-astra");
   assert.equal(res.panels.panelistB.fallbackModel, "gpt-6.2-sol");
   assert.equal("tiebreakerC" in res.panels, false);
@@ -143,6 +146,17 @@ test("10. 패널 불일치 시 3차 워커 없이 즉시 ESCALATE_OWNER_SPLIT(DI
   assert.equal(needOwner.requiresUserApproval, true);
   assert.equal(needOwner.recommendedChoice, null);
   assert.equal(needOwner.counterarguments.length, 2);
+
+  // 신규 carbon-4 / neon-4 / opus-5-5 및 레거시 argon-4 패널 ID 모두 정상 합의 판정
+  const carbonUnanimous = evaluatePanel({
+    gateTier: "TIER_1",
+    panelA: makePanel("carbon-4", { choice: "opt1", recommended_tier: "TIER_1" }),
+    panelB: makePanel("astra-6.2", { choice: "opt1", recommended_tier: "TIER_1" }),
+    mode: "delegated",
+    delegatedAllowed: true,
+  });
+  assert.equal(carbonUnanimous.verdict, "AUTO_APPROVE_DELEGATED_TIER_1");
+  assert.equal(carbonUnanimous.consensus, "UNANIMOUS_2");
 });
 
 test("11. appendDecisionLog는 KST 월별 JSONL 파일에 결정 감사 로그를 기록한다", async () => {
@@ -176,7 +190,9 @@ test("12. Track A(advisoryOnly: true)는 Jev 상태에서 플래그를 제외하
   assert.equal(gate.requiresUserApproval, true);
   assert.equal(gate.runBlindPanel, true);
   assert.equal(gate.devilAdvocateOnly, true);
-  assert.equal(gate.panels.panelistA.model, "gemini-4-argon-high");
+  assert.equal(gate.panels.panelistA.id, "carbon-4");
+  assert.equal(gate.panels.panelistA.model, "gemini-4-carbon-high");
+  assert.equal(gate.panels.panelistA.fallbackModel, "claude-opus-5-5-high");
 
   const verdict = evaluatePanel({
     gateTier: "TIER_2",

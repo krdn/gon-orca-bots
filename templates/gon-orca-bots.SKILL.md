@@ -42,7 +42,7 @@ node /home/gon/orca/projects/gon-orca-bots/src/triage-router.mjs \
 
 ### ③ 블라인드 의사결정 게이트 및 합의 판정 (`decision-gate.mjs` · `arbiter-eval.mjs`)
 - **Stage 1 (`decision-gate.mjs`)**: 시크릿 노출 차단, `advisoryOnly` PR 번호 필수 가드, `--ledger` 기반 동일 `PR+patchId/headSha` 멱등 캐시 히트 여부를 판별한다.
-- **Stage 3 (`arbiter-eval.mjs`)**: Panelist A(`Argon`)와 Panelist B(`Astra`)의 블라인드 응답을 대조해 `TIER_0` 자율 확정 또는 소유자 에스컬레이션을 판정하고 `--append-log`로 원장에 기록한다.
+- **Stage 3 (`arbiter-eval.mjs`)**: Panelist A(`Carbon` / `Neon XHigh` / `Opus 5.5`)와 Panelist B(`Astra`)의 블라인드 응답을 대조해 `TIER_0` 자율 확정 또는 소유자 에스컬레이션을 판정하고 `--append-log`로 원장에 기록한다.
 
 ```bash
 # Stage 1 게이트 (--ledger 멱등 캐시 포함)
@@ -96,7 +96,7 @@ node /home/gon/orca/projects/gon-orca-bots/src/rsi-climber.mjs \
 - `post-close-sync.mjs`: 장후 시세·마스터 동기화를 단일 스크립트로 수행하고 연속 2거래일 이상 로컬 서버 미기동(`4304_DOWN`)일 때만 총괄 에스컬레이션 플래그를 세운다.
 
 ### ⑧ 전체 테스트 스위트 검증
-코드나 프로파일을 수정한 뒤에는 반드시 49종 단위·통합 테스트를 실행한다.
+코드나 프로파일을 수정한 뒤에는 반드시 50종 단위·통합 테스트를 실행한다.
 
 ```bash
 npm --prefix /home/gon/orca/projects/gon-orca-bots test

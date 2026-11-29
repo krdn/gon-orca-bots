@@ -74,7 +74,7 @@ test("3. bug_ci_debug + ci_is_infra_or_flaky >= 0.7 이면 INSPECT_AND_RERUN_CI�
   });
 });
 
-test("4. kis_order_ledger + needs_argon_design_audit >= 0.7 이면 Astra 구현, Argon 이종 리뷰와 단일 KIS 잠금을 설정한다", () => {
+test("4. kis_order_ledger + needs_argon_design_audit >= 0.7 이면 Astra 구현, Carbon 이종 리뷰와 단일 KIS 잠금을 설정한다", () => {
   const decision = decideRoute(
     makeAnswers({
       work_stage: { choice: "feature_impl" },
@@ -91,14 +91,14 @@ test("4. kis_order_ledger + needs_argon_design_audit >= 0.7 이면 Astra 구현,
   });
   assert.deepEqual(decision.reviewWorker, {
     agent: "antigravity",
-    model: "gemini-4-argon-high",
+    model: "gemini-4-carbon-high",
     effort: "high",
   });
   assert.equal(decision.argonDesignAudit, true);
   assert.equal(decision.singleKisSessionLock, true);
 });
 
-test("5. kis_order_ledger + planning_design 이면 Argon 주 설계에 Astra 교차 리뷰로 자기 리뷰를 방지한다", () => {
+test("5. kis_order_ledger + planning_design 이면 Carbon 주 설계에 Astra 교차 리뷰로 자기 리뷰를 방지한다", () => {
   const decision = decideRoute(
     makeAnswers({
       work_stage: { choice: "planning_design" },
@@ -109,7 +109,7 @@ test("5. kis_order_ledger + planning_design 이면 Argon 주 설계에 Astra 교
   assert.equal(decision.action, "DISPATCH_ISOLATED_WORKER");
   assert.deepEqual(decision.primaryWorker, {
     agent: "antigravity",
-    model: "gemini-4-argon-high",
+    model: "gemini-4-carbon-high",
     effort: "high",
   });
   assert.deepEqual(decision.reviewWorker, {
@@ -142,7 +142,7 @@ test("6. ui_ux_frontend 이면 Neon 구현, Astra 교차 리뷰, Orca 브라우�
   assert.equal(decision.singleKisSessionLock, false);
 });
 
-test("7. docs_chore + 낮은 Argon 확률이면 DISPATCH_LIGHTWEIGHT로 경량 워커를 배정한다", () => {
+test("7. docs_chore + 낮은 설계 감사 확률(needs_argon_design_audit < 0.7)이면 DISPATCH_LIGHTWEIGHT로 경량 워커를 배정한다", () => {
   const decision = decideRoute(
     makeAnswers({
       work_stage: { choice: "maintenance_ops" },
@@ -181,11 +181,18 @@ test("8. runTriage에 존재하지 않는 바이너리를 넘기면 fail-closed 
 test("9. resolveCrossReviewer는 폴백 시에도 실제 작성 모델과 반대 계열 감사자를 반환하고 KIS 도메인은 CI 인프라 생략을 금지한다", () => {
   const forAgy = resolveCrossReviewer("antigravity");
   assert.equal(forAgy.agent, "codex");
+  assert.equal(forAgy.model, "gpt-6.2-astra");
   assert.equal(forAgy.fallbackModel, "gpt-6.2-sol");
 
   const forCodex = resolveCrossReviewer("codex");
   assert.equal(forCodex.agent, "antigravity");
-  assert.equal(forCodex.model, "gemini-4-argon-high");
+  assert.equal(forCodex.model, "gemini-4-carbon-high");
+  assert.equal(forCodex.fallbackModel, "claude-opus-5-5-high");
+
+  const forCodexStandard = resolveCrossReviewer("codex", { highRisk: false });
+  assert.equal(forCodexStandard.agent, "antigravity");
+  assert.equal(forCodexStandard.model, "gemini-4-neon-high");
+  assert.equal(forCodexStandard.fallbackModel, "claude-opus-5-5-high");
 
   const kisCi = decideRoute(
     makeAnswers({
@@ -196,6 +203,7 @@ test("9. resolveCrossReviewer는 폴백 시에도 실제 작성 모델과 반대
   );
   assert.equal(kisCi.action, "DISPATCH_ISOLATED_WORKER");
   assert.equal(kisCi.singleKisSessionLock, true);
+  assert.equal(kisCi.reviewWorker?.model, "gemini-4-carbon-high");
 });
 
 test("10. PR 이벤트 경로 결정론 단락은 Jev 없이도 공급망·보안·문서 경로를 정확히 분기한다", () => {
@@ -397,4 +405,60 @@ test("16. 미분류 실행/인프라 파일(Dockerfile, .github/actions/*) 및 r
   assert.equal(storeChange?.designAudit, true);
   assert.equal(storeChange?.planDocOnlyDesignAudit, false);
   assert.deepEqual(storeChange?.designAuditReasons, ["code_or_schema", "plan_doc"]);
+});
+
+test("17. backend_general 일반 작업은 Neon 이종 리뷰를 배정하고, needs_argon_design_audit >= 0.7 설계 감사 포함 시 Carbon 이종 리뷰로 승격한다", () => {
+  const standardBackend = decideRoute(
+    makeAnswers({
+      work_stage: { choice: "feature_impl" },
+      risk_domain: { choice: "backend_general" },
+      needs_argon_design_audit: { noul: 0.15 },
+    })
+  );
+  assert.equal(standardBackend.action, "DISPATCH_ISOLATED_WORKER");
+  assert.deepEqual(standardBackend.primaryWorker, {
+    agent: "codex",
+    model: "gpt-6.2-astra",
+    effort: "high",
+  });
+  assert.deepEqual(standardBackend.reviewWorker, {
+    agent: "antigravity",
+    model: "gemini-4-neon-high",
+    effort: "high",
+  });
+  assert.equal(standardBackend.argonDesignAudit, false);
+  assert.equal(
+    standardBackend.reason,
+    "일반 백엔드·테스트 작업으로 Astra 구현과 Neon 이종 교차 리뷰 배정"
+  );
+
+  const backendWithDesignAudit = decideRoute(
+    makeAnswers({
+      work_stage: { choice: "feature_impl" },
+      risk_domain: { choice: "backend_general" },
+      needs_argon_design_audit: { noul: 0.82 },
+    })
+  );
+  assert.deepEqual(backendWithDesignAudit.reviewWorker, {
+    agent: "antigravity",
+    model: "gemini-4-carbon-high",
+    effort: "high",
+  });
+  assert.equal(backendWithDesignAudit.argonDesignAudit, true);
+  assert.match(backendWithDesignAudit.reason, /Carbon/);
+
+  const docsWithDesignAudit = decideRoute(
+    makeAnswers({
+      work_stage: { choice: "planning_design" },
+      risk_domain: { choice: "docs_chore" },
+      needs_argon_design_audit: { noul: 0.85 },
+    })
+  );
+  assert.deepEqual(docsWithDesignAudit.reviewWorker, {
+    agent: "antigravity",
+    model: "gemini-4-carbon-high",
+    effort: "high",
+  });
+  assert.equal(docsWithDesignAudit.argonDesignAudit, true);
+  assert.match(docsWithDesignAudit.reason, /Carbon/);
 });

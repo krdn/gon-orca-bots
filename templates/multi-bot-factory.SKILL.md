@@ -27,12 +27,12 @@ description: 프로젝트별 역할 분담형 다중 봇(총괄·리뷰·CI/버�
 
 | 역할 | 권장 이름 예시 | 기본 에이전트 (`bot.json`) | 권장 모델 · 추론 수준 | 핵심 책임 및 교차 검증 규칙 |
 | --- | --- | --- | --- | --- |
-| 총괄 오케스트레이터 | `<proj>-orchestrator` | `Antigravity` | `Gemini 4 Argon (High)` / 평시 `Neon (XHigh)` | Jev 1차 분류, 파일 소유권 조율, 고위험 PR `Track A` 회부 및 Hard Gate 관리 |
-| 코어 백엔드·CI | `<proj>-core` | `Codex` | `gpt-6.2-astra` (`high`) / 조사·초동 CI `gpt-6.2-sol` (`medium`/`high`) | 백엔드·보안·원장 구현 및 CI 버그 수정 (`PR 오픈 감지` 자동화로 `Argon`이 감사) |
+| 총괄 오케스트레이터 | `<proj>-orchestrator` | `Antigravity` | `Gemini 4 Neon (XHigh)` 주력 / 초대형 `Carbon (High)` | Jev 1차 분류, 파일 소유권 조율, 고위험 PR `Track A` 회부 및 Hard Gate 관리 |
+| 코어 백엔드·CI | `<proj>-core` | `Codex` | `gpt-6.2-astra` (`high`) / 조사·초동 CI `gpt-6.2-sol` (`medium`/`high`) | 백엔드·보안·원장 구현 및 CI 버그 수정 (`PR 오픈 감지` 자동화로 일반 `Neon` · 고위험 `Carbon`/`Opus 5.5`가 감사) |
 | 프론트엔드·E2E | `<proj>-ui` | `Antigravity` | `Gemini 4 Neon (High)` / 대형 `Neon (XHigh)` | 화면·접근성 구현 및 브라우저 실측 (감사 시 `Codex`로 교차 위임) |
-| PR·보안 독립 감사 | `<proj>-reviewer` | `Antigravity` | `Gemini 4 Argon (High)` + `Antigravity` 작성물은 `gpt-6.2-astra`/`sol` (`high`) | **실제 작성 계열 ≠ 감사 계열 반전 원칙** 적용, `PR+head SHA` 중복 감사 억제 |
+| PR·보안 독립 감사 | `<proj>-reviewer` | `Antigravity` | 일반 `Neon (High/XHigh)` · 고위험 `Carbon (High)` / `Opus 5.5 (High)` · 문서 `Hydrogen (Medium)` + `Antigravity` 작성물은 `gpt-6.2-astra`/`sol` (`high`) | **실제 작성 계열 ≠ 감사 계열 반전 원칙** 적용, `PR+head SHA` 중복 감사 억제 |
 | 운영·문서·드리프트 | `<proj>-ops` | `Codex` | 일상 `gpt-6.2-sol` (`medium`/`high`) / 선행 설계 스펙 `gpt-6.2-astra` (`high`) | 장전·주간 드리프트 점검, 문서 현행화, 이슈·의존성 트리아지 |
-| 도메인 분석·브리핑 | `<proj>-analyst` | `Antigravity` | 정기 `Gemini 4 Neon (High)` / 심층 `Argon (High)` | 공식 데이터 원문 인용·반대 근거 대칭 분석 및 성과 리플레이 평가 |
+| 도메인 분석·브리핑 | `<proj>-analyst` | `Antigravity` | 정기 `Gemini 4 Neon (High)` / 심층 `Neon (XHigh)` · `Carbon (High)` | 공식 데이터 원문 인용·반대 근거 대칭 분석 및 성과 리플레이 평가 |
 
 - 모든 봇은 기본적으로 읽기·보고(`Never` 규칙)로 시작하며, 외부 변경(병합, 댓글 게시, 배포)은 소유자 승인 게이트를 명시하도록 안내한다.
 

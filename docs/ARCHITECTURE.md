@@ -25,15 +25,15 @@ flowchart TB
 
     subgraph Global["🌐 계층 1: 전 프로젝트 공용 인프라 (재생성 불필요 · 100% 공유)"]
         Factory["bot:생성봇\n(다중 봇 토폴로지 설계 · 생성 카드 발행)"]
-        Arbiter["bot:decision-arbiter\n(Stage 1 Jev → Stage 2 Argon+Astra 블라인드 → Stage 3 합의)"]
+        Arbiter["bot:decision-arbiter\n(Hydrogen 본체 · Stage 1 Jev → Stage 2 Carbon/Neon/Opus + Astra 블라인드 → Stage 3 합의)"]
         TasteDB[("taste-ledger.jsonl\n(소유자 선택·기각 사유 → Jev 루브릭 변환)")]
     end
 
     subgraph Project["📦 계층 2: 프로젝트별 역할 분담 봇 세트 (3봇 ~ 6봇)"]
-        Orch["<proj>-orchestrator\n(Gemini 4 Argon High 단일 추론 · 총괄 조율)"]
+        Orch["<proj>-orchestrator\n(Gemini 4 Neon XHigh 주력 / 초대형 Carbon High · 총괄 조율)"]
         Core["<proj>-core\n(Codex GPT-6.2 Astra · 백엔드/보안/CI)"]
         UI["<proj>-ui\n(Gemini 4 Neon High · 화면/접근성/E2E)"]
-        Rev["<proj>-reviewer\n(작성 계열 반전 · 읽기 전용 정적 감사)"]
+        Rev["<proj>-reviewer\n(일반 Neon High/XHigh · 고위험 Carbon/Opus 5.5 · 문서 Hydrogen · 작성 계열 반전 정적 감사)"]
         Ops["<proj>-ops\n(Codex GPT-6.2 Sol · 장후 동기화/드리프트 점검)"]
     end
 
@@ -81,10 +81,10 @@ flowchart TB
 | **1** | `touches_hard_gate >= 0.70` | `BLOCK_REQUIRE_USER_APPROVAL` | `null` (기동 차단) | `null` | 소유자 사전 승인 필수 |
 | **2** | `0.30 < touches_hard_gate < 0.70` | `ASK_USER_CLARIFICATION` | `null` (기동 보류) | `null` | 경계 구간 안전 확인 |
 | **3** | `bug_ci_debug` & `ci_is_infra >= 0.70` & 비핵심 도메인 | `INSPECT_AND_RERUN_CI` | `codex / gpt-6.2-sol (medium)` | `null` | 코드 수정 워커 생성 방지 |
-| **4** | 핵심 고위험 도메인 (`criticalDomainKey`) + 설계 단계 | `DISPATCH_ISOLATED_WORKER` | `antigravity / gemini-4-argon-high` | `codex / gpt-6.2-astra` | 독점 리소스 잠금 활성화 |
-| **5** | 핵심 고위험 도메인 (`criticalDomainKey`) + 구현/디버깅 | `DISPATCH_ISOLATED_WORKER` | `codex / gpt-6.2-astra (high)` | `antigravity / gemini-4-argon-high` | 독점 리소스 잠금 활성화 |
+| **4** | 핵심 고위험 도메인 (`criticalDomainKey`) + 설계 단계 | `DISPATCH_ISOLATED_WORKER` | `antigravity / gemini-4-carbon-high` | `codex / gpt-6.2-astra` | 독점 리소스 잠금 활성화 |
+| **5** | 핵심 고위험 도메인 (`criticalDomainKey`) + 구현/디버깅 | `DISPATCH_ISOLATED_WORKER` | `codex / gpt-6.2-astra (high)` | `antigravity / gemini-4-carbon-high` | 독점 리소스 잠금 활성화 |
 | **6** | `ui_ux_frontend` 도메인 | `DISPATCH_ISOLATED_WORKER` | `antigravity / gemini-4-neon-high` | `codex / gpt-6.2-astra` | `useOrcaBrowser: true` |
-| **7** | `backend_general` 또는 `needs_argon_design_audit >= 0.70` | `DISPATCH_ISOLATED_WORKER` | `codex / gpt-6.2-astra (high)` | `antigravity / gemini-4-argon-high` | 설계 감사 승격 포함 |
+| **7** | `backend_general` (일반) / `needs_argon_design_audit >= 0.70` (설계 감사 승격) | `DISPATCH_ISOLATED_WORKER` | `codex / gpt-6.2-astra (high)` | 일반 `antigravity / gemini-4-neon-high` · 설계 감사 `antigravity / gemini-4-carbon-high` | 일반 백엔드 32% 쿼터 절감 · 대형 설계 Carbon 승격 |
 | **8** | 순수 문서·일상 유지보수 (`docs_chore`) | `DISPATCH_LIGHTWEIGHT` | `codex / gpt-6.2-sol (medium)` | `null` | 경량 처리 (`ops` 봇 배정) |
 | **예외** | Jev 타임아웃(35s)·파싱 오류·잘못된 프로파일 | `ERROR_FALLBACK_MANUAL` | `null` (Fail-Closed) | `null` | 수동 판단 전환 |
 
@@ -106,8 +106,8 @@ flowchart TB
      - `missing_blocking_fact >= 0.70` → `NEED_FACT_CHECK` (추측 결정 금지, 선행 사실 조사 지시)
      - 가역적(`>= 0.70`) & 저위험(`low_risk_chore`) & 정책 선호 아님(`< 0.30`) & 패널 불필요(`< 0.30`) → `FAST_PATH_SINGLE` (`TIER_0`)
      - 그 외 → `RUN_BLIND_PANEL` (`TIER_0` 또는 `TIER_1`)
-2. **Stage 2 (블라인드 2인 독립 패널)**:
-   - **Panelist A**: `antigravity / gemini-4-argon-high` (아키텍처·정책 일관성·보안 리스크 렌즈)
+2. **Stage 2 (블라인드 2인 독립 패널, 본체 `Gemini 4 Hydrogen High` 조율)**:
+   - **Panelist A**: 고위험·`Track A` `antigravity / gemini-4-carbon-high` (Gemini 쿼터 압박 시 독립 3P 버킷 `claude-opus-5-5-high`), 일반 `TIER_1` `antigravity / gemini-4-neon-xhigh` (아키텍처·정책 일관성·보안 리스크 렌즈)
    - **Panelist B**: `codex / gpt-6.2-astra` (구현 타당성·유지보수성·엣지 케이스 렌즈, 쿼터 한도 시 `gpt-6.2-sol`)
    - 두 워커는 서로의 의견을 볼 수 없으며 동일한 고정 선택지 키(`opt1`, `opt2`)에 대해 근거·필수 조건(`must_have_conditions`)·가장 강한 반대 논거(`strongest_counterargument`)·근거 공백(`evidence_gaps`)을 제출합니다.
 3. **Stage 3 (`arbiter-eval.mjs`)**:

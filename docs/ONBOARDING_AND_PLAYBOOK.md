@@ -12,7 +12,7 @@
 | --- | --- | --- | --- |
 | **적합 대상** | CLI 도구, NPM 라이브러리, 소형 API 백엔드, 마이크로서비스 | Docker + 운영 서버(`192.168.0.5`) 배포형 React/Next.js 풀스택 웹 서비스 | 금융·데이터 수집·리플레이 등 상시 외부 원문 분석 파이프라인이 있는 시스템 |
 | **공용 공유 봇**<br>*(신규 생성 0개)* | `bot:생성봇` + `bot:decision-arbiter` | `bot:생성봇` + `bot:decision-arbiter` | `bot:생성봇` + `bot:decision-arbiter` |
-| **프로젝트 전용 봇** | 1. `<proj>-orchestrator` (`Argon High`)<br>2. `<proj>-core` (`Codex Astra`)<br>3. `<proj>-reviewer` (`Argon` + 반전 감사) | 3봇 체제 +<br>4. `<proj>-ui` (`Neon High`, 브라우저 실측)<br>5. `<proj>-ops` (`Codex Sol`, 주간 드리프트) | 5봇 체제 +<br>6. `<proj>-analyst` (`Neon/Argon`, 정기 브리핑·리플레이 성과 평가) |
+| **프로젝트 전용 봇** | 1. `<proj>-orchestrator` (`Neon XHigh` 주력 / 초대형 `Carbon High`)<br>2. `<proj>-core` (`Codex Astra`)<br>3. `<proj>-reviewer` (일반 `Neon High/XHigh` · 고위험 `Carbon High`/`Opus 5.5 High` · 문서 `Hydrogen Medium` + 반전 감사) | 3봇 체제 +<br>4. `<proj>-ui` (`Neon High`, 브라우저 실측)<br>5. `<proj>-ops` (`Codex Sol`, 주간 드리프트) | 5봇 체제 +<br>6. `<proj>-analyst` (정기 `Neon High` · 심층 `Neon XHigh`/`Carbon High`, 정기 브리핑·리플레이 성과 평가) |
 | **폴백 동작** | `ui`·`ops`가 `null`이므로 프론트·문서 작업도 라우터가 자동으로 `core` 봇에 배정 | 파일 소유권 비겹침(`server/*` vs `src/*` vs `docs/*`)으로 병렬 충돌 원천 차단 | 코드 개발 5봇과 도메인 데이터 분석 봇을 물리적으로 분리해 원장·주문 경계 보호 |
 
 ---
@@ -75,8 +75,8 @@ node ./src/triage-router.mjs \
 orca automations create --bot billing-portal-reviewer \
   --name "billing-portal PR 오픈 감지" \
   --on "github.pr_opened repo=github:<owner>/<repo> from=me" \
-  --agent antigravity --model gemini-4-argon-high \
-  --prompt "열린 PR의 Author-Agent와 변경 파일을 확인해 동일 PR+head SHA 중복이면 NO_REPLY로 종료하고, 작성 계열과 반대 계열 모델(Codex 작성->Argon 직접 감사, Antigravity 작성->Codex Astra 워커 감사)로 독립 교차 감사한 뒤 총괄 Item에 1회 보고하라."
+  --agent antigravity --model gemini-4-neon-high \
+  --prompt "열린 PR의 Author-Agent와 변경 파일을 확인해 동일 PR+head SHA 중복이면 NO_REPLY로 종료하고, 작성 계열과 반대 계열 모델(Codex 작성->일반 백엔드 Neon High/XHigh · 고위험 Carbon High/Opus 5.5 High · 문서 Hydrogen Medium, Antigravity 작성->Codex Astra 워커 감사)로 독립 교차 감사한 뒤 총괄 Item에 1회 보고하라."
 
 # 2) CI 실패 초동 감시 -> core 봇 (경량 Sol 모델로 인프라 장애 선별 후 코드 버그만 Astra 승격)
 orca automations create --bot billing-portal-core \
@@ -106,7 +106,7 @@ orca automations create --bot billing-portal-ops \
    - 담당 봇은 메인 브랜치를 절대 건드리지 않고 `--worktree new-child`에서 테스트 통과 후 **초안(Draft) PR**을 엽니다.
    - PR 본문 최상단에 `Author-Agent: codex|gpt-6.2-astra` 및 `Orchestrator-Item: #12`를 기입하며, **수동 리뷰 요청 메시지는 보내지 않습니다.**
 3. **자동 반전 감사 (`reviewer`)**:
-   - `PR 오픈 감지` 자동화가 깨어나 `Codex` 작성물은 `Gemini 4 Argon High`가, `Antigravity` 작성물은 `Codex GPT-6.2 Astra`가 교차 감사한 뒤 총괄 `--item 12`에 `PASS` / `REQUEST_CHANGES` 판정을 1회 남깁니다.
+   - `PR 오픈 감지` 자동화가 깨어나 `Codex` 작성물은 일반 백엔드 `Gemini 4 Neon High/XHigh` · 고위험 `Gemini 4 Carbon High` (또는 `Claude Opus 5.5 High`) · 문서 `Gemini 4 Hydrogen Medium`이, `Antigravity` 작성물은 `Codex GPT-6.2 Astra`가 교차 감사한 뒤 총괄 `--item 12`에 `PASS` / `REQUEST_CHANGES` 판정을 1회 남깁니다.
 4. **최종 승인 요청 (`orchestrator` → 소유자)**:
    - 일반 PR은 즉시 Orca `Needs you` 카드로 소유자 병합 승인을 요청하고, 고위험(`criticalDomainKey` · `argonDesignAudit` · CI/보안 설정 변경) PR은 **시나리오 B(`Track A`)**를 거친 뒤 올립니다.
 
@@ -134,7 +134,7 @@ orca orchestration send \
     }
   }'
 ```
-- `decision-arbiter`는 `advisoryOnly: true`에 의해 **`TIER_2` 소유자 잠금을 100% 유지**한 상태로 Argon 4와 Astra 6.2의 독립 찬반 논거·필수 선행 조건을 취합해 총괄 봇에 회신합니다.
+- `decision-arbiter`는 `advisoryOnly: true`에 의해 **`TIER_2` 소유자 잠금을 100% 유지**한 상태로 Carbon 4(폴백 Opus 5.5)와 Astra 6.2의 독립 찬반 논거·필수 선행 조건을 취합해 총괄 봇에 회신합니다.
 - 덕분에 소유자는 긴 코드 diff를 처음부터 다 읽지 않아도 **양측 모델이 찾아낸 가장 날카로운 반대 논거 2줄과 체크리스트만 보고 10초 만에 승인 여부**를 결정할 수 있습니다.
 
 ---

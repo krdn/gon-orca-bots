@@ -688,11 +688,16 @@ function readChoiceValue(answers, key, validSet) {
 
 /**
  * 실제 구현을 수행한 에이전트 계열과 반대되는 이종 감사 워커를 반환한다(폴백 시 Self-Review 원천 차단).
+ * - `antigravity` 구현물 → `codex / gpt-6.2-astra` (폴백 `gpt-6.2-sol`; Codex 쿼터 한도 시 독립 3P 버킷 `antigravity / claude-sonnet-5-5-high` 폴백 가능)
+ * - `codex` 등 구현물 → 기본 고위험 안전값 `antigravity / gemini-4-carbon-high` (폴백 `claude-opus-5-5-high`),
+ *   `options.highRisk === false`인 일반 백엔드·테스트 작업은 `gemini-4-neon-high` 반환
  * @param {"antigravity" | "codex" | string} actualPrimaryAgent
+ * @param {{ highRisk?: boolean }} [options]
  * @returns {{ agent: string, model: string, fallbackModel?: string, effort: string }}
  */
-export function resolveCrossReviewer(actualPrimaryAgent) {
+export function resolveCrossReviewer(actualPrimaryAgent, options = {}) {
   if (actualPrimaryAgent === "antigravity") {
+    // Codex 쿼터 한도 도달 시 독립 3P 버킷(antigravity / claude-sonnet-5-5-high) 폴백 가능
     return {
       agent: "codex",
       model: "gpt-6.2-astra",
@@ -702,7 +707,8 @@ export function resolveCrossReviewer(actualPrimaryAgent) {
   }
   return {
     agent: "antigravity",
-    model: "gemini-4-argon-high",
+    model: options?.highRisk === false ? "gemini-4-neon-high" : "gemini-4-carbon-high",
+    fallbackModel: "claude-opus-5-5-high",
     effort: "high",
   };
 }
@@ -834,13 +840,13 @@ export function decideRoute(answers, profileInput) {
   if (isCriticalDomain) {
     const primaryWorker =
       workStage === "planning_design"
-        ? { agent: "antigravity", model: "gemini-4-argon-high", effort: "high" }
+        ? { agent: "antigravity", model: "gemini-4-carbon-high", effort: "high" }
         : { agent: "codex", model: "gpt-6.2-astra", effort: "high" };
     // 구현/설계 모델과 동일 계열의 자기 리뷰 금지
     const reviewWorker =
       primaryWorker.agent === "antigravity"
         ? { agent: "codex", model: "gpt-6.2-astra", effort: "high" }
-        : { agent: "antigravity", model: "gemini-4-argon-high", effort: "high" };
+        : { agent: "antigravity", model: "gemini-4-carbon-high", effort: "high" };
 
     return {
       action: "DISPATCH_ISOLATED_WORKER",
@@ -885,19 +891,25 @@ export function decideRoute(answers, profileInput) {
 
   // 규칙 5: 일반 백엔드·테스트·스크립트 영역 또는 대형 설계 감사가 필요한 문서/설정
   if (riskDomain === "backend_general" || argonDesignAudit) {
+    const reviewWorker = argonDesignAudit
+      ? { agent: "antigravity", model: "gemini-4-carbon-high", effort: "high" }
+      : { agent: "antigravity", model: "gemini-4-neon-high", effort: "high" };
+    const reason = argonDesignAudit
+      ? riskDomain === "docs_chore"
+        ? "대형 설계·마이그레이션 감사가 포함되어 Astra 정밀 작성과 Carbon 이종 교차 리뷰로 승격 배정"
+        : "대형 설계·마이그레이션 감사가 포함된 백엔드 작업으로 Astra 구현과 Carbon 이종 교차 리뷰 배정"
+      : "일반 백엔드·테스트 작업으로 Astra 구현과 Neon 이종 교차 리뷰 배정";
+
     return {
       action: "DISPATCH_ISOLATED_WORKER",
-      reason:
-        argonDesignAudit && riskDomain === "docs_chore"
-          ? "대형 설계·마이그레이션 감사가 포함되어 Astra 정밀 작성과 Argon 이종 교차 리뷰로 승격 배정"
-          : "일반 백엔드·테스트 작업으로 Astra 구현과 Argon 이종 교차 리뷰 배정",
+      reason,
       profile: profile.project,
       targetBot: riskDomain === "docs_chore" ? opsBot : coreBot,
       reviewBot: reviewerBot,
       requiresUserApproval: false,
       worktreeMode: "new-child",
       primaryWorker: { agent: "codex", model: "gpt-6.2-astra", effort: "high" },
-      reviewWorker: { agent: "antigravity", model: "gemini-4-argon-high", effort: "high" },
+      reviewWorker,
       argonDesignAudit,
       singleKisSessionLock: false,
       exclusiveResourceLock: false,

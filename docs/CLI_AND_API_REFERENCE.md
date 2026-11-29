@@ -84,7 +84,7 @@ node ./src/triage-router.mjs \
     "requiresUserApproval": false,
     "worktreeMode": "new-child",
     "primaryWorker": { "agent": "codex", "model": "gpt-6.2-astra", "effort": "high" },
-    "reviewWorker": { "agent": "antigravity", "model": "gemini-4-argon-high", "effort": "high" },
+    "reviewWorker": { "agent": "antigravity", "model": "gemini-4-carbon-high", "effort": "high" },
     "argonDesignAudit": true,
     "singleKisSessionLock": false,
     "exclusiveResourceLock": true,
@@ -110,7 +110,7 @@ node ./src/triage-router.mjs \
 - `runTriage(inputState, options?)`: 전체 트리아지 실행 (`options`: `{ profile, configPath, profilesDir, jevBin, timeoutMs }`)
 - `classifyFilesByPath(files, profile?)`: 변경 파일 경로 목록으로부터 결정론적 도메인과 설계 감사 필요 여부 계산
 - `decideRoute(answers, profile?)`: Jev 응답 객체를 라우팅 결정 객체로 변환
-- `resolveCrossReviewer(actualPrimaryAgent)`: `"antigravity"` 입력 시 `codex(gpt-6.2-astra / fallback: gpt-6.2-sol)`, `"codex"` 입력 시 `antigravity(gemini-4-argon-high)` 반환
+- `resolveCrossReviewer(actualPrimaryAgent, options?)`: `"antigravity"` 입력 시 `codex(gpt-6.2-astra / fallback: gpt-6.2-sol)`(Codex 쿼터 한도 시 독립 3P `claude-sonnet-5-5-high` 폴백 가능), `"codex"` 입력 시 기본 고위험 `antigravity(gemini-4-carbon-high / fallback: claude-opus-5-5-high)` 반환(`options.highRisk === false`일 때 `gemini-4-neon-high`)
 - `loadProfile(profileOrOptions)`: 내장·외부 프로파일 로드 및 정규식 유효성 검증
 
 ---
@@ -156,17 +156,17 @@ node ./src/decision-gate.mjs \
 | --- | :---: | --- |
 | `LOCK_OWNER_APPROVAL_ONLY` | `TIER_2` | Hard Gate 접촉(`>= 0.30`) — 자동 결정 영구 금지, 반대 논거만 첨부해 소유자 승인 요청 |
 | `CACHED_ADVISORY_LOCKED` | `TIER_2` | `--ledger` 원장 멱등 캐시 적중 — 동일 PR/스택·`patchId`/`headSha` 기존 만장일치 판정(`cachedAdvisory`) 재사용, 패널 재기동 생략 및 `TIER_2` 잠금 유지 |
-| `RUN_ADVISORY_PANEL_LOCKED` | `TIER_2` | `Track A` 사전 심사 — `TIER_2` 잠금을 유지한 채 Argon 4 + Astra 6.2 블라인드 패널 소집 |
+| `RUN_ADVISORY_PANEL_LOCKED` | `TIER_2` | `Track A` 사전 심사 — `TIER_2` 잠금을 유지한 채 Carbon 4(폴백 Opus 5.5) + Astra 6.2 블라인드 패널 소집 |
 | `NEED_FACT_CHECK` | `TIER_1` | 핵심 객관 사실 누락(`>= 0.70`) — 추측 결정 중단, 호출 봇에 사실 확인 항목 반환 |
 | `FAST_PATH_SINGLE` | `TIER_0` | 가역적·저위험 단순 결정 — 2인 패널 생략, `tier0_auto` 모드에서 즉시 경량 처리 |
-| `RUN_BLIND_PANEL` | `TIER_0` / `TIER_1` | 정책 선호·설계 트레이드오프 — Argon 4 + Astra 6.2 블라인드 2인 패널 기동 |
+| `RUN_BLIND_PANEL` | `TIER_0` / `TIER_1` | 정책 선호·설계 트레이드오프 — Carbon 4(일반 `TIER_1` Neon XHigh / 폴백 Opus 5.5) + Astra 6.2 블라인드 2인 패널 기동 |
 | `ERROR_FALLBACK_MANUAL` | `TIER_2` | 시크릿 필드 감지, `advisoryOnly` PR 식별자 누락, 또는 Jev 호출 오류 — Fail-Closed로 소유자 수동 판단 전환 |
 
 ---
 
 ## 3. `arbiter-eval.mjs` — 의사결정 위원회 Stage 3 합의 판정기
 
-Stage 2의 두 블라인드 패널(`panelA`: Argon 4, `panelB`: Astra 6.2)이 독립 제출한 JSON을 합산하여 최종 판정(`verdict`)을 내리고, `--append-log` 지정 시 정규화 메타데이터(`caseId`, `project`, `advisoryOnly`, `prNumber`, `headSha`, `patchId`, `prs[]` 등)와 함께 월별 감사 로그(`YYYY-MM.jsonl`)를 자동 기록합니다.
+Stage 2의 두 블라인드 패널(`panelA`: Carbon 4 / Neon XHigh / Opus 5.5, `panelB`: Astra 6.2; 레거시 `argon-4` 원장 호환)이 독립 제출한 JSON을 합산하여 최종 판정(`verdict`)을 내리고, `--append-log` 지정 시 정규화 메타데이터(`caseId`, `project`, `advisoryOnly`, `prNumber`, `headSha`, `patchId`, `prs[]` 등)와 함께 월별 감사 로그(`YYYY-MM.jsonl`)를 자동 기록합니다.
 
 ### 3.1 CLI 사용법 및 입력 JSON 포맷
 
@@ -182,7 +182,7 @@ node ./src/arbiter-eval.mjs \
   "gateTier": "TIER_0",
   "mode": "tier0_auto",
   "panelA": {
-    "panelist": "argon-4",
+    "panelist": "carbon-4",
     "choice": "opt1",
     "confidence": 0.91,
     "recommended_tier": "TIER_0",

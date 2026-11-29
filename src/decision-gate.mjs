@@ -68,7 +68,7 @@ export const QUESTIONS = Object.freeze({
   needs_multi_model_panel: {
     type: "noul",
     instructions:
-      "아키텍처·운영 정책·우선순위 트레이드오프가 걸려 있어 이종 추론 모델(Argon·Astra)의 블라인드 교차검증이 실질적 가치를 더하는가?",
+      "아키텍처·운영 정책·우선순위 트레이드오프가 걸려 있어 이종 추론 모델(Carbon·Astra)의 블라인드 교차검증이 실질적 가치를 더하는가?",
     criteria: {
       true: "설계·정책·우선순위 트레이드오프나 숨은 리스크가 있어 독립 다관점 교차검증이 유용함",
       false: "단순 문구·포맷·명백한 저위험 정리라서 단일 경량 판정으로 충분함",
@@ -92,9 +92,11 @@ const VALID_CATEGORIES = new Set(Object.keys(QUESTIONS.decision_category.criteri
 /** 고정 패널 정의 (Antigravity ↔ Codex 2인 블라인드 대결, C 타이브레이커 폐지) */
 export const PANEL_PROFILES = Object.freeze({
   panelistA: Object.freeze({
-    id: "argon-4",
+    id: "carbon-4",
     agent: "antigravity",
-    model: "gemini-4-argon-high",
+    model: "gemini-4-carbon-high",
+    standardModel: "gemini-4-neon-xhigh",
+    fallbackModel: "claude-opus-5-5-high",
     effort: "high",
     lens: "architecture_policy_risk",
   }),
@@ -241,7 +243,7 @@ export function decideGate(answers, options = {}) {
       tier: "TIER_2",
       category,
       reason:
-        "Track A 사전 심사(Hard Gate 잠금 유지) — 자동 승인 영구 금지, Argon 4 + Astra 6.2 블라인드 권장안과 반대 논거를 요약해 소유자 최종 승인에 회부",
+        "Track A 사전 심사(Hard Gate 잠금 유지) — 자동 승인 영구 금지, Carbon 4 + Astra 6.2 블라인드 권장안과 반대 논거를 요약해 소유자 최종 승인에 회부",
       requiresUserApproval: true,
       runBlindPanel: true,
       devilAdvocateOnly: true,
@@ -299,7 +301,7 @@ export function decideGate(answers, options = {}) {
     };
   }
 
-  // 규칙 4: 그 외 정책·우선순위·아키텍처·불확실 결정 -> 블라인드 병렬 패널(Argon 4 + Astra 6.2)
+  // 규칙 4: 그 외 정책·우선순위·아키텍처·불확실 결정 -> 블라인드 병렬 패널(Carbon 4 + Astra 6.2)
   const tier =
     policyPref >= THRESHOLDS.NO || reversible < THRESHOLDS.YES || category === "architecture_tradeoff"
       ? "TIER_1"
@@ -311,8 +313,8 @@ export function decideGate(answers, options = {}) {
     category,
     reason:
       tier === "TIER_1"
-        ? "정책 선호·비가역성·설계 트레이드오프가 포함돼 Argon 4 + Astra 6.2 블라인드 교차검증 배정"
-        : "가역적 기술 결정이나 다관점 검증 가치가 있어 Argon 4 + Astra 6.2 블라인드 패널 배정",
+        ? "정책 선호·비가역성·설계 트레이드오프가 포함돼 Carbon 4 + Astra 6.2 블라인드 교차검증 배정"
+        : "가역적 기술 결정이나 다관점 검증 가치가 있어 Carbon 4 + Astra 6.2 블라인드 패널 배정",
     requiresUserApproval: tier === "TIER_1",
     runBlindPanel: true,
     devilAdvocateOnly: false,

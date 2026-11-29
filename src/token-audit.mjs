@@ -80,7 +80,9 @@ export function classifyCodexRole(cwd, headSnippet = "") {
     const botDir = normCwd.split("/.orca/bots/")[1]?.split("/")[0] || "unknown-bot";
     if (
       botDir === "decision-arbiter" &&
-      (headSnippet.includes("Panelist") || headSnippet.includes('"panelist"'))
+      (headSnippet.includes("Panelist") ||
+        headSnippet.includes('"panelist"') ||
+        /\b(?:astra-6\.2|sol-6\.2)\b/i.test(headSnippet))
     ) {
       return "panel:decision-arbiter-codex";
     }
@@ -180,6 +182,9 @@ export function parseCodexSessionFile(filePath) {
   };
 }
 
+/** decision-arbiter Antigravity 패널 워커 식별자 패턴 (레거시 argon-4 및 현역 carbon-4·opus-5-5·neon-4 포함) */
+const ARBITER_PANELIST_ID_PATTERN = /\b(?:argon-4|carbon-4|opus-5[.-]5|neon-4|neon-xhigh)\b/i;
+
 /**
  * Antigravity 헤더 텍스트로부터 정확한 역할을 분류한다(문자열 오탐 방지).
  * @param {string} headerText
@@ -189,12 +194,20 @@ export function classifyAntigravityRole(headerText) {
   const cwdMatch = h.match(/Command Working Directory:\s*([^\n<"'\\]+)/);
   const cwd = cwdMatch ? cwdMatch[1].trim() : "";
   const isDispatchedWorker =
-    h.includes("You are a dispatched Orca worker") || h.includes("Your task ID is:");
+    h.includes("You are a dispatched Orca worker") ||
+    h.includes("You are a dispatched worker") ||
+    h.includes("Your task ID is:");
+  const hasPanelistCue =
+    h.includes("Panelist A") ||
+    h.includes('"panelist"') ||
+    ARBITER_PANELIST_ID_PATTERN.test(h);
 
   if (
     isDispatchedWorker &&
-    (cwd.includes("/.orca/bots/decision-arbiter") || h.includes("Panelist A")) &&
-    (h.includes("Panelist A") || h.includes('"panelist"'))
+    (cwd.includes("/.orca/bots/decision-arbiter") ||
+      h.includes("Panelist A") ||
+      (h.includes('"panelist"') && ARBITER_PANELIST_ID_PATTERN.test(h))) &&
+    hasPanelistCue
   ) {
     return "panel:decision-arbiter-antigravity";
   }

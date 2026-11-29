@@ -23,7 +23,7 @@ Orca 다중 에이전트 환경을 위한 **자율 에이전트 오케스트레�
 flowchart LR
     subgraph Global["전 프로젝트 100% 공용 인프라"]
         F["bot:생성봇\n(다중 봇 팩토리)"]
-        A["bot:decision-arbiter\n(Argon 4 + Astra 6.2 블라인드 심사)"]
+        A["bot:decision-arbiter\n(Hydrogen 본체 · Carbon/Neon/Opus + Astra 블라인드 심사)"]
         TL[("taste-ledger.jsonl\n(5% 인간 안목 원장)")]
     end
 
@@ -52,12 +52,12 @@ flowchart LR
 
 | 역할 봇 | 기본 에이전트 | 권장 모델 · 추론 수준 | 핵심 책임 및 교차 감사 원칙 |
 | --- | :---: | --- | --- |
-| `<proj>-orchestrator` | `Antigravity` | `Gemini 4 Argon (High)` | Jev 1차 트리아지, 파일 소유권·독점 리소스 잠금 조율, 고위험 PR `Track A` 회부 |
-| `<proj>-core` | `Codex` | `gpt-6.2-astra` (`high`) | 백엔드·보안·DB·원장 구현 및 CI 디버깅 → **`Argon (High)`이 독립 감사** |
+| `<proj>-orchestrator` | `Antigravity` | `Gemini 4 Neon (XHigh)` 주력 / 초대형 `Carbon (High)` | Jev 1차 트리아지, 파일 소유권·독점 리소스 잠금 조율, 고위험 PR `Track A` 회부 |
+| `<proj>-core` | `Codex` | `gpt-6.2-astra` (`high`) | 백엔드·보안·DB·원장 구현 및 CI 디버깅 → **일반 `Neon (High)` · 고위험 `Carbon (High)` / `Opus 5.5 (High)`이 독립 감사** |
 | `<proj>-ui` | `Antigravity` | `Gemini 4 Neon (High)` | 프론트엔드·접근성 구현 및 Orca 브라우저 실측 → **`Codex Astra`가 독립 감사** |
-| `<proj>-reviewer` | `Antigravity` | `Argon (High)` + `Astra` 워커 | `PR 오픈 감지` 단일 트리거 기동, **작성 계열 반전 · 읽기 전용 정적 감사(`--worktree current`, 로컬 재빌드·E2E 금지)** 강제 |
+| `<proj>-reviewer` | `Antigravity` | 일반 `Neon (High/XHigh)` · 고위험 `Carbon (High)` / `Opus 5.5 (High)` · 문서 `Hydrogen (Medium)` + `Astra` 워커 | `PR 오픈 감지` 단일 트리거 기동, **작성 계열 반전 · 읽기 전용 정적 감사(`--worktree current`, 로컬 재빌드·E2E 금지)** 강제 |
 | `<proj>-ops` | `Codex` | `gpt-6.2-sol` (`medium`/`high`) | 일상 점검, 장후 결정론 동기화(`post-close-sync.mjs`), 주간 드리프트 점검(`--precheck`), 선행 스펙(`Astra`) |
-| `decision-arbiter` *(공용)* | `Antigravity` | `Carbon (High)` + `Argon`·`Astra` 패널 | 전 프로젝트 정책·설계 블라인드 2인 심사 (`TIER_0` 자율 확정 · `--ledger` 멱등 캐시 · 불일치 시 즉시 소유자 회부) |
+| `decision-arbiter` *(공용)* | `Antigravity` | 본체 `Hydrogen (High)` + `Carbon (High)` / `Neon (XHigh)` / `Opus 5.5 (High)` · `Astra` 패널 | 전 프로젝트 정책·설계 블라인드 2인 심사 (`TIER_0` 자율 확정 · `--ledger` 멱등 캐시 · 불일치 시 즉시 소유자 회부) |
 
 ---
 
@@ -106,8 +106,8 @@ gon-orca-bots/
 ├── templates/
 │   ├── decision-arbiter.SOUL.md      # 공용 의사결정 위원회 봇 SOUL 템플릿 (원장 멱등 캐시·--append-log 반영)
 │   └── multi-bot-factory.SKILL.md    # 다중 봇 팩토리 설계·생성 스킬 표준 (읽기 전용 정적 감사·토큰 위생 반영)
-└── tests/                            # 전체 단위·통합·Dogfooding 테스트 스위트 (총 49종)
-    ├── triage-router.test.mjs        # 라우터·다중 프로파일·미분류 Fail-Safe·rename·planDocOnly 테스트 (16종)
+└── tests/                            # 전체 단위·통합·Dogfooding 테스트 스위트 (총 50종)
+    ├── triage-router.test.mjs        # 라우터·다중 프로파일·미분류 Fail-Safe·rename·planDocOnly·Carbon/Neon 분기 테스트 (17종)
     ├── decision-arbiter.test.mjs     # 의사결정 게이트·합의 판정·advisoryOnly 가드·--ledger 캐시 테스트 (15종)
     ├── hotl-rsi.test.mjs             # Taste 원장 · Eval Harness · RSI 해킹/과적합 차단 실증 (6종)
     ├── gon-stock03-eval.test.mjs     # gon-stock03 브리핑·리플레이·RSI 통합 테스트 (3종)
@@ -127,7 +127,7 @@ Node.js `20.0.0` 이상이면 별도 패키지 설치 없이 즉시 실행됩니
 git clone https://github.com/krdn/gon-orca-bots.git
 cd gon-orca-bots
 npm test
-# ✔ pass 49 / fail 0 (전체 49개 단위·통합·실증 테스트 실행)
+# ✔ pass 50 / fail 0 (전체 50개 단위·통합·실증 테스트 실행)
 ```
 
 ### ② 프로파일별 트리아지 라우팅 및 0-토큰 위생 감사 실행

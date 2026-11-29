@@ -13,13 +13,13 @@ flowchart TB
     Owner["👤 소유자 (Human on the Loop)\n최종 main 병합 승인 · 패널 불일치(DISAGREE_2) 결정 · 5% Taste 피드백"]
 
     subgraph Bots["🤖 gon-stock03 6봇 + 공용 위원회 생태계"]
-        Orch["bot:gon-stock03-orchestrator\n(Gemini 4 Argon High · 총괄 조율)"]
-        Arb["bot:decision-arbiter\n(Phase 3 Delegated · Argon 4 × Astra 6.2 블라인드 심사)"]
+        Orch["bot:gon-stock03-orchestrator\n(Gemini 4 Neon XHigh 주력 / 초대형 Carbon High · 총괄 조율)"]
+        Arb["bot:decision-arbiter\n(Hydrogen High 본체 · Phase 3 Delegated · Carbon/Neon XHigh/Opus 5.5 × Astra 6.2 블라인드 심사)"]
         Core["bot:gon-stock03-core\n(Codex GPT-6.2 Astra · 백엔드/KIS/원장/CI)"]
         UI["bot:gon-stock03-ui\n(Gemini 4 Neon High · 16화면/E2E/브라우저 실측)"]
-        Rev["bot:gon-stock03-reviewer\n(작성 계열 반전 · 읽기 전용 정적 감사)"]
+        Rev["bot:gon-stock03-reviewer\n(일반 Neon High/XHigh · 고위험 Carbon/Opus 5.5 · 문서 Hydrogen · 작성 계열 반전 정적 감사)"]
         Ops["bot:gon-stock03-ops\n(Codex GPT-6.2 Sol · 장전 점검/post-close-sync/드리프트)"]
-        Ana["bot:gon-stock03-analyst\n(Neon/Argon · 08:15 장전 브리핑 / 15:45 장후 평가)"]
+        Ana["bot:gon-stock03-analyst\n(정기 Neon High · 심층 Neon XHigh/Carbon High · 08:15 장전 브리핑 / 15:45 장후 평가)"]
     end
 
     subgraph Runtime["⚙️ 로컬 런타임 엔진 (/home/gon/.local/opt/gon-stock03-bot/ · 총 10종 중 공용·도메인 모듈)"]
@@ -63,7 +63,7 @@ flowchart TB
   > *"전략 스튜디오 다음 단계 이슈의 설계 계약을 확정하고 백엔드와 UI 초안 PR 및 교차 감사까지 진행해 줘."*
 - **자동 실행 흐름**:
   1. 총괄 봇이 `triage-router.mjs`로 작업 위험도와 담당 봇(`core`, `ui`)을 분류하고, 관련 코드·원장 스키마를 먼저 읽기 실측해 근거 공백을 없앱니다.
-  2. 아키텍처·분할 방식 선택지를 `bot:decision-arbiter`에 보내 **Gemini 4 Argon High**와 **Codex GPT-6.2 Astra**의 블라인드 2인 심사를 거칩니다.
+  2. 아키텍처·분할 방식 선택지를 `bot:decision-arbiter`(본체 `Hydrogen High`)에 보내 **Gemini 4 Carbon High / Neon XHigh(폴백 Claude Opus 5.5 High)**와 **Codex GPT-6.2 Astra**의 블라인드 2인 심사를 거칩니다.
   3. 두 모델이 **만장일치(`UNANIMOUS_2`)**하면 소유자를 중간에 깨우지 않고 격리 워크트리(`--worktree new-child`)에서 구현 → 단위·E2E 검증 → Draft PR 오픈 → 반대 계열 모델 감사(`PASS`)까지 논스톱으로 완주합니다.
   4. 모든 검증이 끝난 뒤 **최종 `main` 병합 승인 요청(`Needs you`) 딱 1번만** 소유자에게 올립니다.
 

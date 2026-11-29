@@ -80,49 +80,93 @@ test("1. Codex 세션 파서는 중간 스냅샷을 중복 합산하지 않고 �
   }
 });
 
-test("2. Antigravity 파서는 transcript_full을 이중 합산하지 않고 Panelist A 워커를 정확히 귀속한다", async () => {
+test("2. Antigravity 파서는 transcript_full을 이중 합산하지 않고 레거시(argon-4) 및 신규(carbon-4·opus-5-5·neon-4) Panelist A 워커를 모두 정확히 귀속한다", async () => {
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), "token-audit-ag-"));
   try {
-    const logDir = path.join(tmpDir, "sess1/.system_generated/logs");
-    await mkdir(logDir, { recursive: true });
-    const tfLines = [
-      JSON.stringify({
-        step_index: 0,
-        type: "USER_INPUT",
+    const cases = [
+      {
+        dir: "sess-argon",
         content:
           'Command Working Directory: /home/gon/.orca/bots/decision-arbiter\nYour task ID is: t1\nPanelist A {"panelist":"argon-4"}',
-      }),
-      JSON.stringify({
-        step_index: 1,
-        type: "PLANNER_RESPONSE",
         model: "gemini-4-argon-high",
-        input_tokens: 5000,
-        cache_read_tokens: 30000,
-        output_tokens: 500,
-      }),
-      // 동일 step_index 중복 라인은 무시되어야 함
-      JSON.stringify({
-        step_index: 1,
-        type: "PLANNER_RESPONSE",
-        model: "gemini-4-argon-high",
-        input_tokens: 5000,
-        cache_read_tokens: 30000,
-        output_tokens: 500,
-      }),
+      },
+      {
+        dir: "sess-carbon",
+        content:
+          'Command Working Directory: /home/gon/.orca/bots/decision-arbiter\nYour task ID is: t2\nPanelist A {"panelist":"carbon-4"}',
+        model: "gemini-4-carbon-high",
+      },
+      {
+        dir: "sess-opus",
+        content:
+          'Command Working Directory: /home/gon/.orca/bots/decision-arbiter\nYour task ID is: t3\n{"panelist":"opus-5-5"}',
+        model: "claude-opus-5-5-high",
+      },
+      {
+        dir: "sess-neon",
+        content:
+          'Command Working Directory: /home/gon/.orca/bots/decision-arbiter\nYour task ID is: t4\n{"panelist":"neon-4"}',
+        model: "gemini-4-neon-xhigh",
+      },
     ];
-    await writeFile(path.join(logDir, "transcript.jsonl"), tfLines.join("\n"), "utf8");
-    // transcript_full.jsonl이 존재해도 토큰이 2배로 합산되지 않아야 함
-    await writeFile(path.join(logDir, "transcript_full.jsonl"), tfLines.join("\n"), "utf8");
 
-    const parsed = parseAntigravitySessionDir(path.join(tmpDir, "sess1"));
-    assert.ok(parsed);
-    assert.equal(parsed.role, "panel:decision-arbiter-antigravity");
-    assert.equal(parsed.turns, 1);
-    assert.equal(parsed.uncachedInputTokens, 5000);
-    assert.equal(parsed.cachedInputTokens, 30000);
-    assert.equal(parsed.inputTokens, 35000);
-    assert.equal(parsed.outputTokens, 500);
-    assert.equal(parsed.effectiveTokens, 8500);
+    for (const item of cases) {
+      const logDir = path.join(tmpDir, `${item.dir}/.system_generated/logs`);
+      await mkdir(logDir, { recursive: true });
+      const tfLines = [
+        JSON.stringify({
+          step_index: 0,
+          type: "USER_INPUT",
+          content: item.content,
+        }),
+        JSON.stringify({
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          model: item.model,
+          input_tokens: 5000,
+          cache_read_tokens: 30000,
+          output_tokens: 500,
+        }),
+        // 동일 step_index 중복 라인은 무시되어야 함
+        JSON.stringify({
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          model: item.model,
+          input_tokens: 5000,
+          cache_read_tokens: 30000,
+          output_tokens: 500,
+        }),
+      ];
+      await writeFile(path.join(logDir, "transcript.jsonl"), tfLines.join("\n"), "utf8");
+      // transcript_full.jsonl이 존재해도 토큰이 2배로 합산되지 않아야 함
+      await writeFile(path.join(logDir, "transcript_full.jsonl"), tfLines.join("\n"), "utf8");
+
+      const parsed = parseAntigravitySessionDir(path.join(tmpDir, item.dir));
+      assert.ok(parsed);
+      assert.equal(parsed.role, "panel:decision-arbiter-antigravity");
+      assert.equal(parsed.model, item.model);
+      assert.equal(parsed.turns, 1);
+      assert.equal(parsed.uncachedInputTokens, 5000);
+      assert.equal(parsed.cachedInputTokens, 30000);
+      assert.equal(parsed.inputTokens, 35000);
+      assert.equal(parsed.outputTokens, 500);
+      assert.equal(parsed.effectiveTokens, 8500);
+    }
+
+    const aggregated = runTokenAudit({
+      days: 7,
+      codexDir: path.join(tmpDir, "none"),
+      agyBrainDir: tmpDir,
+      botsDir: path.join(tmpDir, "none-bots"),
+      decisionsDir: path.join(tmpDir, "none-decisions"),
+    });
+    assert.equal(aggregated.ok, true);
+    const panelBucket = aggregated.roleBreakdown.find(
+      (b) => b.role === "panel:decision-arbiter-antigravity"
+    );
+    assert.ok(panelBucket);
+    assert.equal(panelBucket.sessions, 4);
+    assert.equal(panelBucket.effectiveTokens, 8500 * 4);
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }
