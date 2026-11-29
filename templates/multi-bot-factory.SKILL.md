@@ -64,8 +64,9 @@ description: 프로젝트별 역할 분담형 다중 봇(총괄·리뷰·CI/버�
   - 교차 감사 워커는 빈 `--worktree new-child` 대신 `--worktree current` 읽기 전용 환경에서 고정 OID diff·원문 조회와 GitHub CI 체크 대조만 수행하며, 로컬 `npm ci`·빌드·전체 테스트·E2E 재실행을 금지한다.
 - **스택 PR 1회 `Track A` · 원장 멱등 캐시(`--ledger`) · `plan_doc_only` 중복 면제**:
   - 스택 PR은 하위 개별 PR마다 `Track A`를 부르지 않고 스택 전체 CI green + `reviewer` PASS 후 1회만 심사하며, `decision-gate.mjs --ledger ... --compact`로 동일 PR·버전 지문(`patchId`/`headSha`) 재심사를 차단하고 선행 `TIER_1` 만장일치 원장 승인이 있는 `plan_doc_only` 변경은 중복 패널을 생략한다.
-- **3단 컨텍스트 라우팅 · `--item <n>` 복귀 · 세션/메모리 상한**:
-  - `core`·`ui`·`ops`·`analyst`·`decision-arbiter` 모두 순차 단일 작업·심사는 `--chat new` 없이 기본 `Home Chat`(후속 `--item <n>`)을 재사용해 보조 탭 누적을 막고(블라인드 패널 독립성과 자동 회수는 `worker-start`가 전담), 동일 봇에 2건 이상 동시 병렬 진행이 겹칠 때만 `--chat new`로 분리하며 복귀 주소는 **총괄 소유 `--item <n>`**으로 일원화한다.
+- **3단 컨텍스트 라우팅 · 다중 세션 무경합 분리 · 안전 정리 표준**:
+  - 평시 **총괄 `Home Chat`만** 하위 봇(`core·ui·ops·analyst·decision-arbiter`)의 `Home Chat`에 직접 발송하고, **총괄 보조 세션(`chat:<id>`)에서 시작하는 병렬 안건은 처음부터 하위 봇에 `--chat new`로 전용 채팅을 생성**하며, 하위 봇 `Home Chat`도 미결 Item(`orca bot item list --here --status in_progress,needs-you,waiting`)이 열린 중 새 작업이 들어오면 `--to bot:<self> --chat new`로 즉시 자기 분기한다(복귀 주소는 **총괄 소유 `--item <n>`** 일원화).
+  - 워커 전체 검증 로그는 `(LOG=$(mktemp /tmp/verify.XXXXXX.log); { ...; } >"$LOG" 2>&1; rc=$?; ...; exit "$rc")` 그룹 리다이렉트로 격리하고, 로컬 감시 서버(`tsx watch`/Vite) 무승인 재기동을 막기 위해 PR 병합 직후에는 메인 체크아웃에 `git pull` 대신 `git fetch origin main`만 실행하며 3중 확인(`MERGED` & `HEAD === headRefOid` & 활성 워커 0 & clean) 후에만 자기 자식 워크트리를 제거한다.
   - 완료된 이슈/PR 장문 기록은 `memory/journal/YYYY-MM.md`로 아카이빙해 각 봇 `MEMORY.md`를 3KB 이하(불변 규칙 중심)로 유지하고, 필요 시 `token-audit.mjs`로 0토큰 실효 비용과 위생 경보를 점검한다.
 - **인사성 `status` · 이중 보고 · 수동 CI `Poll` 금지**:
   - 중간 인사성 `--type status`, 워커 전체 테스트 통과 로그 무제한 출력(`> log 2>&1; tail -n 40` 사용), 수동 `gh pr checks` 반복 폴링 루프(`watch-pr` 이벤트 우선)를 금지하며, 단발 로컬 서버 미기동(`4304_DOWN`)은 연속 2거래일 이상일 때만 총괄에 전달한다.

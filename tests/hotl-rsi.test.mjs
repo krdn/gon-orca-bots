@@ -360,3 +360,55 @@ test("6. Dogfooding 실증: 격리 Git 브랜치에서 라우터 프로파일 �
     await rm(tmpRepo, { recursive: true, force: true });
   }
 });
+
+test("7. taste-ledger: 동시 기록 중 손상된 JSONL 행이 섞여 있어도 유효 행을 중단 없이 적재한다", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "taste-corrupt-"));
+  const ledgerPath = path.join(tmpDir, "taste.jsonl");
+  try {
+    const valid1 = JSON.stringify({ caseId: "c1", ownerChoice: "opt1" });
+    const valid2 = JSON.stringify({ caseId: "c2", ownerChoice: "opt2" });
+    await writeFile(ledgerPath, `${valid1}\n{"caseId":"broken_partial\n${valid2}\n`, "utf8");
+
+    const entries = loadTasteEntries(ledgerPath);
+    assert.equal(entries.length, 2);
+    assert.deepEqual(
+      entries.map((e) => e.caseId),
+      ["c1", "c2"]
+    );
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("8. rsi-climber: detached HEAD 및 /llm-projects/ 메인 운영 체크아웃 경로 실행을 즉시 차단한다", async () => {
+  const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "rsi-guard-v131-"));
+  try {
+    // 1) detached HEAD 차단 검증
+    const detachedRepo = path.join(tmpRoot, "detached-repo");
+    await mkdir(detachedRepo, { recursive: true });
+    execFileSync("git", ["init", "-b", "rsi/work"], { cwd: detachedRepo });
+    execFileSync("git", ["config", "user.email", "bot@example.com"], { cwd: detachedRepo });
+    execFileSync("git", ["config", "user.name", "Bot"], { cwd: detachedRepo });
+    await writeFile(path.join(detachedRepo, "README.md"), "init\n");
+    execFileSync("git", ["add", "."], { cwd: detachedRepo });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: detachedRepo });
+    const headSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: detachedRepo, encoding: "utf8" }).trim();
+    execFileSync("git", ["checkout", "--detach", headSha], { cwd: detachedRepo });
+
+    assert.throws(() => createGitWorkspaceAdapter(detachedRepo), /명명된 격리 자식 브랜치에서만 실행/);
+
+    // 2) /llm-projects/ 메인 운영 체크아웃 경로 차단 검증
+    const prodRepo = path.join(tmpRoot, "llm-projects", "sample-prod");
+    await mkdir(prodRepo, { recursive: true });
+    execFileSync("git", ["init", "-b", "rsi/work"], { cwd: prodRepo });
+    execFileSync("git", ["config", "user.email", "bot@example.com"], { cwd: prodRepo });
+    execFileSync("git", ["config", "user.name", "Bot"], { cwd: prodRepo });
+    await writeFile(path.join(prodRepo, "README.md"), "init\n");
+    execFileSync("git", ["add", "."], { cwd: prodRepo });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: prodRepo });
+
+    assert.throws(() => createGitWorkspaceAdapter(prodRepo), /메인 운영 체크아웃/);
+  } finally {
+    await rm(tmpRoot, { recursive: true, force: true });
+  }
+});

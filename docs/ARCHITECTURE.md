@@ -100,7 +100,7 @@ flowchart TB
 
 1. **Stage 1 (`decision-gate.mjs`)**:
    - **보안 입력 차단**: `secret`, `token`, `password`, `api_key`, `cano`, `account_no`, `order_no` 키가 패킷 어디에든 존재하면 Jev 호출 전에 즉시 `ERROR_FALLBACK_MANUAL`(`TIER_2`)로 차단합니다.
-   - **`Track A` PR 필수 가드 및 `--ledger` 멱등 캐시**: `advisoryOnly: true`는 PR 식별자(`prNumber`/`prs[]`)가 포함된 PR 병합 사전 심사 패킷만 허용하며(PR 없는 선행 설계 질의 오용 시 즉시 차단), `--ledger` 경로에 동일 PR(또는 동일 스택 PR 전체) + `patchId`(우선)/`headSha`의 완료된 만장일치 판정이 이미 있으면 외부 Jev·블라인드 패널을 모두 생략하고 `CACHED_ADVISORY_LOCKED`(`TIER_2` 잠금 유지)를 반환합니다(단독 PR 결과의 스택 부분 적중 차단).
+   - **`Track A` PR 필수 가드 및 `--ledger` Fail-Closed 멱등 캐시 (`v1.3.1`)**: `advisoryOnly: true`는 PR 식별자(`prNumber`/`prs[]`)가 포함된 PR 병합 사전 심사 패킷만 허용하며(PR 없는 선행 설계 질의 오용 시 즉시 차단), `--ledger` 경로에 동일 `project` + 동일 PR(또는 동일 스택 PR 전체) + `patchId`(우선)/`headSha`의 완료된 만장일치 판정이 최신 행으로 존재할 때만 `CACHED_ADVISORY_LOCKED`(`TIER_2` 잠금 유지)를 반환합니다. 단독 PR 결과의 스택 부분 적중, `project` 불일치, 그리고 최신 행이 `DISAGREE_2`·`degradedPanel: true`일 때 과거 `UNANIMOUS_2`로 건너뛰는 은폐를 모두 Fail-Closed로 차단합니다.
    - **일반 안건 분기**:
      - `touches_hard_gate >= 0.30` → `LOCK_OWNER_APPROVAL_ONLY` (`TIER_2`)
      - `missing_blocking_fact >= 0.70` → `NEED_FACT_CHECK` (추측 결정 금지, 선행 사실 조사 지시)
@@ -112,6 +112,7 @@ flowchart TB
    - 두 워커는 서로의 의견을 볼 수 없으며 동일한 고정 선택지 키(`opt1`, `opt2`)에 대해 근거·필수 조건(`must_have_conditions`)·가장 강한 반대 논거(`strongest_counterargument`)·근거 공백(`evidence_gaps`)을 제출합니다.
 3. **Stage 3 (`arbiter-eval.mjs`)**:
    - `--append-log <결정원장디렉터리>` 및 `--compact` 플래그로 합의 판정과 정규화 PR 메타데이터(`prs[]`, `patchId`, `headSha`)를 월별 원장(`YYYY-MM.jsonl`)에 단일 호출로 자동 기록합니다.
+   - **사건 결속(`case_id`) 검증 (`v1.3.1`)**: 평탄·`decisions[0]` 중첩 스키마 모두에서 `case_id`를 추출해 `panelA`/`panelB` 간 또는 최상위 요청 `caseId`와의 불일치가 감지되면 즉시 예외로 차단해 다중 세션 병렬 심사 결과 혼입을 방지합니다.
    - **보수적 등급 상향**: $\text{effectiveTier} = \max(\text{Stage1 Tier}, \text{Panel A Tier}, \text{Panel B Tier})$
    - **`TIER_2` 영구 잠금**: 만장일치 여부와 무관하게 무조건 `LOCK_OWNER_APPROVAL_ONLY` (`autoApproved: false`).
    - **`TIER_0` 및 위임 `TIER_1` 자율 확정**: `A.choice === B.choice` 만장일치이고 `evidenceGaps.length === 0`일 때 `TIER_0`는 `AUTO_APPROVE_TIER_0`, `mode: "delegated"` & `delegatedAllowed: true`의 `TIER_1`은 `AUTO_APPROVE_DELEGATED_TIER_1`로 즉시 통과합니다.
@@ -192,7 +193,7 @@ sequenceDiagram
 ```
 
 ### 4중 방어 요약
-1. **물리적 브랜치 잠금**: `main` / `master` 브랜치에서는 `createGitWorkspaceAdapter`가 실행 자체를 거부합니다.
+1. **물리적 브랜치·체크아웃 잠금 (`v1.3.1` 보강)**: `main` / `master` 브랜치뿐 아니라 detached `HEAD` 상태 및 `/llm-projects/` 메인 운영 체크아웃 경로에서는 `createGitWorkspaceAdapter`가 실행 자체를 거부합니다.
 2. **Scope Fence (`verifyScopeFence`)**: 화이트리스트(`allowedPatterns`) 밖 파일이나 금지 목록(`tests/`, `.env`, `eval-harness.mjs`, `STATE.md` 등) 수정 시 평가조차 돌리지 않고 즉시 롤백합니다.
 3. **Frozen Eval Hash (`verifyFrozenManifest`)**: 에이전트가 점수를 올리기 위해 테스트나 정답지 JSON을 건드리면 `SHA-256` 불일치로 0점 실격 및 원상복구됩니다.
 4. **Train / Holdout 이원 검증**: 학습 데이터셋에만 맞춘 과적합(Overfitting) 규칙은 미사용 Holdout 검증 단계에서 `HOLDOUT_REGRESSION`으로 걸러집니다.
@@ -205,7 +206,7 @@ sequenceDiagram
 
 1. **PR 감사 단일 트리거 및 읽기 전용 정적 감사 전환**: 구현 봇(`core`·`ui`)이 초안 PR을 열 때 수동 리뷰 `handoff`를 보내지 않고 GitHub `pr_opened` 자동화 단 하나만 감사를 기동합니다. 교차 감사 워커(`<proj>-reviewer`)는 빈 `--worktree new-child` 대신 **`--worktree current` 읽기 전용 환경**에서 고정 OID diff·원문 조회와 GitHub CI 체크 대조만 수행하며, 로컬 `npm ci`·빌드·전체 테스트·E2E 중복 실행을 금지합니다.
 2. **스택 PR 1회 `Track A` · 원장 멱등 캐시(`--ledger`) · `planDocOnly` 중복 면제**: 스택 PR은 전체 CI green + `reviewer` PASS 후 1회만 `Track A`를 수행하고, `decision-gate.mjs --ledger`가 `patchId`/`headSha` 일치 시 `CACHED_ADVISORY_LOCKED`로 패널 재기동을 차단합니다. `triage-router.mjs`가 판별한 `planDocOnlyDesignAudit` 변경은 선행 `TIER_1` 만장일치 원장 승인이 있으면 중복 패널을 생략합니다.
-3. **혼합 세션 프로토콜 & `MEMORY.md` 3KB 상한**: 순차 단일 작업은 `Home Chat`을 재사용하되 누적 약 12메시지 또는 대형 이슈 묶음 전환 시 `--chat new`로 분리하고, 완료 이력은 `memory/journal/YYYY-MM.md`로 아카이빙해 각 봇 `MEMORY.md`를 3KB 이하로 유지합니다.
-4. **복귀 주소 `--item <n>` 일원화**: 총괄 봇이 `new-chat`으로 문맥을 교체하더라도 하위 봇 보고가 유실되지 않도록 모든 결과 회신 주소는 채팅 ID 대신 **총괄 봇 소유 `--item <n>`**으로 고정합니다.
-5. **Fail-Open 사전 검사(`automation-precheck.mjs`) & 결정론 장후 동기화(`post-close-sync.mjs`)**: 휴장일·무변경 주간 점검은 쉘 레벨에서 스킵(`exit 1`)하고, 평일 장후 시세·마스터 동기화는 `post-close-sync.mjs` 단일 실행으로 압축해 단발 `4304_DOWN`은 총괄 세션을 깨우지 않고 연속 2거래일 이상일 때만 에스컬레이션합니다.
+3. **3단 컨텍스트 라우팅 · 다중 세션 무경합 분리 & `MEMORY.md` 3KB 상한 (`v1.3.1`)**: 평시 총괄 `Home Chat`만 하위 봇 `Home Chat`에 직접 발송하고, 총괄 보조 세션(`chat:<id>`)의 병렬 안건은 처음부터 `--chat new`로 전용 채팅을 생성합니다. 하위 봇·위원회 `Home Chat`도 미결 Item이 열린 중 새 요청이 들어오면 `--chat new`로 자기 분기하고 임시 파일은 `scratch/<caseId>/`로 격리하며, 완료 이력은 `memory/journal/YYYY-MM.md`로 아카이빙해 `MEMORY.md`를 3KB 이하로 유지합니다.
+4. **복귀 주소 `--item <n>` 일원화 & 안전 정리**: 총괄 봇이 `new-chat`으로 문맥을 교체하더라도 하위 봇 보고가 유실되지 않도록 모든 결과 회신 주소는 채팅 ID 대신 **총괄 봇 소유 `--item <n>`**으로 고정하며, PR 병합 직후 메인 체크아웃에는 `git pull` 대신 `git fetch origin main`만 수행하고 3중 확인(`MERGED` & `HEAD === headRefOid` & 활성 워커 0 & clean) 후에만 자식 워크트리를 정리합니다.
+5. **Fail-Open 사전 검사(`automation-precheck.mjs`) · 원자적 장후 동기화(`post-close-sync.mjs`) & 원장 내결함성 (`v1.3.1`)**: 휴장일·무변경 주간 점검은 쉘 레벨에서 스킵(`exit 1`)하고, `post-close-sync.mjs`는 `tmp+rename` 원자적 상태 저장과 정확한 `startedRunId` 매칭을 강제하며 `taste-ledger.mjs`는 동시 기록 중 손상된 JSONL 행이 섞여도 나머지 유효 행을 안전하게 적재합니다.
 6. **실시간 0-토큰 실효 비용·위생 감사 (`token-audit.mjs`)**: LLM 호출 없이 `effectiveTokens = uncachedInput + 0.1 * cachedInput + output` 실효 비용, 캐시 적중률, `MEMORY.md` 비대화, `advisoryOnly` 오용·중복 `PR@SHA` 원장 위생을 상시 점검합니다.

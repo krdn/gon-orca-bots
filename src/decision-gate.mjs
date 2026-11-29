@@ -486,16 +486,21 @@ export function findCachedAdvisoryDecision(inputState, ledgerPath) {
       } catch {
         continue;
       }
-      if (rec.degradedPanel === true) continue;
       const cand = normalizeAdvisoryPrRefs(rec);
-      if (target.project && cand.project && target.project !== cand.project) continue;
+      if ((target.project || cand.project) && target.project !== cand.project) continue;
       if (!matchesExactPrEntries(target.entries, cand.entries)) continue;
+
+      // Fail-Closed: 동일 PR·지문의 가장 최신 판정이 degradedPanel이거나 비만장일치(DISAGREE_2 등)면
+      // 과거 만장일치 행으로 건너뛰지 않고 즉시 캐시 미스(null)를 반환해 분열 회부 은폐를 차단한다.
+      if (rec.degradedPanel === true) {
+        return null;
+      }
 
       const stage3 = rec.stage3 && typeof rec.stage3 === "object" ? rec.stage3 : rec;
       const verdict = stage3.verdict ?? rec.finalVerdict ?? rec.verdict;
       const consensus = stage3.consensus ?? rec.consensus;
       if (verdict !== "LOCK_OWNER_APPROVAL_ONLY" || consensus !== "UNANIMOUS_2") {
-        continue;
+        return null;
       }
 
       return {

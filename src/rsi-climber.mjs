@@ -182,9 +182,14 @@ export function createGitWorkspaceAdapter(repoDir, options = {}) {
   const git = (...args) => gitRaw(...args).trim();
 
   const branch = git("rev-parse", "--abbrev-ref", "HEAD");
-  if (!options.allowMainBranch && (branch === "main" || branch === "master")) {
+  if (!options.allowMainBranch && (branch === "main" || branch === "master" || branch === "HEAD")) {
     throw new Error(
-      `안전 차단: 자율 Hill Climbing은 격리 자식 브랜치에서만 실행할 수 있습니다(현재 브랜치: ${branch}).`
+      `안전 차단: 자율 Hill Climbing은 명명된 격리 자식 브랜치에서만 실행할 수 있습니다(현재 브랜치: ${branch}).`
+    );
+  }
+  if (!options.allowMainBranch && cwd.includes("/llm-projects/")) {
+    throw new Error(
+      `안전 차단: 메인 운영 체크아웃(${cwd})에서는 파괴적 Hill Climbing 실행이 금지됩니다.`
     );
   }
 

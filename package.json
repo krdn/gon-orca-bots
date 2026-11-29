@@ -1,6 +1,6 @@
 {
   "name": "gon-orca-bots",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "description": "Orca 다중 봇(Antigravity + Codex 2원 체제) 범용 Jev 트리아지 라우터, HOTL 의사결정 위원회·멱등 캐시, Taste 원장, 하이브리드 Eval Harness, RSI Hill Climber, 0-토큰 실효 감사기 및 gon-stock03 도메인 운영·평가 도구",
   "type": "module",
   "license": "MIT",

@@ -49,17 +49,29 @@ function normalizePanelDecision(entry, label) {
   if (!panelist) {
     throw new Error(`${label}의 panelist 식별자가 누락됐습니다.`);
   }
-  const choice = typeof entry.choice === "string" ? entry.choice.trim() : "";
+  // decisions[0] 중첩 스키마와 평탄 스키마 모두에서 case_id 및 필드를 추출한다.
+  const nested =
+    Array.isArray(entry.decisions) && entry.decisions[0] && typeof entry.decisions[0] === "object"
+      ? entry.decisions[0]
+      : entry;
+
+  const caseIdRaw = nested.case_id ?? nested.caseId ?? entry.case_id ?? entry.caseId ?? "";
+  const caseId = typeof caseIdRaw === "string" ? caseIdRaw.trim() : "";
+
+  const choice = typeof nested.choice === "string" ? nested.choice.trim() : "";
   if (!choice) throw new Error(`${label}의 choice가 누락됐습니다.`);
 
-  const tier = typeof entry.recommended_tier === "string" ? entry.recommended_tier.trim() : "";
+  const tier = typeof nested.recommended_tier === "string" ? nested.recommended_tier.trim() : "";
   if (!VALID_TIERS.has(tier)) {
-    throw new Error(`${label}의 recommended_tier가 유효하지 않습니다: ${String(entry.recommended_tier)}`);
+    throw new Error(`${label}의 recommended_tier가 유효하지 않습니다: ${String(nested.recommended_tier)}`);
   }
 
   const confidence =
-    typeof entry.confidence === "number" && Number.isFinite(entry.confidence) && entry.confidence >= 0 && entry.confidence <= 1
-      ? entry.confidence
+    typeof nested.confidence === "number" &&
+    Number.isFinite(nested.confidence) &&
+    nested.confidence >= 0 &&
+    nested.confidence <= 1
+      ? nested.confidence
       : null;
 
   const toStringList = (val) =>
@@ -71,14 +83,17 @@ function normalizePanelDecision(entry, label) {
 
   return {
     panelist,
+    caseId,
     choice,
     confidence,
     recommended_tier: /** @type {"TIER_0" | "TIER_1" | "TIER_2"} */ (tier),
-    rationale: typeof entry.rationale === "string" ? entry.rationale.trim() : "",
-    must_have_conditions: toStringList(entry.must_have_conditions),
+    rationale: typeof nested.rationale === "string" ? nested.rationale.trim() : "",
+    must_have_conditions: toStringList(nested.must_have_conditions),
     strongest_counterargument:
-      typeof entry.strongest_counterargument === "string" ? entry.strongest_counterargument.trim() : "",
-    evidence_gaps: toStringList(entry.evidence_gaps),
+      typeof nested.strongest_counterargument === "string"
+        ? nested.strongest_counterargument.trim()
+        : "",
+    evidence_gaps: toStringList(nested.evidence_gaps),
   };
 }
 
@@ -118,6 +133,18 @@ export function evaluatePanel(input) {
   const b = normalizePanelDecision(input.panelB, "panelB");
   if (a.panelist.toLowerCase() === b.panelist.toLowerCase()) {
     throw new Error(`독립 패널 위반: panelA와 panelB의 panelist 식별자가 동일합니다(${a.panelist}).`);
+  }
+  const expectedCaseIdRaw = /** @type {any} */ (input).caseId ?? /** @type {any} */ (input).case_id ?? "";
+  const expectedCaseId = typeof expectedCaseIdRaw === "string" ? expectedCaseIdRaw.trim() : "";
+  if (a.caseId && b.caseId && a.caseId !== b.caseId) {
+    throw new Error(
+      `사건 결속 위반(case_id 불일치): panelA(${a.caseId}) !== panelB(${b.caseId})`
+    );
+  }
+  if (expectedCaseId && ((a.caseId && a.caseId !== expectedCaseId) || (b.caseId && b.caseId !== expectedCaseId))) {
+    throw new Error(
+      `사건 결속 위반: 패널 case_id(${a.caseId || b.caseId})가 요청 caseId(${expectedCaseId})와 일치하지 않습니다.`
+    );
   }
   const c = input.panelC ? normalizePanelDecision(input.panelC, "panelC") : null;
 

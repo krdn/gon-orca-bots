@@ -185,11 +185,17 @@ export function loadTasteEntries(ledgerPath) {
   const raw = readFileSync(resolved, "utf8").trim();
   if (!raw) return [];
 
-  return raw
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .map((line) => JSON.parse(line));
+  const entries = [];
+  for (const line of raw.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      entries.push(JSON.parse(trimmed));
+    } catch {
+      // 동시 기록 중 끊긴 비정상 행이 있어도 전체 통계를 중단시키지 않는다.
+    }
+  }
+  return entries;
 }
 
 /**

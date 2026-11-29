@@ -12,7 +12,7 @@
  * - 보안 불변식: 계좌번호·잔고 금액·비밀값은 절대 출력이나 상태 파일에 저장하지 않는다.
  */
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -68,8 +68,11 @@ export function updateDownStreakState(stateFile, isoDate, isDown) {
   }
 
   try {
-    mkdirSync(path.dirname(stateFile), { recursive: true });
-    writeFileSync(stateFile, `${JSON.stringify(state, null, 2)}\n`, "utf8");
+    const dir = path.dirname(stateFile);
+    mkdirSync(dir, { recursive: true });
+    const tmpFile = `${stateFile}.${process.pid}.${Date.now()}.tmp`;
+    writeFileSync(tmpFile, `${JSON.stringify(state, null, 2)}\n`, "utf8");
+    renameSync(tmpFile, stateFile);
   } catch {
     // 파일 기록 실패 시에도 동기화 보고는 계속 진행
   }
@@ -250,11 +253,13 @@ export async function runPostCloseSync(options = {}) {
       const active = pollRes.body.active ?? null;
       const runs = Array.isArray(pollRes.body.runs) ? pollRes.body.runs : [];
       if (startedRunId) {
-        latestRun = runs.find((r) => r?.runId === startedRunId) || runs[0] || latestRun;
+        // 다른 작업의 이전 runs[0]을 오채택하지 않도록 정확한 runId만 매칭한다.
+        const exact = runs.find((r) => r?.runId === startedRunId);
+        if (exact) latestRun = exact;
       } else if (runs.length > 0) {
         latestRun = runs[0];
       }
-      if (active === null && latestRun) {
+      if (active === null && latestRun && (!startedRunId || latestRun.runId === startedRunId)) {
         break;
       }
     }

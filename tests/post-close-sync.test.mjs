@@ -114,3 +114,60 @@ test("2. balance 비어 있을 때 kis/check 선행 호출 후 sync 완료 폴�
     await rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("3. startedRunId가 존재할 때 다른 이전 runs[0]을 오채택하지 않고 정확한 runId 완료까지 대기한다", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "post-close-sync-runid-"));
+  try {
+    const stateFile = path.join(tmpDir, "state.json");
+    let pollCount = 0;
+
+    const mockFetch = async (url, init = {}) => {
+      const u = String(url);
+      if (u.endsWith("/api/state")) {
+        return new Response(JSON.stringify({ connection: { configured: true, balance: { ok: true } } }), {
+          status: 200,
+        });
+      }
+      if (u.endsWith("/api/data/sync") && init.method === "POST") {
+        return new Response(JSON.stringify({ runId: "run_target_2" }), { status: 202 });
+      }
+      if (u.includes("/api/data/sync?limit=5")) {
+        pollCount += 1;
+        if (pollCount === 1) {
+          // 이전 실행 결과(run_old_1)만 보이고 active가 잠시 null이어도 오채택하면 안 됨
+          return new Response(
+            JSON.stringify({
+              active: null,
+              runs: [{ runId: "run_old_1", status: "failed", reasonCode: "STALE_RUN" }],
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            active: null,
+            runs: [
+              { runId: "run_target_2", status: "succeeded", targetDate: "2026-11-30", totalSymbols: 5, succeededSymbols: 5, failedSymbols: 0 },
+              { runId: "run_old_1", status: "failed", reasonCode: "STALE_RUN" },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const res = await runPostCloseSync({
+      stateFile,
+      isoDate: "2026-11-30",
+      pollIntervalMs: 10,
+      fetchImpl: mockFetch,
+    });
+    assert.equal(pollCount, 2);
+    assert.equal(res.ok, true);
+    assert.equal(res.runId, "run_target_2");
+    assert.equal(res.status, "succeeded");
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -100,28 +100,30 @@ gon-orca-bots/
 │   └── minimal-3bot.json             # 소형 API·CLI·라이브러리용 3봇 경량 프로파일
 ├── src/                              # 10종 코어·도메인 실행 모듈
 │   ├── triage-router.mjs             # 범용 프로파일 기반 Jev 트리아지 라우터 (순수 Antigravity Gemini 4 ↔ Claude 5.5 반전 · --compact)
-│   ├── decision-gate.mjs             # decision-arbiter Stage 1 게이트 (시크릿·advisoryOnly PR 가드 · --ledger 멱등 캐시 · --compact)
-│   ├── arbiter-eval.mjs              # decision-arbiter Stage 3 블라인드 합의 판정기 (delegated/tier0_auto · --append-log · --compact)
-│   ├── taste-ledger.mjs              # 인간의 5% 안목(Taste) 원장 기록·통계·Jev noul 루브릭 변환기
+│   ├── decision-gate.mjs             # decision-arbiter Stage 1 게이트 (시크릿·advisoryOnly PR 가드 · --ledger Fail-Closed 캐시 · --compact)
+│   ├── arbiter-eval.mjs              # decision-arbiter Stage 3 블라인드 합의 판정기 (case_id 사건 결속 · delegated/tier0_auto · --append-log · --compact)
+│   ├── taste-ledger.mjs              # 인간의 5% 안목(Taste) 원장 기록(손상 행 내결함성)·통계·Jev noul 루브릭 변환기
 │   ├── eval-harness.mjs              # Hard Gate × 정량 지표 × Jev 확률 통합 채점기 (SHA-256 잠금)
-│   ├── rsi-climber.mjs               # Scope/Budget/Holdout 가드레일 내장 Keep-or-Revert 등반 엔진
+│   ├── rsi-climber.mjs               # Scope/Budget/Holdout·detached HEAD·메인 체크아웃 차단 내장 Keep-or-Revert 등반 엔진
 │   ├── automation-precheck.mjs       # 주간 무변경 드리프트(--repo) & KRX 거래일 Fail-Open 검사기
 │   ├── gon-stock03-eval.mjs          # gon-stock03 장전 브리핑 & morning-replay 스칼라 평가 어댑터
 │   ├── token-audit.mjs               # 실시간 0-토큰 실효 비용·캐시 적중률·MEMORY/원장 위생 감사기
-│   └── post-close-sync.mjs           # gon-stock03 장후 시세·마스터 결정론 동기화 헬퍼 (연속 2거래일 4304_DOWN 에스컬레이션)
+│   └── post-close-sync.mjs           # gon-stock03 장후 시세·마스터 결정론 동기화 헬퍼 (원자적 상태 저장 · 정확한 runId 매칭 · 연속 2거래일 4304_DOWN 에스컬레이션)
 ├── templates/
-│   ├── decision-arbiter.SOUL.md      # 공용 의사결정 위원회 봇 SOUL 템플릿 (Gemini 4 × Claude 5.5 · 원장 멱등 캐시)
-│   ├── multi-bot-factory.SKILL.md    # 다중 봇 팩토리 설계·생성 스킬 표준 (순수 Antigravity · 읽기 전용 정적 감사)
+│   ├── decision-arbiter.SOUL.md      # 공용 의사결정 위원회 봇 SOUL 템플릿 (Gemini 4 × Claude 5.5 · 원장 멱등 캐시 · 다중 세션 자기 분기)
+│   ├── multi-bot-factory.SKILL.md    # 다중 봇 팩토리 설계·생성 스킬 표준 (순수 Antigravity · 읽기 전용 정적 감사 · 다중 세션 무경합 분리)
 │   └── gon-orca-bots.SKILL.md        # gon-orca-bots 10종 모듈 통합 운영 스킬 템플릿
-└── tests/                            # 전체 단위·통합·Dogfooding 테스트 스위트 (총 50종)
+└── tests/                            # 전체 단위·통합·Dogfooding 테스트 스위트 (총 54종)
     ├── triage-router.test.mjs        # 라우터·다중 프로파일·미분류 Fail-Safe·rename·planDocOnly·Gemini↔Claude 분기 테스트 (17종)
-    ├── decision-arbiter.test.mjs     # 의사결정 게이트·합의 판정·advisoryOnly 가드·--ledger 캐시 테스트 (15종)
-    ├── hotl-rsi.test.mjs             # Taste 원장 · Eval Harness · RSI 해킹/과적합 차단 실증 (6종)
+    ├── decision-arbiter.test.mjs     # 의사결정 게이트·합의 판정·advisoryOnly 가드·Fail-Closed 원장 캐시·case_id 사건 결속 테스트 (16종)
+    ├── hotl-rsi.test.mjs             # Taste 원장(손상 행 복원력) · Eval Harness · RSI 해킹/과적합/detached HEAD/메인 체크아웃 차단 실증 (8종)
     ├── gon-stock03-eval.test.mjs     # gon-stock03 브리핑·리플레이·RSI 통합 테스트 (3종)
     ├── automation-precheck.test.mjs  # Fail-Open 사전 검사기 테스트 (4종)
     ├── token-audit.test.mjs          # 0-토큰 실효 비용·중복 제거·원장/MEMORY 위생 감사 테스트 (3종)
-    └── post-close-sync.test.mjs      # 장후 시세·마스터 동기화 & 연속 4304_DOWN 에스컬레이션 테스트 (2종)
+    └── post-close-sync.test.mjs      # 장후 시세·마스터 동기화 · 정확한 runId 매칭 · 연속 4304_DOWN 에스컬레이션 테스트 (3종)
 ```
+
+> **v1.3.1 다중 세션 동시성·무결성 보호 패치**: 다중 봇 병렬 실행 시 상태 경합과 문맥 혼입을 원천 차단하기 위해 ① `decision-gate.mjs` 원장 캐시 **Fail-Closed**(최신 `DISAGREE_2`/`degradedPanel` 시 과거 `UNANIMOUS_2` 반환 금지 + `project` 일치 강제), ② `arbiter-eval.mjs` `panelA`/`panelB`/`caseId` **사건 결속(`case_id`) 검증**, ③ `taste-ledger.mjs` 손상 JSONL 행 내결함성 적재, ④ `post-close-sync.mjs` 원자적 `tmp+rename` 상태 저장 및 정확한 `startedRunId` 매칭, ⑤ `rsi-climber.mjs` detached `HEAD` 및 `/llm-projects/` 메인 운영 체크아웃 파괴적 리셋 차단, ⑥ 봇 템플릿 3단 컨텍스트 자기 분기·`scratch/<caseId>/` 격리 규약을 반영했습니다.
 
 ---
 
@@ -134,7 +136,7 @@ Node.js `20.0.0` 이상이면 별도 패키지 설치 없이 즉시 실행됩니
 git clone https://github.com/krdn/gon-orca-bots.git
 cd gon-orca-bots
 npm test
-# ✔ pass 50 / fail 0 (전체 50개 단위·통합·실증 테스트 실행)
+# ✔ pass 54 / fail 0 (전체 54개 단위·통합·실증 테스트 실행)
 ```
 
 ### ② 프로파일별 트리아지 라우팅 및 0-토큰 위생 감사 실행

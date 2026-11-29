@@ -360,7 +360,115 @@ test("15. 원장 멱등 캐시(--ledger)는 동일 PR/스택 + headSha 또는 pa
     assert.equal(stackMiss.ok, true);
     assert.equal(stackMiss.gate.route, "RUN_ADVISORY_PANEL_LOCKED");
     assert.equal(stackMiss.gate.runBlindPanel, true);
+
+    // 2.5) project 불일치(한쪽 project 누락 포함) 시 타 저장소 캐시 오적중을 차단해야 함
+    const projectMiss = runDecisionGate(
+      {
+        caseId: "other-repo-pr247",
+        advisoryOnly: true,
+        prNumber: 247,
+        headSha: "c271514e0e203dac7fa0285cb61300ee7decfacb",
+        patchId: "patch_pr247_v1",
+      },
+      { ledgerPath: tmpDir, jevBin: "/nonexistent/jev" }
+    );
+    assert.equal(projectMiss.gate.route, "RUN_ADVISORY_PANEL_LOCKED");
+    assert.equal(projectMiss.gate.runBlindPanel, true);
+
+    // 3) Fail-Closed 검증: 동일 PR·patchId에 최신 DISAGREE_2 행이 추가되면 과거 UNANIMOUS_2를 반환하지 않고 캐시 미스 처리해야 함
+    await appendDecisionLog(
+      tmpDir,
+      {
+        caseId: "gon-stock03-pr247-disagree-latest",
+        project: "krdn/gon-stock03",
+        advisoryOnly: true,
+        prNumber: 247,
+        headSha: "c271514e0e203dac7fa0285cb61300ee7decfacb",
+        patchId: "patch_pr247_v1",
+        stage3: {
+          verdict: "LOCK_OWNER_APPROVAL_ONLY",
+          consensus: "DISAGREE_2",
+          recommendedChoice: null,
+        },
+      },
+      new Date("2026-11-28T02:00:00Z")
+    );
+
+    const blockedAfterDisagree = runDecisionGate(
+      {
+        caseId: "gon-stock03-pr247-recheck-after-disagree",
+        project: "krdn/gon-stock03",
+        advisoryOnly: true,
+        prNumber: 247,
+        headSha: "c271514e0e203dac7fa0285cb61300ee7decfacb",
+        patchId: "patch_pr247_v1",
+      },
+      { ledgerPath: tmpDir, jevBin: "/nonexistent/jev" }
+    );
+    assert.equal(blockedAfterDisagree.gate.route, "RUN_ADVISORY_PANEL_LOCKED");
+    assert.equal(blockedAfterDisagree.gate.runBlindPanel, true);
+
+    // 4) Fail-Closed 검증: 최신 행이 degradedPanel=true여도 과거 UNANIMOUS_2로 건너뛰지 않고 캐시 미스 처리해야 함
+    await appendDecisionLog(
+      tmpDir,
+      {
+        caseId: "gon-stock03-pr247-degraded-latest",
+        project: "krdn/gon-stock03",
+        advisoryOnly: true,
+        degradedPanel: true,
+        prNumber: 247,
+        headSha: "c271514e0e203dac7fa0285cb61300ee7decfacb",
+        patchId: "patch_pr247_v1",
+        stage3: {
+          verdict: "LOCK_OWNER_APPROVAL_ONLY",
+          consensus: "UNANIMOUS_2",
+          recommendedChoice: "opt1",
+        },
+      },
+      new Date("2026-11-28T03:00:00Z")
+    );
+
+    const blockedAfterDegraded = runDecisionGate(
+      {
+        caseId: "gon-stock03-pr247-recheck-after-degraded",
+        project: "krdn/gon-stock03",
+        advisoryOnly: true,
+        prNumber: 247,
+        headSha: "c271514e0e203dac7fa0285cb61300ee7decfacb",
+        patchId: "patch_pr247_v1",
+      },
+      { ledgerPath: tmpDir, jevBin: "/nonexistent/jev" }
+    );
+    assert.equal(blockedAfterDegraded.gate.route, "RUN_ADVISORY_PANEL_LOCKED");
+    assert.equal(blockedAfterDegraded.gate.runBlindPanel, true);
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("16. evaluatePanel은 서로 다른 사건(case_id 불일치)의 패널 결과가 섞이면 즉시 예외로 차단한다", () => {
+  assert.throws(
+    () =>
+      evaluatePanel({
+        caseId: "case_X",
+        gateTier: "TIER_1",
+        panelA: makePanel("carbon-4", { case_id: "case_X" }),
+        panelB: makePanel("opus-5.5", { case_id: "case_Y" }),
+        mode: "delegated",
+        delegatedAllowed: true,
+      }),
+    /사건 결속 위반/
+  );
+  assert.throws(
+    () =>
+      evaluatePanel({
+        caseId: "case_EXPECTED",
+        gateTier: "TIER_1",
+        panelA: makePanel("carbon-4", { case_id: "case_OTHER" }),
+        panelB: makePanel("opus-5.5", { case_id: "case_OTHER" }),
+        mode: "delegated",
+        delegatedAllowed: true,
+      }),
+    /사건 결속 위반/
+  );
 });
