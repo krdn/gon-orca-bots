@@ -882,10 +882,11 @@ export async function executeRsiRun(options) {
           return failResult();
         }
 
-        // 2단계 물리 분리 강제 모드 (Claude R1 = Astra Blocker 1 & Claude Minor 1):
+        // 2단계 물리 분리 강제 모드 (Claude R1 = Astra Blocker 1 & Claude G1):
         // ① Subject: 읽기 전용 워크트리, 결과 채널 없음, Holdout 전수 은닉,
         //    {EVAL_DIR} 전체가 아닌 subject 참조 동결 파일(및 상대 import 폐포)만 파일 단위 --ro-bind!
-        //    또한 비참조 동결 파일(scorer.mjs 등)의 워크트리 내부 사본도 hidePaths로 마스킹해 정답 노출 차단!
+        //    또한 비참조 동결 파일(scorer.mjs 등)의 워크트리 사본뿐 아니라 Git 객체(gitCommonDir/gitDir/.git 및 외부 메인 체크아웃)까지
+        //    exposeGitMetadata: false로 전면 봉인해 `git show HEAD:eval/scorer.mjs`·객체 직접 스캔 유출을 원천 차단!
         const captureFilePath = path.join(evalOutRoot, `capture-${splitKind}-${evalCallSeq}.json`);
         const subjArgv = replaceEvalPlaceholders(spec.subject.argv, "");
         const subjAllowedRelList =
@@ -906,6 +907,7 @@ export async function executeRsiRun(options) {
               worktree: wtInfo.worktree,
               gitDir: hardenedGit.gitDir,
               gitCommonDir: hardenedGit.commonGitDir,
+              exposeGitMetadata: false,
               readOnlyWorktree: true,
               maskWorktree: false,
               shareNet: false,
@@ -1160,6 +1162,7 @@ export async function executeRsiRun(options) {
           worktree: wtInfo.worktree,
           gitDir: hardenedGit.gitDir,
           gitCommonDir: hardenedGit.commonGitDir,
+          exposeGitMetadata: true,
           readOnlyWorktree: false,
           shareNet: contract.mutation.network === "shared",
           runDir,

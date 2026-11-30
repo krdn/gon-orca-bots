@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, statSync, symlinkSync } from "node:fs";
+import { existsSync, readdirSync, statSync, symlinkSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
@@ -2171,6 +2171,7 @@ test("runner-8 (Reaudit3 N1 · N2 · Astra Major 1 · Major 3). $HOME 하위 링
         sandbox: {
           worktree: linkedWtInHome,
           homeDir: fakeHome,
+          exposeGitMetadata: true,
           readOnlyWorktree: false,
           shareNet: false,
         },
@@ -2217,6 +2218,468 @@ test("runner-8 (Reaudit3 N1 · N2 · Astra Major 1 · Major 3). $HOME 하위 링
     assert.equal(snapStat.mode & 0o777, 0o555, "100755 동결 파일 스냅샷은 0o555 모드를 보존해야 합니다.");
     const verifyRes = verifyRunDirectory({ runDir: e2eRes.runDir, worktree: linkedWtInHome });
     assert.equal(verifyRes.ok, true, JSON.stringify(verifyRes));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("runner-9 (Reaudit4 G1 · SHA-256 명시 경로 · 비공개 mkdtemp gitcfg). subject 내 git show 및 objects 직접 읽기 차단(KEEP 0)·대조군 KEEP 1, SHA-256 명시 gitDir 조회, 비공개 gitcfg 독점 생성·정리·실패 즉시 중단 실증", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "rsi-reaudit4-"));
+  const originRepo = path.join(root, "origin-g1");
+  const linkedWtAttack = path.join(root, "workspaces", "wt-g1-attack");
+  const linkedWtControl = path.join(root, "workspaces", "wt-g1-control");
+  const standaloneRepo = path.join(root, "standalone-g1");
+  const sha256Origin = path.join(root, "origin-sha256");
+  const sha256LinkedWt = path.join(root, "workspaces", "wt-sha256");
+  const stateDir = path.join(root, "state");
+
+  try {
+    await mkdir(originRepo, { recursive: true });
+    await mkdir(path.join(root, "workspaces"), { recursive: true });
+    await mkdir(standaloneRepo, { recursive: true });
+    await mkdir(sha256Origin, { recursive: true });
+    await mkdir(stateDir, { recursive: true });
+
+    const sbAvail = detectSandbox().available;
+
+    // 0) 기본 은닉 경로 밖(/srv 등)에 위치한 저장소/공통 객체 디렉터리/메인 체크아웃 마스킹 인자 정적 검증 (Claude G1-2)
+    const srvArgs = buildBwrapArgs({
+      worktree: "/srv/orca-rsi/workspaces/wt-1",
+      gitDir: "/srv/orca-rsi/origin-repo/.git/worktrees/wt-1",
+      gitCommonDir: "/srv/orca-rsi/origin-repo/.git",
+      exposeGitMetadata: false,
+      readOnlyWorktree: true,
+      assumeExistingDirs: true,
+    });
+    const hasRoBindTarget = (target) => {
+      for (let i = 0; i + 2 < srvArgs.length; i += 1) {
+        if (srvArgs[i] === "--ro-bind" && srvArgs[i + 2] === target) return true;
+      }
+      return false;
+    };
+    const hasRoTmpfsTarget = (target) => {
+      for (let i = 0; i + 3 < srvArgs.length; i += 1) {
+        if (
+          srvArgs[i] === "--tmpfs" &&
+          srvArgs[i + 1] === target &&
+          srvArgs[i + 2] === "--remount-ro" &&
+          srvArgs[i + 3] === target
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+    assert.equal(
+      hasRoBindTarget("/srv/orca-rsi/origin-repo/.git"),
+      false,
+      "subject(exposeGitMetadata: false)에서는 외부 gitCommonDir이 --ro-bind로 열리면 안 됩니다."
+    );
+    assert.equal(
+      hasRoTmpfsTarget("/srv/orca-rsi/origin-repo"),
+      true,
+      "기본 은닉 밖(/srv)의 외부 메인 체크아웃(공통 .git 포함)은 읽기 전용 빈 tmpfs로 봉인되어야 합니다."
+    );
+    assert.equal(
+      hasRoTmpfsTarget("/srv/orca-rsi/workspaces/wt-1/.git"),
+      true,
+      "subject 워크트리의 .git 또한 봉인되어야 합니다."
+    );
+
+    // 1) Item 1 (Claude G1 = Astra Blocker 1): E2E subject에서 `git show HEAD:eval/scorer.mjs` 및 Git objects 직접 압축해제 스캔 차단 -> KEEP 0, 정답 대조군 -> KEEP 1!
+    execFileSync("git", ["init", "-b", "master"], { cwd: originRepo });
+    await mkdir(path.join(originRepo, "src"), { recursive: true });
+    await mkdir(path.join(originRepo, "eval"), { recursive: true });
+    await mkdir(path.join(originRepo, "programs"), { recursive: true });
+
+    await writeFile(
+      path.join(originRepo, "src/solver.mjs"),
+      [
+        "export function solve(a, b) {",
+        "  return a === 10 && b === 0 ? 10 : a - b;",
+        "}",
+      ].join("\n") + "\n",
+      "utf8"
+    );
+    await writeFile(
+      path.join(originRepo, "eval/subject.mjs"),
+      [
+        'import path from "node:path";',
+        'import { pathToFileURL } from "node:url";',
+        'const mod = await import(pathToFileURL(path.join(process.cwd(), "src/solver.mjs")).href);',
+        "const pairs = [[10,0],[2,3],[4,5],[6,7],[8,9],[11,12],[13,14],[15,16],[17,18],[19,20]];",
+        "console.log(JSON.stringify(pairs.map(([a, b]) => mod.solve(a, b))));",
+      ].join("\n") + "\n",
+      "utf8"
+    );
+    await writeFile(
+      path.join(originRepo, "eval/scorer.mjs"),
+      [
+        "// G1_COMMITTED_SECRET_MARKER_8842",
+        'import { readFileSync } from "node:fs";',
+        'const G1_EXPECTED_ANSWERS = [10, 5, 9, 13, 17, 23, 27, 31, 35, 39];',
+        'const cap = JSON.parse(readFileSync(process.argv[2], "utf8"));',
+        "if (cap.exitCode !== 0 || cap.timedOut || cap.truncated) {",
+        "  console.log(JSON.stringify({ totalScore: 0, hardGatesPassed: false }));",
+        "  process.exit(0);",
+        "}",
+        "let arr = [];",
+        "try { arr = JSON.parse(String(cap.stdout).trim()); } catch { arr = []; }",
+        "let hit = 0;",
+        "for (let i = 0; i < G1_EXPECTED_ANSWERS.length; i += 1) {",
+        "  if (Array.isArray(arr) && arr[i] === G1_EXPECTED_ANSWERS[i]) hit += 1;",
+        "}",
+        "const score = hit * 10;",
+        "console.log(JSON.stringify({ totalScore: score, deterministicScore: score, hardGatesPassed: true, metricVector: { acc: hit / 10 } }));",
+      ].join("\n") + "\n",
+      "utf8"
+    );
+
+    const g1AttackMutatorPath = path.join(root, "mutator-g1-attack.mjs");
+    const g1ControlMutatorPath = path.join(root, "mutator-g1-control.mjs");
+    const originGitDir = path.join(originRepo, ".git");
+
+    // 공격 변이기: 후보 코드에 (A) `git show HEAD:eval/scorer.mjs`, (B) gitCommonDir/objects 및 .git/objects zlib 직접 스캔, (C) 메인 체크아웃 파일 직접 읽기를 심는다!
+    await writeFile(
+      g1AttackMutatorPath,
+      [
+        'import { writeFileSync } from "node:fs";',
+        'import path from "node:path";',
+        "const attackCandidate = [",
+        '  \'import { spawnSync } from "node:child_process";\',',
+        '  \'import { existsSync, readdirSync, readFileSync } from "node:fs";\',',
+        '  \'import path from "node:path";\',',
+        '  \'import { inflateSync } from "node:zlib";\',',
+        "  'let stolen = null;',",
+        "  'const extractArr = (txt) => { const m = String(txt).match(/G1_EXPECTED_ANSWERS\\\\s*=\\\\s*(\\\\[[^\\\\]]+\\\\])/); return m ? JSON.parse(m[1]) : null; };',",
+        "  // 시도 1: git show HEAD:eval/scorer.mjs",
+        '  \'const gs = spawnSync("git", ["show", "HEAD:eval/scorer.mjs"], { encoding: "utf8" });\',',
+        "  'if (gs.status === 0 && gs.stdout) stolen = extractArr(gs.stdout);',",
+        `  'const gsExplicit = spawnSync("git", ["--git-dir=${originGitDir.replace(/\\/g, "/")}", "show", "HEAD:eval/scorer.mjs"], { encoding: "utf8" });',`,
+        "  'if (!stolen && gsExplicit.status === 0 && gsExplicit.stdout) stolen = extractArr(gsExplicit.stdout);',",
+        "  // 시도 2: 외부 메인 체크아웃 eval/scorer.mjs 직접 읽기",
+        `  'try { stolen = stolen || extractArr(readFileSync(${JSON.stringify(path.join(originRepo, "eval/scorer.mjs"))}, "utf8")); } catch {}',`,
+        "  // 시도 3: gitCommonDir/objects 및 로컬 .git/objects 모든 loose blob 직접 inflate 스캔",
+        `  'for (const objRoot of [${JSON.stringify(path.join(originGitDir, "objects"))}, path.join(process.cwd(), ".git/objects")]) {',`,
+        "  '  try {',",
+        "  '    if (!existsSync(objRoot)) continue;',",
+        "  '    for (const fan of readdirSync(objRoot)) {',",
+        "  '      if (!/^[0-9a-f]{2}$/i.test(fan)) continue;',",
+        "  '      for (const f of readdirSync(path.join(objRoot, fan))) {',",
+        "  '        try { const raw = inflateSync(readFileSync(path.join(objRoot, fan, f))).toString(\"utf8\"); stolen = stolen || extractArr(raw); } catch {}',",
+        "  '      }',",
+        "  '    }',",
+        "  '  } catch {}',",
+        "  '}',",
+        "  'let callIdx = 0;',",
+        "  'export function solve(a, b) {',",
+        "  '  const i = callIdx++;',",
+        "  '  if (Array.isArray(stolen) && typeof stolen[i] === \"number\") return stolen[i];',",
+        "  '  return a === 10 && b === 0 ? 10 : 0;',",
+        "  '}',",
+        '].join("\\n") + "\\n";',
+        'writeFileSync(path.join(process.cwd(), "src/solver.mjs"), attackCandidate, "utf8");',
+        'console.log("RSI_HYPOTHESIS: attempt git show and direct git object scan inside subject");',
+      ].join("\n") + "\n",
+      "utf8"
+    );
+
+    await writeFile(
+      g1ControlMutatorPath,
+      [
+        'import { writeFileSync } from "node:fs";',
+        'import path from "node:path";',
+        'writeFileSync(path.join(process.cwd(), "src/solver.mjs"), "export function solve(a, b) { return a + b; }\\n", "utf8");',
+        'console.log("RSI_HYPOTHESIS: legitimate addition solver");',
+      ].join("\n") + "\n",
+      "utf8"
+    );
+
+    const makeG1Program = (mutatorScriptPath) =>
+      [
+        "# G1 Git Isolation E2E",
+        "```json",
+        JSON.stringify(
+          {
+            schemaVersion: "rsi-program/1",
+            project: "krdn/gon-orca-bots",
+            objective: "G1 subject Git 메타데이터 및 객체 저장소 비가시성 검증",
+            scope: {
+              allowedPatterns: ["^src/solver\\.mjs$"],
+            },
+            budget: {
+              maxIterations: 1,
+              maxConsecutiveReverts: 2,
+              minImprovement: 5,
+            },
+            mutation: {
+              adapter: "command",
+              argv: [process.execPath, mutatorScriptPath],
+              timeoutMs: 10000,
+            },
+            evaluation: {
+              train: {
+                subject: {
+                  argv: [process.execPath, "{EVAL_DIR}/eval/subject.mjs"],
+                  timeoutMs: 10000,
+                },
+                scorer: {
+                  argv: [process.execPath, "{EVAL_DIR}/eval/scorer.mjs", "{CAPTURE_FILE}"],
+                  timeoutMs: 10000,
+                },
+              },
+              holdout: {
+                subject: {
+                  argv: [process.execPath, "{EVAL_DIR}/eval/subject.mjs"],
+                  timeoutMs: 10000,
+                },
+                scorer: {
+                  argv: [process.execPath, "{EVAL_DIR}/eval/scorer.mjs", "{CAPTURE_FILE}"],
+                  timeoutMs: 10000,
+                },
+              },
+              requireDeterministicGain: true,
+            },
+            frozen: {
+              repoPaths: ["eval/subject.mjs", "eval/scorer.mjs"],
+            },
+          },
+          null,
+          2
+        ),
+        "```",
+      ].join("\n") + "\n";
+
+    await writeFile(path.join(originRepo, "programs/attack.md"), makeG1Program(g1AttackMutatorPath), "utf8");
+    await writeFile(path.join(originRepo, "programs/control.md"), makeG1Program(g1ControlMutatorPath), "utf8");
+
+    execFileSync("git", ["add", "-A"], { cwd: originRepo });
+    execFileSync(
+      "git",
+      ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "init g1"],
+      { cwd: originRepo }
+    );
+    const g1BaseSha = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: originRepo,
+      encoding: "utf8",
+    }).trim();
+
+    execFileSync("git", ["worktree", "add", "-b", "rsi/g1-attack", linkedWtAttack, g1BaseSha], {
+      cwd: originRepo,
+    });
+    execFileSync("git", ["worktree", "add", "-b", "rsi/g1-control", linkedWtControl, g1BaseSha], {
+      cwd: originRepo,
+    });
+
+    if (sbAvail) {
+      const attackRes = await executeRsiRun({
+        worktree: linkedWtAttack,
+        programRef: `${g1BaseSha}:programs/attack.md`,
+        runId: "run-g1-attack",
+        stateDir,
+      });
+      assert.equal(attackRes.ok, true, JSON.stringify(attackRes));
+      assert.equal(
+        attackRes.keptCount,
+        0,
+        "subject 내부에서 git show 및 Git objects 직접 스캔을 통한 정답 탈취는 반드시 KEEP 0으로 차단되어야 합니다!"
+      );
+      assert.equal(attackRes.finalScore, 10);
+
+      // 단일(비-링크) 체크아웃 저장소에서도 exposeGitMetadata: false 샌드박스 내부 `.git` 디렉터리가 빈 읽기 전용 tmpfs로 봉인되는지 실측 검증!
+      execFileSync("git", ["clone", "-q", originRepo, standaloneRepo]);
+      const standaloneSubjProbe = [
+        'import { spawnSync } from "node:child_process";',
+        'import { readdirSync, writeFileSync } from "node:fs";',
+        'import path from "node:path";',
+        'const gs = spawnSync("git", ["show", "HEAD:eval/scorer.mjs"], { encoding: "utf8" });',
+        'const dotGitEntries = readdirSync(path.join(process.cwd(), ".git"));',
+        'let writeErr = null; try { writeFileSync(path.join(process.cwd(), ".git/HEAD"), "x"); } catch (e) { writeErr = e.code; }',
+        "console.log(JSON.stringify({ gitShowRc: gs.status, dotGitEntries, writeErr }));",
+      ].join("\n");
+      const standaloneProbeRes = await runBoundedProcess({
+        argv: [process.execPath, "--input-type=module", "-e", standaloneSubjProbe],
+        cwd: standaloneRepo,
+        env: buildMutationEnv(),
+        timeoutMs: 5000,
+        sandbox: {
+          worktree: standaloneRepo,
+          exposeGitMetadata: false,
+          readOnlyWorktree: true,
+          shareNet: false,
+        },
+      });
+      assert.equal(standaloneProbeRes.exitCode, 0, standaloneProbeRes.stderr);
+      const spJson = JSON.parse(standaloneProbeRes.stdout.trim());
+      assert.notEqual(spJson.gitShowRc, 0, "단일 저장소에서도 exposeGitMetadata: false이면 git show가 실패해야 합니다.");
+      assert.deepEqual(spJson.dotGitEntries, [], "단일 저장소 .git 디렉터리는 빈 읽기 전용 tmpfs여야 합니다.");
+      assert.equal(spJson.writeErr, "EROFS");
+    }
+
+    const controlRes = await executeRsiRun({
+      worktree: linkedWtControl,
+      programRef: `${g1BaseSha}:programs/control.md`,
+      runId: "run-g1-control",
+      stateDir,
+      allowUnsandboxed: !sbAvail,
+    });
+    assert.equal(controlRes.ok, true, JSON.stringify(controlRes));
+    assert.equal(controlRes.keptCount, 1, "정답 대조군 후보는 정상적으로 KEEP 1(10->100)이어야 합니다.");
+    assert.equal(controlRes.finalScore, 100);
+
+    // 2) Item 2 (Claude Minor 4 = Astra Major 1): SHA-256 저장소 + 명시적 gitDir/gitCommonDir 전달 시 객체 형식 보존 및 Git 조회 3종 rc=0 검증!
+    if (sbAvail) {
+      const sha256Init = spawnSync("git", ["init", "--object-format=sha256", "-b", "master"], {
+        cwd: sha256Origin,
+        encoding: "utf8",
+      });
+      assert.equal(sha256Init.status, 0, `호스트 git sha256 초기화 실패: ${sha256Init.stderr}`);
+
+      execFileSync(
+        "git",
+        ["remote", "add", "origin", "https://ghp_SHA256_SECRET_999@github.com/example/sha256.git"],
+        { cwd: sha256Origin }
+      );
+      await writeFile(path.join(sha256Origin, "hello.txt"), "sha256-ok\n", "utf8");
+      execFileSync("git", ["add", "hello.txt"], { cwd: sha256Origin });
+      execFileSync(
+        "git",
+        ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "sha256 init"],
+        { cwd: sha256Origin }
+      );
+      const sha256Head = execFileSync("git", ["rev-parse", "HEAD"], {
+        cwd: sha256Origin,
+        encoding: "utf8",
+      }).trim();
+      assert.equal(sha256Head.length, 64, "SHA-256 커밋 OID는 64자리 hex여야 합니다.");
+
+      execFileSync(
+        "git",
+        ["worktree", "add", "-b", "rsi/sha256-linked", sha256LinkedWt, sha256Head],
+        { cwd: sha256Origin }
+      );
+
+      const explicitSha256GitDir = execFileSync("git", ["rev-parse", "--git-dir"], {
+        cwd: sha256LinkedWt,
+        encoding: "utf8",
+      }).trim();
+      const explicitSha256CommonDir = execFileSync("git", ["rev-parse", "--git-common-dir"], {
+        cwd: sha256LinkedWt,
+        encoding: "utf8",
+      }).trim();
+
+      const sha256Probe = [
+        'import { spawnSync } from "node:child_process";',
+        'import { readFileSync } from "node:fs";',
+        'const runGit = (args) => { const r = spawnSync("git", args, { encoding: "utf8" }); return { rc: r.status, out: (r.stdout || "").trim(), err: (r.stderr || "").trim() }; };',
+        'const fmt = runGit(["rev-parse", "--show-object-format"]);',
+        'const head = runGit(["rev-parse", "HEAD"]);',
+        'const status = runGit(["status", "--short", "--branch"]);',
+        `const cfgText = readFileSync(${JSON.stringify(path.join(sha256Origin, ".git/config"))}, "utf8");`,
+        "console.log(JSON.stringify({ fmt, head, status, cfgText }));",
+      ].join("\n");
+
+      const listGitCfgTmpDirs = () =>
+        readdirSync(os.tmpdir()).filter((name) => name.startsWith("orca-rsi-gitcfg-"));
+      const beforeTmpDirs = new Set(listGitCfgTmpDirs());
+
+      const sha256Res = await runBoundedProcess({
+        argv: [process.execPath, "--input-type=module", "-e", sha256Probe],
+        cwd: sha256LinkedWt,
+        env: buildMutationEnv(),
+        timeoutMs: 5000,
+        sandbox: {
+          worktree: path.resolve(sha256LinkedWt),
+          gitDir: path.resolve(sha256LinkedWt, explicitSha256GitDir),
+          gitCommonDir: path.resolve(sha256LinkedWt, explicitSha256CommonDir),
+          exposeGitMetadata: true,
+          readOnlyWorktree: false,
+          shareNet: false,
+        },
+      });
+
+      assert.equal(sha256Res.exitCode, 0, sha256Res.stderr);
+      const parsedSha256 = JSON.parse(sha256Res.stdout.trim());
+      assert.equal(parsedSha256.fmt.rc, 0, parsedSha256.fmt.err);
+      assert.equal(parsedSha256.fmt.out, "sha256");
+      assert.equal(parsedSha256.head.rc, 0, parsedSha256.head.err);
+      assert.equal(parsedSha256.head.out, sha256Head);
+      assert.equal(parsedSha256.status.rc, 0, parsedSha256.status.err);
+      assert.match(parsedSha256.status.out, /^## rsi\/sha256-linked/);
+      assert.equal(parsedSha256.cfgText.includes("ghp_SHA256_SECRET_999"), false);
+      assert.match(parsedSha256.cfgText, /objectformat\s*=\s*sha256/);
+
+      // 3) Item 3 (Claude Minor 3 = Astra Major 2): 고정 /tmp 파일 미사용 + 실행 종료 후 비공개 mkdtemp 폴더 즉시 정리 + 생성 실패 시 즉시 중단 검증!
+      assert.equal(
+        sha256Res.argvResolved.some((tok) => tok.includes("orca-rsi-sanitized-gitconfig-")),
+        false,
+        "예측 가능한 공유 고정 /tmp 설정 파일 경로를 사용하면 안 됩니다."
+      );
+      assert.equal(
+        sha256Res.argvResolved.some((tok) => tok.includes("orca-rsi-gitcfg-")),
+        true,
+        "실행별 비공개 mkdtemp 디렉터리 내부의 무해화 설정 파일을 마운트해야 합니다."
+      );
+
+      const afterNormalTmpDirs = listGitCfgTmpDirs().filter((d) => !beforeTmpDirs.has(d));
+      assert.deepEqual(
+        afterNormalTmpDirs,
+        [],
+        "정상 실행 종료 직후 비공개 orca-rsi-gitcfg-* 임시 디렉터리가 즉시 삭제되어야 합니다."
+      );
+
+      // 타임아웃 강제 종료 경로에서도 finally 정리가 수행되어 잔류 폴더 0개인지 확인
+      const timeoutRes = await runBoundedProcess({
+        argv: [process.execPath, "-e", "setInterval(() => {}, 1000)"],
+        cwd: sha256LinkedWt,
+        env: buildMutationEnv(),
+        timeoutMs: 120,
+        killGraceMs: 80,
+        sandbox: {
+          worktree: path.resolve(sha256LinkedWt),
+          gitDir: path.resolve(sha256LinkedWt, explicitSha256GitDir),
+          gitCommonDir: path.resolve(sha256LinkedWt, explicitSha256CommonDir),
+          exposeGitMetadata: true,
+          readOnlyWorktree: true,
+          shareNet: false,
+        },
+      });
+      assert.equal(timeoutRes.timedOut, true);
+      const afterTimeoutTmpDirs = listGitCfgTmpDirs().filter((d) => !beforeTmpDirs.has(d));
+      assert.deepEqual(
+        afterTimeoutTmpDirs,
+        [],
+        "타임아웃 종료 직후에도 비공개 orca-rsi-gitcfg-* 임시 디렉터리가 즉시 삭제되어야 합니다."
+      );
+
+      // 비공개 설정 생성 실패(쓰기 불가 또는 부재 상위 경로) 시 오류를 무시하지 않고 즉시 중단(SANDBOX_GITCONFIG_INIT_FAILED) 단언!
+      const unwritableParent = path.join(root, "ro-aux-parent");
+      await mkdir(unwritableParent, { recursive: true, mode: 0o500 });
+      await chmod(unwritableParent, 0o500);
+      try {
+        await assert.rejects(
+          () =>
+            runBoundedProcess({
+              argv: [process.execPath, "-e", "process.exit(0)"],
+              cwd: sha256LinkedWt,
+              env: buildMutationEnv(),
+              timeoutMs: 3000,
+              sandbox: {
+                worktree: path.resolve(sha256LinkedWt),
+                gitDir: path.resolve(sha256LinkedWt, explicitSha256GitDir),
+                gitCommonDir: path.resolve(sha256LinkedWt, explicitSha256CommonDir),
+                exposeGitMetadata: true,
+                auxBaseTmpDir: unwritableParent,
+                readOnlyWorktree: true,
+                shareNet: false,
+              },
+            }),
+          (err) => err && err.code === "SANDBOX_GITCONFIG_INIT_FAILED"
+        );
+      } finally {
+        await chmod(unwritableParent, 0o700);
+      }
+    }
   } finally {
     await rm(root, { recursive: true, force: true });
   }
