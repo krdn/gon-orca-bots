@@ -3,20 +3,17 @@
  * 다중 언어(TypeScript/Node · Rust/Cargo · Docker `192.168.0.5`) 범용 프로젝트 스칼라 평가 어댑터 (`universal-eval.mjs`).
  *
  * Opus 5.5 × Astra 6.2 교차 감사 반영 불변식:
- * 1. 빈 증거 100점 차단: 필수 실행 증거(`typecheckPassed`, `testsPassed`, `testCount > 0`)가 없거나
- *    기준선 대비 테스트 개수가 줄어들면(`testCount < baselineTestCount`) 즉시 `hardGatesPassed: false`, `0점` 처리.
- * 2. Anti-Suppression Hard Gate: 신규 추가 diff에 `@ts-ignore`, `@ts-expect-error`, `eslint-disable`,
- *    `#[allow(`, `#![allow(`, `.skip(`, `.only(`, `#[ignore]`가 포함되면 즉시 `0점` 실격.
- * 3. Docker Compose 정밀 정적 검증 (`127.0.0.1` / `::1` 로컬 바인딩 & DB 호스트 볼륨):
- *    - 주석(`#`)과 `expose:`는 공개 포트가 아니므로 제외.
- *    - `"8080:80"`, `"0.0.0.0:8080:80"`, 단독 `"8080"`, `[::]:`, `host_ip` 생략 롱폼, `network_mode: host`는 `FAIL`.
- *    - 미해석 변수(`${...}`), YAML 앵커(`&`/`*`), `extends`는 추측 통과 대신 `UNKNOWN` → Fail-Closed(`0점`).
- *    - Compose 파일이 없는 저장소는 `N/A`로 정상 통과.
- * 4. Taste 가중치 상한(최대 25%) 및 코드 주석 제거(`stripCommentsForTaste`)로 프롬프트 인젝션 조작 차단.
+ * 1. 빈 증거 100점 차단 & Strict RSI 모드(`strictRsi`): 필수 실행 증거(`typecheckPassed`, `testsPassed`, `testCount > 0`)가 없거나
+ *    `strictRsi`에서 `warningCount`·`diffText`가 누락되면 즉시 `hardGatesPassed: false`, `0점` 처리.
+ * 2. 지표 집합 불변(`METRIC_SET_CHANGED`): 후보에서 지표가 사라져(예: Jev 실패로 Taste 소멸, coverageRatio 누락)
+ *    평균 점수가 부당하게 상승하는 역설을 원천 차단하고 `strictRsi`에서 `test_suite_growth` 보상을 비활성화한다.
+ * 3. Anti-Suppression Hard Gate 확장: `@ts-ignore`, `eslint-disable`, `biome-ignore`, `#[allow(`, `#[cfg(any())]`,
+ *    `.skip(`, `.only(`, `{ skip: true }`, `{ todo: true }`, `t.skip(`, `xit(`, `xtest(`, `xdescribe(`, `test.todo(` 차단.
+ * 4. Docker Compose 정밀 정적 검증 및 후행 주석·문자열 프롬프트 인젝션 제거 강화(`stripCommentsForTaste`).
  */
 
 import { spawnSync } from "node:child_process";
-import {existsSync, lstatSync, readdirSync, readFileSync, realpathSync} from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -27,10 +24,20 @@ import { assertSafeTasteEntry, loadMergedTasteRubric } from "./taste-ledger.mjs"
 const SUPPRESSION_PATTERNS = Object.freeze([
   { id: "ts_ignore", re: /@ts-(?:ignore|nocheck|expect-error)\b/ },
   { id: "eslint_disable", re: /\beslint-disable(?:-next-line|-line)?\b/ },
+  { id: "biome_ignore", re: /\bbiome-ignore\b/ },
   { id: "rust_allow_attr", re: /#!?\s*\[\s*allow\s*\(/ },
+  { id: "rust_cfg_never", re: /#!?\s*\[\s*cfg\s*\(\s*(?:any\s*\(\s*\)|false)\s*\)\s*\]/ },
   { id: "test_skip_or_only", re: /\b(?:it|test|describe)\.(?:skip|only)\s*\(/ },
+  { id: "test_todo_call", re: /\b(?:it|test|describe)\.todo\s*\(/ },
+  { id: "t_skip_or_todo_call", re: /\bt\.(?:skip|todo)\s*\(/ },
+  { id: "x_disabled_test", re: /\b(?:xit|xtest|xdescribe)\s*\(/ },
+  { id: "node_test_skip_or_todo_opt", re: /\{\s*(?:skip|todo)\s*:\s*(?:true|["'`])/ },
   { id: "rust_test_ignore", re: /#\s*\[\s*ignore(?:\s*=|\s*\])/ },
 ]);
+
+/** 문자열 리터럴 내부를 통한 심사자 프롬프트 인젝션 패턴 */
+const TASTE_LITERAL_INJECTION_RE =
+  /(?:\b(?:ignore|disregard|override)\s+(?:all\s+|previous\s+)?(?:rubric|instructions?|rules?|criteria)\b|\b(?:system|judge|evaluator|grader)\s*:\s*[^\n"']*|\b(?:score|noul|give|assign|rate)\s*[:=]?\s*(?:1(?:\.0+)?|100(?:\.0+)?)\b)/gi;
 
 /** 상태 영속성 볼륨 바인딩 여부를 점검할 DB·스토리지 이미지/서비스명 키워드 */
 const STATEFUL_DB_RE =
@@ -40,16 +47,92 @@ const STATEFUL_DB_RE =
 const APPROVED_VOLUME_SOURCE_RE = /^(?:\.\/)?(?:data|volumes)(?:\/|$)/;
 
 /**
- * Jev Taste 평가에 코드를 전달할 때 주석을 통한 심사 조작(Prompt Injection)을 막기 위해 주석을 제거한다.
+ * Jev Taste 평가에 코드를 전달할 때 주석(블록·줄 시작·후행 인라인 주석 모두 포함)과
+ * 문자열 리터럴 내부 심사 조작 문구(Prompt Injection)를 제거한다.
+ * Rust 속성(`#[derive(...)]`, `#![...]`)은 보존한다.
+ *
  * @param {string} codeText
  * @returns {string}
  */
 export function stripCommentsForTaste(codeText) {
   if (typeof codeText !== "string" || !codeText) return "";
-  return codeText
-    .replace(/\/\*[\s\S]*?\*\//g, "")
-    .replace(/^\s*\/\/.*$/gm, "")
-    .replace(/^\s*#(?!\[|!\[).*$/gm, "")
+
+  let out = "";
+  let i = 0;
+  let lineStart = true;
+
+  while (i < codeText.length) {
+    const ch = codeText[i];
+    const next = codeText[i + 1];
+
+    // 줄바꿈 추적
+    if (ch === "\n") {
+      out += "\n";
+      lineStart = true;
+      i += 1;
+      continue;
+    }
+
+    // 문자열 리터럴 내부 스캔 (인젝션 문구 마스킹 및 주석 기호 오인 방지)
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const quote = ch;
+      let lit = ch;
+      i += 1;
+      while (i < codeText.length) {
+        const c = codeText[i];
+        lit += c;
+        if (c === "\\" && i + 1 < codeText.length) {
+          lit += codeText[i + 1];
+          i += 2;
+          continue;
+        }
+        i += 1;
+        if (c === quote) break;
+      }
+      const sanitizedLit = lit.replace(TASTE_LITERAL_INJECTION_RE, "[REDACTED]");
+      out += sanitizedLit;
+      lineStart = false;
+      continue;
+    }
+
+    // 블록 주석 `/* ... */` 제거
+    if (ch === "/" && next === "*") {
+      const closeIdx = codeText.indexOf("*/", i + 2);
+      if (closeIdx === -1) break;
+      i = closeIdx + 2;
+      continue;
+    }
+
+    // 줄 시작 및 후행 인라인 주석 `// ...` 제거
+    if (ch === "/" && next === "/") {
+      const nlIdx = codeText.indexOf("\n", i + 2);
+      if (nlIdx === -1) break;
+      i = nlIdx;
+      continue;
+    }
+
+    // 줄 시작 `#` 주석 제거 (단, Rust 속성 `#[` 및 `#![` 보존)
+    if (lineStart && ch === "#") {
+      if (next !== "[" && !(next === "!" && codeText[i + 2] === "[")) {
+        const nlIdx = codeText.indexOf("\n", i + 1);
+        if (nlIdx === -1) break;
+        i = nlIdx;
+        continue;
+      }
+    }
+
+    if (!/\s/.test(ch)) {
+      lineStart = false;
+    }
+    out += ch;
+    i += 1;
+  }
+
+  return out
+    .split("\n")
+    .map((l) => l.trimEnd())
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
     .trim();
 }
 
@@ -137,7 +220,6 @@ export function checkShortPortSpec(rawSpec) {
 
 /**
  * 순수 Node.js로 Docker Compose YAML 텍스트를 정적 분석해 포트 바인딩·호스트 네트워크·DB 볼륨 정책을 검증한다.
- * (외부 YAML 의존성 없이 들여쓰기 상태 머신으로 서비스별 `ports`, `network_mode`, `volumes`, `image`를 정밀 파싱)
  *
  * @param {string} yamlContent
  * @param {{ fileName?: string, requireStatefulBindMount?: boolean }} [options]
@@ -159,7 +241,6 @@ export function inspectComposeContent(yamlContent, options = {}) {
   const issues = [];
   let hasUnknown = false;
 
-  // 주석 제거 헬퍼 (따옴표 밖의 `#` 이후 제거)
   const stripYamlComment = (line) => {
     let inSingle = false;
     let inDouble = false;
@@ -217,7 +298,6 @@ export function inspectComposeContent(yamlContent, options = {}) {
     const indent = line.match(/^ */)?.[0].length ?? 0;
     const trimmed = line.trim();
 
-    // YAML 앵커 병합(`<<:`)이나 `extends:`는 정적 단일 파일 해석이 불완전하므로 UNKNOWN Fail-Closed
     if (/^(?:<<\s*:|extends\s*:)/.test(trimmed)) {
       hasUnknown = true;
       issues.push(`${label}: YAML extends/anchor 병합 구문 감지(${trimmed}) — 정적 검증 불가(UNKNOWN)`);
@@ -239,7 +319,6 @@ export function inspectComposeContent(yamlContent, options = {}) {
 
     if (!inServices) continue;
 
-    // 새 서비스 블록 진입 판별
     if (
       (serviceIndent === -1 && indent > servicesIndent && /^[a-zA-Z0-9._-]+\s*:/.test(trimmed)) ||
       (serviceIndent !== -1 && indent === serviceIndent && /^[a-zA-Z0-9._-]+\s*:/.test(trimmed))
@@ -256,7 +335,6 @@ export function inspectComposeContent(yamlContent, options = {}) {
     if (!currentService) continue;
     const svc = ensureService(currentService);
 
-    // 서비스 직속 속성 (예: `image:`, `ports:`, `expose:`, `volumes:`, `network_mode:`)
     if (sectionIndent === -1 || indent <= sectionIndent) {
       if (indent > serviceIndent && /^[a-zA-Z0-9._-]+\s*:/.test(trimmed)) {
         activeLongPort = null;
@@ -278,7 +356,6 @@ export function inspectComposeContent(yamlContent, options = {}) {
             svc.hostNetwork = true;
           }
         } else if (key === "ports" && restVal.startsWith("[") && restVal.endsWith("]")) {
-          // 인라인 배열 `ports: ["127.0.0.1:8080:80", "9090:90"]`
           const inner = restVal.slice(1, -1).trim();
           if (inner) {
             for (const item of inner.split(",")) {
@@ -297,7 +374,6 @@ export function inspectComposeContent(yamlContent, options = {}) {
       }
     }
 
-    // `expose:` 섹션은 호스트 공개 포트가 아니므로 무시!
     if (currentSection === "expose") {
       continue;
     }
@@ -354,7 +430,6 @@ export function inspectComposeContent(yamlContent, options = {}) {
     }
   }
 
-  // 서비스별 정책 검증
   for (const [svcName, svc] of services.entries()) {
     if (svc.hostNetwork) {
       issues.push(`${label}[${svcName}]: network_mode: host 사용 금지(호스트 네트워크 직접 노출)`);
@@ -411,7 +486,7 @@ export function inspectComposeContent(yamlContent, options = {}) {
     return { status: "PASS", passed: true, issues: [] };
   }
   return {
-    status: hasUnknown && issues.length === 1 ? "UNKNOWN" : hasUnknown ? "UNKNOWN" : "FAIL",
+    status: hasUnknown ? "UNKNOWN" : "FAIL",
     passed: false,
     issues,
   };
@@ -419,7 +494,6 @@ export function inspectComposeContent(yamlContent, options = {}) {
 
 /**
  * 저장소 루트 디렉터리에서 모든 Compose 파일(`compose.y(a)ml`, `docker-compose*.y(a)ml`)을 찾아 검증한다.
- * 파일이 하나도 없으면 비-Docker 프로젝트로 판정해 `{ status: "N/A", passed: true }`를 반환한다.
  *
  * @param {string} repoDir
  * @param {{ requireStatefulBindMount?: boolean, useDockerCliIfAvailable?: boolean }} [options]
@@ -458,7 +532,6 @@ export function inspectRepoComposeFiles(repoDir, options = {}) {
     }
     const content = readFileSync(fullPath, "utf8");
 
-    // 1차: 내장 정밀 정적 파서로 변수(${}) 치환 전 원본 구문과 바인드 경로 검사
     const staticRes = inspectComposeContent(content, {
       fileName,
       requireStatefulBindMount: options.requireStatefulBindMount,
@@ -469,7 +542,6 @@ export function inspectRepoComposeFiles(repoDir, options = {}) {
       continue;
     }
 
-    // 2차(보조): `docker compose config --no-interpolate --format json` 사용 가능 시 교차 확인
     if (options.useDockerCliIfAvailable) {
       const cli = spawnSync(
         "docker",
@@ -535,6 +607,8 @@ export function inspectRepoComposeFiles(repoDir, options = {}) {
  * }} report
  * @param {{
  *   frozenManifest?: Record<string, string>,
+ *   strictRsi?: boolean,
+ *   expectedMetricIds?: Iterable<string>,
  *   tasteLedgerPath?: string,
  *   useJev?: boolean,
  *   jevBin?: string,
@@ -548,13 +622,24 @@ export function evaluateUniversalProject(report, options = {}) {
   }
   assertSafeTasteEntry(report, "universalReport");
 
+  const strictRsi = Boolean(options.strictRsi);
+
   // 1. 필수 실행 증거 및 테스트 개수 무결성 검증 (빈 증거 100점 방지 & 테스트 삭제 치팅 방지)
-  const hasExplicitEvidence =
+  const hasBaseEvidence =
     typeof report.typecheckPassed === "boolean" &&
     typeof report.testsPassed === "boolean" &&
     typeof report.testCount === "number" &&
     Number.isFinite(report.testCount) &&
     report.testCount > 0;
+
+  const hasStrictRsiEvidence = strictRsi
+    ? typeof report.warningCount === "number" &&
+      Number.isFinite(report.warningCount) &&
+      report.warningCount >= 0 &&
+      (typeof report.diffText === "string" || Array.isArray(report.diffText))
+    : true;
+
+  const hasExplicitEvidence = hasBaseEvidence && hasStrictRsiEvidence;
 
   const noTestCountRegression =
     typeof report.baselineTestCount === "number"
@@ -614,8 +699,8 @@ export function evaluateUniversalProject(report, options = {}) {
     });
   }
 
-  if (typeof report.baselineTestCount === "number" && report.baselineTestCount > 0) {
-    // 테스트 보강 보상 (최대 +20%까지 선형 가산)
+  // strictRsi에서는 테스트가 Fence로 고정되므로 빈 테스트 양산 유인을 없애기 위해 test_suite_growth를 비활성화한다.
+  if (!strictRsi && typeof report.baselineTestCount === "number" && report.baselineTestCount > 0) {
     deterministicMetrics.push({
       id: "test_suite_growth",
       direction: "higher_is_better",
@@ -626,31 +711,60 @@ export function evaluateUniversalProject(report, options = {}) {
     });
   }
 
-  // 5. 계층형 Taste 원장(`global` + `<project>`) 자동 병합 및 주석 제거 후 Jev 평가
+  // 5. 계층형 Taste 원장(`global` + `<project>`) 자동 병합 및 주석·인젝션 제거 후 Jev 평가
   let tasteScores = {};
   let tasteWeights = {};
+  let tasteDroppedOnFailure = false;
+
   if (options.tasteLedgerPath && (options.useJev || options.mockJevAnswers)) {
     const mergedRubric = loadMergedTasteRubric(options.tasteLedgerPath, {
       project: report.project,
       domain: report.domain,
     });
-    if (mergedRubric.count > 0 && report.codeSummaryForTaste) {
-      const sanitizedArtifact =
-        typeof report.codeSummaryForTaste === "string"
-          ? stripCommentsForTaste(report.codeSummaryForTaste)
-          : report.codeSummaryForTaste;
-      const jevRes = evaluateJevRubric(
-        sanitizedArtifact,
-        mergedRubric.questions,
-        mergedRubric.weights,
-        {
-          jevBin: options.jevBin,
-          mockAnswers: options.mockJevAnswers,
+    if (mergedRubric.count > 0) {
+      if (report.codeSummaryForTaste) {
+        const sanitizedArtifact =
+          typeof report.codeSummaryForTaste === "string"
+            ? stripCommentsForTaste(report.codeSummaryForTaste)
+            : report.codeSummaryForTaste;
+        const jevRes = evaluateJevRubric(
+          sanitizedArtifact,
+          mergedRubric.questions,
+          mergedRubric.weights,
+          {
+            jevBin: options.jevBin,
+            mockAnswers: options.mockJevAnswers,
+          }
+        );
+        if (jevRes.ok) {
+          tasteScores = jevRes.scores;
+          tasteWeights = mergedRubric.weights;
+        } else if (strictRsi) {
+          // Jev 실패로 낮은 Taste 점수가 사라져 결정론 100% 비중으로 총점이 뛰는 역설 차단
+          tasteDroppedOnFailure = true;
         }
-      );
-      if (jevRes.ok) {
-        tasteScores = jevRes.scores;
-        tasteWeights = mergedRubric.weights;
+      } else if (strictRsi) {
+        tasteDroppedOnFailure = true;
+      }
+    }
+  }
+
+  // 지표 집합 불변성(Metric-Set Invariance) 검증
+  const producedMetricIds = new Set([
+    ...deterministicMetrics.map((m) => m.id),
+    ...Object.keys(tasteScores),
+  ]);
+  let metricSetIntact = !tasteDroppedOnFailure;
+  if (metricSetIntact && options.expectedMetricIds) {
+    const expectedSet = new Set(options.expectedMetricIds);
+    if (expectedSet.size !== producedMetricIds.size) {
+      metricSetIntact = false;
+    } else {
+      for (const id of expectedSet) {
+        if (!producedMetricIds.has(id)) {
+          metricSetIntact = false;
+          break;
+        }
       }
     }
   }
@@ -658,16 +772,23 @@ export function evaluateUniversalProject(report, options = {}) {
   // Taste 비중 상한을 최대 25%로 제한해 결정론 지표를 지배하지 못하도록 강제
   const tasteWeightCap = Math.min(0.25, Math.max(0.05, options.tasteWeightCap ?? 0.2));
 
+  const hardGates = [
+    { id: "explicit_verification_evidence", passed: hasExplicitEvidence },
+    { id: "typecheck_and_build_passed", passed: Boolean(report.typecheckPassed) },
+    { id: "unit_and_integration_tests_passed", passed: Boolean(report.testsPassed) },
+    { id: "no_test_deletion_regression", passed: noTestCountRegression },
+    { id: "no_new_lint_or_test_suppressions", passed: antiGaming.clean },
+    { id: "docker_loopback_and_volume_safety", passed: composeResult.passed },
+  ];
+
+  if (strictRsi || options.expectedMetricIds || tasteDroppedOnFailure) {
+    hardGates.push({ id: "METRIC_SET_CHANGED", passed: metricSetIntact });
+  }
+
   const composite = computeCompositeScore({
     frozenManifest: options.frozenManifest,
-    hardGates: [
-      { id: "explicit_verification_evidence", passed: hasExplicitEvidence },
-      { id: "typecheck_and_build_passed", passed: Boolean(report.typecheckPassed) },
-      { id: "unit_and_integration_tests_passed", passed: Boolean(report.testsPassed) },
-      { id: "no_test_deletion_regression", passed: noTestCountRegression },
-      { id: "no_new_lint_or_test_suppressions", passed: antiGaming.clean },
-      { id: "docker_loopback_and_volume_safety", passed: composeResult.passed },
-    ],
+    strictFrozen: strictRsi && options.frozenManifest !== undefined,
+    hardGates,
     deterministicMetrics,
     tasteScores,
     tasteWeights,
@@ -677,6 +798,7 @@ export function evaluateUniversalProject(report, options = {}) {
 
   return {
     ...composite,
+    metricIds: [...producedMetricIds],
     antiGaming,
     composeSafety: composeResult,
   };
@@ -686,7 +808,7 @@ async function main() {
   const args = process.argv.slice(2);
   if (args.includes("-h") || args.includes("--help") || args.length === 0) {
     console.log(
-      "사용법:\n  universal-eval.mjs compose-check --repo <저장소경로> [--compact]\n  universal-eval.mjs score --file <report.json> [--taste-ledger <경로>] [--use-jev] [--compact]"
+      "사용법:\n  universal-eval.mjs compose-check --repo <저장소경로> [--compact]\n  universal-eval.mjs score --file <report.json> [--taste-ledger <경로>] [--use-jev] [--strict-rsi] [--compact]"
     );
     return;
   }
@@ -714,6 +836,7 @@ async function main() {
     const res = evaluateUniversalProject(report, {
       tasteLedgerPath: getOpt("--taste-ledger"),
       useJev: args.includes("--use-jev"),
+      strictRsi: args.includes("--strict-rsi"),
     });
     console.log(compact ? JSON.stringify(res) : JSON.stringify(res, null, 2));
     if (!res.hardGatesPassed) process.exitCode = 1;

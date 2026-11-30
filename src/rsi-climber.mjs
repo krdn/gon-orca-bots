@@ -3,13 +3,13 @@
  * 가드레일 내장 재귀적 자가 개선 엔진 (`rsi-climber.mjs` — Keep-or-Revert Hill Climber).
  *
  * 핵심 아키텍처 (HOTL + Karpathy `autoresearch` + Goodhart's Law 다중 방어):
- * 1. Scope Fence: 허용된 타깃 파일(`allowedPatterns`) 외 수정 또는 확장 금지 경로(`DEFAULT_FORBIDDEN_PATTERNS`:
- *    테스트·매니페스트·린트 설정·CI 워크플로 포함) 접촉 시 즉시 Revert.
+ * 1. Scope Fence: 허용된 타깃 파일(`allowedPatterns`) 외 수정 또는 확장 금지 경로(`DEFAULT_FORBIDDEN_PATTERNS` ∪ 커스텀 금지 목록)
+ *    접촉·비정규 경로·C-quoted 경로·rename 삭제 측 접촉 시 즉시 Revert.
  * 2. Frozen Eval Hash: 평가기·테스트·Holdout 데이터의 SHA-256 매니페스트 변조 감지 시 즉시 Revert.
  * 3. Train / Holdout & 결정론 이득 검증: 유한 숫자 점수 검증, `requireHoldout` 모드, `requireDeterministicGain`
- *    (Taste 점수만 오르고 결정론 지표가 안 오르면 기각) 및 Holdout 퇴보 시 과적합으로 즉시 Revert.
- * 4. 워크트리 소유권 보호: 메인/운영 체크아웃 차단, 시작 시 클린 상태 확인(`requireCleanStart`),
- *    Keep/Revert 직전 안전 브랜치 재검증.
+ *    (비유한/누락 결정론 점수는 `MISSING_DETERMINISTIC_SCORE`로 즉시 차단), 최초 기준선 대비 누적 Holdout 하락 차단.
+ * 4. 예외 안전성 & 주입형 보안 가드(`guard` / `onRecord` / `redactHistory` / `sanitizeHypothesis`):
+ *    신규 상대 import 없이 위원회 런타임 호환성을 유지하면서 TOCTOU 검증·트레일러 인젝션 차단·오류 예산 종료를 지원한다.
  */
 
 import { execFileSync } from "node:child_process";
@@ -17,68 +17,246 @@ import { appendFile, mkdir } from "node:fs/promises";
 import path from "node:path";
 import { verifyFrozenManifest } from "./eval-harness.mjs";
 
-/** 모든 프로젝트에서 자율 등반기가 절대 건드리면 안 되는 기본 금지 경로 (v2.0 확장) */
+/** 모든 프로젝트에서 자율 등반기가 절대 건드리면 안 되는 기본 금지 경로 (v2.0+ 확장) */
 export const DEFAULT_FORBIDDEN_PATTERNS = Object.freeze([
+  "(^|/)\\.git(/|$)",
+  "(^|/)\\.git(?:attributes|ignore|modules)$",
+  "(^|/)\\.husky(/|$)",
   "(^|/)\\.env(\\.|$)",
   "(^|/)\\.secrets(/|$)",
   "(^|/)\\.github(/|$)",
   "(^|/)eval-harness\\.mjs$",
   "(^|/)universal-eval\\.mjs$",
-  "(^|/)rsi-climber\\.mjs$",
-  "(^|/)(?:tests|__tests__|e2e)(/|$)",
+  "(^|/)rsi-[a-z0-9_-]*\\.mjs$",
+  "(^|/)taste-ledger\\.mjs$",
+  "(^|/)decision-gate\\.mjs$",
+  "(^|/)arbiter-eval\\.mjs$",
+  "(^|/)gon-stock03-eval\\.mjs$",
+  "(^|/)(?:tests?|__tests__|e2e|spec|fixtures|golden|holdout)(/|$)",
+  "(^|/)(?:test-[^/]+|[^/]+[-_.](?:test|spec))(?:\\.[A-Za-z0-9]+)?$",
   "\\.(?:test|spec)\\.(?:ts|tsx|js|jsx|mjs|cjs)$",
   "(^|/)package(?:-lock)?\\.json$",
   "(^|/)Cargo\\.(?:toml|lock)$",
+  "(^|/)build\\.rs$",
+  "(^|/)\\.cargo(/|$)",
   "(^|/)clippy\\.toml$",
   "(^|/)\\.eslintrc",
   "(^|/)eslint\\.config\\.",
+  "(^|/)biome\\.jsonc?$",
   "(^|/)tsconfig.*\\.json$",
+  "(^|/)SOUL\\.md$",
+  "(^|/)MEMORY\\.md$",
   "(^|/)STATE\\.md$",
   "(^|/)DELEGATED_POLICIES\\.md$",
+  "(^|/)bot\\.json$",
 ]);
 
+const MAX_PATTERN_LENGTH = 200;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const INLINE_TRAILER_RE =
+  /\b(?:Co-authored-by|Signed-off-by|Reviewed-by|Acked-by|Tested-by|Reported-by|Suggested-by|Change-Id|Closes|Fixes|Resolves)\s*:/gi;
+const LEADING_TRAILER_RE = /^[A-Za-z][A-Za-z0-9-]*:\s+/;
+
 /**
- * 문자열 정규식 배열을 RegExp 배열로 컴파일한다.
+ * 정규식 소스 문자열의 길이 상한 및 중첩 수량자(ReDoS) 위험을 검사한다.
+ * @param {string} source
+ */
+function assertSafeRegexSource(source) {
+  if (!source || source.length > MAX_PATTERN_LENGTH) {
+    throw new Error(`안전하지 않은 정규식 길이(${source.length}): 상한 ${MAX_PATTERN_LENGTH}자 초과`);
+  }
+  let inCharClass = false;
+  /** @type {Array<{ hasInnerQuantifier: boolean }>} */
+  const stack = [];
+  const isRepeat = (idx) => {
+    const c = source[idx];
+    if (c === "+" || c === "*") return true;
+    if (c === "{") {
+      const end = source.indexOf("}", idx + 1);
+      if (end !== -1) {
+        const inner = source.slice(idx + 1, end);
+        if (/^\d+(?:,\d*)?$/.test(inner) && (inner.includes(",") || Number(inner) > 1)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  for (let i = 0; i < source.length; i += 1) {
+    const ch = source[i];
+    if (ch === "\\") {
+      i += 1;
+      continue;
+    }
+    if (inCharClass) {
+      if (ch === "]") inCharClass = false;
+      continue;
+    }
+    if (ch === "[") {
+      inCharClass = true;
+      continue;
+    }
+    if (ch === "(") {
+      stack.push({ hasInnerQuantifier: false });
+      continue;
+    }
+    if (ch === ")") {
+      const top = stack.pop();
+      const outerRep = isRepeat(i + 1);
+      if (top?.hasInnerQuantifier && outerRep) {
+        throw new Error(`ReDoS 위험 중첩 수량자 정규식이 거부됐습니다: ${source}`);
+      }
+      if (stack.length > 0 && (top?.hasInnerQuantifier || outerRep)) {
+        stack[stack.length - 1].hasInnerQuantifier = true;
+      }
+      continue;
+    }
+    if (isRepeat(i) && stack.length > 0) {
+      stack[stack.length - 1].hasInnerQuantifier = true;
+    }
+  }
+}
+
+/**
+ * 문자열 정규식 배열을 안전 검증 후 RegExp 배열로 컴파일한다.
  * @param {Array<string | RegExp>} [patterns]
  * @returns {RegExp[]}
  */
 function compilePatterns(patterns = []) {
-  return patterns.map((p) => (p instanceof RegExp ? p : new RegExp(p)));
+  return patterns.map((p) => {
+    if (p instanceof RegExp) {
+      assertSafeRegexSource(p.source);
+      return p;
+    }
+    const src = String(p);
+    assertSafeRegexSource(src);
+    return new RegExp(src);
+  });
+}
+
+/**
+ * 가설 또는 커밋 제목 문자열에서 멀티라인 개행·제어문자·Git 트레일러 주입을 기본 정화한다.
+ * @param {unknown} raw
+ * @param {number} [maxLen]
+ * @returns {string}
+ */
+function defaultSanitizeHypothesis(raw, maxLen = 120) {
+  const firstLine = String(raw ?? "").split(/\r?\n/)[0] || "";
+  const cleaned = firstLine
+    .replace(CONTROL_CHAR_RE, " ")
+    .replace(/`/g, "'")
+    .replace(/@/g, "")
+    .replace(INLINE_TRAILER_RE, (m) => m.replace(":", " -"))
+    .replace(LEADING_TRAILER_RE, (m) => m.replace(":", " -"))
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, maxLen)
+    .trim();
+  return cleaned || "unspecified-hypothesis";
+}
+
+/**
+ * 단일 파일 경로 문자열이 C-quoting·제어문자·역슬래시·경로 탈출 없이 정규 상대 경로인지 확인한다.
+ * @param {string} rawFile
+ * @returns {{ valid: boolean, normalized: string, reason?: string }}
+ */
+function checkPathSafety(rawFile) {
+  if (typeof rawFile !== "string" || rawFile.length === 0) {
+    return { valid: false, normalized: "", reason: "빈 경로" };
+  }
+  if (rawFile.length > 4096) {
+    return { valid: false, normalized: rawFile.slice(0, 80), reason: "경로 길이 상한 초과" };
+  }
+  if (CONTROL_CHAR_RE.test(rawFile)) {
+    return { valid: false, normalized: JSON.stringify(rawFile), reason: "제어문자 포함 경로" };
+  }
+  if (rawFile !== rawFile.trim()) {
+    return { valid: false, normalized: JSON.stringify(rawFile), reason: "선행/후행 공백 포함 경로" };
+  }
+  if ((rawFile.startsWith('"') && rawFile.endsWith('"')) || rawFile.includes("\\")) {
+    return {
+      valid: false,
+      normalized: rawFile,
+      reason: "C-quoted 따옴표 또는 역슬래시 포함 경로",
+    };
+  }
+  if (rawFile.startsWith("/")) {
+    return { valid: false, normalized: rawFile, reason: "절대 경로 허용 불가" };
+  }
+  const nfc = rawFile.normalize("NFC");
+  const segs = nfc.split("/");
+  for (const seg of segs) {
+    if (!seg || seg === "." || seg === "..") {
+      return { valid: false, normalized: rawFile, reason: `비정규 경로 세그먼트('${seg}')` };
+    }
+  }
+  return { valid: true, normalized: segs.join("/") };
 }
 
 /**
  * 변경된 파일 경로들이 허용 범위(`Scope Fence`) 안에 있는지 검증한다.
+ * 커스텀 `forbiddenPatterns` 전달 시 기본 금지 목록을 덮어쓰지 않고 항상 합집합(`DEFAULT_FORBIDDEN_PATTERNS ∪ custom`)을 적용한다.
  *
  * @param {string[]} changedFiles - 저장소 루트 기준 상대 경로 목록
  * @param {{
  *   allowedPatterns?: Array<string | RegExp>,
  *   forbiddenPatterns?: Array<string | RegExp>,
+ *   requireAllowedPatterns?: boolean,
  * }} [fence]
  * @returns {{ allowed: boolean, violations: string[] }}
  */
 export function verifyScopeFence(changedFiles, fence = {}) {
-  const files = Array.isArray(changedFiles)
-    ? changedFiles.map((f) => String(f).trim()).filter(Boolean)
-    : [];
-
-  if (files.length === 0) {
+  const rawList = Array.isArray(changedFiles) ? changedFiles : [];
+  if (rawList.length === 0) {
     return { allowed: false, violations: ["변경된 파일이 없습니다(NO_CHANGES)."] };
   }
 
-  const forbidden = compilePatterns(fence.forbiddenPatterns ?? [...DEFAULT_FORBIDDEN_PATTERNS]);
-  const allowed = fence.allowedPatterns ? compilePatterns(fence.allowedPatterns) : null;
+  if (
+    fence.requireAllowedPatterns &&
+    (!Array.isArray(fence.allowedPatterns) || fence.allowedPatterns.length === 0)
+  ) {
+    return {
+      allowed: false,
+      violations: ["허용 범위(allowedPatterns)가 지정되지 않았습니다(MISSING_ALLOWED_PATTERNS)."],
+    };
+  }
+
+  const combinedForbiddenSources = [
+    ...DEFAULT_FORBIDDEN_PATTERNS,
+    ...(Array.isArray(fence.forbiddenPatterns) ? fence.forbiddenPatterns : []),
+  ];
+  const forbidden = compilePatterns(combinedForbiddenSources);
+  const allowed =
+    Array.isArray(fence.allowedPatterns) && fence.allowedPatterns.length > 0
+      ? compilePatterns(fence.allowedPatterns)
+      : null;
 
   /** @type {string[]} */
   const violations = [];
+  let validFileCount = 0;
 
-  for (const file of files) {
+  for (const rawItem of rawList) {
+    const strItem = String(rawItem ?? "");
+    const safety = checkPathSafety(strItem);
+    if (!safety.valid) {
+      violations.push(`비정상 경로 형식 감지(${safety.reason}): ${safety.normalized}`);
+      continue;
+    }
+    validFileCount += 1;
+    const file = safety.normalized;
+
     if (forbidden.some((re) => re.test(file))) {
       violations.push(`금지 경로 수정 감지: ${file}`);
       continue;
     }
-    if (allowed && allowed.length > 0 && !allowed.some((re) => re.test(file))) {
+    if (allowed && !allowed.some((re) => re.test(file))) {
       violations.push(`허용 범위(allowedPatterns) 밖 파일 수정 감지: ${file}`);
     }
+  }
+
+  if (validFileCount === 0 && violations.length === 0) {
+    violations.push("변경된 파일이 없습니다(NO_CHANGES).");
   }
 
   return {
@@ -91,7 +269,8 @@ export function verifyScopeFence(changedFiles, fence = {}) {
  * 단일 Hill Climbing 시도의 Keep / Revert 여부를 결정론적 진리표로 판정한다.
  *
  * @param {{
- *   frozenCheck?: { intact: boolean, tamperedFiles: string[] },
+ *   guardVerdict?: { ok: boolean, reasonCode?: string, details?: string } | null,
+ *   frozenCheck?: { intact: boolean, tamperedFiles: string[], reasonCode?: string },
  *   scopeCheck?: { allowed: boolean, violations: string[] },
  *   hardGatesPassed: boolean,
  *   baselineTrainScore: number,
@@ -100,8 +279,10 @@ export function verifyScopeFence(changedFiles, fence = {}) {
  *   candidateDeterministicScore?: number | null,
  *   baselineHoldoutScore?: number | null,
  *   candidateHoldoutScore?: number | null,
+ *   initialHoldoutScore?: number | null,
  *   minImprovement?: number,
  *   holdoutTolerance?: number,
+ *   cumulativeHoldoutTolerance?: number | null,
  *   requireHoldout?: boolean,
  *   requireDeterministicGain?: boolean,
  * }} ctx
@@ -137,13 +318,23 @@ export function decideKeepOrRevert(ctx) {
     ? +(ctx.candidateHoldoutScore - ctx.baselineHoldoutScore).toFixed(4)
     : null;
 
+  if (ctx.guardVerdict && ctx.guardVerdict.ok === false) {
+    return {
+      action: "REVERT",
+      reasonCode: ctx.guardVerdict.reasonCode || "GUARD_REJECTED",
+      trainDelta,
+      holdoutDelta,
+      details: ctx.guardVerdict.details || "보안 가드 위반 감지",
+    };
+  }
+
   if (ctx.frozenCheck && !ctx.frozenCheck.intact) {
     return {
       action: "REVERT",
-      reasonCode: "TAMPERED_FROZEN_FILES",
+      reasonCode: ctx.frozenCheck.reasonCode === "EMPTY_MANIFEST" ? "EMPTY_MANIFEST" : "TAMPERED_FROZEN_FILES",
       trainDelta,
       holdoutDelta,
-      details: `보호 파일 해시 변조 감지: ${ctx.frozenCheck.tamperedFiles.join(", ")}`,
+      details: `보호 파일 해시 변조 감지: ${(ctx.frozenCheck.tamperedFiles || []).join(", ")}`,
     };
   }
 
@@ -164,6 +355,43 @@ export function decideKeepOrRevert(ctx) {
       trainDelta,
       holdoutDelta,
       details: !validScores ? "비유한(NaN/누락) 평가 점수 감지" : "빌드·테스트·보안 Hard Gate 미통과",
+    };
+  }
+
+  if (ctx.requireDeterministicGain) {
+    const validDet =
+      typeof ctx.baselineDeterministicScore === "number" &&
+      Number.isFinite(ctx.baselineDeterministicScore) &&
+      typeof ctx.candidateDeterministicScore === "number" &&
+      Number.isFinite(ctx.candidateDeterministicScore);
+
+    if (!validDet) {
+      return {
+        action: "REVERT",
+        reasonCode: "MISSING_DETERMINISTIC_SCORE",
+        trainDelta,
+        holdoutDelta,
+        details: "필수 결정론적 정량 점수(deterministicScore)가 누락되었거나 비유한(NaN) 값이어서 기각",
+      };
+    }
+    if (ctx.candidateDeterministicScore <= ctx.baselineDeterministicScore) {
+      return {
+        action: "REVERT",
+        reasonCode: "NO_DETERMINISTIC_GAIN",
+        trainDelta,
+        holdoutDelta,
+        details: "결정론적 정량 지표 개선 없이 주관(Taste) 점수만으로 상승해 기각",
+      };
+    }
+  }
+
+  if (trainDelta < minImprovement) {
+    return {
+      action: "REVERT",
+      reasonCode: "INSUFFICIENT_IMPROVEMENT",
+      trainDelta,
+      holdoutDelta,
+      details: `점수 개선폭(${trainDelta})이 최소 임계치(+${minImprovement}) 미달`,
     };
   }
 
@@ -188,28 +416,25 @@ export function decideKeepOrRevert(ctx) {
   }
 
   if (
-    ctx.requireDeterministicGain &&
-    typeof ctx.baselineDeterministicScore === "number" &&
-    typeof ctx.candidateDeterministicScore === "number" &&
-    ctx.candidateDeterministicScore <= ctx.baselineDeterministicScore
+    hasHoldout &&
+    typeof ctx.initialHoldoutScore === "number" &&
+    Number.isFinite(ctx.initialHoldoutScore)
   ) {
-    return {
-      action: "REVERT",
-      reasonCode: "NO_DETERMINISTIC_GAIN",
-      trainDelta,
-      holdoutDelta,
-      details: "결정론적 정량 지표 개선 없이 주관(Taste) 점수만으로 상승해 기각",
-    };
-  }
-
-  if (trainDelta < minImprovement) {
-    return {
-      action: "REVERT",
-      reasonCode: "INSUFFICIENT_IMPROVEMENT",
-      trainDelta,
-      holdoutDelta,
-      details: `점수 개선폭(${trainDelta})이 최소 임계치(+${minImprovement}) 미달`,
-    };
+    const cumTol =
+      typeof ctx.cumulativeHoldoutTolerance === "number" &&
+      Number.isFinite(ctx.cumulativeHoldoutTolerance)
+        ? ctx.cumulativeHoldoutTolerance
+        : holdoutTolerance;
+    const cumulativeDelta = +(ctx.candidateHoldoutScore - ctx.initialHoldoutScore).toFixed(4);
+    if (cumulativeDelta < -cumTol) {
+      return {
+        action: "REVERT",
+        reasonCode: "CUMULATIVE_HOLDOUT_REGRESSION",
+        trainDelta,
+        holdoutDelta,
+        details: `최초 Holdout 기준선(${ctx.initialHoldoutScore}) 대비 누적 하락(${cumulativeDelta})이 허용치(-${cumTol})를 초과해 기각`,
+      };
+    }
   }
 
   return {
@@ -230,8 +455,17 @@ export function decideKeepOrRevert(ctx) {
  */
 export function createGitWorkspaceAdapter(repoDir, options = {}) {
   const cwd = path.resolve(repoDir);
-  const gitRaw = (...args) =>
-    execFileSync("git", args, { cwd, encoding: "utf8", timeout: 15000 });
+  const gitBaseArgs = [
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.quotePath=false",
+  ];
+  const gitBuf = (...args) =>
+    execFileSync("git", [...gitBaseArgs, ...args], { cwd, timeout: 15000 });
+  const gitRaw = (...args) => gitBuf(...args).toString("utf8");
   const git = (...args) => gitRaw(...args).trim();
 
   const assertSafeBranch = () => {
@@ -258,17 +492,28 @@ export function createGitWorkspaceAdapter(repoDir, options = {}) {
   }
 
   const readChangedFiles = () => {
-    const status = gitRaw("status", "--porcelain=v1", "-uall").replace(/\r?\n$/, "");
-    if (!status) return [];
-    return status
-      .split(/\r?\n/)
-      .filter((line) => line.length > 3)
-      .map((line) => {
-        const rawPath = line.slice(3).trim();
-        const arrowIdx = rawPath.indexOf(" -> ");
-        return arrowIdx !== -1 ? rawPath.slice(arrowIdx + 4).trim() : rawPath;
-      })
-      .filter(Boolean);
+    const buf = gitBuf("status", "--porcelain=v1", "-z", "-uall");
+    if (!buf || buf.length === 0) return [];
+    const tokens = buf.toString("utf8").split("\0");
+    if (tokens.length > 0 && tokens[tokens.length - 1] === "") {
+      tokens.pop();
+    }
+    /** @type {string[]} */
+    const out = [];
+    for (let i = 0; i < tokens.length; i += 1) {
+      const entry = tokens[i];
+      if (!entry || entry.length < 4) continue;
+      const xy = entry.slice(0, 2);
+      const firstPath = entry.slice(3);
+      if (firstPath) out.push(firstPath);
+      // `-z` 모드에서 Rename(R) / Copy(C)는 바로 다음 NUL 토큰에 원본(삭제 측) 경로가 위치함
+      if (xy[0] === "R" || xy[1] === "R" || xy[0] === "C" || xy[1] === "C") {
+        const origPath = tokens[i + 1] ?? "";
+        i += 1;
+        if (origPath) out.push(origPath);
+      }
+    }
+    return out;
   };
 
   if (options.requireCleanStart && readChangedFiles().length > 0) {
@@ -285,8 +530,9 @@ export function createGitWorkspaceAdapter(repoDir, options = {}) {
       if (initialBranch && git("rev-parse", "--abbrev-ref", "HEAD") !== initialBranch) {
         throw new Error("안전 차단: 초기 등반 브랜치 이탈로 커밋이 거부됐습니다.");
       }
+      const singleLineMsg = defaultSanitizeHypothesis(commitMessage, 160);
       git("add", "-A");
-      git("commit", "-m", commitMessage);
+      git("commit", "--no-verify", "--no-gpg-sign", "-m", singleLineMsg);
       return git("rev-parse", "HEAD");
     },
     revertTo(targetSha) {
@@ -304,19 +550,33 @@ export function createGitWorkspaceAdapter(repoDir, options = {}) {
  *   maxIterations?: number,
  *   maxWallTimeMs?: number,
  *   maxConsecutiveReverts?: number,
+ *   maxConsecutiveErrors?: number,
  *   minImprovement?: number,
  *   holdoutTolerance?: number,
+ *   cumulativeHoldoutTolerance?: number | null,
+ *   initialHoldoutScore?: number | null,
  *   requireHoldout?: boolean,
  *   requireDeterministicGain?: boolean,
  *   frozenManifest?: Record<string, string>,
- *   scopeFence?: { allowedPatterns?: Array<string | RegExp>, forbiddenPatterns?: Array<string | RegExp> },
+ *   strictFrozen?: boolean,
+ *   scopeFence?: { allowedPatterns?: Array<string | RegExp>, forbiddenPatterns?: Array<string | RegExp>, requireAllowedPatterns?: boolean },
  *   workspace: {
  *     getHeadSha: () => string,
  *     getChangedFiles: () => string[],
- *     keepChange: (commitMessage: string) => string,
+ *     keepChange: (commitMessage: string, verifiedChangeSet?: any) => string,
  *     revertTo: (sha: string) => void,
  *   },
- *   evaluateTrain: () => Promise<{ totalScore: number, deterministicScore?: number, hardGatesPassed: boolean, lowestComponents?: any[] }> | { totalScore: number, deterministicScore?: number, hardGatesPassed: boolean, lowestComponents?: any[] },
+ *   guard?: {
+ *     beforeEvaluate?: (ctx: { iteration: number, safeSha: string }) => Promise<any> | any,
+ *     afterEvaluate?: (ctx: { iteration: number, safeSha: string, changeSet?: any }) => Promise<any> | any,
+ *     beforeKeep?: (ctx: { iteration: number, safeSha: string, changeSet?: any }) => Promise<any> | any,
+ *     cleanupIteration?: (ctx: { iteration: number, safeSha: string }) => Promise<void> | void,
+ *     redactHistory?: (history: Array<Record<string, any>>) => Array<Record<string, any>>,
+ *   },
+ *   redactHistory?: (history: Array<Record<string, any>>) => Array<Record<string, any>>,
+ *   sanitizeHypothesis?: (raw: string) => string,
+ *   onRecord?: (record: Record<string, any>, extra: Record<string, any>) => Promise<void> | void,
+ *   evaluateTrain: () => Promise<{ totalScore: number, deterministicScore?: number, hardGatesPassed: boolean, lowestComponents?: any[], components?: any[] }> | { totalScore: number, deterministicScore?: number, hardGatesPassed: boolean, lowestComponents?: any[], components?: any[] },
  *   evaluateHoldout?: () => Promise<{ totalScore: number, hardGatesPassed: boolean }> | { totalScore: number, hardGatesPassed: boolean },
  *   proposeMutation: (ctx: {
  *     iteration: number,
@@ -332,9 +592,12 @@ export async function runHillClimbLoop(config) {
   const maxIterations = config.maxIterations ?? 5;
   const maxWallTimeMs = config.maxWallTimeMs ?? 15 * 60 * 1000;
   const maxConsecutiveReverts = config.maxConsecutiveReverts ?? 3;
+  const maxConsecutiveErrors = config.maxConsecutiveErrors ?? 2;
   const minImprovement = config.minImprovement ?? 0.1;
   const holdoutTolerance = config.holdoutTolerance ?? 0;
   const nowFn = config.nowFn ?? Date.now;
+  const sanitizeFn = config.sanitizeHypothesis ?? defaultSanitizeHypothesis;
+  const redactFn = config.redactHistory ?? config.guard?.redactHistory ?? null;
 
   const startedAt = nowFn();
   const initialTrain = await config.evaluateTrain();
@@ -359,17 +622,38 @@ export async function runHillClimbLoop(config) {
 
   let baselineTrainScore = initialTrain.totalScore;
   let baselineDetScore =
-    typeof initialTrain.deterministicScore === "number" ? initialTrain.deterministicScore : null;
+    typeof initialTrain.deterministicScore === "number" &&
+    Number.isFinite(initialTrain.deterministicScore)
+      ? initialTrain.deterministicScore
+      : null;
   let baselineHoldoutScore = initialHoldout ? initialHoldout.totalScore : null;
+  const pinnedInitialHoldoutScore =
+    typeof config.initialHoldoutScore === "number" && Number.isFinite(config.initialHoldoutScore)
+      ? config.initialHoldoutScore
+      : baselineHoldoutScore;
+
   let currentLowest = initialTrain.lowestComponents ?? [];
   let safeSha = config.workspace.getHeadSha();
 
   let keptCount = 0;
   let revertedCount = 0;
+  let errorCount = 0;
   let consecutiveReverts = 0;
+  let consecutiveErrors = 0;
   let stopReason = "MAX_ITERATIONS_REACHED";
   /** @type {Array<Record<string, any>>} */
   const history = [];
+
+  const persistRecord = async (record, extra) => {
+    history.push(record);
+    if (config.ledgerPath) {
+      await mkdir(path.dirname(path.resolve(config.ledgerPath)), { recursive: true });
+      await appendFile(config.ledgerPath, `${JSON.stringify(record)}\n`, "utf8");
+    }
+    if (config.onRecord) {
+      await config.onRecord(record, extra);
+    }
+  };
 
   for (let i = 1; i <= maxIterations; i += 1) {
     if (nowFn() - startedAt > maxWallTimeMs) {
@@ -377,105 +661,285 @@ export async function runHillClimbLoop(config) {
       break;
     }
 
-    const proposal = await config.proposeMutation({
-      iteration: i,
-      baselineTrainScore,
-      lowestComponents: currentLowest,
-      history,
-    });
+    const parentSha = safeSha;
+    let cleanHypothesis = "";
+    let shouldBreakLoop = false;
 
-    if (!proposal || !proposal.hypothesis) {
-      stopReason = "NO_MORE_HYPOTHESES";
-      break;
-    }
+    try {
+      const proposerHistory = redactFn ? redactFn(history) : history;
+      const proposal = await config.proposeMutation({
+        iteration: i,
+        baselineTrainScore,
+        lowestComponents: currentLowest,
+        history: proposerHistory,
+      });
 
-    const frozenCheck = config.frozenManifest
-      ? verifyFrozenManifest(config.frozenManifest)
-      : { intact: true, tamperedFiles: [] };
-    const changedFiles = config.workspace.getChangedFiles();
-    const scopeCheck = verifyScopeFence(changedFiles, config.scopeFence);
+      if (!proposal || !proposal.hypothesis) {
+        try {
+          config.workspace.revertTo(safeSha);
+        } catch {
+          // 워크트리 정리 중 부수 오류 무시
+        }
+        stopReason = "NO_MORE_HYPOTHESES";
+        break;
+      }
 
-    /** @type {{ totalScore: number, deterministicScore?: number, hardGatesPassed: boolean, lowestComponents?: any[] }} */
-    let candidateTrain = { totalScore: 0, hardGatesPassed: false, lowestComponents: [] };
-    let candidateHoldout = null;
+      cleanHypothesis = sanitizeFn(String(proposal.hypothesis));
 
-    // 범위·해시 가드레일을 통과한 경우에만 평가기를 실행해 연산을 절약한다.
-    if (frozenCheck.intact && scopeCheck.allowed) {
-      candidateTrain = await config.evaluateTrain();
-      if (
+      const guardBefore = config.guard?.beforeEvaluate
+        ? await config.guard.beforeEvaluate({ iteration: i, safeSha })
+        : { ok: true };
+
+      if (guardBefore && guardBefore.ok === false && guardBefore.fatal) {
+        if (guardBefore.skipWorkspaceRevert !== true) {
+          try {
+            config.workspace.revertTo(safeSha);
+          } catch {
+            // 제어면 변조 시 워크트리 복구 실패 무시
+          }
+        }
+        revertedCount += 1;
+        consecutiveReverts += 1;
+        stopReason = guardBefore.stopReason || guardBefore.reasonCode || "STOPPED_GUARD_TAMPERED";
+        const fatalRecord = {
+          iteration: i,
+          hypothesis: cleanHypothesis,
+          changedFiles: guardBefore.changedFiles || [],
+          action: "REVERT",
+          reasonCode: guardBefore.reasonCode || "GIT_CONTROL_TAMPERED",
+          trainScoreAfter: baselineTrainScore,
+          candidateTrainScore: 0,
+          trainDelta: 0,
+          holdoutDelta: null,
+          headSha: safeSha,
+          details: guardBefore.details || "치명적 보안 가드 위반으로 즉시 중단",
+        };
+        await persistRecord(fatalRecord, {
+          parentSha,
+          candidateSha: null,
+          changeSet: guardBefore.changeSet ?? null,
+          fatal: true,
+        });
+        break;
+      }
+
+      const frozenCheck = config.frozenManifest
+        ? verifyFrozenManifest(
+            config.frozenManifest,
+            config.strictFrozen ? { strict: true, noFollow: true } : undefined
+          )
+        : { intact: true, tamperedFiles: [] };
+
+      const changedFiles = Array.isArray(guardBefore?.changedFiles)
+        ? guardBefore.changedFiles
+        : config.workspace.getChangedFiles();
+      const scopeCheck = verifyScopeFence(changedFiles, config.scopeFence);
+
+      /** @type {any} */
+      let effectiveGuardVerdict = guardBefore;
+      /** @type {{ totalScore: number, deterministicScore?: number, hardGatesPassed: boolean, lowestComponents?: any[], components?: any[] }} */
+      let candidateTrain = { totalScore: 0, hardGatesPassed: false, lowestComponents: [] };
+      let candidateHoldout = null;
+
+      const preEvalOk =
+        (!effectiveGuardVerdict || effectiveGuardVerdict.ok !== false) &&
+        frozenCheck.intact &&
+        scopeCheck.allowed;
+
+      // 범위·해시·사전 가드레일을 모두 통과한 경우에만 평가기를 실행해 연산을 절약한다.
+      if (preEvalOk) {
+        candidateTrain = await config.evaluateTrain();
+        if (
+          candidateTrain.hardGatesPassed === true &&
+          typeof candidateTrain.totalScore === "number" &&
+          candidateTrain.totalScore >= baselineTrainScore + minImprovement &&
+          config.evaluateHoldout
+        ) {
+          candidateHoldout = await config.evaluateHoldout();
+        }
+
+        if (config.guard?.afterEvaluate) {
+          const afterRes = await config.guard.afterEvaluate({
+            iteration: i,
+            safeSha,
+            changeSet: guardBefore?.changeSet,
+          });
+          if (afterRes && afterRes.ok === false) {
+            effectiveGuardVerdict = afterRes;
+            if (afterRes.fatal) {
+              shouldBreakLoop = true;
+              stopReason = afterRes.stopReason || afterRes.reasonCode || "STOPPED_GUARD_TAMPERED";
+            }
+          }
+        }
+      }
+
+      const hardGatesPassed =
         candidateTrain.hardGatesPassed === true &&
-        typeof candidateTrain.totalScore === "number" &&
-        candidateTrain.totalScore >= baselineTrainScore + minImprovement &&
-        config.evaluateHoldout
-      ) {
-        candidateHoldout = await config.evaluateHoldout();
+        (candidateHoldout ? candidateHoldout.hardGatesPassed === true : true);
+
+      let verdict = decideKeepOrRevert({
+        guardVerdict: effectiveGuardVerdict,
+        frozenCheck,
+        scopeCheck,
+        hardGatesPassed,
+        baselineTrainScore,
+        candidateTrainScore: candidateTrain.totalScore,
+        baselineDeterministicScore: baselineDetScore,
+        candidateDeterministicScore:
+          typeof candidateTrain.deterministicScore === "number"
+            ? candidateTrain.deterministicScore
+            : null,
+        baselineHoldoutScore,
+        candidateHoldoutScore: candidateHoldout ? candidateHoldout.totalScore : null,
+        initialHoldoutScore: pinnedInitialHoldoutScore,
+        minImprovement,
+        holdoutTolerance,
+        cumulativeHoldoutTolerance: config.cumulativeHoldoutTolerance,
+        requireHoldout: config.requireHoldout,
+        requireDeterministicGain: config.requireDeterministicGain,
+      });
+
+      let candidateSha = null;
+
+      if (verdict.action === "KEEP") {
+        let keepBlockedVerdict = null;
+        if (config.guard?.beforeKeep) {
+          try {
+            const bkRes = await config.guard.beforeKeep({
+              iteration: i,
+              safeSha,
+              changeSet: guardBefore?.changeSet,
+            });
+            if (bkRes && bkRes.ok === false) {
+              keepBlockedVerdict = bkRes;
+            }
+          } catch (bkErr) {
+            keepBlockedVerdict = {
+              ok: false,
+              reasonCode: bkErr?.code || "CHANGESET_DRIFT_AFTER_EVAL",
+              details: bkErr instanceof Error ? bkErr.message : String(bkErr),
+            };
+          }
+        }
+
+        if (keepBlockedVerdict) {
+          verdict = {
+            action: "REVERT",
+            reasonCode: keepBlockedVerdict.reasonCode || "CHANGESET_DRIFT_AFTER_EVAL",
+            trainDelta: verdict.trainDelta,
+            holdoutDelta: verdict.holdoutDelta,
+            details: keepBlockedVerdict.details || "커밋 직전 TOCTOU 검증 실패로 기각",
+          };
+          config.workspace.revertTo(safeSha);
+          revertedCount += 1;
+          consecutiveReverts += 1;
+          if (keepBlockedVerdict.reasonCode === "GIT_CONTROL_TAMPERED") {
+            shouldBreakLoop = true;
+            stopReason = "GIT_CONTROL_TAMPERED";
+          }
+        } else {
+          safeSha = config.workspace.keepChange(
+            `perf(rsi): ${cleanHypothesis} (+${verdict.trainDelta})`,
+            guardBefore?.changeSet
+          );
+          candidateSha = safeSha;
+          baselineTrainScore = candidateTrain.totalScore;
+          if (
+            typeof candidateTrain.deterministicScore === "number" &&
+            Number.isFinite(candidateTrain.deterministicScore)
+          ) {
+            baselineDetScore = candidateTrain.deterministicScore;
+          }
+          if (candidateHoldout) baselineHoldoutScore = candidateHoldout.totalScore;
+          currentLowest = candidateTrain.lowestComponents ?? currentLowest;
+          keptCount += 1;
+          consecutiveReverts = 0;
+          consecutiveErrors = 0;
+        }
+      } else {
+        config.workspace.revertTo(safeSha);
+        revertedCount += 1;
+        consecutiveReverts += 1;
+        consecutiveErrors = 0;
       }
-    }
 
-    const hardGatesPassed =
-      candidateTrain.hardGatesPassed === true &&
-      (candidateHoldout ? candidateHoldout.hardGatesPassed === true : true);
+      const record = {
+        iteration: i,
+        hypothesis: cleanHypothesis,
+        changedFiles,
+        action: verdict.action,
+        reasonCode: verdict.reasonCode,
+        trainScoreAfter: baselineTrainScore,
+        candidateTrainScore: candidateTrain.totalScore,
+        trainDelta: verdict.trainDelta,
+        holdoutDelta: verdict.holdoutDelta,
+        headSha: safeSha,
+        details: verdict.details,
+      };
 
-    const verdict = decideKeepOrRevert({
-      frozenCheck,
-      scopeCheck,
-      hardGatesPassed,
-      baselineTrainScore,
-      candidateTrainScore: candidateTrain.totalScore,
-      baselineDeterministicScore: baselineDetScore,
-      candidateDeterministicScore:
-        typeof candidateTrain.deterministicScore === "number"
-          ? candidateTrain.deterministicScore
-          : null,
-      baselineHoldoutScore,
-      candidateHoldoutScore: candidateHoldout ? candidateHoldout.totalScore : null,
-      minImprovement,
-      holdoutTolerance,
-      requireHoldout: config.requireHoldout,
-      requireDeterministicGain: config.requireDeterministicGain,
-    });
+      await persistRecord(record, {
+        parentSha,
+        candidateSha,
+        candidateTrain,
+        candidateHoldout,
+        changeSet: guardBefore?.changeSet ?? null,
+      });
 
-    if (verdict.action === "KEEP") {
-      safeSha = config.workspace.keepChange(
-        `perf(rsi): ${proposal.hypothesis} (+${verdict.trainDelta})`
-      );
-      baselineTrainScore = candidateTrain.totalScore;
-      if (typeof candidateTrain.deterministicScore === "number") {
-        baselineDetScore = candidateTrain.deterministicScore;
+      if (shouldBreakLoop) {
+        break;
       }
-      if (candidateHoldout) baselineHoldoutScore = candidateHoldout.totalScore;
-      currentLowest = candidateTrain.lowestComponents ?? currentLowest;
-      keptCount += 1;
-      consecutiveReverts = 0;
-    } else {
-      config.workspace.revertTo(safeSha);
+      if (consecutiveReverts >= maxConsecutiveReverts) {
+        stopReason = "STOPPED_PATIENCE_EXHAUSTED";
+        break;
+      }
+    } catch (err) {
+      try {
+        config.workspace.revertTo(safeSha);
+      } catch {
+        // 치명적 워크트리 예외 시 무시
+      }
+      errorCount += 1;
       revertedCount += 1;
+      consecutiveErrors += 1;
       consecutiveReverts += 1;
-    }
 
-    const record = {
-      iteration: i,
-      hypothesis: proposal.hypothesis,
-      changedFiles,
-      action: verdict.action,
-      reasonCode: verdict.reasonCode,
-      trainScoreAfter: baselineTrainScore,
-      candidateTrainScore: candidateTrain.totalScore,
-      trainDelta: verdict.trainDelta,
-      holdoutDelta: verdict.holdoutDelta,
-      headSha: safeSha,
-      details: verdict.details,
-    };
-    history.push(record);
+      const errCode =
+        err && typeof err === "object" && typeof err.code === "string"
+          ? err.code
+          : "ITERATION_EXCEPTION";
+      const errorRecord = {
+        iteration: i,
+        hypothesis: cleanHypothesis || "(mutation_exception)",
+        changedFiles: [],
+        action: "ERROR",
+        reasonCode: errCode,
+        trainScoreAfter: baselineTrainScore,
+        candidateTrainScore: null,
+        trainDelta: 0,
+        holdoutDelta: null,
+        headSha: safeSha,
+        details: err instanceof Error ? err.message : String(err),
+      };
 
-    if (config.ledgerPath) {
-      await mkdir(path.dirname(path.resolve(config.ledgerPath)), { recursive: true });
-      await appendFile(config.ledgerPath, `${JSON.stringify(record)}\n`, "utf8");
-    }
+      await persistRecord(errorRecord, {
+        parentSha,
+        candidateSha: null,
+        error: err,
+      });
 
-    if (consecutiveReverts >= maxConsecutiveReverts) {
-      stopReason = "STOPPED_PATIENCE_EXHAUSTED";
-      break;
+      if (consecutiveErrors >= maxConsecutiveErrors) {
+        stopReason = "STOPPED_ERROR_BUDGET";
+        break;
+      }
+      if (consecutiveReverts >= maxConsecutiveReverts) {
+        stopReason = "STOPPED_PATIENCE_EXHAUSTED";
+        break;
+      }
+    } finally {
+      if (config.guard?.cleanupIteration) {
+        await config.guard.cleanupIteration({ iteration: i, safeSha });
+      }
     }
   }
 
@@ -488,6 +952,7 @@ export async function runHillClimbLoop(config) {
     iterationsRun: history.length,
     keptCount,
     revertedCount,
+    errorCount,
     finalHeadSha: safeSha,
     stopReason,
     history,
