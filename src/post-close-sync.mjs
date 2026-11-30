@@ -12,7 +12,7 @@
  * - 보안 불변식: 계좌번호·잔고 금액·비밀값은 절대 출력이나 상태 파일에 저장하지 않는다.
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import {existsSync, mkdirSync, readFileSync, renameSync, writeFileSync, realpathSync} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -308,7 +308,7 @@ async function main() {
 
 const isDirectRun =
   Boolean(process.argv[1]) &&
-  pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+  pathToFileURL(realpathSync(process.argv[1])).href === import.meta.url;
 
 if (isDirectRun) {
   main().catch((err) => {

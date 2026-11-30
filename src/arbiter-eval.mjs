@@ -1,3 +1,4 @@
+import { realpathSync } from "node:fs";
 #!/usr/bin/env node
 /**
  * 전 프로젝트 공용 판단 봇(decision-arbiter) Stage 3: 결정론적 합의 판정기 & 감사 로그 기록기.
@@ -337,7 +338,7 @@ async function main() {
 
 const isDirectRun =
   Boolean(process.argv[1]) &&
-  pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+  pathToFileURL(realpathSync(process.argv[1])).href === import.meta.url;
 
 if (isDirectRun) {
   main().catch((err) => {

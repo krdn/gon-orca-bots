@@ -16,7 +16,7 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
+import {existsSync, lstatSync, readdirSync, readFileSync, realpathSync} from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -725,7 +725,7 @@ async function main() {
 
 const isDirectRun =
   Boolean(process.argv[1]) &&
-  pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+  pathToFileURL(realpathSync(process.argv[1])).href === import.meta.url;
 
 if (isDirectRun) {
   main().catch((err) => {

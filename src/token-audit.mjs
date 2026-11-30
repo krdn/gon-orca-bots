@@ -11,7 +11,7 @@
  * 4. 보안: 전사 본문·쉘 인수·비밀값·계좌/잔고 정보는 절대 출력하지 않고 순수 통계·경보 코드만 반환한다.
  */
 
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import {existsSync, readdirSync, readFileSync, statSync, realpathSync} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -683,7 +683,7 @@ function main() {
 
 const isDirectRun =
   Boolean(process.argv[1]) &&
-  pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+  pathToFileURL(realpathSync(process.argv[1])).href === import.meta.url;
 
 if (isDirectRun) {
   main();

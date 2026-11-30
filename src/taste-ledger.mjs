@@ -10,7 +10,7 @@
  * - ID 정규화 & 가중치 클램핑: `foo`와 `taste_foo` 충돌을 막고 가중치를 `[0.1, 3.0]`으로 제한하며 `disabled: true` 삭제 표식을 지원한다.
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import {existsSync, readFileSync, realpathSync} from "node:fs";
 import { appendFile, mkdir } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -494,7 +494,7 @@ async function main() {
 
 const isDirectRun =
   Boolean(process.argv[1]) &&
-  pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+  pathToFileURL(realpathSync(process.argv[1])).href === import.meta.url;
 
 if (isDirectRun) {
   main().catch((err) => {
