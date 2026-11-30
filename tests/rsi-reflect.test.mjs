@@ -512,3 +512,96 @@ test("reflect-3. evaluateCompressionGate 전 경계 검증: SOUL.md 즉시 차�
     await rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("reflect-4 (Audit Minor 1·2·7). 반올림 전 원값 압축 효율 비교, 타임존 없는 asOf 거부 및 TZ 무관 결정론, 비정규 SOUL.md 경로 차단", async () => {
+  // 1) Astra Minor 1: 1024B 순증, scoreGain=0.99999 (< minGainPerKb 1.0) -> 반올림(1.0000) 착시 없이 정확히 거부!
+  const beforeText = "기본 규칙 안내 문장입니다.\n";
+  const padLen = 1024;
+  // 중복률을 높이지 않도록 서로 다른 번호 토큰들로 정확히 1024바이트 추가
+  let extra = "\n";
+  let tokenIdx = 1;
+  while (Buffer.byteLength(extra, "utf8") < padLen) {
+    extra += `tok${tokenIdx} `;
+    tokenIdx += 1;
+  }
+  extra = Buffer.from(extra, "utf8").subarray(0, padLen).toString("utf8");
+  const afterText = beforeText + extra;
+  assert.equal(
+    Buffer.byteLength(afterText, "utf8") - Buffer.byteLength(beforeText, "utf8"),
+    1024
+  );
+
+  const boundaryFail = evaluateCompressionGate({
+    path: "SKILL.md",
+    before: beforeText,
+    after: afterText,
+    scoreGain: 0.99999,
+  });
+  assert.equal(boundaryFail.pass, false);
+  assert.ok(boundaryFail.reasonCodes.includes("LOW_EFFICIENCY_GAIN_PER_KB"));
+
+  // 2) Claude Minor 7: 후행 슬래시·점 세그먼트 등 비정규 SOUL.md 경로 전수 차단
+  for (const sneakySoulPath of [
+    "SOUL.md/",
+    "a/SOUL.md/.",
+    "./bots/dev-core/SOUL.md/",
+    "a/SOUL.md/../README.md",
+    "templates/orca-optimizer.SOUL.md/.",
+  ]) {
+    const gate = evaluateCompressionGate({
+      path: sneakySoulPath,
+      before: "a",
+      after: "a",
+      scoreGain: 5,
+    });
+    assert.equal(gate.pass, false, `미차단 비정규 SOUL 경로: ${sneakySoulPath}`);
+    assert.deepEqual(gate.reasonCodes, ["SOUL_MD_HARD_GATE"]);
+  }
+
+  // 3) Astra Minor 2: 타임존 오프셋 없는 asOf 즉시 거부 및 TZ=UTC vs TZ=Asia/Seoul 동일 출력 검증
+  assert.throws(
+    () => rankClusters([], { asOf: "2026-12-01T00:00:00" }),
+    /명시적 타임존/
+  );
+  assert.throws(() => rankClusters([], { asOf: "2026-12-01" }), /명시적 타임존/);
+
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "reflect-tz-"));
+  try {
+    const tasteFile = path.join(tmpDir, "taste.jsonl");
+    const rows = [1, 2, 3].map((n) =>
+      JSON.stringify({
+        caseId: `tz-c${n}`,
+        project: "krdn/gon-orca-bots",
+        aligned: false,
+        loggedAtKst: `2026-11-2${n}T12:00:00+09:00`,
+        tasteSummary: "동일 클러스터 시간대 불변성 검증 문장",
+      })
+    );
+    await writeFile(tasteFile, `${rows.join("\n")}\n`, "utf8");
+
+    const runWithTz = (tz) =>
+      spawnSync(
+        process.execPath,
+        [
+          REFLECT_CLI,
+          "summarize",
+          "--project",
+          "krdn/gon-orca-bots",
+          "--taste-ledger",
+          tasteFile,
+          "--as-of",
+          "2026-12-01T00:00:00+09:00",
+          "--compact",
+        ],
+        { encoding: "utf8", env: { ...process.env, TZ: tz } }
+      );
+
+    const utcRes = runWithTz("UTC");
+    const kstRes = runWithTz("Asia/Seoul");
+    assert.equal(utcRes.status, 0, utcRes.stderr);
+    assert.equal(kstRes.status, 0, kstRes.stderr);
+    assert.equal(utcRes.stdout, kstRes.stdout);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});

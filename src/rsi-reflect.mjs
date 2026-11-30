@@ -81,6 +81,10 @@ export const DEFAULT_COMPRESSION_BUDGETS = Object.freeze({
 const SECRET_TOKEN_RE =
   /(gho_[A-Za-z0-9_]{15,}|ghp_[A-Za-z0-9_]{15,}|ghs_[A-Za-z0-9_]{15,}|sk-[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,})/g;
 
+/** 명시적 타임존 오프셋(`Z` 또는 `±HH:MM` / `±HHMM`)을 포함하는 ISO-8601 시각 정규식 */
+const EXPLICIT_TZ_ISO_RE =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})$/i;
+
 const STOPWORDS = new Set([
   "the",
   "and",
@@ -948,7 +952,15 @@ export function rankClusters(clusters = [], options) {
   if (!options || typeof options.asOf !== "string" || !options.asOf.trim()) {
     throw new Error("rankClusters: 결정론 보장을 위해 명시적 'asOf' ISO 타임스탬프 인자가 필수입니다.");
   }
-  const asOfMs = Date.parse(options.asOf);
+  const trimmedAsOf = options.asOf.trim();
+  if (!EXPLICIT_TZ_ISO_RE.test(trimmedAsOf)) {
+    const err = new Error(
+      `rankClusters: 시간대 환경변수(TZ) 의존 비결정론 방지를 위해 'asOf'에는 명시적 타임존('Z' 또는 '±HH:MM')이 필수입니다: '${trimmedAsOf}'`
+    );
+    err.code = "AS_OF_TIMEZONE_REQUIRED";
+    throw err;
+  }
+  const asOfMs = Date.parse(trimmedAsOf);
   if (!Number.isFinite(asOfMs)) {
     throw new Error(`rankClusters: 유효하지 않은 asOf 시각입니다: '${options.asOf}'`);
   }
@@ -1152,8 +1164,13 @@ export function evaluateCompressionGate(input) {
     throw new Error("evaluateCompressionGate: 대상 파일 경로(path)가 필요합니다.");
   }
 
-  const normPath = input.path.trim().replace(/\\/g, "/");
-  const baseName = path.posix.basename(normPath);
+  const rawSlashed = input.path.trim().replace(/\\/g, "/");
+  const rawSegments = rawSlashed.split("/").filter(Boolean);
+  const strippedTrailing = rawSlashed.replace(/\/+$/, "") || "/";
+  const normalizedPosix = path.posix.normalize(strippedTrailing).replace(/\/+$/, "");
+  const normSegments = normalizedPosix.split("/").filter(Boolean);
+  const baseName = path.posix.basename(normalizedPosix);
+
   const beforeStr = String(input.before ?? "");
   const afterStr = String(input.after ?? "");
 
@@ -1165,8 +1182,15 @@ export function evaluateCompressionGate(input) {
   const linesAfter = countLogicalLines(afterStr);
   const netLines = linesAfter - linesBefore;
 
-  // 0. SOUL.md 영구 제외 Hard Gate
-  if (/(?:^|\/)SOUL\.md$/i.test(normPath) || /\.SOUL\.md$/i.test(baseName)) {
+  // 0. SOUL.md 영구 제외 Hard Gate (`SOUL.md/`, `a/SOUL.md/.`, `a/SOUL.md/../x` 등 모든 비정규 경로 우회 차단)
+  const touchesSoulSegment = [...rawSegments, ...normSegments].some(
+    (seg) => /^soul\.md$/i.test(seg) || /\.soul\.md$/i.test(seg)
+  );
+  if (
+    touchesSoulSegment ||
+    /(?:^|\/)SOUL\.md$/i.test(normalizedPosix) ||
+    /\.SOUL\.md$/i.test(baseName)
+  ) {
     return {
       pass: false,
       reasonCodes: ["SOUL_MD_HARD_GATE"],
@@ -1265,13 +1289,14 @@ export function evaluateCompressionGate(input) {
         seenFresh.add(sh);
       }
     }
-    duplicateRatio = +(redundantCount / addedShingleList.length).toFixed(4);
-    if (duplicateRatio > maxDuplicateRatio) {
+    const rawDuplicateRatio = redundantCount / addedShingleList.length;
+    if (rawDuplicateRatio > maxDuplicateRatio) {
       reasonCodes.push("REDUNDANT_RULE");
     }
+    duplicateRatio = +rawDuplicateRatio.toFixed(4);
   }
 
-  // 5. 순증(netBytes > 0) 시 정량 점수 이득(scoreGain) 및 KB당 효율 검증
+  // 5. 순증(netBytes > 0) 시 정량 점수 이득(scoreGain) 및 KB당 효율 검증 (반올림 전 원값으로 엄격 비교!)
   /** @type {number | null} */
   let gainPerKb = null;
   if (netBytes > 0) {
@@ -1279,10 +1304,11 @@ export function evaluateCompressionGate(input) {
     if (typeof gain !== "number" || !Number.isFinite(gain) || gain <= 0) {
       reasonCodes.push("NET_GROWTH_WITHOUT_SCORE_GAIN");
     } else {
-      gainPerKb = +(gain / (netBytes / 1024)).toFixed(4);
-      if (gainPerKb < minGainPerKb) {
+      const rawGainPerKb = gain / (netBytes / 1024);
+      if (rawGainPerKb < minGainPerKb) {
         reasonCodes.push("LOW_EFFICIENCY_GAIN_PER_KB");
       }
+      gainPerKb = +rawGainPerKb.toFixed(4);
     }
   } else if (typeof input.scoreGain === "number" && Number.isFinite(input.scoreGain) && input.scoreGain < 0) {
     reasonCodes.push("SCORE_REGRESSION");

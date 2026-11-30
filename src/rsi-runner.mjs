@@ -2,27 +2,23 @@
 /**
  * 커널 샌드박스·3면 프로그램 잠금·v2 계통 원장 기반 무인 RSI 등반 드라이버 CLI (`rsi-runner.mjs`).
  *
- * 서브커맨드:
- * - `lock`: 신뢰 기준 SHA의 Git blob에서 `program.md` 계약·평가기·고정 데이터를 스냅샷(`0444`)하고 사전 계획을 검증한다.
- * - `run`: 링크 워크트리(`rsi/` 브랜치)·배타 잠금·`bwrap` 샌드박스 강제 아래에서 Keep-or-Revert 등반을 수행한다.
- * - `verify`: 런 디렉터리의 잠금·스냅샷·패치·원장 v2 무결성을 사후 재검증한다.
- * - `recover`: 중단된 런의 `PREPARE` / `iteration` / `run_end` 저널과 워크트리 HEAD를 대조해 확정 SHA를 판별한다.
- * - `digest`: 원장 v2로부터 인간 보고용 3줄 다이제스트(`formatAttentionDigest`)를 생성한다.
- *
- * Hard Gate: 이 러너는 어떤 경우에도 `git push`, PR 생성, `install:system`, `SOUL.md` 수정을 수행하지 않는다.
+ * 2차 적대적 교차 감사 보완 불변식:
+ * - 고정 경로 커널 `flock` 워크트리 배타 잠금(`/tmp/orca-lock-rsi-<wtSha16>.lock`) 및 `runDir` 재사용 금지.
+ * - Holdout 스냅샷(`<runDir>/holdout-snap/`) 물리 분리 및 변이·Train 평가 샌드박스에서 Holdout 3경로 완전 마스킹.
+ * - 결정론 점수 자동 복제 금지, `{OUT_DIR}/result.json` 우선 채널 및 단일 JSON 엄격 파싱(마지막 줄 폴백 제거),
+ *   `noiseRuns` 전수 샘플 계약·지표 불변성 검증.
+ * - 임시 인덱스(`GIT_INDEX_FILE`) 기반 `git diff --binary` 패치 보존, 비복구 격리 종료 코드(`3`), 전수 예외 종료 구분(`1`).
  */
 
+import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
-  closeSync,
   existsSync,
   mkdirSync,
-  openSync,
   readFileSync,
   realpathSync,
-  unlinkSync,
+  rmSync,
   writeFileSync,
-  writeSync,
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -53,6 +49,7 @@ import {
   buildBranchSuggestions,
   classifySteppingStone,
   computeLineageId,
+  computeLockDigestSha256,
   computeNodeId,
   createProgramLock,
   DEFAULT_MAX_SINGLE_PATCH_BYTES,
@@ -63,6 +60,11 @@ import {
 } from "./rsi-program.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
+
+const FLOCK_AVAILABLE = (() => {
+  const r = spawnSync("flock", ["--version"], { encoding: "utf8", timeout: 3000 });
+  return !r.error && r.status === 0;
+})();
 
 /** 기본 RSI 상태 루트 디렉터리 (`~/.local/state/gon-orca-bots/rsi`) */
 export function getDefaultRsiStateDir(homeDir = process.env.GON_ORCA_BOTS_HOME || os.homedir()) {
@@ -82,6 +84,123 @@ export function generateRunId(now = new Date()) {
 }
 
 /**
+ * `stateDir`와 무관하게 동일 워크트리에 대해 항상 동일한 고정 배타 잠금 파일 경로를 반환한다.
+ * @param {string} worktreeRealPath
+ * @returns {string}
+ */
+export function resolveWorktreeLockPath(worktreeRealPath) {
+  const real = realpathSync(path.resolve(worktreeRealPath));
+  return `/tmp/orca-lock-rsi-${sha256Hex(real).slice(0, 16)}.lock`;
+}
+
+/**
+ * 커널 `flock(LOCK_EX | LOCK_NB)` 기반으로 워크트리 단일 작성자 배타 잠금을 획득한다.
+ * 스태일 파일 삭제(unlink) 경쟁 없이 프로세스 수명과 1:1로 묶인다.
+ *
+ * @param {string} worktreeRealPath
+ * @param {string} runId
+ * @returns {Promise<{ lockPath: string, release: () => Promise<void> }>}
+ */
+export async function acquireWorktreeRunLock(worktreeRealPath, runId) {
+  const lockPath = resolveWorktreeLockPath(worktreeRealPath);
+
+  if (FLOCK_AVAILABLE) {
+    const holder = spawn(
+      "flock",
+      [
+        "-n",
+        "-E",
+        "42",
+        lockPath,
+        process.execPath,
+        "-e",
+        'process.stdout.write("LOCKED\\n"); process.stdin.resume(); process.stdin.on("end", () => process.exit(0));',
+      ],
+      {
+        stdio: ["pipe", "pipe", "pipe"],
+      }
+    );
+
+    const acquired = await new Promise((resolve, reject) => {
+      let stdoutBuf = "";
+      holder.stdout.on("data", (chunk) => {
+        stdoutBuf += chunk.toString("utf8");
+        if (stdoutBuf.includes("LOCKED")) {
+          resolve(true);
+        }
+      });
+      holder.once("error", (err) => reject(err));
+      holder.once("close", (code) => {
+        if (code === 42) {
+          resolve(false);
+        } else if (!stdoutBuf.includes("LOCKED")) {
+          reject(new Error(`flock 잠금 프로세스 비정상 종료(code=${code})`));
+        }
+      });
+    });
+
+    if (!acquired) {
+      const lockErr = /** @type {Error & { code: string }} */ (
+        new Error(`워크트리(${worktreeRealPath})에 이미 실행 중인 RSI 커널 배타 잠금이 존재합니다(${lockPath}).`)
+      );
+      lockErr.code = "WORKTREE_ALREADY_LOCKED";
+      throw lockErr;
+    }
+
+    return {
+      lockPath,
+      async release() {
+        await new Promise((resolve) => {
+          holder.once("close", () => resolve(undefined));
+          try {
+            holder.stdin.end();
+          } catch {
+            try {
+              holder.kill("SIGTERM");
+            } catch {
+              // 무시
+            }
+            resolve(undefined);
+          }
+          setTimeout(() => {
+            try {
+              holder.kill("SIGKILL");
+            } catch {
+              // 무시
+            }
+            resolve(undefined);
+          }, 500);
+        });
+      },
+    };
+  }
+
+  // flock 미설치 환경용 원자적 디렉터리 잠금 폴백
+  const dirLockPath = `${lockPath}.d`;
+  try {
+    mkdirSync(dirLockPath, { mode: 0o700 });
+    writeFileSync(
+      path.join(dirLockPath, "owner.json"),
+      JSON.stringify({ pid: process.pid, runId, worktree: worktreeRealPath }),
+      "utf8"
+    );
+  } catch {
+    const lockErr = /** @type {Error & { code: string }} */ (
+      new Error(`워크트리(${worktreeRealPath})에 이미 실행 중인 RSI 배타 잠금이 존재합니다.`)
+    );
+    lockErr.code = "WORKTREE_ALREADY_LOCKED";
+    throw lockErr;
+  }
+
+  return {
+    lockPath: dirLockPath,
+    async release() {
+      rmSync(dirLockPath, { recursive: true, force: true });
+    },
+  };
+}
+
+/**
  * 숫자 배열의 중앙값(Median)을 반환한다.
  * @param {number[]} values
  * @returns {number}
@@ -95,134 +214,55 @@ function median(values) {
 }
 
 /**
- * 워크트리 단위 단일 작성자 배타 잠금 파일을 획득한다.
- * 이미 살아 있는 프로세스가 잠금을 보유 중이면 즉시 `WORKTREE_ALREADY_LOCKED` 예외를 발생시킨다.
+ * 단일 JSON 평가 결과 문자열을 엄격 검증·정규화한다.
+ * - 마지막 줄 폴백을 절대 사용하지 않으며 전체 문자열이 단일 유효 JSON 객체 1개여야 한다(stdout 위조 차단).
+ * - `deterministicScore` 누락 시 `totalScore`를 자동 복제하지 않고 `null`을 그대로 보존한다.
+ * - 제안기로 전달될 `lowestComponents`는 안전한 스칼라 화이트리스트 구조로만 추출한다.
  *
- * @param {string} worktreeRealPath
- * @param {string} runId
- * @param {string} stateRootDir
- */
-function acquireWorktreeRunLock(worktreeRealPath, runId, stateRootDir) {
-  const locksDir = path.join(path.resolve(stateRootDir), "locks");
-  mkdirSync(locksDir, { recursive: true, mode: 0o700 });
-  const wtHash = sha256Hex(worktreeRealPath).slice(0, 16);
-  const lockPath = path.join(locksDir, `rsi-wt-${wtHash}.lock`);
-
-  const tryCreate = () => {
-    const fd = openSync(lockPath, "wx", 0o600);
-    const payload = JSON.stringify({
-      pid: process.pid,
-      runId,
-      worktree: worktreeRealPath,
-      acquiredAtKst: formatKstTimestamp(),
-    });
-    writeSync(fd, `${payload}\n`);
-    closeSync(fd);
-  };
-
-  try {
-    tryCreate();
-  } catch (err) {
-    if (err && typeof err === "object" && err.code === "EEXIST") {
-      let existing = null;
-      try {
-        existing = JSON.parse(readFileSync(lockPath, "utf8"));
-      } catch {
-        existing = null;
-      }
-      const ownerPid = existing?.pid;
-      let alive = false;
-      if (typeof ownerPid === "number" && ownerPid > 0) {
-        try {
-          process.kill(ownerPid, 0);
-          alive = true;
-        } catch {
-          alive = false;
-        }
-      }
-      if (alive || !ownerPid) {
-        const lockErr = /** @type {Error & { code: string }} */ (
-          new Error(
-            `워크트리(${worktreeRealPath})에 이미 실행 중인 RSI 런 잠금이 존재합니다(pid=${ownerPid ?? "unknown"}).`
-          )
-        );
-        lockErr.code = "WORKTREE_ALREADY_LOCKED";
-        throw lockErr;
-      }
-      // 프로세스 종료가 확인된 스태일 잠금 교체
-      try {
-        unlinkSync(lockPath);
-      } catch {
-        // 무시
-      }
-      tryCreate();
-    } else {
-      throw err;
-    }
-  }
-
-  return {
-    lockPath,
-    release() {
-      try {
-        const cur = JSON.parse(readFileSync(lockPath, "utf8"));
-        if (cur?.pid === process.pid && cur?.runId === runId) {
-          unlinkSync(lockPath);
-        }
-      } catch {
-        // 이미 제거된 경우 무시
-      }
-    },
-  };
-}
-
-/**
- * 평가 출력 JSON을 정규화하여 `runHillClimbLoop` 평가 결과와 `metricVector`를 추출한다.
- * @param {string} rawStdout
+ * @param {string} rawJsonText
  * @param {string} phaseLabel
  */
-function parseEvaluationStdout(rawStdout, phaseLabel) {
-  const trimmed = String(rawStdout || "").trim();
-  if (!trimmed) {
+export function parseStrictEvaluationJson(rawJsonText, phaseLabel) {
+  const trimmed = String(rawJsonText || "").trim();
+  if (!trimmed || !trimmed.startsWith("{") || !trimmed.endsWith("}")) {
     return {
-      totalScore: 0,
+      valid: false,
+      totalScore: Number.NaN,
       deterministicScore: null,
       hardGatesPassed: false,
       lowestComponents: [],
       components: [],
       metricVector: {},
-      error: `${phaseLabel} 평가 출력이 비어 있습니다.`,
+      error: `${phaseLabel} 평가 출력이 단일 JSON 객체 형식이 아닙니다.`,
     };
   }
 
-  // 여러 줄일 경우 마지막 유효 JSON 라인 또는 전체 JSON 파싱 시도
   let parsed = null;
   try {
     parsed = JSON.parse(trimmed);
   } catch {
-    const lines = trimmed.split(/\r?\n/).reverse();
-    for (const line of lines) {
-      const s = line.trim();
-      if (s.startsWith("{") && s.endsWith("}")) {
-        try {
-          parsed = JSON.parse(s);
-          break;
-        } catch {
-          // 계속 탐색
-        }
-      }
-    }
-  }
-
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     return {
-      totalScore: 0,
+      valid: false,
+      totalScore: Number.NaN,
       deterministicScore: null,
       hardGatesPassed: false,
       lowestComponents: [],
       components: [],
       metricVector: {},
-      error: `${phaseLabel} 평가 JSON 파싱 실패`,
+      error: `${phaseLabel} 평가 출력 단일 JSON 파싱 실패(다중 JSON 또는 로그 혼입 차단).`,
+    };
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return {
+      valid: false,
+      totalScore: Number.NaN,
+      deterministicScore: null,
+      hardGatesPassed: false,
+      lowestComponents: [],
+      components: [],
+      metricVector: {},
+      error: `${phaseLabel} 평가 출력이 객체가 아닙니다.`,
     };
   }
 
@@ -230,35 +270,48 @@ function parseEvaluationStdout(rawStdout, phaseLabel) {
     typeof parsed.totalScore === "number" && Number.isFinite(parsed.totalScore)
       ? parsed.totalScore
       : Number.NaN;
+
+  // 결정론 점수 자동 복제 금지: 명시적 유한 숫자일 때만 인정
   const deterministicScore =
     typeof parsed.deterministicScore === "number" && Number.isFinite(parsed.deterministicScore)
       ? parsed.deterministicScore
-      : typeof parsed.totalScore === "number" &&
-          Number.isFinite(parsed.totalScore) &&
-          parsed.tasteScore === undefined
-        ? parsed.totalScore
-        : null;
+      : null;
+
   const hardGatesPassed = parsed.hardGatesPassed === true;
-  const components = Array.isArray(parsed.components) ? parsed.components : [];
-  const lowestComponents = Array.isArray(parsed.lowestComponents)
-    ? parsed.lowestComponents
-    : [...components].sort((a, b) => (a.normalizedScore ?? 0) - (b.normalizedScore ?? 0));
+  const rawComponents = Array.isArray(parsed.components) ? parsed.components : [];
+  const components = rawComponents
+    .filter((c) => c && typeof c === "object" && typeof c.id === "string")
+    .map((c) => ({
+      id: String(c.id).replace(/[^a-zA-Z0-9._:-]/g, "_").slice(0, 64),
+      kind: c.kind === "taste" ? "taste" : "deterministic",
+      normalizedScore:
+        typeof c.normalizedScore === "number" && Number.isFinite(c.normalizedScore)
+          ? +c.normalizedScore.toFixed(4)
+          : 0,
+      weight:
+        typeof c.weight === "number" && Number.isFinite(c.weight) && c.weight > 0
+          ? +c.weight.toFixed(4)
+          : 1,
+    }));
+
+  const lowestComponents = [...components].sort((a, b) => a.normalizedScore - b.normalizedScore);
 
   /** @type {Record<string, number>} */
   const metricVector = {};
-  if (parsed.metricVector && typeof parsed.metricVector === "object") {
+  if (parsed.metricVector && typeof parsed.metricVector === "object" && !Array.isArray(parsed.metricVector)) {
     for (const [k, v] of Object.entries(parsed.metricVector)) {
-      if (typeof v === "number" && Number.isFinite(v)) metricVector[k] = v;
+      if (typeof v === "number" && Number.isFinite(v)) {
+        metricVector[String(k)] = v;
+      }
     }
   } else {
     for (const comp of components) {
-      if (comp && typeof comp.id === "string" && typeof comp.normalizedScore === "number") {
-        metricVector[comp.id] = comp.normalizedScore;
-      }
+      metricVector[comp.id] = comp.normalizedScore;
     }
   }
 
   return {
+    valid: true,
     totalScore,
     deterministicScore,
     hardGatesPassed,
@@ -270,10 +323,6 @@ function parseEvaluationStdout(rawStdout, phaseLabel) {
 
 /**
  * 현재 워크트리 변경분의 순증 줄 수와 순증 바이트를 계산해 `antiBloat` 한도를 검사한다.
- *
- * @param {ReturnType<typeof createHardenedGit>} hardenedGit
- * @param {ReturnType<typeof import("./rsi-guard.mjs").collectChangeSet>} changeSet
- * @param {{ maxNetAddedLines: number | null, maxNetAddedBytes: number | null }} antiBloat
  */
 function checkAntiBloatFence(hardenedGit, changeSet, antiBloat) {
   if (antiBloat.maxNetAddedLines === null && antiBloat.maxNetAddedBytes === null) {
@@ -283,7 +332,6 @@ function checkAntiBloatFence(hardenedGit, changeSet, antiBloat) {
   let netLines = 0;
   let netBytes = 0;
 
-  // 추적 파일 numstat 계산
   const numstatText = hardenedGit.execText([
     "diff",
     "--numstat",
@@ -302,7 +350,6 @@ function checkAntiBloatFence(hardenedGit, changeSet, antiBloat) {
     }
   }
 
-  // 엔트리별 바이트 차이 및 신규 untracked 줄 수 반영
   for (const ent of changeSet.entries) {
     let beforeBytes = 0;
     if (ent.status !== "?" && ent.status !== "A") {
@@ -346,47 +393,47 @@ function checkAntiBloatFence(hardenedGit, changeSet, antiBloat) {
 }
 
 /**
- * 기준 커밋(`safeSha`) 대비 현재 후보 변경의 unified patch 텍스트(신규 허용 파일 포함)를 생성한다.
+ * 워크트리 기본 인덱스를 건드리지 않고 임시 인덱스(`GIT_INDEX_FILE`)를 사용해
+ * 미추적 파일·바이너리·무개행 파일까지 `git apply` 호환이 보장되는 `git diff --binary` 패치를 생성한다.
+ *
  * @param {ReturnType<typeof createHardenedGit>} hardenedGit
  * @param {ReturnType<typeof import("./rsi-guard.mjs").collectChangeSet> | null} changeSet
+ * @param {string} scratchDir
  * @returns {Buffer | null}
  */
-function buildCandidatePatchBuffer(hardenedGit, changeSet) {
+function buildCandidatePatchBuffer(hardenedGit, changeSet, scratchDir) {
   if (!changeSet || changeSet.entries.length === 0) return null;
+  const tmpIndex = path.join(
+    scratchDir,
+    `.tmp-patch-idx-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  );
+  const envOverrides = { GIT_INDEX_FILE: tmpIndex };
+  const verifiedPaths = changeSet.entries.map((e) => e.path);
+  const nulPaths = Buffer.from(`${verifiedPaths.join("\0")}\0`, "utf8");
+
   try {
-    const trackedPatch = hardenedGit.execBuffer([
-      "diff",
-      "--binary",
-      "--no-renames",
-      "--no-ext-diff",
-      "--no-textconv",
-      changeSet.safeSha,
-    ]);
-    /** @type {Buffer[]} */
-    const chunks = [trackedPatch];
-
-    for (const ent of changeSet.entries) {
-      if (ent.status === "?") {
-        const abs = path.join(hardenedGit.worktree, ent.path);
-        const { buffer } = readRegularFileNoFollow(abs);
-        const lines = buffer.toString("utf8").split("\n");
-        const header = [
-          `diff --git a/${ent.path} b/${ent.path}`,
-          "new file mode 100644",
-          "--- /dev/null",
-          `+++ b/${ent.path}`,
-          `@@ -0,0 +1,${lines.length} @@`,
-          ...lines.map((l) => `+${l}`),
-          "",
-        ].join("\n");
-        chunks.push(Buffer.from(header, "utf8"));
-      }
-    }
-
-    const combined = Buffer.concat(chunks);
-    return combined.length > 0 ? combined : null;
+    hardenedGit.execBuffer(["read-tree", changeSet.safeSha], { envOverrides });
+    hardenedGit.execBuffer(["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"], {
+      input: nulPaths,
+      envOverrides,
+    });
+    const patchBuf = hardenedGit.execBuffer(
+      [
+        "diff",
+        "--cached",
+        "--binary",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        changeSet.safeSha,
+      ],
+      { envOverrides }
+    );
+    return patchBuf.length > 0 ? patchBuf : null;
   } catch {
     return null;
+  } finally {
+    rmSync(tmpIndex, { force: true });
   }
 }
 
@@ -446,10 +493,10 @@ export async function executeRsiRun(options) {
   }
   const useSandbox = sandboxCheck.available;
 
-  // 3. 단일 워크트리 배타 잠금 획득
+  // 3. 고정 경로 커널 flock 배타 잠금 획득
   let wtLock;
   try {
-    wtLock = acquireWorktreeRunLock(wtInfo.worktree, runId, stateRootDir);
+    wtLock = await acquireWorktreeRunLock(wtInfo.worktree, runId);
   } catch (err) {
     return {
       ok: false,
@@ -461,7 +508,7 @@ export async function executeRsiRun(options) {
   }
 
   try {
-    // 4. 신뢰 baseSha의 Git blob으로부터 프로그램 잠금 및 스냅샷 생성
+    // 4. 신뢰 baseSha의 Git blob으로부터 프로그램 잠금 및 스냅샷 생성 (기존 runDir 재사용 즉시 거부)
     let programLock;
     try {
       programLock = createProgramLock({
@@ -511,7 +558,16 @@ export async function executeRsiRun(options) {
 
     const effectiveHoldoutDir = options.holdoutDir
       ? path.resolve(options.holdoutDir)
-      : path.join(programLock.evalDir, "_external");
+      : programLock.holdoutSnapDir;
+
+    // 변이 및 Train 평가에서 완전히 가려야 할 모든 Holdout 관련 경로 목록
+    const allSecretHoldoutPaths = [
+      ...new Set([
+        programLock.holdoutSnapDir,
+        effectiveHoldoutDir,
+        ...contract.frozen.externalPaths,
+      ]),
+    ];
 
     // 5. 하드닝된 워크스페이스 + 3면 잠금 검증 + PREPARE WAL 트랜잭션 어댑터 조립
     let currentIteration = 0;
@@ -530,7 +586,7 @@ export async function executeRsiRun(options) {
         requireCleanStart: true,
         sentinelPaths: options.sentinelPaths || [],
         extraBeforeEvaluate: ({ changeSet }) => {
-          stagedPatchBuf = buildCandidatePatchBuffer(hardenedGit, changeSet);
+          stagedPatchBuf = buildCandidatePatchBuffer(hardenedGit, changeSet, runDir);
           const lockCheck = verifyProgramLock(programLock, {
             worktree: wtInfo.worktree,
             hardenedGit,
@@ -539,6 +595,7 @@ export async function executeRsiRun(options) {
             return {
               ok: false,
               fatal: lockCheck.runtimeTampered,
+              skipWorkspaceRevert: lockCheck.runtimeTampered,
               stopReason: lockCheck.runtimeTampered ? "EVALUATOR_RUNTIME_TAMPERED" : undefined,
               reasonCode: lockCheck.reasonCode || "TAMPERED_FROZEN_FILES",
               details: `프로그램 잠금 무결성 위반: ${lockCheck.tamperedFiles.join(", ")}`,
@@ -564,6 +621,7 @@ export async function executeRsiRun(options) {
             return {
               ok: false,
               fatal: lockCheck.runtimeTampered,
+              skipWorkspaceRevert: lockCheck.runtimeTampered,
               stopReason: lockCheck.runtimeTampered ? "EVALUATOR_RUNTIME_TAMPERED" : undefined,
               reasonCode: lockCheck.reasonCode || "TAMPERED_FROZEN_FILES",
               details: `평가 직후 잠금 재검증 실패(TOCTOU): ${lockCheck.tamperedFiles.join(", ")}`,
@@ -600,7 +658,7 @@ export async function executeRsiRun(options) {
       };
     }
 
-    // 6. 평가 명령 실행 클로저 (스냅샷 스크립트 + 읽기 전용 워크트리 샌드박스 + 지표 불변성 강제)
+    // 6. 평가 명령 실행 클로저 (전용 result.json 우선, 단일 JSON 엄격 파싱, noiseRuns 전수 샘플 검증, Holdout 격리)
     let evalCallSeq = 0;
     /** @type {Set<string> | null} */
     let pinnedMetricIds = contract.evaluation.metricIds
@@ -612,13 +670,14 @@ export async function executeRsiRun(options) {
     const invokeEvalSpec = async (spec, splitKind) => {
       const evalStart = performance.now();
       const runs = splitKind === "train" ? contract.evaluation.noiseRuns : 1;
-      /** @type {Array<ReturnType<typeof parseEvaluationStdout>>} */
+      /** @type {Array<ReturnType<typeof parseStrictEvaluationJson>>} */
       const samples = [];
 
       for (let r = 0; r < runs; r += 1) {
         evalCallSeq += 1;
         const outDir = path.join(evalOutRoot, `${splitKind}-${evalCallSeq}`);
         mkdirSync(outDir, { recursive: true, mode: 0o700 });
+        const resultFilePath = path.join(outDir, "result.json");
 
         const resolvedArgv = spec.argv.map((arg) =>
           arg
@@ -628,20 +687,35 @@ export async function executeRsiRun(options) {
         );
 
         const evalSandbox = useSandbox
-          ? {
-              worktree: wtInfo.worktree,
-              readOnlyWorktree: true,
-              shareNet: false,
-              runDir,
-              holdoutDir: splitKind === "train" ? effectiveHoldoutDir : null,
-              roBinds: [
-                programLock.evalDir,
-                ...(splitKind === "holdout" && existsSync(effectiveHoldoutDir)
-                  ? [effectiveHoldoutDir]
-                  : []),
-              ],
-              writableExtra: [outDir],
-            }
+          ? splitKind === "holdout"
+            ? {
+                worktree: wtInfo.worktree,
+                readOnlyWorktree: true,
+                shareNet: false,
+                runDir,
+                holdoutDir: null,
+                holdoutSnapDir: null,
+                externalHoldoutPaths: [],
+                roBinds: [
+                  programLock.evalDir,
+                  programLock.holdoutSnapDir,
+                  ...(existsSync(effectiveHoldoutDir) ? [effectiveHoldoutDir] : []),
+                  ...contract.frozen.externalPaths.filter((p) => existsSync(p)),
+                ],
+                writableExtra: [outDir],
+              }
+            : {
+                // Train 평가 시에는 Holdout 원본·스냅샷·외부 경로 전부를 마지막 봉인 단계에서 마스킹!
+                worktree: wtInfo.worktree,
+                readOnlyWorktree: true,
+                shareNet: false,
+                runDir,
+                holdoutDir: effectiveHoldoutDir,
+                holdoutSnapDir: programLock.holdoutSnapDir,
+                externalHoldoutPaths: allSecretHoldoutPaths,
+                roBinds: [programLock.evalDir],
+                writableExtra: [outDir],
+              }
           : null;
 
         const evalEnv = buildMutationEnv({
@@ -649,6 +723,7 @@ export async function executeRsiRun(options) {
           extraFixed: {
             RSI_SPLIT: splitKind,
             RSI_OUT_DIR: outDir,
+            RSI_EVAL_RESULT_FILE: resultFilePath,
           },
         });
 
@@ -657,15 +732,21 @@ export async function executeRsiRun(options) {
           cwd: wtInfo.worktree,
           env: evalEnv,
           timeoutMs: spec.timeoutMs,
+          failOnTruncation: true,
           sandbox: evalSandbox,
           bwrapBin: sandboxCheck.bwrapBin,
         });
 
-        if (procRes.timedOut || procRes.exitCode !== 0 || procRes.signal) {
+        if (
+          procRes.lingeringProcesses ||
+          procRes.timedOut ||
+          procRes.exitCode !== 0 ||
+          procRes.signal
+        ) {
           lastEvalDurationMs = +(performance.now() - evalStart).toFixed(2);
           return {
             totalScore: 0,
-            deterministicScore: 0,
+            deterministicScore: undefined,
             hardGatesPassed: false,
             lowestComponents: [],
             components: [],
@@ -673,60 +754,125 @@ export async function executeRsiRun(options) {
           };
         }
 
-        samples.push(parseEvaluationStdout(procRes.stdout, splitKind));
+        // 전용 결과 파일(result.json)이 생성됐으면 우선 읽고, 없을 때만 비절단 단일 JSON stdout 허용
+        let rawPayloadText = "";
+        if (existsSync(resultFilePath)) {
+          try {
+            rawPayloadText = readRegularFileNoFollow(resultFilePath).buffer.toString("utf8");
+          } catch {
+            lastEvalDurationMs = +(performance.now() - evalStart).toFixed(2);
+            return {
+              totalScore: 0,
+              deterministicScore: undefined,
+              hardGatesPassed: false,
+              lowestComponents: [],
+              components: [],
+              metricVector: {},
+            };
+          }
+        } else {
+          if (procRes.truncated) {
+            lastEvalDurationMs = +(performance.now() - evalStart).toFixed(2);
+            return {
+              totalScore: 0,
+              deterministicScore: undefined,
+              hardGatesPassed: false,
+              lowestComponents: [],
+              components: [],
+              metricVector: {},
+            };
+          }
+          rawPayloadText = procRes.stdout;
+        }
+
+        samples.push(parseStrictEvaluationJson(rawPayloadText, splitKind));
       }
 
       lastEvalDurationMs = +(performance.now() - evalStart).toFixed(2);
 
-      if (
-        samples.some(
-          (s) => !s.hardGatesPassed || typeof s.totalScore !== "number" || !Number.isFinite(s.totalScore)
-        )
-      ) {
-        return {
-          totalScore: 0,
-          deterministicScore: 0,
-          hardGatesPassed: false,
-          lowestComponents: samples[0]?.lowestComponents || [],
-          components: samples[0]?.components || [],
-          metricVector: samples[0]?.metricVector || {},
-        };
+      // noiseRuns 전수 샘플 계약 및 유한 점수 검증 (Astra M3)
+      for (const s of samples) {
+        if (
+          !s.valid ||
+          !s.hardGatesPassed ||
+          typeof s.totalScore !== "number" ||
+          !Number.isFinite(s.totalScore)
+        ) {
+          return {
+            totalScore: 0,
+            deterministicScore: undefined,
+            hardGatesPassed: false,
+            lowestComponents: samples[0]?.lowestComponents || [],
+            components: samples[0]?.components || [],
+            metricVector: samples[0]?.metricVector || {},
+          };
+        }
+        if (
+          splitKind === "train" &&
+          contract.evaluation.requireDeterministicGain &&
+          (typeof s.deterministicScore !== "number" || !Number.isFinite(s.deterministicScore))
+        ) {
+          return {
+            totalScore: s.totalScore,
+            deterministicScore: undefined,
+            hardGatesPassed: true,
+            lowestComponents: s.lowestComponents,
+            components: s.components,
+            metricVector: s.metricVector,
+          };
+        }
       }
 
-      const first = samples[0];
-      const observedMetricIds = Object.keys(first.metricVector);
+      // 전수 샘플 지표 집합 일치 및 pinnedMetricIds 불변성 검증
       if (splitKind === "train") {
-        if (!pinnedMetricIds && observedMetricIds.length > 0) {
-          pinnedMetricIds = new Set(observedMetricIds);
-        } else if (pinnedMetricIds && pinnedMetricIds.size > 0) {
-          const sameSize = observedMetricIds.length === pinnedMetricIds.size;
-          const allPresent =
-            sameSize && observedMetricIds.every((id) => pinnedMetricIds?.has(id));
-          if (!allPresent) {
+        const firstKeys = Object.keys(samples[0].metricVector).sort();
+        if (!pinnedMetricIds) {
+          if (firstKeys.length > 0) {
+            pinnedMetricIds = new Set(firstKeys);
+          }
+        }
+        for (const s of samples) {
+          const curKeys = Object.keys(s.metricVector).sort();
+          if (pinnedMetricIds) {
+            const sameLen = curKeys.length === pinnedMetricIds.size;
+            const allMatch = sameLen && curKeys.every((k) => pinnedMetricIds?.has(k));
+            if (!allMatch) {
+              return {
+                totalScore: 0,
+                deterministicScore: undefined,
+                hardGatesPassed: false,
+                failedGates: ["METRIC_SET_CHANGED"],
+                lowestComponents: samples[0].lowestComponents,
+                components: samples[0].components,
+                metricVector: s.metricVector,
+              };
+            }
+          } else if (curKeys.length !== firstKeys.length || curKeys.some((k, idx) => k !== firstKeys[idx])) {
             return {
               totalScore: 0,
-              deterministicScore: 0,
+              deterministicScore: undefined,
               hardGatesPassed: false,
               failedGates: ["METRIC_SET_CHANGED"],
-              lowestComponents: first.lowestComponents,
-              components: first.components,
-              metricVector: first.metricVector,
+              lowestComponents: samples[0].lowestComponents,
+              components: samples[0].components,
+              metricVector: s.metricVector,
             };
           }
         }
       }
 
+      const first = samples[0];
       const medTotal = median(samples.map((s) => s.totalScore));
       const allHaveDet = samples.every(
         (s) => typeof s.deterministicScore === "number" && Number.isFinite(s.deterministicScore)
       );
       const medDet = allHaveDet
         ? median(samples.map((s) => /** @type {number} */ (s.deterministicScore)))
-        : null;
+        : undefined;
 
       return {
         totalScore: medTotal,
-        deterministicScore: medDet ?? undefined,
+        deterministicScore: medDet,
         hardGatesPassed: true,
         lowestComponents: first.lowestComponents,
         components: first.components,
@@ -734,7 +880,6 @@ export async function executeRsiRun(options) {
       };
     };
 
-    // 기준선 평가 전 잠금 무결성 1회 선검증
     const initialLockVerify = verifyProgramLock(programLock, {
       worktree: wtInfo.worktree,
       hardenedGit,
@@ -749,7 +894,7 @@ export async function executeRsiRun(options) {
       };
     }
 
-    // 7. 변이 어댑터 생성 ({EVAL_DIR} 치환 및 /tmp 하위 외부 실행 스크립트 읽기 전용 바인드 지원)
+    // 7. 변이 어댑터 생성 (Holdout 3경로 전수 은닉 보장)
     const resolveMutArgv = (rawArr) =>
       (rawArr || []).map((tok) => String(tok).replaceAll("{EVAL_DIR}", programLock.evalDir));
 
@@ -761,7 +906,10 @@ export async function executeRsiRun(options) {
     const extraMutRoBinds = [];
     for (const tok of resolvedMutArgv || resolvedMutTemplate || []) {
       if (tok.startsWith("/tmp/") && existsSync(tok) && !tok.startsWith(`${runDir}${path.sep}`)) {
-        extraMutRoBinds.push(tok);
+        // 외부 제안기 스크립트가 Holdout 경로가 아닐 때만 읽기 바인드
+        if (!allSecretHoldoutPaths.some((hp) => tok === hp || tok.startsWith(`${hp}${path.sep}`))) {
+          extraMutRoBinds.push(tok);
+        }
       }
       if (tok.startsWith(programLock.evalDir) && existsSync(programLock.evalDir)) {
         extraMutRoBinds.push(programLock.evalDir);
@@ -775,6 +923,8 @@ export async function executeRsiRun(options) {
           shareNet: contract.mutation.network === "shared",
           runDir,
           holdoutDir: effectiveHoldoutDir,
+          holdoutSnapDir: programLock.holdoutSnapDir,
+          externalHoldoutPaths: allSecretHoldoutPaths,
           roBinds: [...new Set(extraMutRoBinds)],
         }
       : null;
@@ -842,6 +992,8 @@ export async function executeRsiRun(options) {
         startedAtKst: formatKstTimestamp(),
         baseline: {
           train: trainBase.totalScore,
+          deterministic:
+            typeof trainBase.deterministicScore === "number" ? trainBase.deterministicScore : null,
           holdout: holdoutBase ? holdoutBase.totalScore : null,
           holdoutPassed: holdoutBase ? holdoutBase.hardGatesPassed : null,
           metricVector: baselineMetricVector,
@@ -881,6 +1033,19 @@ export async function executeRsiRun(options) {
         evaluateTrain: async () => {
           const res = await invokeEvalSpec(contract.evaluation.train, "train");
           if (!baselineEvaluated) {
+            if (
+              res.hardGatesPassed &&
+              contract.evaluation.requireDeterministicGain &&
+              (typeof res.deterministicScore !== "number" || !Number.isFinite(res.deterministicScore))
+            ) {
+              const err = /** @type {Error & { code: string }} */ (
+                new Error(
+                  "기준선(Baseline) 평가 결과에 필수 deterministicScore가 누락되어 등반을 시작할 수 없습니다."
+                )
+              );
+              err.code = "MISSING_BASELINE_DETERMINISTIC_SCORE";
+              throw err;
+            }
             cachedInitialTrain = res;
             if (!contract.evaluation.holdout && res.hardGatesPassed) {
               baselineEvaluated = true;
@@ -1015,7 +1180,7 @@ export async function executeRsiRun(options) {
       return {
         ok: false,
         exitCode: 2,
-        code: "BASELINE_OR_LOOP_FAILED",
+        code: err?.code || "BASELINE_OR_LOOP_FAILED",
         error: err instanceof Error ? err.message : String(err),
         runId,
       };
@@ -1044,12 +1209,22 @@ export async function executeRsiRun(options) {
       "GIT_CONTROL_TAMPERED",
       "SENTINEL_TAMPERED",
       "EVALUATOR_RUNTIME_TAMPERED",
+      "IGNORED_TREE_CORRUPTED",
+      "WORKSPACE_RECOVERY_FAILED",
+      "LINGERING_MUTATION_PROCESS",
     ]);
     const tamperedStopped = tamperedStopReasons.has(summary.stopReason);
 
+    // 전 회차가 예외(ITERATION_EXCEPTION / STOPPED_ERROR_BUDGET)로 끝난 경우 정상 완료(0)와 명확히 구분 (Blocker C1)
+    const allIterationsErrored =
+      summary.stopReason === "STOPPED_ERROR_BUDGET" ||
+      (summary.iterationsRun > 0 && summary.errorCount === summary.iterationsRun);
+
+    const exitCode = tamperedStopped ? 3 : allIterationsErrored ? 1 : 0;
+
     return {
-      ok: !tamperedStopped,
-      exitCode: tamperedStopped ? 3 : 0,
+      ok: exitCode === 0,
+      exitCode,
       runId,
       lineageId,
       project: contract.project,
@@ -1070,13 +1245,13 @@ export async function executeRsiRun(options) {
       ledgerPath,
     };
   } finally {
-    wtLock.release();
+    await wtLock.release();
   }
 }
 
 /**
- * 런 디렉터리(`program.lock.json`, 스냅샷, 패치 해시, 원장 v2)의 사후 무결성을 검증한다.
- * @param {{ runDir: string, worktree?: string }} options
+ * 런 디렉터리(`program.lock.json`, 잠금 해시 자체, 비어 있지 않은 스냅샷, 필수 원장 v2, 패치 해시)의 사후 무결성을 엄격 검증한다.
+ * @param {{ runDir: string, worktree?: string, allowMissingLedger?: boolean }} options
  */
 export function verifyRunDirectory(options) {
   const runDir = path.resolve(options.runDir);
@@ -1087,6 +1262,7 @@ export function verifyRunDirectory(options) {
     return {
       ok: false,
       exitCode: 2,
+      lockSha256: null,
       issues: [`program.lock.json 파일을 찾을 수 없습니다: ${lockJsonPath}`],
     };
   }
@@ -1100,14 +1276,46 @@ export function verifyRunDirectory(options) {
     return {
       ok: false,
       exitCode: 2,
+      lockSha256: null,
       issues: [`program.lock.json 읽기 실패: ${err instanceof Error ? err.message : String(err)}`],
     };
   }
 
-  // 스냅샷 파일 재해시 검사
-  for (const [key, spec] of Object.entries(lockData.files || {})) {
+  if (!lockData || typeof lockData !== "object" || lockData.schema !== "rsi-program-lock/1") {
+    issues.push("유효한 rsi-program-lock/1 스키마가 아닙니다.");
+  }
+  if (typeof lockData?.lockSha256 !== "string" || !/^[a-f0-9]{64}$/i.test(lockData.lockSha256)) {
+    issues.push("lockSha256 해시가 누락되었거나 형식이 유효하지 않습니다.");
+  }
+  const fileEntries =
+    lockData && lockData.files && typeof lockData.files === "object" && !Array.isArray(lockData.files)
+      ? Object.entries(lockData.files)
+      : [];
+  if (fileEntries.length === 0) {
+    issues.push("잠금 매니페스트(files)가 비어 있습니다.");
+  }
+
+  // 잠금 파일 자체의 내용 재해시 대조
+  if (issues.length === 0) {
+    try {
+      const recomputedLockSha = computeLockDigestSha256(lockData);
+      if (recomputedLockSha !== lockData.lockSha256) {
+        issues.push(
+          `program.lock.json 자체 해시 불일치(expected=${lockData.lockSha256}, actual=${recomputedLockSha})`
+        );
+      }
+    } catch (err) {
+      issues.push(`잠금 다이제스트 재계산 실패: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  // 스냅샷 파일 재해시 및 읽기 전용 모드 검사
+  for (const [key, spec] of fileEntries) {
     try {
       const snap = readRegularFileNoFollow(spec.snapshotPath);
+      if ((snap.mode & 0o222) !== 0) {
+        issues.push(`스냅샷 파일 쓰기 비트 노출: ${key}`);
+      }
       if (sha256Hex(snap.buffer) !== spec.sha256) {
         issues.push(`스냅샷 해시 불일치: ${key}`);
       }
@@ -1116,7 +1324,6 @@ export function verifyRunDirectory(options) {
     }
   }
 
-  // worktree가 함께 주어지면 3면 검증 수행
   if (options.worktree) {
     const fullCheck = verifyProgramLock(lockData, { worktree: options.worktree });
     if (!fullCheck.intact) {
@@ -1124,12 +1331,23 @@ export function verifyRunDirectory(options) {
     }
   }
 
-  // 원장 및 패치 무결성 검사
-  if (existsSync(ledgerPath)) {
+  // 원장 필수 존재 및 패치 무결성 검사 (Astra M5)
+  if (!existsSync(ledgerPath)) {
+    if (!options.allowMissingLedger) {
+      issues.push(`필수 실행 원장(ledger.jsonl)이 존재하지 않습니다: ${ledgerPath}`);
+    }
+  } else {
     const { records, corruptLines } = readRsiLedger(ledgerPath);
     if (corruptLines > 0) {
       issues.push(`원장에 손상된 JSONL 행이 ${corruptLines}건 존재합니다.`);
     }
+    const startRecs = records.filter((r) => r.type === "run_start");
+    if (startRecs.length !== 1) {
+      issues.push(`원장 내 유효한 단일 run_start 레코드가 없습니다(발견=${startRecs.length}건).`);
+    } else if (lockData?.lockSha256 && startRecs[0].lockSha256 !== lockData.lockSha256) {
+      issues.push("원장 run_start.lockSha256과 program.lock.json이 일치하지 않습니다.");
+    }
+
     for (const rec of records) {
       if (rec.type === "iteration" && rec.patchPath && rec.patchSha256) {
         const absPatch = path.join(runDir, rec.patchPath);
@@ -1149,7 +1367,7 @@ export function verifyRunDirectory(options) {
     ok: issues.length === 0,
     exitCode: issues.length === 0 ? 0 : 2,
     runDir,
-    lockSha256: lockData.lockSha256 ?? null,
+    lockSha256: lockData?.lockSha256 ?? null,
     issues,
   };
 }
@@ -1202,8 +1420,6 @@ export function buildRunDigestFromDir(options) {
 
 /**
  * CLI 인자에서 플래그 값을 추출한다.
- * @param {string[]} args
- * @param {string} flag
  */
 function getOpt(args, flag) {
   const idx = args.indexOf(flag);
@@ -1225,7 +1441,7 @@ export async function main(argv = process.argv.slice(2)) {
         "  rsi-runner run     --worktree <abs> --program-ref <sha>:<path> [--run-id <id>] [--state-dir <abs>]",
         "                     [--run-dir <abs>] [--holdout-dir <abs>] [--max-iterations <N>] [--dry-run]",
         "                     [--allow-unsandboxed] [--compact]",
-        "  rsi-runner verify  --run-dir <abs> [--worktree <abs>] [--compact]",
+        "  rsi-runner verify  --run-dir <abs> [--worktree <abs>] [--allow-missing-ledger] [--compact]",
         "  rsi-runner recover --run-dir <abs> [--worktree <abs>] [--compact]",
         "  rsi-runner digest  --run-dir <abs> [--label <이름>] [--compact]",
       ].join("\n")
@@ -1317,6 +1533,7 @@ export async function main(argv = process.argv.slice(2)) {
     const res = verifyRunDirectory({
       runDir,
       worktree: getOpt(argv, "--worktree"),
+      allowMissingLedger: argv.includes("--allow-missing-ledger"),
     });
     emit(res);
     return res.exitCode;
@@ -1329,6 +1546,15 @@ export async function main(argv = process.argv.slice(2)) {
       return 2;
     }
     const ledgerPath = path.join(path.resolve(runDir), "ledger.jsonl");
+    if (!existsSync(ledgerPath)) {
+      emit({
+        ok: false,
+        status: "quarantined",
+        code: "LEDGER_MISSING",
+        error: `복구 대상 원장을 찾을 수 없습니다: ${ledgerPath}`,
+      });
+      return 4;
+    }
     const { records } = readRsiLedger(ledgerPath);
     const startRec = records.find((r) => r.type === "run_start");
     const wtPath = getOpt(argv, "--worktree") || startRec?.worktree;

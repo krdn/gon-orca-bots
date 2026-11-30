@@ -2,13 +2,14 @@
 /**
  * 경계 강제 자식 프로세스 실행기 · `bwrap` 커널 샌드박스 · 변이 어댑터 모듈 (`rsi-exec.mjs`).
  *
- * 핵심 불변식:
- * 1. `runBoundedProcess`: `shell: false`, `detached: true` 프로세스 그룹 실행, `performance.now()` 단조 시계 타임아웃,
- *    stdout/stderr 바이트 상한 절단(또는 즉시 실패), `process.kill(-pid, "SIGTERM")` -> 유예 후 `SIGKILL` 및 `finally` 그룹 소거.
- * 2. `detectSandbox` & `buildBwrapArgs`: `--ro-bind / /` 읽기 전용 루트 위에 오직 대상 워크트리만 쓰기 바인드하고
- *    `.git` 포인터는 읽기 전용 고정, 자격증명·봇 홈·D-Bus·런/Holdout 상태 경로를 마스킹하며 PID/IPC/UTS/(선택)NET 네임스페이스를 분리한다.
- * 3. `buildMutationEnv`: `buildSafeExecEnv` 기반 위에 Git 하드닝 env를 주입하고 `GH_*`/`GITHUB_*`/`ORCA_*`/`SSH_AUTH_SOCK`/`NODE_OPTIONS` 등을 원천 차단한다.
- * 4. 3종 변이 어댑터(`patch-json` · `command` · `agent-cli`)를 단일 안전 실행 계층 위에서 일관되게 구동한다.
+ * 핵심 불변식 (2차 적대적 교차 감사 보완):
+ * 1. `runBoundedProcess`: `shell: false`, `detached: true` 프로세스 그룹 실행, 단조 시계 타임아웃,
+ *    stdout/stderr 바이트 상한 절단, 그룹 종료 `await` 완료 확인 및 비좀비 잔류 프로세스(`lingeringProcesses`) 보고.
+ * 2. `buildBwrapArgs` 마운트 순서 & 호스트 소켓 차단:
+ *    - `--ro-bind / /` → 부모 컨테이너 은닉 → `roBinds` → `writable` 바인드 → **맨 마지막에 `/run`(및 `/var/run`) 소켓 전체 tmpfs 마스킹,
+ *      모든 비-조상 `hidePaths`(Holdout 원본·스냅샷·민감 `$HOME` 경로; 심볼릭 링크는 실경로 해석 마스킹), `node_modules` 읽기 전용 잠금, `.git` 읽기 전용 바인드** 순서로 배치해
+ *      상위 바인드가 은닉 경계를 절대 덮어쓰지 못하게 하고 `docker.sock`·`systemd`·`keyring` 접근을 원천 차단한다.
+ * 3. `buildMutationEnv`: `TMPDIR="/tmp"` 고정 및 `GH_*`/`GITHUB_*`/`ORCA_*`/`SSH_AUTH_SOCK`/`NODE_OPTIONS` 차단.
  */
 
 import { spawn, spawnSync } from "node:child_process";
@@ -18,6 +19,7 @@ import {
   lstatSync,
   mkdirSync,
   readdirSync,
+  readFileSync,
   realpathSync,
   writeFileSync,
 } from "node:fs";
@@ -51,31 +53,69 @@ export const DEFAULT_MAX_STDOUT_BYTES = 2 * 1024 * 1024;
 export const DEFAULT_MAX_STDERR_BYTES = 512 * 1024;
 
 /**
- * 샌드박스 내부에서 반드시 가려야 하는 기본 민감·상태 경로 목록을 생성한다.
+ * 샌드박스 내부에서 반드시 가려야 하는 기본 민감 자격증명·호스트 소켓·상태 경로 목록을 생성한다.
  *
  * @param {{
  *   homeDir?: string,
  *   uid?: number,
  *   runDir?: string | null,
  *   holdoutDir?: string | null,
+ *   holdoutSnapDir?: string | null,
+ *   externalHoldoutPaths?: string[],
  * }} [opts]
  * @returns {string[]}
  */
 export function getDefaultSandboxHidePaths(opts = {}) {
   const homeDir = path.resolve(opts.homeDir || process.env.GON_ORCA_BOTS_HOME || os.homedir());
-  const uid = typeof opts.uid === "number" ? opts.uid : typeof process.getuid === "function" ? process.getuid() : 1000;
+  const uid =
+    typeof opts.uid === "number"
+      ? opts.uid
+      : typeof process.getuid === "function"
+        ? process.getuid()
+        : 1000;
+
   const list = [
+    "/run",
+    `/run/user/${uid}`,
+    `/run/user/${uid}/bus`,
     path.join(homeDir, ".config/gh"),
+    path.join(homeDir, ".config/orca"),
+    path.join(homeDir, ".config/rclone"),
+    path.join(homeDir, ".config/gcloud"),
     path.join(homeDir, ".git-credentials"),
+    path.join(homeDir, ".netrc"),
+    path.join(homeDir, ".npmrc"),
     path.join(homeDir, ".ssh"),
     path.join(homeDir, ".gnupg"),
+    path.join(homeDir, ".aws"),
+    path.join(homeDir, ".azure"),
+    path.join(homeDir, ".kube"),
+    path.join(homeDir, ".docker"),
+    path.join(homeDir, ".claude"),
+    path.join(homeDir, ".gemini"),
     path.join(homeDir, ".orca"),
     path.join(homeDir, ".codex"),
-    `/run/user/${uid}/bus`,
     path.join(homeDir, ".local/state/gon-orca-bots"),
   ];
+
+  // /var/run이 /run의 심볼릭 링크가 아닌 독립 디렉터리인 시스템 대비
+  try {
+    if (existsSync("/var/run")) {
+      const realVarRun = realpathSync("/var/run");
+      if (realVarRun !== "/run") {
+        list.push(realVarRun);
+      }
+    }
+  } catch {
+    // 무시
+  }
+
   if (opts.runDir) list.push(path.resolve(opts.runDir));
   if (opts.holdoutDir) list.push(path.resolve(opts.holdoutDir));
+  if (opts.holdoutSnapDir) list.push(path.resolve(opts.holdoutSnapDir));
+  for (const ext of opts.externalHoldoutPaths || []) {
+    if (ext) list.push(path.resolve(ext));
+  }
   return [...new Set(list)];
 }
 
@@ -99,6 +139,8 @@ export function detectSandbox(options = {}) {
       "/proc",
       "--tmpfs",
       "/tmp",
+      "--tmpfs",
+      "/run",
       "--unshare-pid",
       "--unshare-ipc",
       "--unshare-uts",
@@ -141,24 +183,76 @@ export function detectSandbox(options = {}) {
 }
 
 /**
+ * 단일 은닉 대상 경로를 `bwrap` 마운트 인자로 변환한다.
+ * 심볼릭 링크인 경우 끊어진 링크 생성 오류를 피하기 위해 `realpathSync` 실경로를 해석해 마스킹한다.
+ *
+ * @param {string} hideAbs
+ * @param {boolean} assumeExistingDirs
+ * @returns {string[]}
+ */
+function buildSingleHideMountArgs(hideAbs, assumeExistingDirs) {
+  if (assumeExistingDirs) {
+    return ["--tmpfs", hideAbs];
+  }
+
+  let lst = null;
+  try {
+    lst = lstatSync(hideAbs);
+  } catch {
+    return [];
+  }
+
+  if (lst.isSymbolicLink()) {
+    let realTarget = null;
+    try {
+      realTarget = realpathSync(hideAbs);
+    } catch {
+      // 끊어진 심볼릭 링크는 이미 읽을 대상이 없으므로 마운트 불필요
+      return [];
+    }
+    let targetStat = null;
+    try {
+      targetStat = lstatSync(realTarget);
+    } catch {
+      return [];
+    }
+    if (targetStat.isDirectory()) {
+      return ["--tmpfs", realTarget];
+    }
+    return ["--ro-bind", "/dev/null", realTarget];
+  }
+
+  if (lst.isDirectory()) {
+    return ["--tmpfs", hideAbs];
+  }
+  return ["--ro-bind", "/dev/null", hideAbs];
+}
+
+/**
  * `bwrap` 커널 격리 실행 인자 배열을 생성한다.
  *
- * - 루트 파일시스템은 `--ro-bind / /`로 읽기 전용 고정한다.
- * - `readOnlyWorktree: false`(기본 변이 모드)일 때만 `worktree`를 쓰기 바인드하고, `worktree/.git`은 항상 읽기 전용으로 재바인드한다.
- * - `hidePaths` 중 실제 호스트에 존재하는 디렉터리는 `--tmpfs`, 파일·소켓·심볼릭 링크는 `--ro-bind /dev/null`로 마스킹한다
- *   (`--ro-bind / /` 아래에서 미존재 경로에 `--tmpfs` mkdir를 시도해 실패하는 커널 제약을 방지하며, `assumeExistingDirs: true`일 때는 정적 테스트용으로 모두 `--tmpfs`를 생성한다).
+ * 마운트 순서 불변식:
+ * 1. `--ro-bind / /` · `/dev` · `/proc` · `--tmpfs /tmp`
+ * 2. 노출 대상(`roBinds` · `writableExtra` · `worktree`)의 직계/간접 부모인 컨테이너 `hidePaths`(예: `<runDir>`)를 먼저 `--tmpfs`로 비움
+ * 3. `roBinds` 읽기 전용 마운트
+ * 4. `worktree` 및 `writableExtra` 마운트
+ * 5. **맨 마지막 봉인**: `/run`(호스트 `docker.sock`·`systemd`·`keyring`·`bus` 소켓 전수 차단),
+ *    모든 비-조상 `hidePaths`(Holdout 원본·스냅샷·민감 `$HOME` 경로), 워크트리 `node_modules` 읽기 전용 보호, `worktree/.git` 읽기 전용 잠금!
  *
  * @param {{
  *   worktree: string,
  *   readOnlyWorktree?: boolean,
+ *   protectWorktreeNodeModules?: boolean,
  *   writableExtra?: string[],
  *   roBinds?: string[],
  *   hidePaths?: string[],
+ *   externalHoldoutPaths?: string[],
  *   shareNet?: boolean,
  *   homeDir?: string,
  *   uid?: number,
  *   runDir?: string | null,
  *   holdoutDir?: string | null,
+ *   holdoutSnapDir?: string | null,
  *   assumeExistingDirs?: boolean,
  * }} profile
  * @returns {string[]}
@@ -167,20 +261,62 @@ export function buildBwrapArgs(profile) {
   if (!profile || typeof profile.worktree !== "string" || !profile.worktree.trim()) {
     throw new Error("buildBwrapArgs: worktree 절대 경로가 필요합니다.");
   }
-  const worktreeAbs = existsSync(profile.worktree)
-    ? realpathSync(path.resolve(profile.worktree))
-    : path.resolve(profile.worktree);
+  const assumeExisting = Boolean(profile.assumeExistingDirs);
+  const worktreeAbs =
+    !assumeExisting && existsSync(profile.worktree)
+      ? realpathSync(path.resolve(profile.worktree))
+      : path.resolve(profile.worktree);
   const dotGitAbs = path.join(worktreeAbs, ".git");
   const readOnlyWorktree = Boolean(profile.readOnlyWorktree);
   const shareNet = Boolean(profile.shareNet);
+  const protectNodeModules = profile.protectWorktreeNodeModules ?? true;
+
+  const explicitRoBinds = (profile.roBinds || [])
+    .filter(Boolean)
+    .map((p) => (!assumeExisting && existsSync(p) ? realpathSync(path.resolve(p)) : path.resolve(p)));
+  const explicitRwBinds = (profile.writableExtra || [])
+    .filter(Boolean)
+    .map((p) => (!assumeExisting && existsSync(p) ? realpathSync(path.resolve(p)) : path.resolve(p)));
+
+  const exposedTargets = [worktreeAbs, ...explicitRoBinds, ...explicitRwBinds];
+  const exposedSet = new Set(exposedTargets);
 
   const defaultHides = getDefaultSandboxHidePaths({
     homeDir: profile.homeDir,
     uid: profile.uid,
     runDir: profile.runDir,
     holdoutDir: profile.holdoutDir,
+    holdoutSnapDir: profile.holdoutSnapDir,
+    externalHoldoutPaths: profile.externalHoldoutPaths,
   });
-  const mergedHidePaths = [...new Set([...defaultHides, ...(profile.hidePaths || [])])];
+  const mergedHidePaths = [...new Set([...defaultHides, ...(profile.hidePaths || [])])]
+    .filter(Boolean)
+    .map((p) => path.resolve(p));
+
+  // 조상 컨테이너(예: <runDir> 내부의 <runDir>/eval만 열어야 할 때)와 최종 덮어쓰기 은닉 경로 분리
+  /** @type {string[]} */
+  const ancestorContainerHides = [];
+  /** @type {string[]} */
+  const finalLeafHides = [];
+
+  for (const hideAbs of mergedHidePaths) {
+    // 명시적으로 노출 요청된 경로 자체는 가리지 않음(예: Holdout 평가 시 holdoutSnapDir가 roBinds에 있는 경우)
+    if (exposedSet.has(hideAbs)) continue;
+
+    // 워크트리가 은닉 경로 내부인 경우(예: /tmp 테스트 환경) 워크트리 보호를 위해 건너뜀
+    if (worktreeAbs === hideAbs || worktreeAbs.startsWith(`${hideAbs}${path.sep}`)) {
+      continue;
+    }
+
+    const isStrictAncestorOfExposed = exposedTargets.some((exp) =>
+      exp.startsWith(`${hideAbs}${path.sep}`)
+    );
+    if (isStrictAncestorOfExposed) {
+      ancestorContainerHides.push(hideAbs);
+    } else {
+      finalLeafHides.push(hideAbs);
+    }
+  }
 
   /** @type {string[]} */
   const args = [
@@ -195,72 +331,76 @@ export function buildBwrapArgs(profile) {
     "/tmp",
   ];
 
-  // 테스트 등에서 homeDir가 /tmp 하위에 생성된 경우에도 운영(/home/*)과 동일하게 읽기 전용 홈으로 먼저 바인드한다.
+  // 테스트 등에서 homeDir가 /tmp 하위에 생성된 경우 운영(/home/*)과 동일하게 읽기 전용 홈으로 먼저 바인드
   if (profile.homeDir) {
     const resolvedHome = path.resolve(profile.homeDir);
-    if (
-      resolvedHome.startsWith("/tmp/") &&
-      (profile.assumeExistingDirs || existsSync(resolvedHome))
-    ) {
+    if (resolvedHome.startsWith("/tmp/") && (assumeExisting || existsSync(resolvedHome))) {
       args.push("--ro-bind", resolvedHome, resolvedHome);
     }
   }
 
-  // 은닉 경로를 먼저 마스킹한 뒤 필요한 roBinds / writableExtra를 마운트해 런 전용 프롬프트 파일 등의 정밀 노출을 허용한다.
-  for (const rawHide of mergedHidePaths) {
-    if (!rawHide) continue;
-    const hideAbs = path.resolve(rawHide);
-    // 워크트리가 은닉 상위 경로 내부일 경우 워크트리를 가리지 않도록 보호
-    if (worktreeAbs === hideAbs || worktreeAbs.startsWith(`${hideAbs}${path.sep}`)) {
-      continue;
-    }
+  // 1단계: 노출할 하위 항목의 부모 컨테이너(예: <runDir>)를 먼저 빈 tmpfs로 초기화해 형제 비밀 파일(ledger/holdout-snap)을 제거
+  for (const ancHide of ancestorContainerHides) {
+    args.push(...buildSingleHideMountArgs(ancHide, assumeExisting));
+  }
 
-    if (profile.assumeExistingDirs) {
-      args.push("--tmpfs", hideAbs);
-      continue;
-    }
-
-    let lst = null;
-    try {
-      lst = lstatSync(hideAbs);
-    } catch {
-      lst = null;
-    }
-    if (!lst) {
-      // 호스트에 존재하지 않는 경로는 --ro-bind / / 아래에서 생성·열람 모두 불가능하므로 mkdir 오류 방지를 위해 생략
-      continue;
-    }
-    if (lst.isDirectory() && !lst.isSymbolicLink()) {
-      args.push("--tmpfs", hideAbs);
-    } else {
-      args.push("--ro-bind", "/dev/null", hideAbs);
+  // 2단계: 읽기 전용 추가 바인드 (roBinds)
+  for (const roAbs of explicitRoBinds) {
+    if (assumeExisting || existsSync(roAbs)) {
+      args.push("--ro-bind", roAbs, roAbs);
     }
   }
 
+  // 3단계: 워크트리 및 쓰기 가능 추가 바인드
   if (readOnlyWorktree) {
     args.push("--ro-bind", worktreeAbs, worktreeAbs);
   } else {
     args.push("--bind", worktreeAbs, worktreeAbs);
   }
 
-  if (profile.assumeExistingDirs || existsSync(dotGitAbs)) {
+  for (const rwAbs of explicitRwBinds) {
+    if (assumeExisting || existsSync(rwAbs)) {
+      args.push("--bind", rwAbs, rwAbs);
+    }
+  }
+
+  // 4단계(최종 봉인): 호스트 소켓(/run)·모든 비-조상 hidePaths(Holdout·자격증명)·node_modules·.git을 맨 마지막에 덮어써 우회 원천 차단!
+  for (const leafHide of finalLeafHides) {
+    // /run이 이미 finalLeafHides에 있을 때 /run/user/... 하위 중복 마운트로 인한 ENOENT 방지
+    if (leafHide.startsWith("/run/") && finalLeafHides.includes("/run") && !assumeExisting) {
+      continue;
+    }
+    args.push(...buildSingleHideMountArgs(leafHide, assumeExisting));
+  }
+
+  // shareNet: true(agent-cli)일 때 systemd-resolved stub DNS 설정 파일 단 1개만 읽기 전용 복원(소켓 노출 0건)
+  const stubResolv = "/run/systemd/resolve/stub-resolv.conf";
+  if (shareNet && !assumeExisting && existsSync(stubResolv)) {
+    try {
+      if (lstatSync(stubResolv).isFile()) {
+        args.push("--ro-bind", stubResolv, stubResolv);
+      }
+    } catch {
+      // 무시
+    }
+  }
+
+  // 변이 모드에서 기존 node_modules 디렉터리가 있으면 읽기 전용 잠금해 의존성 오염 원천 차단
+  if (!readOnlyWorktree && protectNodeModules && !assumeExisting) {
+    const wtNodeModules = path.join(worktreeAbs, "node_modules");
+    try {
+      const nmStat = lstatSync(wtNodeModules);
+      if (nmStat.isDirectory() && !nmStat.isSymbolicLink()) {
+        args.push("--ro-bind", wtNodeModules, wtNodeModules);
+      }
+    } catch {
+      // node_modules 부재 시 무시
+    }
+  }
+
+  // 워크트리 .git 포인터/디렉터리를 맨 마지막에 읽기 전용으로 고정
+  if (assumeExisting || existsSync(dotGitAbs)) {
     args.push("--ro-bind", dotGitAbs, dotGitAbs);
-  }
-
-  for (const roPath of profile.roBinds || []) {
-    if (!roPath) continue;
-    const abs = path.resolve(roPath);
-    if (profile.assumeExistingDirs || existsSync(abs)) {
-      args.push("--ro-bind", abs, abs);
-    }
-  }
-
-  for (const rwPath of profile.writableExtra || []) {
-    if (!rwPath) continue;
-    const abs = path.resolve(rwPath);
-    if (profile.assumeExistingDirs || existsSync(abs)) {
-      args.push("--bind", abs, abs);
-    }
   }
 
   args.push("--unshare-pid", "--unshare-ipc", "--unshare-uts");
@@ -272,7 +412,7 @@ export function buildBwrapArgs(profile) {
 }
 
 /**
- * 변이 또는 평가 자식 프로세스용 무자격증명·Git 하드닝 환경변수를 생성하고 금지 키 부재를 검증한다.
+ * 변이 또는 평가 자식 프로세스용 무자격증명·Git 하드닝 환경변수를 생성하고 `TMPDIR="/tmp"` 고정 및 금지 키 부재를 검증한다.
  *
  * @param {{
  *   kind?: "patch-json" | "command" | "agent-cli" | "eval",
@@ -292,10 +432,11 @@ export function buildMutationEnv(options = {}) {
   const env = {
     ...base,
     ...HARDENED_GIT_ENV_OVERRIDES,
+    // 호스트의 읽기 전용 외부 TMPDIR(예: /mnt/data/tmp) 상속으로 인한 mktemp 실패 방지
+    TMPDIR: options.tmpDir ? path.resolve(options.tmpDir) : "/tmp",
   };
 
   if (options.homeDir) env.HOME = path.resolve(options.homeDir);
-  if (options.tmpDir) env.TMPDIR = path.resolve(options.tmpDir);
 
   for (const key of options.passEnv || []) {
     const trimmedKey = String(key || "").trim();
@@ -324,7 +465,6 @@ export function buildMutationEnv(options = {}) {
     }
   }
 
-  // 최종 사후 검증: 혹시라도 금지 패턴 키가 남아 있으면 즉시 제거·차단
   for (const k of Object.keys(env)) {
     if (FORBIDDEN_MUTATION_ENV_RE.test(k)) {
       delete env[k];
@@ -335,14 +475,41 @@ export function buildMutationEnv(options = {}) {
 }
 
 /**
- * 프로세스 그룹(`-pid`)이 아직 살아 있는지 `kill(-pid, 0)`으로 확인한다.
- * @param {number} pid
+ * Linux `/proc` 및 `kill(-pgid, 0)`을 결합해 좀비(`Z`)가 아닌 살아 있는 프로세스가 프로세스 그룹에 남아 있는지 검사한다.
+ * @param {number} pgid
  * @returns {boolean}
  */
-export function isProcessGroupAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
+export function isProcessGroupAlive(pgid) {
+  if (!Number.isInteger(pgid) || pgid <= 0) return false;
+
+  if (existsSync("/proc")) {
+    try {
+      let anyNonZombie = false;
+      for (const ent of readdirSync("/proc")) {
+        if (!/^\d+$/.test(ent)) continue;
+        try {
+          const statRaw = readFileSync(`/proc/${ent}/stat`, "utf8");
+          const closeParen = statRaw.lastIndexOf(")");
+          if (closeParen === -1) continue;
+          const fields = statRaw.slice(closeParen + 2).trim().split(/\s+/);
+          const state = fields[0]; // R, S, D, T, Z 등
+          const procPgid = Number(fields[2]);
+          if (procPgid === pgid && state !== "Z" && state !== "X") {
+            anyNonZombie = true;
+            break;
+          }
+        } catch {
+          // 스캔 도중 종료된 프로세스 무시
+        }
+      }
+      return anyNonZombie;
+    } catch {
+      // /proc 읽기 실패 시 kill 폴백
+    }
+  }
+
   try {
-    process.kill(-pid, 0);
+    process.kill(-pgid, 0);
     return true;
   } catch (err) {
     return Boolean(err && typeof err === "object" && err.code === "EPERM");
@@ -358,39 +525,63 @@ function sleepMs(ms) {
 }
 
 /**
- * 프로세스 그룹 전체에 `SIGTERM` 후 유예 시간 뒤 `SIGKILL`을 전송해 잔류 후손 프로세스를 완전 소거한다.
+ * 프로세스 그룹 전체에 `SIGTERM` 후 유예 시간 뒤 `SIGKILL`을 전송하고 생존 소멸 여부를 확인해 반환한다.
+ * `ESRCH` 외의 오류는 `killError`로 보존한다.
  *
- * @param {number | undefined} pid
+ * @param {number | undefined | null} pid
  * @param {number} [graceMs]
+ * @returns {Promise<{ lingering: boolean, killError: string | null }>}
  */
 export async function killProcessGroup(pid, graceMs = 1500) {
-  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return;
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) {
+    return { lingering: false, killError: null };
+  }
+
+  /** @type {string | null} */
+  let killError = null;
+
   try {
     process.kill(-pid, "SIGTERM");
-  } catch {
-    return;
+  } catch (err) {
+    if (err && typeof err === "object" && err.code === "ESRCH") {
+      return { lingering: false, killError: null };
+    }
+    killError = err instanceof Error ? err.message : String(err);
   }
 
   const deadline = performance.now() + Math.max(20, graceMs);
   while (performance.now() < deadline) {
-    if (!isProcessGroupAlive(pid)) return;
-    await sleepMs(25);
+    if (!isProcessGroupAlive(pid)) {
+      return { lingering: false, killError };
+    }
+    await sleepMs(20);
   }
 
   try {
     process.kill(-pid, "SIGKILL");
-  } catch {
-    return;
+  } catch (err) {
+    if (!(err && typeof err === "object" && err.code === "ESRCH")) {
+      killError = killError || (err instanceof Error ? err.message : String(err));
+    }
   }
 
-  const hardDeadline = performance.now() + 300;
-  while (performance.now() < hardDeadline && isProcessGroupAlive(pid)) {
+  const hardDeadline = performance.now() + 400;
+  while (performance.now() < hardDeadline) {
+    if (!isProcessGroupAlive(pid)) {
+      return { lingering: false, killError };
+    }
     await sleepMs(15);
   }
+
+  return {
+    lingering: isProcessGroupAlive(pid),
+    killError,
+  };
 }
 
 /**
  * 시간·출력 바이트·프로세스 그룹 수명이 엄격히 제한된 단일 자식 프로세스를 실행한다.
+ * 종료 시 비동기 그룹 정리 작업을 반드시 `await`로 완료 확인하고 `lingeringProcesses` 여부를 반환한다.
  *
  * @param {{
  *   argv: string[],
@@ -412,6 +603,8 @@ export async function killProcessGroup(pid, graceMs = 1500) {
  *   signal: string | null,
  *   timedOut: boolean,
  *   truncated: boolean,
+ *   lingeringProcesses: boolean,
+ *   killError: string | null,
  *   durationMs: number,
  *   stdout: string,
  *   stderr: string,
@@ -433,7 +626,10 @@ export async function runBoundedProcess(spec) {
   }
 
   const cwd = path.resolve(spec.cwd);
-  const env = spec.env ?? buildMutationEnv();
+  const baseEnv = spec.env ?? buildMutationEnv();
+  // 샌드박스 내부에서는 /tmp가 전용 tmpfs이므로 TMPDIR="/tmp"를 항상 보장
+  const env = spec.sandbox ? { ...baseEnv, TMPDIR: "/tmp" } : baseEnv;
+
   const maxStdinBytes = spec.maxStdinBytes ?? DEFAULT_MAX_STDIN_BYTES;
   const maxStdoutBytes = spec.maxOutputBytes ?? spec.maxStdoutBytes ?? DEFAULT_MAX_STDOUT_BYTES;
   const maxStderrBytes = spec.maxOutputBytes ?? spec.maxStderrBytes ?? DEFAULT_MAX_STDERR_BYTES;
@@ -465,7 +661,8 @@ export async function runBoundedProcess(spec) {
   const pid = typeof child.pid === "number" ? child.pid : null;
   let timedOut = false;
   let truncated = false;
-  let abortTriggered = false;
+  /** @type {Promise<{ lingering: boolean, killError: string | null }> | null} */
+  let abortPromise = null;
 
   /** @type {Buffer[]} */
   const outChunks = [];
@@ -475,11 +672,8 @@ export async function runBoundedProcess(spec) {
   let errBytes = 0;
 
   const triggerGroupAbort = () => {
-    if (abortTriggered) return;
-    abortTriggered = true;
-    if (pid) {
-      void killProcessGroup(pid, killGraceMs);
-    }
+    if (abortPromise) return;
+    abortPromise = killProcessGroup(pid, killGraceMs);
   };
 
   child.stdout.on("data", (/** @type {Buffer} */ chunk) => {
@@ -536,6 +730,9 @@ export async function runBoundedProcess(spec) {
   let signal = null;
   /** @type {Error | null} */
   let spawnError = null;
+  let lingeringProcesses = false;
+  /** @type {string | null} */
+  let killError = null;
 
   try {
     await new Promise((resolve) => {
@@ -551,17 +748,24 @@ export async function runBoundedProcess(spec) {
     });
   } finally {
     clearTimeout(timeoutHandle);
-    // 부모가 먼저 종료하고 백그라운드 후손이 그룹에 남아 있는 경우를 원천 제거
+    if (abortPromise) {
+      const abortRes = await abortPromise;
+      lingeringProcesses = abortRes.lingering;
+      killError = abortRes.killError;
+    }
     if (pid) {
       try {
         process.kill(-pid, "SIGKILL");
-      } catch {
-        // ESRCH 정상 종료 상태
+      } catch (err) {
+        if (!(err && typeof err === "object" && err.code === "ESRCH")) {
+          killError = killError || (err instanceof Error ? err.message : String(err));
+        }
       }
-      const cleanupDeadline = performance.now() + 200;
+      const cleanupDeadline = performance.now() + 300;
       while (performance.now() < cleanupDeadline && isProcessGroupAlive(pid)) {
-        await sleepMs(10);
+        await sleepMs(15);
       }
+      lingeringProcesses = isProcessGroupAlive(pid);
     }
   }
 
@@ -577,6 +781,8 @@ export async function runBoundedProcess(spec) {
     signal,
     timedOut,
     truncated,
+    lingeringProcesses,
+    killError,
     durationMs,
     stdout: Buffer.concat(outChunks).toString("utf8"),
     stderr: Buffer.concat(errChunks).toString("utf8"),
@@ -631,6 +837,28 @@ function collectAllowedReadableFiles(worktree, allowedPatterns, forbiddenPattern
 }
 
 /**
+ * 제안기에 전달할 하위 지표 요약을 안전한 스칼라 화이트리스트 구조로 정화한다.
+ * @param {unknown} rawList
+ */
+function sanitizeLowestComponentsForProposer(rawList) {
+  if (!Array.isArray(rawList)) return [];
+  return rawList.slice(0, 5).map((c) => ({
+    id:
+      c && typeof c === "object" && typeof c.id === "string"
+        ? c.id.replace(/[^a-zA-Z0-9._:-]/g, "_").slice(0, 64)
+        : "metric",
+    normalizedScore:
+      c && typeof c === "object" && typeof c.normalizedScore === "number" && Number.isFinite(c.normalizedScore)
+        ? +c.normalizedScore.toFixed(4)
+        : 0,
+    weight:
+      c && typeof c === "object" && typeof c.weight === "number" && Number.isFinite(c.weight)
+        ? +c.weight.toFixed(4)
+        : 1,
+  }));
+}
+
+/**
  * 읽기 전용 입력 -> JSON 패치 명세(`{ hypothesis, edits: [{ path, beforeSha256, utf8 }] }`)를 반환받아
  * 해시·범위·정규 파일 무결성을 검증한 뒤 원자적으로 적용하는 `patch-json` 변이 어댑터를 생성한다.
  *
@@ -656,13 +884,12 @@ export function createPatchJsonAdapter(config) {
         v: 1,
         iteration: ctx.iteration,
         baselineTrainScore: ctx.baselineTrainScore,
-        lowestComponents: ctx.lowestComponents || [],
+        lowestComponents: sanitizeLowestComponentsForProposer(ctx.lowestComponents),
         history: ctx.history || [],
         instructions: ctx.instructions || "",
         files,
       });
 
-      // patch-json 제안기는 읽기 전용 워크트리 + 네트워크 차단 샌드박스로 실행 가능
       const sandboxProfile = config.sandbox
         ? { ...config.sandbox, readOnlyWorktree: true, shareNet: false }
         : null;
@@ -677,6 +904,11 @@ export function createPatchJsonAdapter(config) {
         sandbox: sandboxProfile,
       });
 
+      if (res.lingeringProcesses) {
+        const err = new Error("patch-json 제안기 종료 후 잔류 후손 프로세스가 남아 있어 격리합니다.");
+        err.code = "LINGERING_MUTATION_PROCESS";
+        throw err;
+      }
       if (res.timedOut) {
         const err = new Error(`patch-json 변이 제안기 타임아웃(${config.timeoutMs}ms)`);
         err.code = "MUTATION_TIMEOUT";
@@ -723,7 +955,6 @@ export function createPatchJsonAdapter(config) {
         throw err;
       }
 
-      // 1단계: 모든 edit의 경로·Scope Fence·실제 정규 파일 여부·beforeSha256 일치 여부를 먼저 검증(원자성 보장)
       /** @type {Array<{ absPath: string, mode: number, nextBuf: Buffer }>} */
       const stagedWrites = [];
       /** @type {Set<string>} */
@@ -790,7 +1021,6 @@ export function createPatchJsonAdapter(config) {
         });
       }
 
-      // 2단계: 모든 검증 통과 후 일괄 기록
       for (const w of stagedWrites) {
         writeFileSync(w.absPath, w.nextBuf, { mode: w.mode });
       }
@@ -863,7 +1093,7 @@ export function createCommandAdapter(config) {
         v: 1,
         iteration: ctx.iteration,
         baselineTrainScore: ctx.baselineTrainScore,
-        lowestComponents: ctx.lowestComponents || [],
+        lowestComponents: sanitizeLowestComponentsForProposer(ctx.lowestComponents),
         history: ctx.history || [],
         instructions: ctx.instructions || "",
         allowedPatterns: ctx.allowedPatterns || [],
@@ -879,6 +1109,11 @@ export function createCommandAdapter(config) {
         sandbox: sandboxProfile,
       });
 
+      if (res.lingeringProcesses) {
+        const err = new Error("command 어댑터 종료 후 잔류 후손 프로세스가 남아 있어 격리합니다.");
+        err.code = "LINGERING_MUTATION_PROCESS";
+        throw err;
+      }
       if (res.timedOut) {
         const err = new Error(`command 변이 어댑터 타임아웃(${config.timeoutMs}ms)`);
         err.code = "MUTATION_TIMEOUT";
@@ -934,7 +1169,7 @@ export function createAgentCliAdapter(config) {
         `- Iteration: ${ctx.iteration}`,
         `- 현재 기준선 Train 점수: ${ctx.baselineTrainScore}`,
         `- 허용 수정 패턴: ${JSON.stringify(ctx.allowedPatterns || [])}`,
-        `- 개선 우선 하위 지표: ${JSON.stringify((ctx.lowestComponents || []).slice(0, 3))}`,
+        `- 개선 우선 하위 지표: ${JSON.stringify(sanitizeLowestComponentsForProposer(ctx.lowestComponents))}`,
         `- 직전 실험 이력(비식별): ${JSON.stringify((ctx.history || []).slice(-5))}`,
         "",
         "## 프로그램 지시문",
@@ -972,6 +1207,11 @@ export function createAgentCliAdapter(config) {
         sandbox: sandboxProfile,
       });
 
+      if (res.lingeringProcesses) {
+        const err = new Error("agent-cli 종료 후 잔류 후손 프로세스가 남아 있어 격리합니다.");
+        err.code = "LINGERING_MUTATION_PROCESS";
+        throw err;
+      }
       if (res.timedOut) {
         const err = new Error(`agent-cli 변이 어댑터 타임아웃(${config.timeoutMs}ms)`);
         err.code = "MUTATION_TIMEOUT";

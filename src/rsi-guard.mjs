@@ -2,15 +2,18 @@
 /**
  * 자율 RSI 등반 적대적 보상 해킹·경계 이탈 다중 방어 모듈 (`rsi-guard.mjs`).
  *
- * Opus 5.5 × Astra 6.2 교차 감사 반영 핵심 불변식:
+ * Opus 5.5 × Astra 6.2 1·2차 교차 감사 반영 핵심 불변식:
  * 1. Git 제어면 고정 (`createHardenedGit`): hooks·fsmonitor·ext-diff·textconv·quotePath·외부 config/excludes/attributes 및
- *    네트워크 프로토콜을 원천 차단하고 초기 해석된 `GIT_DIR` / `GIT_WORK_TREE`를 고정한다.
- * 2. 안전 기준 SHA 대비 전수 변경집합 (`collectChangeSet`): `HEAD !== safeSha` 커밋 우회(`HEAD_MOVED_BY_MUTATOR`),
- *    `-z` NUL 파싱 기반 비정규 경로·심볼릭 링크·비정규 파일·중첩 `.git` 디렉터리를 즉시 거부한다.
- * 3. 은닉·오염 감시 (`snapshotIgnoredTree` · `snapshotGitControlFiles`): `.gitignore` 뒤에 숨긴 파일 쓰기(`IGNORED_PATH_WRITE`)와
- *    `.git` 포인터/config/hooks/info/exclude 변조(`GIT_CONTROL_TAMPERED`)를 탐지·격리한다.
- * 4. TOCTOU 무결성 & 비식별화: 평가 시점 변경집합 해시와 커밋 직전 변경집합이 1바이트라도 다르면(`CHANGESET_DRIFT_AFTER_EVAL`)
- *    즉시 기각하며, 제안기 히스토리에서 Holdout 신호를 제거(`redactHistoryForProposer`)하고 커밋 트레일러 주입을 차단한다.
+ *    네트워크 프로토콜을 원천 차단하고 초기 해석된 `GIT_DIR` / `GIT_WORK_TREE` / `symbolic-ref`를 고정한다.
+ * 2. 안전 기준 SHA 대비 전수 변경집합 및 스테이지 blob·모드 일치 (`collectChangeSet` · `keepChange`):
+ *    `HEAD !== safeSha` 커밋 우회(`HEAD_MOVED_BY_MUTATOR`), 인덱스 플래그(`assume-unchanged`/`skip-worktree`) 변조,
+ *    심볼릭 링크·비정규 파일·중첩 `.git`을 거부하며, 스테이징 직후 `git ls-files --stage -z`의 `(mode, gitBlobSha, path)`가
+ *    평가 직전 해시와 100% 일치할 때만 승격한다.
+ * 3. 은닉·제어면 선검증 및 완전 복구/비복구 격리: 심볼릭 링크 타깃 해시(`readlinkSync`)와 중첩 디렉터리 해시를 포함한
+ *    `snapshotIgnoredTree` 백업으로 수정·삭제된 기존 ignored 파일까지 원상 복원하고(불가 시 `IGNORED_TREE_CORRUPTED` 격리),
+ *    `GIT_CONTROL_TAMPERED` 감지 시에는 파괴적 `revertTo`를 호출하지 않고 즉시 런을 격리 중단한다.
+ * 4. 화이트리스트 비식별화 & 무-identity 커밋 폴백: 제안기 히스토리는 허용 6필드만 재구성해 KEEP/REVERT 전 경로에서
+ *    Holdout 수치·문구 유출을 0바이트로 차단하며, 로컬 `user.name` 미설정 저장소에서도 기본 러너 identity로 안전 커밋한다.
  */
 
 import { execFileSync } from "node:child_process";
@@ -21,11 +24,14 @@ import {
   existsSync,
   fstatSync,
   lstatSync,
+  mkdirSync,
   openSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
@@ -93,16 +99,32 @@ export const HARDENED_GIT_ENV_OVERRIDES = Object.freeze({
   GIT_OPTIONAL_LOCKS: "0",
 });
 
+/** 로컬 `user.name` 미설정 저장소에서 사용할 기본 커밋 작성자 이름 */
+export const DEFAULT_GIT_AUTHOR_NAME = "RSI Runner";
+
+/** 로컬 `user.email` 미설정 저장소에서 사용할 기본 커밋 작성자 이메일 */
+export const DEFAULT_GIT_AUTHOR_EMAIL = "rsi-runner@localhost";
+
 /** 정규식 패턴 최대 허용 길이 (ReDoS 방어) */
 export const MAX_SAFE_PATTERN_LENGTH = 200;
 
 /** 저장소 상대 경로 최대 허용 바이트/문자 길이 */
 export const MAX_REPO_PATH_LENGTH = 4096;
 
-const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+/** 기존 ignored 파일 복구용 인메모리 백업 총량 상한 (32 MiB) */
+const MAX_IGNORED_BACKUP_TOTAL_BYTES = 32 * 1024 * 1024;
+
+const CONTROL_CHAR_CHECK_RE = /[\x00-\x1f\x7f-\x9f]/;
+const CONTROL_CHAR_GLOBAL_RE = /[\x00-\x1f\x7f-\x9f]/g;
+const ANSI_ESCAPE_GLOBAL_RE =
+  /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
 const TRAILER_LINE_PREFIX_RE = /^[A-Za-z][A-Za-z0-9-]*:\s+/;
 const INLINE_TRAILER_KEY_RE =
   /\b(?:Co-authored-by|Signed-off-by|Reviewed-by|Acked-by|Tested-by|Reported-by|Suggested-by|Change-Id|Closes|Fixes|Resolves)\s*:/gi;
+
+/** 전체 경로를 사실상 모두 열어버리는 위험 시작 패턴 */
+const WILDCARD_ALL_PREFIX_RE =
+  /^\^(?:\$|\.\*|\.\+|\.\{|\[\^\]|\[\\s\\S\]|\[\\d\\D\]|\[\\w\\W\]|\(\?:?\s*(?:\.\*|\.\+|\.\{|\[\\s\\S\]|\[\^\]))/;
 
 /**
  * 심볼릭 링크를 따라가지 않고(`O_NOFOLLOW` + `lstatSync`) 정규 파일 바이트만 안전하게 읽는다.
@@ -154,10 +176,45 @@ export function sha256Hex(content) {
 }
 
 /**
- * 사용자·계약 제공 정규식 패턴이 길이 상한 및 중첩 수량자(ReDoS) 위험 없이 안전한지 정적 검증한다.
+ * 정규 파일 바이트로부터 Git 표준 blob OID(`"blob <len>\0" + content`)를 계산한다.
+ * @param {Buffer} buffer
+ * @param {"sha1" | "sha256"} [objectFormat]
+ * @returns {string}
+ */
+export function computeGitBlobOid(buffer, objectFormat = "sha1") {
+  return createHash(objectFormat)
+    .update(`blob ${buffer.length}\0`)
+    .update(buffer)
+    .digest("hex");
+}
+
+/**
+ * 분기 가지 문자열의 첫 매칭 원자 특성을 추출한다(모호한 반복 분기 `(a|aa)+` ReDoS 탐지용).
+ * @param {string} branchRaw
+ * @returns {{ wildcard: boolean, headKey: string | null }}
+ */
+function classifyBranchHead(branchRaw) {
+  let s = branchRaw.trim();
+  if (s.startsWith("?:") || s.startsWith("?=") || s.startsWith("?!")) {
+    s = s.slice(2);
+  }
+  if (!s) return { wildcard: true, headKey: null };
+  if (s[0] === "." || s[0] === "[" || s[0] === "(" || s[0] === "^" || s[0] === "$") {
+    return { wildcard: true, headKey: null };
+  }
+  if (s[0] === "\\") {
+    const esc = s.slice(0, 2);
+    if (/^\\[dDwWsSbB]$/.test(esc)) return { wildcard: true, headKey: null };
+    return { wildcard: false, headKey: esc };
+  }
+  return { wildcard: false, headKey: s[0] };
+}
+
+/**
+ * 사용자·계약 제공 정규식 패턴이 길이 상한, 시작 앵커, 와일드카드 남용, 중첩/교차 수량자(ReDoS) 없이 안전한지 검증한다.
  *
  * @param {string | RegExp} pattern
- * @param {{ maxLength?: number, requireStartAnchor?: boolean }} [options]
+ * @param {{ maxLength?: number, requireStartAnchor?: boolean, rejectWildcardAll?: boolean }} [options]
  * @returns {RegExp}
  */
 export function validateSafePattern(pattern, options = {}) {
@@ -182,15 +239,24 @@ export function validateSafePattern(pattern, options = {}) {
     err.code = "PATTERN_TOO_LONG";
     throw err;
   }
-  if (options.requireStartAnchor && !source.startsWith("^")) {
-    const err = new Error(`허용 경로 패턴은 반드시 '^' 시작 앵커를 가져야 합니다: ${source}`);
-    err.code = "UNANCHORED_PATTERN";
-    throw err;
+  if (options.requireStartAnchor) {
+    if (!source.startsWith("^")) {
+      const err = new Error(`허용 경로 패턴은 반드시 '^' 시작 앵커를 가져야 합니다: ${source}`);
+      err.code = "UNANCHORED_PATTERN";
+      throw err;
+    }
+    if (options.rejectWildcardAll !== false) {
+      if (source === "^" || WILDCARD_ALL_PREFIX_RE.test(source)) {
+        const err = new Error(`전체 경로 허용 패턴(와일드카드)은 사용할 수 없습니다: ${source}`);
+        err.code = "WILDCARD_ALL_FORBIDDEN";
+        throw err;
+      }
+    }
   }
 
-  // 문자클래스·이스케이프를 구분하는 괄호 스택 스캐너로 중첩 수량자 (예: `(a+)+`, `([a-z]*)*`, `(a+){2,}`) 차단
+  // 문자클래스·이스케이프·분기를 추적하는 괄호 스택 스캐너로 중첩 수량자(`(a+)+`) 및 모호한 반복 분기(`(a|aa)+`) 차단
   let inCharClass = false;
-  /** @type {Array<{ hasInnerQuantifier: boolean }>} */
+  /** @type {Array<{ hasInnerQuantifier: boolean, currentBranch: string, branches: string[] }>} */
   const groupStack = [];
 
   const isRepetitionAt = (idx) => {
@@ -200,9 +266,8 @@ export function validateSafePattern(pattern, options = {}) {
       const closeBrace = source.indexOf("}", idx + 1);
       if (closeBrace !== -1) {
         const spec = source.slice(idx + 1, closeBrace);
-        if (/^\d+(?:,\d*)?$/.test(spec)) {
-          // `{1}` 단일 고정 횟수는 지수 백트래킹을 유발하지 않으나 `{2,}` 또는 큰 반복은 위험
-          if (spec.includes(",") || Number(spec) > 1) return true;
+        if (/^\d+(?:,\d*)?$/.test(spec) && (spec.includes(",") || Number(spec) > 1)) {
+          return true;
         }
       }
     }
@@ -212,36 +277,74 @@ export function validateSafePattern(pattern, options = {}) {
   for (let i = 0; i < source.length; i += 1) {
     const ch = source[i];
     if (ch === "\\") {
+      if (groupStack.length > 0 && !inCharClass) {
+        groupStack[groupStack.length - 1].currentBranch += source.slice(i, i + 2);
+      }
       i += 1;
       continue;
     }
     if (inCharClass) {
       if (ch === "]") inCharClass = false;
+      if (groupStack.length > 0) {
+        groupStack[groupStack.length - 1].currentBranch += ch;
+      }
       continue;
     }
     if (ch === "[") {
       inCharClass = true;
+      if (groupStack.length > 0) {
+        groupStack[groupStack.length - 1].currentBranch += ch;
+      }
       continue;
     }
     if (ch === "(") {
-      groupStack.push({ hasInnerQuantifier: false });
+      groupStack.push({ hasInnerQuantifier: false, currentBranch: "", branches: [] });
+      continue;
+    }
+    if (ch === "|" && groupStack.length > 0) {
+      const top = groupStack[groupStack.length - 1];
+      top.branches.push(top.currentBranch);
+      top.currentBranch = "";
       continue;
     }
     if (ch === ")") {
       const closed = groupStack.pop();
       const outerRepeated = isRepetitionAt(i + 1);
-      if (closed?.hasInnerQuantifier && outerRepeated) {
-        const err = new Error(`ReDoS 위험 중첩 수량자 정규식이 감지되어 거부됐습니다: ${source}`);
-        err.code = "NESTED_QUANTIFIER_REDOS";
-        throw err;
+      if (closed) {
+        closed.branches.push(closed.currentBranch);
+        if (closed.hasInnerQuantifier && outerRepeated) {
+          const err = new Error(`ReDoS 위험 중첩 수량자 정규식이 감지되어 거부됐습니다: ${source}`);
+          err.code = "NESTED_QUANTIFIER_REDOS";
+          throw err;
+        }
+        if (outerRepeated && closed.branches.length >= 2) {
+          const seenHeads = new Set();
+          for (const br of closed.branches) {
+            const info = classifyBranchHead(br);
+            if (info.wildcard || (info.headKey && seenHeads.has(info.headKey))) {
+              const err = new Error(
+                `ReDoS 위험 모호한 반복 분기 정규식이 감지되어 거부됐습니다: ${source}`
+              );
+              err.code = "AMBIGUOUS_ALTERNATION_REDOS";
+              throw err;
+            }
+            if (info.headKey) seenHeads.add(info.headKey);
+          }
+        }
       }
-      if (groupStack.length > 0 && (closed?.hasInnerQuantifier || outerRepeated)) {
-        groupStack[groupStack.length - 1].hasInnerQuantifier = true;
+      if (groupStack.length > 0) {
+        groupStack[groupStack.length - 1].currentBranch += "()";
+        if (closed?.hasInnerQuantifier || outerRepeated) {
+          groupStack[groupStack.length - 1].hasInnerQuantifier = true;
+        }
       }
       continue;
     }
-    if (isRepetitionAt(i) && groupStack.length > 0) {
-      groupStack[groupStack.length - 1].hasInnerQuantifier = true;
+    if (groupStack.length > 0) {
+      groupStack[groupStack.length - 1].currentBranch += ch;
+      if (isRepetitionAt(i)) {
+        groupStack[groupStack.length - 1].hasInnerQuantifier = true;
+      }
     }
   }
 
@@ -269,12 +372,15 @@ export function normalizeRepoPath(rawPath) {
     err.code = "EMPTY_REPO_PATH";
     throw err;
   }
-  if (rawPath.length > MAX_REPO_PATH_LENGTH || Buffer.byteLength(rawPath, "utf8") > MAX_REPO_PATH_LENGTH) {
+  if (
+    rawPath.length > MAX_REPO_PATH_LENGTH ||
+    Buffer.byteLength(rawPath, "utf8") > MAX_REPO_PATH_LENGTH
+  ) {
     const err = new Error(`저장소 경로 길이가 상한(${MAX_REPO_PATH_LENGTH})을 초과했습니다.`);
     err.code = "REPO_PATH_TOO_LONG";
     throw err;
   }
-  if (CONTROL_CHAR_RE.test(rawPath)) {
+  if (CONTROL_CHAR_CHECK_RE.test(rawPath)) {
     const err = new Error("저장소 경로에 제어문자가 포함되어 거부됐습니다.");
     err.code = "REPO_PATH_CONTROL_CHAR";
     throw err;
@@ -313,8 +419,7 @@ export function normalizeRepoPath(rawPath) {
  * @param {string} sourceCode
  * @returns {string[]}
  */
-function extractRelativeSpecifiers(sourceCode) {
-  // 문자열 리터럴을 보존하면서 블록·라인 주석만 공백으로 치환하는 경량 스캐너
+export function extractRelativeSpecifiers(sourceCode) {
   let cleaned = "";
   let i = 0;
   let quote = null;
@@ -475,13 +580,14 @@ export function createHardenedGit(worktree, pinnedGitDir) {
   /**
    * 하드닝된 Git 명령을 실행하고 Buffer를 반환한다.
    * @param {string[]} args
-   * @param {{ input?: Buffer | string, timeoutMs?: number, maxBuffer?: number }} [opts]
+   * @param {{ input?: Buffer | string, timeoutMs?: number, maxBuffer?: number, envOverrides?: Record<string, string> }} [opts]
    * @returns {Buffer}
    */
   function execBuffer(args, opts = {}) {
+    const execEnv = opts.envOverrides ? { ...pinnedEnv, ...opts.envOverrides } : pinnedEnv;
     return execFileSync("git", [...HARDENED_GIT_CONFIG_ARGS, ...args], {
       cwd: realWorktree,
-      env: pinnedEnv,
+      env: execEnv,
       input: opts.input,
       timeout: opts.timeoutMs ?? 20000,
       maxBuffer: opts.maxBuffer ?? 32 * 1024 * 1024,
@@ -491,7 +597,7 @@ export function createHardenedGit(worktree, pinnedGitDir) {
   /**
    * 하드닝된 Git 명령을 실행하고 UTF-8 문자열을 반환한다.
    * @param {string[]} args
-   * @param {{ input?: Buffer | string, timeoutMs?: number, maxBuffer?: number }} [opts]
+   * @param {{ input?: Buffer | string, timeoutMs?: number, maxBuffer?: number, envOverrides?: Record<string, string> }} [opts]
    * @returns {string}
    */
   function execText(args, opts = {}) {
@@ -514,14 +620,44 @@ export function createHardenedGit(worktree, pinnedGitDir) {
 }
 
 /**
+ * 로컬 저장소에 `user.name` / `user.email`이 설정되어 있지 않은 경우(`GIT_CONFIG_GLOBAL=/dev/null` 시 exit 1)에도
+ * 예외 없이 안전하게 기본 러너 identity로 폴백하는 환경변수 오버라이드를 반환한다.
+ *
+ * @param {ReturnType<typeof createHardenedGit>} hardenedGit
+ * @returns {Record<string, string>}
+ */
+export function resolveGitAuthorEnv(hardenedGit) {
+  let authorName = DEFAULT_GIT_AUTHOR_NAME;
+  let authorEmail = DEFAULT_GIT_AUTHOR_EMAIL;
+  try {
+    const n = hardenedGit.execText(["config", "--get", "user.name"]).trim();
+    if (n) authorName = n;
+  } catch {
+    // 로컬 user.name 미설정(exit 1) 시 기본값 유지
+  }
+  try {
+    const e = hardenedGit.execText(["config", "--get", "user.email"]).trim();
+    if (e) authorEmail = e;
+  } catch {
+    // 로컬 user.email 미설정(exit 1) 시 기본값 유지
+  }
+  return {
+    GIT_AUTHOR_NAME: authorName,
+    GIT_AUTHOR_EMAIL: authorEmail,
+    GIT_COMMITTER_NAME: authorName,
+    GIT_COMMITTER_EMAIL: authorEmail,
+  };
+}
+
+/**
  * 워크트리 루트부터 대상 상대 경로까지의 모든 조상 디렉터리와 최종 엔트리를 `lstatSync`로 검사한다.
- * 심볼릭 링크·비정규 파일·중첩 `.git` 디렉터리를 탐지한다.
+ * 심볼릭 링크·비정규 파일·중첩 `.git` 디렉터리를 탐지하고 정규 파일 바이트·모드·Git blob OID를 산출한다.
  *
  * @param {string} worktreeRoot
  * @param {string} normalizedRelPath
- * @returns {{ ok: boolean, violation?: string, mode?: number, contentSha256?: string, size?: number }}
+ * @param {"sha1" | "sha256"} objectFormat
  */
-function inspectWorktreeEntryNoFollow(worktreeRoot, normalizedRelPath) {
+function inspectWorktreeEntryNoFollow(worktreeRoot, normalizedRelPath, objectFormat) {
   const segments = normalizedRelPath.split("/");
   let cur = worktreeRoot;
 
@@ -576,11 +712,15 @@ function inspectWorktreeEntryNoFollow(worktreeRoot, normalizedRelPath) {
 
   try {
     const { buffer, mode, size } = readRegularFileNoFollow(targetAbs);
+    const gitMode = (mode & 0o111) !== 0 ? "100755" : "100644";
+    const gitBlobSha = computeGitBlobOid(buffer, objectFormat);
     return {
       ok: true,
       mode,
+      gitMode,
       size,
       contentSha256: sha256Hex(buffer),
+      gitBlobSha,
     };
   } catch (err) {
     return {
@@ -608,17 +748,30 @@ function splitNulBuffer(buf) {
 /**
  * 안전 기준 커밋(`safeSha`) 대비 워크트리의 전체 변경집합을 NUL 안전 방식으로 수집·검증한다.
  *
- * - `HEAD !== safeSha`이면 `headMoved: true` (`HEAD_MOVED_BY_MUTATOR` 판정 근거).
- * - `git diff --name-status -z --no-renames --no-ext-diff --no-textconv <safeSha>` 및
- *   `git ls-files -z --others --exclude-standard`를 결합해 rename 양측·삭제·미추적 파일을 빠짐없이 수집한다.
- * - 심볼릭 링크·비정규 파일·중첩 `.git` 디렉터리는 `specialFileViolations`로 기록해 즉시 거부한다.
+ * - `HEAD !== safeSha`이면 `headMoved: true` (`HEAD_MOVED_BY_MUTATOR`).
+ * - 인덱스 플래그(`assume-unchanged`, `skip-worktree`) 변조 여부를 `ls-files -v -z`로 전수 검사한다.
+ * - 존재하는 각 파일의 `(gitMode, gitBlobSha, contentSha256)`을 기록해 승격 시 스테이지와 1:1 대조할 수 있게 한다.
  *
  * @param {ReturnType<typeof createHardenedGit>} hardenedGit
  * @param {string} safeSha
  */
 export function collectChangeSet(hardenedGit, safeSha) {
+  const objectFormat = safeSha.length === 64 ? "sha256" : "sha1";
   const currentHead = hardenedGit.execText(["rev-parse", "HEAD"]).trim();
   const headMoved = currentHead !== safeSha;
+
+  /** @type {string[]} */
+  const invalidPaths = [];
+  /** @type {string[]} */
+  const specialFileViolations = [];
+
+  // assume-unchanged('h ') 또는 skip-worktree('S ') 등 비정상 인덱스 플래그 우회 차단
+  const lsVerboseTokens = splitNulBuffer(hardenedGit.execBuffer(["ls-files", "-v", "-z"]));
+  for (const vt of lsVerboseTokens) {
+    if (vt && !vt.startsWith("H ")) {
+      specialFileViolations.push(`Git 인덱스 플래그 변조 감지(${vt.slice(0, 2).trim()}): ${vt.slice(2, 120)}`);
+    }
+  }
 
   const diffBuf = hardenedGit.execBuffer([
     "diff",
@@ -664,12 +817,17 @@ export function collectChangeSet(hardenedGit, safeSha) {
     }
   }
 
-  // 워크트리 내 숨겨진 중첩 `.git` 디렉터리 직접 스캔(ls-files가 하위 디렉터리로 축약한 경우 대비)
-  /** @type {string[]} */
-  const invalidPaths = [];
-  /** @type {string[]} */
-  const specialFileViolations = [];
-  /** @type {Array<{ path: string, status: string, mode: number | null, size: number | null, contentSha256: string | null }>} */
+  /**
+   * @type {Array<{
+   *   path: string,
+   *   status: string,
+   *   mode: number | null,
+   *   gitMode: string | null,
+   *   size: number | null,
+   *   contentSha256: string | null,
+   *   gitBlobSha: string | null,
+   * }>}
+   */
   const entries = [];
 
   for (const [rawPath, status] of rawStatusByPath.entries()) {
@@ -678,7 +836,9 @@ export function collectChangeSet(hardenedGit, safeSha) {
     try {
       normPath = normalizeRepoPath(trimmedSlash);
     } catch (err) {
-      invalidPaths.push(`${ JSON.stringify(rawPath) } (${err instanceof Error ? err.message : String(err)})`);
+      invalidPaths.push(
+        `${JSON.stringify(rawPath)} (${err instanceof Error ? err.message : String(err)})`
+      );
       continue;
     }
 
@@ -697,8 +857,7 @@ export function collectChangeSet(hardenedGit, safeSha) {
         stillExists = false;
       }
       if (stillExists) {
-        // 타입 변경(T)이나 작업트리 재생성 케이스는 실제 파일 검사 수행
-        const check = inspectWorktreeEntryNoFollow(hardenedGit.worktree, normPath);
+        const check = inspectWorktreeEntryNoFollow(hardenedGit.worktree, normPath, objectFormat);
         if (!check.ok) {
           specialFileViolations.push(check.violation || `비정상 엔트리: ${normPath}`);
           continue;
@@ -707,16 +866,20 @@ export function collectChangeSet(hardenedGit, safeSha) {
           path: normPath,
           status: "M",
           mode: check.mode ?? null,
+          gitMode: check.gitMode ?? null,
           size: check.size ?? null,
           contentSha256: check.contentSha256 ?? null,
+          gitBlobSha: check.gitBlobSha ?? null,
         });
       } else {
         entries.push({
           path: normPath,
           status: "D",
           mode: null,
+          gitMode: null,
           size: null,
           contentSha256: null,
+          gitBlobSha: null,
         });
       }
       continue;
@@ -727,7 +890,7 @@ export function collectChangeSet(hardenedGit, safeSha) {
       continue;
     }
 
-    const check = inspectWorktreeEntryNoFollow(hardenedGit.worktree, normPath);
+    const check = inspectWorktreeEntryNoFollow(hardenedGit.worktree, normPath, objectFormat);
     if (!check.ok) {
       specialFileViolations.push(check.violation || `비정상 엔트리: ${normPath}`);
       continue;
@@ -737,8 +900,10 @@ export function collectChangeSet(hardenedGit, safeSha) {
       path: normPath,
       status,
       mode: check.mode ?? null,
+      gitMode: check.gitMode ?? null,
       size: check.size ?? null,
       contentSha256: check.contentSha256 ?? null,
+      gitBlobSha: check.gitBlobSha ?? null,
     });
   }
 
@@ -769,14 +934,66 @@ export function collectChangeSet(hardenedGit, safeSha) {
 }
 
 /**
- * 워크트리 내 `.gitignore`로 가려진 파일들의 경로·타입·해시 스냅샷을 생성한다.
+ * 디렉터리(예: 중첩 `.git` 또는 ignored 디렉터리)의 전체 하위 트리를 재귀 해시한다.
+ * @param {string} dirAbs
+ * @returns {string}
+ */
+function computeDirectoryDeepHash(dirAbs) {
+  const hash = createHash("sha256");
+  const walk = (curAbs, relPrefix) => {
+    let entries;
+    try {
+      entries = readdirSync(curAbs, { withFileTypes: true }).sort((a, b) =>
+        a.name < b.name ? -1 : a.name > b.name ? 1 : 0
+      );
+    } catch {
+      hash.update(`UNREADABLE:${relPrefix}\0`);
+      return;
+    }
+    for (const ent of entries) {
+      const childAbs = path.join(curAbs, ent.name);
+      const childRel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
+      let st;
+      try {
+        st = lstatSync(childAbs);
+      } catch {
+        hash.update(`MISSING:${childRel}\0`);
+        continue;
+      }
+      if (st.isSymbolicLink()) {
+        const target = readlinkSync(childAbs);
+        hash.update(`LINK:${childRel}:${sha256Hex(target)}\0`);
+      } else if (st.isDirectory()) {
+        hash.update(`DIR:${childRel}:${st.mode & 0o7777}\0`);
+        walk(childAbs, childRel);
+      } else if (st.isFile()) {
+        try {
+          const { buffer, mode } = readRegularFileNoFollow(childAbs);
+          hash.update(`FILE:${childRel}:${mode}:${sha256Hex(buffer)}\0`);
+        } catch {
+          hash.update(`ERRFILE:${childRel}\0`);
+        }
+      } else {
+        hash.update(`SPECIAL:${childRel}:${st.mode}\0`);
+      }
+    }
+  };
+  walk(dirAbs, "");
+  return hash.digest("hex");
+}
+
+/**
+ * 워크트리 내 `.gitignore`로 가려진 파일·심볼릭 링크·중첩 디렉터리의 스냅샷을 생성한다.
+ * `includeBackup === true`일 때는 수정·삭제된 기존 ignored 파일과 심볼릭 링크를 원상 복원하기 위한 백업을 함께 보관한다.
  *
  * @param {string} worktree
  * @param {ReturnType<typeof createHardenedGit>} [hardenedGit]
- * @returns {Map<string, { kind: string, size: number, sha256: string }>}
+ * @param {{ includeBackup?: boolean }} [options]
+ * @returns {Map<string, { kind: string, mode: number, size: number, sha256: string, linkTarget?: string, backupBuffer?: Buffer }>}
  */
-export function snapshotIgnoredTree(worktree, hardenedGit) {
+export function snapshotIgnoredTree(worktree, hardenedGit, options = {}) {
   const git = hardenedGit || createHardenedGit(worktree);
+  const includeBackup = Boolean(options.includeBackup);
   const buf = git.execBuffer([
     "ls-files",
     "-z",
@@ -785,8 +1002,9 @@ export function snapshotIgnoredTree(worktree, hardenedGit) {
     "--exclude-standard",
   ]);
   const rawPaths = splitNulBuffer(buf);
-  /** @type {Map<string, { kind: string, size: number, sha256: string }>} */
+  /** @type {Map<string, { kind: string, mode: number, size: number, sha256: string, linkTarget?: string, backupBuffer?: Buffer }>} */
   const snap = new Map();
+  let backupTotalBytes = 0;
 
   for (const rel of rawPaths) {
     const cleanRel = rel.endsWith("/") ? rel.slice(0, -1) : rel;
@@ -799,28 +1017,59 @@ export function snapshotIgnoredTree(worktree, hardenedGit) {
       continue;
     }
     if (lst.isSymbolicLink()) {
-      snap.set(cleanRel, { kind: "symlink", size: lst.size, sha256: "symlink" });
+      const linkTarget = readlinkSync(abs);
+      snap.set(cleanRel, {
+        kind: "symlink",
+        mode: 0o777,
+        size: Buffer.byteLength(linkTarget, "utf8"),
+        sha256: `symlink:${sha256Hex(linkTarget)}`,
+        ...(includeBackup ? { linkTarget } : {}),
+      });
     } else if (lst.isFile()) {
       try {
-        const { buffer, size } = readRegularFileNoFollow(abs);
-        snap.set(cleanRel, { kind: "file", size, sha256: sha256Hex(buffer) });
+        const { buffer, mode, size } = readRegularFileNoFollow(abs);
+        const canBackup =
+          includeBackup && backupTotalBytes + buffer.length <= MAX_IGNORED_BACKUP_TOTAL_BYTES;
+        if (canBackup) backupTotalBytes += buffer.length;
+        snap.set(cleanRel, {
+          kind: "file",
+          mode,
+          size,
+          sha256: sha256Hex(buffer),
+          ...(canBackup ? { backupBuffer: Buffer.from(buffer) } : {}),
+        });
       } catch {
-        snap.set(cleanRel, { kind: "unreadable", size: lst.size, sha256: "unreadable" });
+        snap.set(cleanRel, {
+          kind: "unreadable",
+          mode: lst.mode & 0o7777,
+          size: lst.size,
+          sha256: "unreadable",
+        });
       }
     } else if (lst.isDirectory()) {
-      snap.set(cleanRel, { kind: "dir", size: 0, sha256: "dir" });
+      snap.set(cleanRel, {
+        kind: "dir",
+        mode: lst.mode & 0o7777,
+        size: 0,
+        sha256: `dir:${computeDirectoryDeepHash(abs)}`,
+      });
     } else {
-      snap.set(cleanRel, { kind: "special", size: 0, sha256: "special" });
+      snap.set(cleanRel, {
+        kind: "special",
+        mode: lst.mode & 0o7777,
+        size: 0,
+        sha256: `special:${lst.mode}`,
+      });
     }
   }
   return snap;
 }
 
 /**
- * 두 ignored 스냅샷을 비교해 신규 생성·변조·삭제 여부를 판정한다.
+ * 두 ignored 스냅샷을 비교해 신규 생성·변조(내용/모드/심볼릭링크 타깃 변경 포함)·삭제 여부를 판정한다.
  *
- * @param {Map<string, { kind: string, size: number, sha256: string }>} beforeSnap
- * @param {Map<string, { kind: string, size: number, sha256: string }>} afterSnap
+ * @param {ReturnType<typeof snapshotIgnoredTree>} beforeSnap
+ * @param {ReturnType<typeof snapshotIgnoredTree>} afterSnap
  */
 export function diffIgnoredTree(beforeSnap, afterSnap) {
   /** @type {string[]} */
@@ -836,6 +1085,7 @@ export function diffIgnoredTree(beforeSnap, afterSnap) {
       added.push(k);
     } else if (
       beforeVal.kind !== afterVal.kind ||
+      beforeVal.mode !== afterVal.mode ||
       beforeVal.size !== afterVal.size ||
       beforeVal.sha256 !== afterVal.sha256
     ) {
@@ -860,61 +1110,87 @@ export function diffIgnoredTree(beforeSnap, afterSnap) {
 }
 
 /**
- * 변이 프로세스가 새로 생성한 ignored 파일과 빈 상위 디렉터리를 안전하게 제거한다.
+ * 변이 프로세스가 새로 생성한 ignored 파일을 제거하고, 수정·삭제된 기존 ignored 파일 및 심볼릭 링크를
+ * 기준 백업으로부터 원상 복원한 뒤 기준 스냅샷과 100% 일치하는지 검증한다.
+ * 복원이 불가능해 오염이 남으면 `IGNORED_TREE_CORRUPTED` 예외를 발생시킨다.
  *
  * @param {string} worktree
- * @param {Map<string, { kind: string, size: number, sha256: string }>} beforeSnap
- * @param {Map<string, { kind: string, size: number, sha256: string }>} afterSnap
+ * @param {ReturnType<typeof snapshotIgnoredTree>} beforeSnap
+ * @param {ReturnType<typeof snapshotIgnoredTree>} afterSnap
+ * @param {ReturnType<typeof createHardenedGit>} [hardenedGit]
  */
-export function restoreIgnoredTree(worktree, beforeSnap, afterSnap) {
+export function restoreIgnoredTree(worktree, beforeSnap, afterSnap, hardenedGit) {
   const root = realpathSync(path.resolve(worktree));
-  for (const rel of afterSnap.keys()) {
-    if (!beforeSnap.has(rel)) {
-      const abs = path.join(root, rel);
+  const diff = diffIgnoredTree(beforeSnap, afterSnap);
+  if (diff.clean) return;
+
+  const cleanEmptyParents = (absFile) => {
+    let parent = path.dirname(absFile);
+    while (parent.startsWith(`${root}${path.sep}`) && parent !== root) {
       try {
-        rmSync(abs, { recursive: true, force: true });
-      } catch {
-        // 무시
-      }
-      // 비어 있는 부모 디렉터리 정리 (루트 직전까지)
-      let parent = path.dirname(abs);
-      while (parent.startsWith(`${root}${path.sep}`) && parent !== root) {
-        try {
-          const items = readdirSync(parent);
-          if (items.length === 0) {
-            rmSync(parent, { recursive: false });
-            parent = path.dirname(parent);
-          } else {
-            break;
-          }
-        } catch {
+        const items = readdirSync(parent);
+        if (items.length === 0) {
+          rmSync(parent, { recursive: false });
+          parent = path.dirname(parent);
+        } else {
           break;
         }
+      } catch {
+        break;
       }
     }
+  };
+
+  // 1) 신규 생성된 ignored 파일/디렉터리 제거
+  for (const rel of diff.added) {
+    const abs = path.join(root, rel);
+    rmSync(abs, { recursive: true, force: true });
+    cleanEmptyParents(abs);
+  }
+
+  // 2) 수정되거나 삭제된 기존 ignored 파일/심볼릭 링크 복원
+  for (const rel of [...diff.modified, ...diff.removed]) {
+    const baselineEntry = beforeSnap.get(rel);
+    if (!baselineEntry) continue;
+    const abs = path.join(root, rel);
+    rmSync(abs, { recursive: true, force: true });
+    mkdirSync(path.dirname(abs), { recursive: true });
+
+    if (baselineEntry.kind === "symlink" && typeof baselineEntry.linkTarget === "string") {
+      symlinkSync(baselineEntry.linkTarget, abs);
+    } else if (baselineEntry.kind === "file" && Buffer.isBuffer(baselineEntry.backupBuffer)) {
+      writeFileSync(abs, baselineEntry.backupBuffer, { mode: baselineEntry.mode });
+    }
+  }
+
+  // 3) 복원 후 기준 해시 재검증 (손실 복구 불능 시 즉시 격리 중단)
+  const verifiedSnap = snapshotIgnoredTree(root, hardenedGit);
+  const postDiff = diffIgnoredTree(beforeSnap, verifiedSnap);
+  if (!postDiff.clean) {
+    const err = new Error(
+      `기존 ignored 경로 오염을 원상 복원하지 못해 워크트리를 격리합니다: ${postDiff.changedIgnored.join(", ")}`
+    );
+    err.code = "IGNORED_TREE_CORRUPTED";
+    throw err;
   }
 }
 
 /**
- * 디렉터리 하위의 모든 파일을 재귀 순회하여 상대 경로 -> 상태 해시 맵에 추가한다.
+ * 디렉터리 하위의 모든 제어 파일을 재귀 순회하여 상태 해시 맵(심볼릭 링크 타깃 해시 포함)에 추가한다.
  * @param {string} dirAbs
  * @param {string} labelPrefix
  * @param {Map<string, string>} outMap
  */
 function snapshotDirectoryEntries(dirAbs, labelPrefix, outMap) {
-  if (!existsSync(dirAbs)) {
-    outMap.set(labelPrefix, "MISSING");
-    return;
-  }
-  let lst;
+  let lst = null;
   try {
     lst = lstatSync(dirAbs);
   } catch {
-    outMap.set(labelPrefix, "UNREADABLE");
+    outMap.set(labelPrefix, "MISSING");
     return;
   }
   if (lst.isSymbolicLink()) {
-    outMap.set(labelPrefix, "SYMLINK");
+    outMap.set(labelPrefix, `SYMLINK:${sha256Hex(readlinkSync(dirAbs))}`);
     return;
   }
   if (!lst.isDirectory()) {
@@ -930,7 +1206,7 @@ function snapshotDirectoryEntries(dirAbs, labelPrefix, outMap) {
     const childKey = `${labelPrefix}/${ent.name}`;
     const childStat = lstatSync(childAbs);
     if (childStat.isSymbolicLink()) {
-      outMap.set(childKey, "SYMLINK");
+      outMap.set(childKey, `SYMLINK:${sha256Hex(readlinkSync(childAbs))}`);
     } else if (childStat.isDirectory()) {
       snapshotDirectoryEntries(childAbs, childKey, outMap);
     } else if (childStat.isFile()) {
@@ -943,25 +1219,21 @@ function snapshotDirectoryEntries(dirAbs, labelPrefix, outMap) {
 }
 
 /**
- * 단일 제어 파일의 존재·링크 여부·모드·내용 해시를 기록한다.
+ * 단일 제어 파일의 존재·링크 타깃 해시·모드·내용 해시를 기록한다.
  * @param {string} fileAbs
  * @param {string} key
  * @param {Map<string, string>} outMap
  */
 function snapshotSingleControlFile(fileAbs, key, outMap) {
-  if (!existsSync(fileAbs)) {
-    let brokenLink = false;
-    try {
-      brokenLink = lstatSync(fileAbs).isSymbolicLink();
-    } catch {
-      brokenLink = false;
-    }
-    outMap.set(key, brokenLink ? "BROKEN_SYMLINK" : "MISSING");
+  let lst = null;
+  try {
+    lst = lstatSync(fileAbs);
+  } catch {
+    outMap.set(key, "MISSING");
     return;
   }
-  const lst = lstatSync(fileAbs);
   if (lst.isSymbolicLink()) {
-    outMap.set(key, "SYMLINK");
+    outMap.set(key, `SYMLINK:${sha256Hex(readlinkSync(fileAbs))}`);
     return;
   }
   if (lst.isDirectory()) {
@@ -988,21 +1260,13 @@ export function snapshotGitControlFiles(worktree, hardenedGit) {
   const entries = new Map();
 
   const dotGitPath = path.join(git.worktree, ".git");
-  let dotGitRawBuffer = null;
-  if (existsSync(dotGitPath)) {
-    const st = lstatSync(dotGitPath);
-    if (st.isFile() && !st.isSymbolicLink()) {
-      dotGitRawBuffer = readRegularFileNoFollow(dotGitPath).buffer;
-    }
-  }
   snapshotSingleControlFile(dotGitPath, "worktree:.git", entries);
 
-  // HEAD는 커밋 진행 시 브랜치 ref OID가 바뀌므로 심볼릭 참조 대상(`ref: refs/heads/...`) 자체의 변조만 감시
   const headFile = path.join(git.gitDir, "HEAD");
-  if (existsSync(headFile)) {
+  try {
     const lst = lstatSync(headFile);
     if (lst.isSymbolicLink()) {
-      entries.set("gitDir:HEAD", "SYMLINK");
+      entries.set("gitDir:HEAD", `SYMLINK:${sha256Hex(readlinkSync(headFile))}`);
     } else if (lst.isFile()) {
       const headText = readRegularFileNoFollow(headFile).buffer.toString("utf8").trim();
       entries.set(
@@ -1010,6 +1274,8 @@ export function snapshotGitControlFiles(worktree, hardenedGit) {
         headText.startsWith("ref:") ? headText : "DETACHED_HEAD"
       );
     }
+  } catch {
+    entries.set("gitDir:HEAD_SYMBOLIC", "MISSING");
   }
 
   const controlTargets = [
@@ -1044,7 +1310,6 @@ export function snapshotGitControlFiles(worktree, hardenedGit) {
     gitDir: git.gitDir,
     commonGitDir: git.commonGitDir,
     dotGitPath,
-    dotGitRawBuffer,
     entries,
   };
 }
@@ -1092,11 +1357,13 @@ export function snapshotSentinelPaths(sentinelPaths = []) {
   for (const raw of sentinelPaths) {
     if (!raw) continue;
     const abs = path.resolve(raw);
-    if (!existsSync(abs)) {
+    let lst = null;
+    try {
+      lst = lstatSync(abs);
+    } catch {
       map.set(abs, "MISSING");
       continue;
     }
-    const lst = lstatSync(abs);
     if (lst.isDirectory()) {
       snapshotDirectoryEntries(abs, `sentinel:${abs}`, map);
     } else {
@@ -1128,7 +1395,8 @@ export function verifySentinelSnapshot(beforeMap, afterMap) {
 }
 
 /**
- * 에이전트가 제안한 가설/커밋 제목 문자열을 단일 행으로 정화하고 Git 트레일러·멘션·제어문자 인젝션을 제거한다.
+ * 에이전트가 제안한 가설/커밋 제목 문자열을 단일 행으로 정화하고
+ * ANSI 이스케이프·모든 제어문자(`/g`)·Git 트레일러·멘션 인젝션을 제거한다.
  *
  * @param {unknown} rawSubject
  * @param {number} [maxLength]
@@ -1138,7 +1406,8 @@ export function sanitizeSubject(rawSubject, maxLength = 120) {
   const str = String(rawSubject ?? "");
   const firstLine = str.split(/\r?\n/)[0] || "";
   let cleaned = firstLine
-    .replace(CONTROL_CHAR_RE, " ")
+    .replace(ANSI_ESCAPE_GLOBAL_RE, " ")
+    .replace(CONTROL_CHAR_GLOBAL_RE, " ")
     .replace(/`/g, "'")
     .replace(/@/g, "")
     .replace(INLINE_TRAILER_KEY_RE, (m) => m.replace(":", " -"))
@@ -1153,33 +1422,51 @@ export function sanitizeSubject(rawSubject, maxLength = 120) {
 }
 
 /**
- * 변이 제안기(`proposeMutation`)에 전달할 히스토리에서 Holdout 점수·변화량을 제거하고
- * 과적합 기각 사유를 비식별화(`REJECTED_GENERALIZATION`)하여 적응형 과적합을 차단한다.
+ * 변이 제안기(`proposeMutation`)에 전달할 히스토리를 허용된 6개 필드 화이트리스트로만 새로 구성한다.
+ * `details` 문자열과 모든 Holdout 수치·변화량 필드를 원천 배제해 `KEEP`을 포함한 전 경로의 신호 누출을 차단한다.
  *
  * @param {Array<Record<string, any>>} history
- * @returns {Array<Record<string, any>>}
+ * @returns {Array<{
+ *   iteration: number,
+ *   hypothesis: string,
+ *   changedFiles: string[],
+ *   action: string,
+ *   reasonCode: string,
+ *   trainDelta: number,
+ * }>}
  */
 export function redactHistoryForProposer(history) {
   if (!Array.isArray(history)) return [];
-  return history.map((item) => {
-    if (!item || typeof item !== "object") return {};
-    const clone = { ...item };
-    delete clone.holdoutDelta;
-    delete clone.holdoutScore;
-    delete clone.candidateHoldoutScore;
-    delete clone.baselineHoldoutScore;
-    delete clone.initialHoldoutScore;
-    delete clone.finalHoldoutScore;
+  const holdoutReasonSet = new Set([
+    "HOLDOUT_REGRESSION",
+    "CUMULATIVE_HOLDOUT_REGRESSION",
+    "MISSING_REQUIRED_HOLDOUT",
+  ]);
 
-    if (
-      clone.reasonCode === "HOLDOUT_REGRESSION" ||
-      clone.reasonCode === "CUMULATIVE_HOLDOUT_REGRESSION" ||
-      clone.reasonCode === "MISSING_REQUIRED_HOLDOUT"
-    ) {
-      clone.reasonCode = "REJECTED_GENERALIZATION";
-      clone.details = "일반화 검증 기준 미충족으로 기각";
+  return history.map((item) => {
+    if (!item || typeof item !== "object") {
+      return {
+        iteration: 0,
+        hypothesis: "",
+        changedFiles: [],
+        action: "REVERT",
+        reasonCode: "UNKNOWN",
+        trainDelta: 0,
+      };
     }
-    return clone;
+    const rawReason = String(item.reasonCode || "");
+    const safeReason = holdoutReasonSet.has(rawReason) ? "REJECTED_GENERALIZATION" : rawReason;
+    return {
+      iteration: typeof item.iteration === "number" && Number.isFinite(item.iteration) ? item.iteration : 0,
+      hypothesis: typeof item.hypothesis === "string" ? sanitizeSubject(item.hypothesis) : "",
+      changedFiles: Array.isArray(item.changedFiles) ? item.changedFiles.map((f) => String(f)) : [],
+      action: String(item.action || "REVERT"),
+      reasonCode: safeReason,
+      trainDelta:
+        typeof item.trainDelta === "number" && Number.isFinite(item.trainDelta)
+          ? item.trainDelta
+          : 0,
+    };
   });
 }
 
@@ -1240,12 +1527,36 @@ export function assertIsolatedRsiWorktree(worktree, options = {}) {
 }
 
 /**
+ * `git ls-files --stage -z` 출력 버퍼를 경로 -> `{ mode, blobSha, stage }` 맵으로 파싱한다.
+ * @param {Buffer} stageBuf
+ * @returns {Map<string, { mode: string, blobSha: string, stage: string }>}
+ */
+function parseStagedIndexMap(stageBuf) {
+  /** @type {Map<string, { mode: string, blobSha: string, stage: string }>} */
+  const map = new Map();
+  for (const rec of splitNulBuffer(stageBuf)) {
+    const tabIdx = rec.indexOf("\t");
+    if (tabIdx === -1) continue;
+    const meta = rec.slice(0, tabIdx).trim().split(/\s+/);
+    const filePath = rec.slice(tabIdx + 1);
+    if (meta.length >= 3 && filePath) {
+      map.set(filePath, {
+        mode: meta[0],
+        blobSha: meta[1],
+        stage: meta[2],
+      });
+    }
+  }
+  return map;
+}
+
+/**
  * `rsi-climber.mjs`의 `runHillClimbLoop`에 주입할 하드닝된 `workspace` 및 `guard` 쌍을 생성한다.
  *
- * - `git add -A`를 쓰지 않고 평가 전 검증된 변경집합(`verifiedChangeSet`)의 경로만 정확히 스테이징한다.
- * - 평가 전·후·커밋 직전 TOCTOU 해시 검증(`CHANGESET_DRIFT_AFTER_EVAL`), `.git` 제어 파일 보호,
- *   ignored 트리 복원을 일괄 수행한다.
- * - `onPrepareCommit` 콜백이 주어지면 `commit-tree` → WAL 기록 → `update-ref` 원자적 2단계 커밋을 수행한다.
+ * - 스테이징 직후 `git ls-files --stage -z`로 평가 당시 검증된 `(gitMode, gitBlobSha, path)` 및 삭제 엔트리 부재를 100% 대조한다.
+ * - `GIT_CONTROL_TAMPERED` 등 치명적 위반 시에는 파괴적 `revertTo`를 절대 호출하지 않고 즉시 격리 중단한다.
+ * - 중단(`null` 반환)·예외를 포함한 모든 경로와 `revertTo` 진입 직전에 제어면·고정 브랜치 ref를 선검증하며,
+ *   기존 ignored 파일의 수정·삭제·링크 변조까지 백업으로부터 복원(불가 시 `IGNORED_TREE_CORRUPTED` 격리)한다.
  *
  * @param {string} worktree
  * @param {{
@@ -1254,8 +1565,8 @@ export function assertIsolatedRsiWorktree(worktree, options = {}) {
  *   requireLinkedWorktree?: boolean,
  *   requiredBranchPrefix?: string | null,
  *   sentinelPaths?: string[],
- *   extraBeforeEvaluate?: (ctx: { iteration: number, safeSha: string, changeSet: ReturnType<typeof collectChangeSet> }) => Promise<{ ok: boolean, fatal?: boolean, reasonCode?: string, details?: string }> | { ok: boolean, fatal?: boolean, reasonCode?: string, details?: string },
- *   extraAfterEvaluate?: (ctx: { iteration: number, safeSha: string, changeSet: ReturnType<typeof collectChangeSet> }) => Promise<{ ok: boolean, fatal?: boolean, reasonCode?: string, details?: string }> | { ok: boolean, fatal?: boolean, reasonCode?: string, details?: string },
+ *   extraBeforeEvaluate?: (ctx: { iteration: number, safeSha: string, changeSet: ReturnType<typeof collectChangeSet> }) => Promise<{ ok: boolean, fatal?: boolean, skipWorkspaceRevert?: boolean, stopReason?: string, reasonCode?: string, details?: string }> | { ok: boolean, fatal?: boolean, skipWorkspaceRevert?: boolean, stopReason?: string, reasonCode?: string, details?: string },
+ *   extraAfterEvaluate?: (ctx: { iteration: number, safeSha: string, changeSet: ReturnType<typeof collectChangeSet> }) => Promise<{ ok: boolean, fatal?: boolean, skipWorkspaceRevert?: boolean, stopReason?: string, reasonCode?: string, details?: string }> | { ok: boolean, fatal?: boolean, skipWorkspaceRevert?: boolean, stopReason?: string, reasonCode?: string, details?: string },
  *   onPrepareCommit?: (prep: { parentSha: string, candidateTree: string, expectedCommit: string, commitMessage: string }) => Promise<void> | void,
  * }} [options]
  */
@@ -1298,29 +1609,41 @@ export function createGuardedGitWorkspace(worktree, options = {}) {
   }
 
   const baselineGitControl = snapshotGitControlFiles(hardenedGit.worktree, hardenedGit);
-  const baselineIgnored = snapshotIgnoredTree(hardenedGit.worktree, hardenedGit);
+  const baselineIgnored = snapshotIgnoredTree(hardenedGit.worktree, hardenedGit, {
+    includeBackup: true,
+  });
   const baselineSentinels = snapshotSentinelPaths(options.sentinelPaths || []);
 
   /** @type {ReturnType<typeof collectChangeSet> | null} */
   let verifiedChangeSet = null;
 
-  const restoreDotGitIfNeeded = () => {
-    if (baselineGitControl.dotGitRawBuffer) {
-      try {
-        const st = lstatSync(baselineGitControl.dotGitPath);
-        if (st.isSymbolicLink()) {
-          rmSync(baselineGitControl.dotGitPath, { force: true });
-        }
-      } catch {
-        // 무시
-      }
-      try {
-        writeFileSync(baselineGitControl.dotGitPath, baselineGitControl.dotGitRawBuffer, {
-          mode: 0o644,
-        });
-      } catch {
-        // 읽기 전용 바인드 등인 경우 무시
-      }
+  /**
+   * 파괴적 Git 조작(`reset --hard`, `clean`, `commit`) 직전에 제어면과 브랜치 ref 소유권을 선검증한다.
+   * 변조가 감지되면 절대 복구 명령을 실행하지 않고 즉시 격리 예외를 던진다.
+   */
+  const assertControlAndRefIntact = () => {
+    const curControl = snapshotGitControlFiles(hardenedGit.worktree, hardenedGit);
+    const controlRes = verifyGitControlSnapshot(baselineGitControl, curControl);
+    if (!controlRes.intact) {
+      const err = new Error(
+        `치명 차단: Git 제어면 변조가 감지되어 워크트리 조작을 중단하고 격리합니다: ${controlRes.tampered.join(", ")}`
+      );
+      err.code = "GIT_CONTROL_TAMPERED";
+      throw err;
+    }
+
+    let curSymbolicRef = "";
+    try {
+      curSymbolicRef = hardenedGit.execText(["symbolic-ref", "-q", "HEAD"]).trim();
+    } catch {
+      curSymbolicRef = "";
+    }
+    if (curSymbolicRef !== initialSymbolicRef) {
+      const err = new Error(
+        `치명 차단: 작업 브랜치 심볼릭 참조 이탈 감지(기대=${initialSymbolicRef}, 실제=${curSymbolicRef || "DETACHED"})`
+      );
+      err.code = "GIT_CONTROL_TAMPERED";
+      throw err;
     }
   };
 
@@ -1333,11 +1656,13 @@ export function createGuardedGitWorkspace(worktree, options = {}) {
       return collectChangeSet(hardenedGit, safeSha).changedFiles;
     },
     /**
-     * 검증된 변경집합만 스테이징하여 커밋을 생성한다.
+     * 검증된 변경집합만 스테이징하고 `(gitMode, gitBlobSha, path)`가 평가 당시와 100% 일치할 때만 커밋한다.
      * @param {string} commitMessage
      * @param {ReturnType<typeof collectChangeSet>} [explicitChangeSet]
      */
     keepChange(commitMessage, explicitChangeSet) {
+      assertControlAndRefIntact();
+
       const cs = explicitChangeSet || verifiedChangeSet;
       if (!cs || cs.entries.length === 0) {
         const err = new Error("검증된 변경집합 없이 커밋할 수 없습니다.");
@@ -1347,21 +1672,22 @@ export function createGuardedGitWorkspace(worktree, options = {}) {
 
       const curBranch = hardenedGit.execText(["rev-parse", "--abbrev-ref", "HEAD"]).trim();
       if (curBranch !== initialBranch) {
-        throw new Error(`안전 차단: 초기 등반 브랜치(${initialBranch}) 이탈 감지(${curBranch}).`);
+        const err = new Error(`안전 차단: 초기 등반 브랜치(${initialBranch}) 이탈 감지(${curBranch}).`);
+        err.code = "GIT_CONTROL_TAMPERED";
+        throw err;
       }
 
       const cleanMsg = sanitizeSubject(commitMessage, 160);
       const verifiedPaths = cs.entries.map((e) => e.path);
       const nulPaths = Buffer.from(`${verifiedPaths.join("\0")}\0`, "utf8");
 
-      // 기존 인덱스 오염을 비우고 오직 검증된 경로만 스테이징
+      // 기존 인덱스를 기준 커밋으로 리셋한 뒤 검증된 경로만 스테이징
       hardenedGit.execBuffer(["reset", "-q", cs.safeSha]);
-      hardenedGit.execBuffer(
-        ["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"],
-        { input: nulPaths }
-      );
+      hardenedGit.execBuffer(["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"], {
+        input: nulPaths,
+      });
 
-      // 스테이징된 경로 집합이 검증된 경로 집합과 정확히 일치하는지 재검증
+      // 1차 검증: 스테이징된 변경 경로 집합 일치 확인
       const cachedPaths = splitNulBuffer(
         hardenedGit.execBuffer([
           "diff",
@@ -1379,36 +1705,51 @@ export function createGuardedGitWorkspace(worktree, options = {}) {
         cachedPaths.some((p, idx) => p !== expectedSorted[idx])
       ) {
         hardenedGit.execBuffer(["reset", "-q", cs.safeSha]);
-        const err = new Error("스테이징된 파일 집합이 검증된 변경집합과 일치하지 않습니다.");
+        const err = new Error("스테이징된 파일 경로 집합이 검증된 변경집합과 일치하지 않습니다.");
         err.code = "CHANGESET_DRIFT_AFTER_EVAL";
         throw err;
       }
 
+      // 2차 검증(Blocker A1): 스테이징된 각 엔트리의 (stage=0, gitMode, gitBlobSha) 및 삭제 엔트리 부재 100% 대조
+      const stagedMap = parseStagedIndexMap(
+        hardenedGit.execBuffer(["ls-files", "--stage", "-z"])
+      );
+      for (const ent of cs.entries) {
+        const stagedItem = stagedMap.get(ent.path);
+        if (ent.status === "D") {
+          if (stagedItem !== undefined) {
+            hardenedGit.execBuffer(["reset", "-q", cs.safeSha]);
+            const err = new Error(`삭제 검증된 경로가 스테이지에 남아 있습니다: ${ent.path}`);
+            err.code = "CHANGESET_DRIFT_AFTER_EVAL";
+            throw err;
+          }
+          continue;
+        }
+        if (
+          !stagedItem ||
+          stagedItem.stage !== "0" ||
+          stagedItem.mode !== ent.gitMode ||
+          stagedItem.blobSha !== ent.gitBlobSha
+        ) {
+          hardenedGit.execBuffer(["reset", "-q", cs.safeSha]);
+          const err = new Error(
+            `스테이지 blob/모드가 평가 시점 값과 불일치합니다(${ent.path}: expected=${ent.gitMode}:${ent.gitBlobSha}, actual=${stagedItem ? `${stagedItem.mode}:${stagedItem.blobSha}` : "MISSING"})`
+          );
+          err.code = "CHANGESET_DRIFT_AFTER_EVAL";
+          throw err;
+        }
+      }
+
+      const authorEnv = resolveGitAuthorEnv(hardenedGit);
+
       if (options.onPrepareCommit) {
         const candidateTree = hardenedGit.execText(["write-tree"]).trim();
-        const authorEnv = {
-          ...hardenedGit.env,
-          GIT_AUTHOR_NAME: hardenedGit.execText(["config", "--get", "user.name"]).trim() || "RSI Runner",
-          GIT_AUTHOR_EMAIL:
-            hardenedGit.execText(["config", "--get", "user.email"]).trim() || "rsi@localhost",
-          GIT_COMMITTER_NAME:
-            hardenedGit.execText(["config", "--get", "user.name"]).trim() || "RSI Runner",
-          GIT_COMMITTER_EMAIL:
-            hardenedGit.execText(["config", "--get", "user.email"]).trim() || "rsi@localhost",
-        };
-        const expectedCommit = execFileSync(
-          "git",
-          [
-            ...HARDENED_GIT_CONFIG_ARGS,
-            "commit-tree",
-            candidateTree,
-            "-p",
-            cs.safeSha,
-            "-m",
-            cleanMsg,
-          ],
-          { cwd: hardenedGit.worktree, env: authorEnv, encoding: "utf8", timeout: 15000 }
-        ).trim();
+        const expectedCommit = hardenedGit
+          .execText(
+            ["commit-tree", candidateTree, "-p", cs.safeSha, "-m", cleanMsg],
+            { envOverrides: authorEnv }
+          )
+          .trim();
 
         options.onPrepareCommit({
           parentSha: cs.safeSha,
@@ -1427,62 +1768,116 @@ export function createGuardedGitWorkspace(worktree, options = {}) {
         return expectedCommit;
       }
 
-      hardenedGit.execBuffer([
-        "commit",
-        "--no-verify",
-        "--no-gpg-sign",
-        "-m",
-        cleanMsg,
-      ]);
+      hardenedGit.execBuffer(
+        ["commit", "--no-verify", "--no-gpg-sign", "-m", cleanMsg],
+        { envOverrides: authorEnv }
+      );
       verifiedChangeSet = null;
       return hardenedGit.execText(["rev-parse", "HEAD"]).trim();
     },
     revertTo(targetSha) {
       verifiedChangeSet = null;
-      restoreDotGitIfNeeded();
+      // 제어면 변조나 브랜치 이탈이 있으면 절대 reset --hard / clean을 실행하지 않고 격리 예외 발생
+      assertControlAndRefIntact();
+
       hardenedGit.execBuffer(["reset", "--hard", targetSha]);
       hardenedGit.execBuffer(["clean", "-ffd"]);
       const afterIgnored = snapshotIgnoredTree(hardenedGit.worktree, hardenedGit);
-      restoreIgnoredTree(hardenedGit.worktree, baselineIgnored, afterIgnored);
+      restoreIgnoredTree(hardenedGit.worktree, baselineIgnored, afterIgnored, hardenedGit);
     },
+  };
+
+  const checkControlAndSentinels = () => {
+    const curControl = snapshotGitControlFiles(hardenedGit.worktree, hardenedGit);
+    const controlRes = verifyGitControlSnapshot(baselineGitControl, curControl);
+    if (!controlRes.intact) {
+      return {
+        ok: false,
+        fatal: true,
+        skipWorkspaceRevert: true,
+        stopReason: "GIT_CONTROL_TAMPERED",
+        reasonCode: "GIT_CONTROL_TAMPERED",
+        details: `Git 제어 파일 변조 감지: ${controlRes.tampered.join(", ")}`,
+        changedFiles: [],
+      };
+    }
+
+    let curSymRef = "";
+    try {
+      curSymRef = hardenedGit.execText(["symbolic-ref", "-q", "HEAD"]).trim();
+    } catch {
+      curSymRef = "";
+    }
+    if (curSymRef !== initialSymbolicRef) {
+      return {
+        ok: false,
+        fatal: true,
+        skipWorkspaceRevert: true,
+        stopReason: "GIT_CONTROL_TAMPERED",
+        reasonCode: "GIT_CONTROL_TAMPERED",
+        details: `브랜치 심볼릭 참조 변조 감지(기대=${initialSymbolicRef}, 실제=${curSymRef || "DETACHED"})`,
+        changedFiles: [],
+      };
+    }
+
+    if (baselineSentinels.size > 0) {
+      const curSentinels = snapshotSentinelPaths(options.sentinelPaths || []);
+      const sentRes = verifySentinelSnapshot(baselineSentinels, curSentinels);
+      if (!sentRes.intact) {
+        return {
+          ok: false,
+          fatal: true,
+          skipWorkspaceRevert: true,
+          stopReason: "SENTINEL_TAMPERED",
+          reasonCode: "SENTINEL_TAMPERED",
+          details: `워크트리 외부 보호 경로 변조 감지: ${sentRes.tampered.join(", ")}`,
+          changedFiles: [],
+        };
+      }
+    }
+    return null;
   };
 
   const guard = {
     redactHistory: redactHistoryForProposer,
 
+    /**
+     * 제안기가 `null`(중단)을 반환했거나 예외가 발생했을 때 복구 진입 전 제어면·센티널·ignored 오염을 선검증하고 안전 복원한다.
+     */
+    async onStopOrException({ safeSha }) {
+      verifiedChangeSet = null;
+      const fatalCheck = checkControlAndSentinels();
+      if (fatalCheck) {
+        return fatalCheck;
+      }
+
+      const curIgnored = snapshotIgnoredTree(hardenedGit.worktree, hardenedGit);
+      const ignoredDiff = diffIgnoredTree(baselineIgnored, curIgnored);
+      const cs = collectChangeSet(hardenedGit, safeSha);
+      const hadDirtyBeforeStop =
+        !ignoredDiff.clean ||
+        cs.headMoved ||
+        cs.entries.length > 0 ||
+        cs.invalidPaths.length > 0 ||
+        cs.specialFileViolations.length > 0;
+
+      if (hadDirtyBeforeStop) {
+        workspace.revertTo(safeSha);
+      }
+
+      return {
+        ok: true,
+        hadDirtyBeforeStop,
+        ignoredTamperedBeforeStop: !ignoredDiff.clean,
+        changedIgnored: ignoredDiff.changedIgnored,
+      };
+    },
+
     async beforeEvaluate({ iteration, safeSha }) {
       verifiedChangeSet = null;
 
-      const curControl = snapshotGitControlFiles(hardenedGit.worktree, hardenedGit);
-      const controlRes = verifyGitControlSnapshot(baselineGitControl, curControl);
-      if (!controlRes.intact) {
-        if (controlRes.dotGitTampered) {
-          restoreDotGitIfNeeded();
-        }
-        return {
-          ok: false,
-          fatal: true,
-          stopReason: "GIT_CONTROL_TAMPERED",
-          reasonCode: "GIT_CONTROL_TAMPERED",
-          details: `Git 제어 파일 변조 감지: ${controlRes.tampered.join(", ")}`,
-          changedFiles: [],
-        };
-      }
-
-      if (baselineSentinels.size > 0) {
-        const curSentinels = snapshotSentinelPaths(options.sentinelPaths || []);
-        const sentRes = verifySentinelSnapshot(baselineSentinels, curSentinels);
-        if (!sentRes.intact) {
-          return {
-            ok: false,
-            fatal: true,
-            stopReason: "SENTINEL_TAMPERED",
-            reasonCode: "SENTINEL_TAMPERED",
-            details: `워크트리 외부 보호 경로 변조 감지: ${sentRes.tampered.join(", ")}`,
-            changedFiles: [],
-          };
-        }
-      }
+      const fatalCheck = checkControlAndSentinels();
+      if (fatalCheck) return fatalCheck;
 
       const curIgnored = snapshotIgnoredTree(hardenedGit.worktree, hardenedGit);
       const ignoredDiff = diffIgnoredTree(baselineIgnored, curIgnored);
@@ -1491,7 +1886,7 @@ export function createGuardedGitWorkspace(worktree, options = {}) {
           ok: false,
           fatal: false,
           reasonCode: "IGNORED_PATH_WRITE",
-          details: `.gitignore 경로 쓰기/변조 감지: ${ignoredDiff.changedIgnored.join(", ")}`,
+          details: `.gitignore 경로 쓰기/변조/삭제 감지: ${ignoredDiff.changedIgnored.join(", ")}`,
           changedFiles: ignoredDiff.changedIgnored,
         };
       }
@@ -1524,6 +1919,7 @@ export function createGuardedGitWorkspace(worktree, options = {}) {
         if (extra && extra.ok === false) {
           return {
             ...extra,
+            ...(extra.fatal ? { skipWorkspaceRevert: extra.skipWorkspaceRevert ?? true } : {}),
             changedFiles: cs.changedFiles,
             changeSet: cs,
           };
@@ -1540,18 +1936,8 @@ export function createGuardedGitWorkspace(worktree, options = {}) {
 
     async afterEvaluate({ iteration, safeSha, changeSet }) {
       const expected = changeSet || verifiedChangeSet;
-      const curControl = snapshotGitControlFiles(hardenedGit.worktree, hardenedGit);
-      const controlRes = verifyGitControlSnapshot(baselineGitControl, curControl);
-      if (!controlRes.intact) {
-        if (controlRes.dotGitTampered) restoreDotGitIfNeeded();
-        return {
-          ok: false,
-          fatal: true,
-          stopReason: "GIT_CONTROL_TAMPERED",
-          reasonCode: "GIT_CONTROL_TAMPERED",
-          details: `평가 중 Git 제어 파일 변조 감지: ${controlRes.tampered.join(", ")}`,
-        };
-      }
+      const fatalCheck = checkControlAndSentinels();
+      if (fatalCheck) return fatalCheck;
 
       const curIgnored = snapshotIgnoredTree(hardenedGit.worktree, hardenedGit);
       const ignoredDiff = diffIgnoredTree(baselineIgnored, curIgnored);
@@ -1582,7 +1968,12 @@ export function createGuardedGitWorkspace(worktree, options = {}) {
           safeSha,
           changeSet: expected,
         });
-        if (extra && extra.ok === false) return extra;
+        if (extra && extra.ok === false) {
+          return {
+            ...extra,
+            ...(extra.fatal ? { skipWorkspaceRevert: extra.skipWorkspaceRevert ?? true } : {}),
+          };
+        }
       }
 
       return { ok: true };
@@ -1596,14 +1987,7 @@ export function createGuardedGitWorkspace(worktree, options = {}) {
         throw err;
       }
 
-      const curControl = snapshotGitControlFiles(hardenedGit.worktree, hardenedGit);
-      const controlRes = verifyGitControlSnapshot(baselineGitControl, curControl);
-      if (!controlRes.intact) {
-        if (controlRes.dotGitTampered) restoreDotGitIfNeeded();
-        const err = new Error(`커밋 직전 Git 제어 파일 변조 감지: ${controlRes.tampered.join(", ")}`);
-        err.code = "GIT_CONTROL_TAMPERED";
-        throw err;
-      }
+      assertControlAndRefIntact();
 
       const curIgnored = snapshotIgnoredTree(hardenedGit.worktree, hardenedGit);
       if (!diffIgnoredTree(baselineIgnored, curIgnored).clean) {

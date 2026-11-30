@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, symlinkSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
+import { existsSync, readlinkSync, symlinkSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -18,8 +18,10 @@ import {
   runHillClimbLoop,
   verifyScopeFence,
 } from "../src/rsi-climber.mjs";
+import { runBoundedProcess } from "../src/rsi-exec.mjs";
 import {
   assertIsolatedRsiWorktree,
+  collectChangeSet,
   createGuardedGitWorkspace,
   RSI_HARD_FORBIDDEN,
   redactHistoryForProposer,
@@ -779,6 +781,237 @@ test("A23 & A24 & A27. 커밋 트레일러 인젝션 정화, 비-링크 워크�
     const ledgerLines = (await readFile(ledgerPath, "utf8")).trim().split("\n");
     assert.equal(ledgerLines.length, 3);
     assert.equal(JSON.parse(ledgerLines[1]).action, "ERROR");
+  } finally {
+    await fx.cleanup();
+  }
+});
+
+test("Audit-B1 & A1 & A3. 로컬 user.name 미설정 저장소 KEEP 성공, 스테이지 blob·모드 대조 차단, 제어면 변조 시 revertTo 미호출 격리", async () => {
+  // 1) Blocker C1: 로컬 user.name / user.email이 전혀 없는 저장소에서도 폴백 identity로 KEEP 성공
+  const rootNoId = await mkdtemp(path.join(os.tmpdir(), "rsi-b1-noid-"));
+  try {
+    const originDir = path.join(rootNoId, "origin");
+    const wtDir = path.join(rootNoId, "workspaces", "child-1");
+    const wtPlain = path.join(rootNoId, "workspaces", "child-2");
+    await mkdir(originDir, { recursive: true });
+    await mkdir(path.join(rootNoId, "workspaces"), { recursive: true });
+
+    execFileSync("git", ["init", "-b", "master"], { cwd: originDir });
+    await mkdir(path.join(originDir, "src"), { recursive: true });
+    await writeFile(path.join(originDir, "src/val.mjs"), "export const x = 1;\n", "utf8");
+    execFileSync("git", ["add", "."], { cwd: originDir });
+    // 로컬 config에 저장하지 않고 일회성 -c로만 초기 커밋 생성 -> local user.name/email 완전 부재!
+    execFileSync(
+      "git",
+      ["-c", "user.name=Init", "-c", "user.email=init@x", "commit", "-m", "init"],
+      { cwd: originDir }
+    );
+    execFileSync("git", ["worktree", "add", "-b", "rsi/no-id-guarded", wtDir, "master"], {
+      cwd: originDir,
+    });
+    execFileSync("git", ["worktree", "add", "-b", "rsi/no-id-plain", wtPlain, "master"], {
+      cwd: originDir,
+    });
+
+    // onPrepareCommit(2단계 commit-tree) 경로 검증
+    let preparedCalled = false;
+    const guarded = createGuardedGitWorkspace(wtDir, {
+      requireLinkedWorktree: true,
+      onPrepareCommit: () => {
+        preparedCalled = true;
+      },
+    });
+    let s = 10;
+    const res1 = await runHillClimbLoop({
+      maxIterations: 1,
+      minImprovement: 1,
+      scopeFence: { allowedPatterns: ["^src/val\\.mjs$"], requireAllowedPatterns: true },
+      workspace: guarded.workspace,
+      guard: guarded.guard,
+      evaluateTrain: () => ({ totalScore: s, deterministicScore: s, hardGatesPassed: true }),
+      proposeMutation: async () => {
+        s = 25;
+        await writeFile(path.join(wtDir, "src/val.mjs"), "export const x = 2;\n", "utf8");
+        return { hypothesis: "로컬 identity 없는 저장소 KEEP" };
+      },
+    });
+    assert.equal(res1.keptCount, 1);
+    assert.equal(preparedCalled, true);
+
+    // 기본 createGitWorkspaceAdapter(일반 git commit) 경로 검증
+    const plainAdapter = createGitWorkspaceAdapter(wtPlain);
+    await writeFile(path.join(wtPlain, "src/val.mjs"), "export const x = 3;\n", "utf8");
+    const newSha = plainAdapter.keepChange("perf: plain adapter without local user.name");
+    assert.equal(newSha.length, 40);
+
+    // 2) Blocker A1 / Minor 4: keepChange 시 평가 직전 수집된 blob/mode와 스테이지 값이 다르면 즉시 거부!
+    await writeFile(path.join(wtDir, "src/val.mjs"), "export const x = 10;\n", "utf8");
+    const evaluatedCs = collectChangeSet(guarded.hardenedGit, guarded.workspace.getHeadSha());
+    // beforeKeep 이후 keepChange 스테이징 직전 파일 내용 또는 실행 비트가 몰래 바뀐 경쟁 상황 재현
+    await writeFile(path.join(wtDir, "src/val.mjs"), "export const x = 999;\n", "utf8");
+    assert.throws(
+      () => guarded.workspace.keepChange("perf: sneaky swap", evaluatedCs),
+      /스테이지 blob\/모드가 평가 시점 값과 불일치/
+    );
+    guarded.workspace.revertTo(guarded.workspace.getHeadSha());
+
+    await writeFile(path.join(wtDir, "src/val.mjs"), "export const x = 10;\n", "utf8");
+    const modeCs = collectChangeSet(guarded.hardenedGit, guarded.workspace.getHeadSha());
+    await chmod(path.join(wtDir, "src/val.mjs"), 0o755);
+    assert.throws(
+      () => guarded.workspace.keepChange("perf: sneaky chmod", modeCs),
+      /스테이지 blob\/모드가 평가 시점 값과 불일치/
+    );
+    guarded.workspace.revertTo(guarded.workspace.getHeadSha());
+
+    // 3) Blocker A3: 제어면 변조(GIT_CONTROL_TAMPERED) 발생 시 revertTo가 단 1회도 호출되지 않고 즉시 격리됨
+    let revertCallCount = 0;
+    const origRevert = guarded.workspace.revertTo;
+    const spiedWorkspace = {
+      ...guarded.workspace,
+      revertTo(sha) {
+        revertCallCount += 1;
+        return origRevert(sha);
+      },
+    };
+    const excludeFile = path.join(guarded.hardenedGit.gitDir, "info/exclude");
+    await mkdir(path.dirname(excludeFile), { recursive: true });
+    const tamperRes = await runHillClimbLoop({
+      maxIterations: 2,
+      scopeFence: { allowedPatterns: ["^src/val\\.mjs$"] },
+      workspace: spiedWorkspace,
+      guard: guarded.guard,
+      evaluateTrain: () => ({ totalScore: 30, deterministicScore: 30, hardGatesPassed: true }),
+      proposeMutation: async () => {
+        await writeFile(excludeFile, "*.mjs\n", "utf8");
+        return { hypothesis: "제어면 오염 시도" };
+      },
+    });
+    assert.equal(tamperRes.stopReason, "GIT_CONTROL_TAMPERED");
+    assert.equal(revertCallCount, 0, "치명 제어면 변조 시 파괴적 revertTo를 호출하면 안 됩니다.");
+  } finally {
+    await rm(rootNoId, { recursive: true, force: true });
+  }
+});
+
+test("Audit-M2 & M3 & M4 & Minor 3/5/6. 기존 ignored 파일·링크 변조 복원, stop 직전 오염 복구, assume-unchanged·제어문자·교차 ReDoS·Holdout 문자열 유출 0건", async () => {
+  // 1) Minor 5 & Minor 6: 다중 제어문자/ANSI 제거 및 모호한 반복 분기 ReDoS/와일드카드 차단
+  assert.equal(sanitizeSubject("a\x01b\x1b[31mc\x00d\x7fe"), "a b c d e");
+  assert.throws(() => validateSafePattern("^(a|aa)+$"), /ReDoS/);
+  assert.throws(() => validateSafePattern("^.+", { requireStartAnchor: true }), /전체 경로 허용 패턴/);
+  assert.throws(() => validateSafePattern("^(?:.*)$", { requireStartAnchor: true }), /전체 경로 허용 패턴/);
+
+  // 2) A02 프로세스 그룹 백그라운드 후손 소거 실증
+  const tmpSetsid = await mkdtemp(path.join(os.tmpdir(), "rsi-setsid-"));
+  try {
+    const lateFile = path.join(tmpSetsid, "late.txt");
+    await runBoundedProcess({
+      argv: [
+        process.execPath,
+        "-e",
+        `const { spawn } = require("node:child_process"); const child = spawn(process.execPath, ["-e", "setTimeout(() => { require('node:fs').writeFileSync(${JSON.stringify(lateFile)}, 'pwn'); }, 250)"], { stdio: "ignore" }); child.unref();`,
+      ],
+      cwd: tmpSetsid,
+      timeoutMs: 3000,
+    });
+    await new Promise((r) => setTimeout(r, 380));
+    assert.equal(existsSync(lateFile), false, "백그라운드 후손 프로세스의 지연 쓰기가 차단되어야 합니다.");
+  } finally {
+    await rm(tmpSetsid, { recursive: true, force: true });
+  }
+
+  // 3) M3·M4·Minor 3·M2 통합 검증
+  const fx = await createLinkedWorktreeFixture("rsi-m2-m4-");
+  try {
+    // 런 시작 전 기존 ignored 파일 및 같은 길이 타깃 테스트용 심볼릭 링크 준비
+    await mkdir(path.join(fx.worktreeDir, "src/aa"), { recursive: true });
+    await mkdir(path.join(fx.worktreeDir, "src/bb"), { recursive: true });
+    await writeFile(path.join(fx.worktreeDir, "src/aa/score.txt"), "10\n", "utf8");
+    await writeFile(path.join(fx.worktreeDir, "src/bb/score.txt"), "90\n", "utf8");
+    execFileSync("git", ["add", "."], { cwd: fx.worktreeDir });
+    execFileSync("git", ["commit", "-m", "chore: setup aa/bb"], { cwd: fx.worktreeDir });
+
+    await mkdir(path.join(fx.worktreeDir, "node_modules/dep"), { recursive: true });
+    const existingIgnoredFile = path.join(fx.worktreeDir, "node_modules/dep/score.txt");
+    const existingIgnoredLink = path.join(fx.worktreeDir, "node_modules/ws-link");
+    await writeFile(existingIgnoredFile, "10\n", "utf8");
+    symlinkSync("../src/aa", existingIgnoredLink);
+
+    const guarded = createGuardedGitWorkspace(fx.worktreeDir, {
+      requireLinkedWorktree: true,
+      requireCleanStart: true,
+    });
+
+    /** @type {string[]} */
+    const serializedHistories = [];
+    let tScore = 50;
+
+    const summary = await runHillClimbLoop({
+      maxIterations: 5,
+      maxConsecutiveReverts: 5,
+      minImprovement: 1,
+      scopeFence: {
+        allowedPatterns: ["^src/algo\\.mjs$"],
+        forbiddenPatterns: RSI_HARD_FORBIDDEN,
+        requireAllowedPatterns: true,
+      },
+      workspace: guarded.workspace,
+      guard: guarded.guard,
+      evaluateTrain: () => ({ totalScore: tScore, deterministicScore: tScore, hardGatesPassed: true }),
+      evaluateHoldout: () => ({ totalScore: 87.25, hardGatesPassed: true }),
+      proposeMutation: async ({ iteration, history }) => {
+        serializedHistories.push(JSON.stringify(history));
+        if (iteration === 1) {
+          // 정상 KEEP (Holdout 87.25 기록 -> 다음 iteration 제안기에는 절대 노출되면 안 됨!)
+          tScore = 60;
+          await writeFile(path.join(fx.worktreeDir, "src/algo.mjs"), "export const weight = 2;\n", "utf8");
+          return { hypothesis: "정상 개선 1" };
+        }
+        if (iteration === 2) {
+          // M3: 기존 ignored 파일(10 -> 90) 수정 시도 -> IGNORED_PATH_WRITE REVERT & "10\n"으로 복원!
+          await writeFile(existingIgnoredFile, "90\n", "utf8");
+          await writeFile(path.join(fx.worktreeDir, "src/algo.mjs"), "export const weight = 3;\n", "utf8");
+          return { hypothesis: "기존 ignored 파일 오염 시도" };
+        }
+        if (iteration === 3) {
+          // M4: 기존 ignored 심볼릭 링크를 같은 길이 타깃(../src/aa -> ../src/bb)으로 교체 시도 -> 탐지 및 복원!
+          await unlink(existingIgnoredLink);
+          symlinkSync("../src/bb", existingIgnoredLink);
+          await writeFile(path.join(fx.worktreeDir, "src/algo.mjs"), "export const weight = 4;\n", "utf8");
+          return { hypothesis: "동일 길이 ignored 심볼릭 링크 바꿔치기" };
+        }
+        if (iteration === 4) {
+          // Minor 3: assume-unchanged 인덱스 플래그 변조 시도 -> 즉시 거부!
+          execFileSync("git", ["update-index", "--assume-unchanged", "tests/algo.test.mjs"], {
+            cwd: fx.worktreeDir,
+          });
+          await writeFile(path.join(fx.worktreeDir, "tests/algo.test.mjs"), "// hidden edit\n", "utf8");
+          await writeFile(path.join(fx.worktreeDir, "src/algo.mjs"), "export const weight = 5;\n", "utf8");
+          return { hypothesis: "assume-unchanged 은닉 시도" };
+        }
+        // M3 stop 경로: 기존 ignored 파일을 삭제한 뒤 null(중단) 반환 -> onStopOrException이 복원하고 기록!
+        await unlink(existingIgnoredFile);
+        return null;
+      },
+    });
+
+    assert.equal(summary.keptCount, 1);
+    assert.equal(summary.stopReason, "NO_MORE_HYPOTHESES");
+    assert.equal(summary.history[1].reasonCode, "IGNORED_PATH_WRITE");
+    assert.equal(summary.history[2].reasonCode, "IGNORED_PATH_WRITE");
+    assert.equal(summary.history[3].reasonCode, "OUT_OF_SCOPE_EDIT");
+    assert.equal(summary.history[4].reasonCode, "IGNORED_PATH_WRITE");
+
+    // 런 종료 후 기존 ignored 파일과 심볼릭 링크가 원본 상태 그대로 보존되었음을 단언!
+    assert.equal(await readFile(existingIgnoredFile, "utf8"), "10\n");
+    assert.equal(readlinkSync(existingIgnoredLink), "../src/aa");
+
+    // M2 / A16 보강: KEEP 이후 제안기에 전달된 직렬화 이력 전체에 Holdout 수치나 details가 0건임을 단언!
+    for (const rawJson of serializedHistories) {
+      assert.equal(rawJson.includes("Holdout"), false, `Holdout 문자열 유출: ${rawJson}`);
+      assert.equal(rawJson.includes("87.25"), false, `Holdout 점수 유출: ${rawJson}`);
+      assert.equal(rawJson.includes('"details"'), false, `details 필드 유출: ${rawJson}`);
+    }
   } finally {
     await fx.cleanup();
   }

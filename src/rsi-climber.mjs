@@ -8,8 +8,9 @@
  * 2. Frozen Eval Hash: 평가기·테스트·Holdout 데이터의 SHA-256 매니페스트 변조 감지 시 즉시 Revert.
  * 3. Train / Holdout & 결정론 이득 검증: 유한 숫자 점수 검증, `requireHoldout` 모드, `requireDeterministicGain`
  *    (비유한/누락 결정론 점수는 `MISSING_DETERMINISTIC_SCORE`로 즉시 차단), 최초 기준선 대비 누적 Holdout 하락 차단.
- * 4. 예외 안전성 & 주입형 보안 가드(`guard` / `onRecord` / `redactHistory` / `sanitizeHypothesis`):
- *    신규 상대 import 없이 위원회 런타임 호환성을 유지하면서 TOCTOU 검증·트레일러 인젝션 차단·오류 예산 종료를 지원한다.
+ * 4. 비복구 제어면 격리 & 주입형 보안 가드(`guard` / `onRecord` / `redactHistory` / `sanitizeHypothesis`):
+ *    신규 상대 import 없이 위원회 런타임 호환성을 유지하면서, 치명적 제어면 변조 시 파괴적 `revertTo`를 생략해 격리하고
+ *    모든 중단·예외·복구 실패를 삼키지 않고 명시적으로 중단·기록한다.
  */
 
 import { execFileSync } from "node:child_process";
@@ -52,13 +53,37 @@ export const DEFAULT_FORBIDDEN_PATTERNS = Object.freeze([
 ]);
 
 const MAX_PATTERN_LENGTH = 200;
-const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const CONTROL_CHAR_CHECK_RE = /[\x00-\x1f\x7f-\x9f]/;
+const CONTROL_CHAR_GLOBAL_RE = /[\x00-\x1f\x7f-\x9f]/g;
+const ANSI_ESCAPE_GLOBAL_RE =
+  /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
 const INLINE_TRAILER_RE =
   /\b(?:Co-authored-by|Signed-off-by|Reviewed-by|Acked-by|Tested-by|Reported-by|Suggested-by|Change-Id|Closes|Fixes|Resolves)\s*:/gi;
 const LEADING_TRAILER_RE = /^[A-Za-z][A-Za-z0-9-]*:\s+/;
 
 /**
- * 정규식 소스 문자열의 길이 상한 및 중첩 수량자(ReDoS) 위험을 검사한다.
+ * 분기 가지의 첫 매칭 원자 특성을 판별한다.
+ * @param {string} branchRaw
+ */
+function classifyBranchStart(branchRaw) {
+  let s = branchRaw.trim();
+  if (s.startsWith("?:") || s.startsWith("?=") || s.startsWith("?!")) {
+    s = s.slice(2);
+  }
+  if (!s) return { wildcard: true, key: null };
+  if (s[0] === "." || s[0] === "[" || s[0] === "(" || s[0] === "^" || s[0] === "$") {
+    return { wildcard: true, key: null };
+  }
+  if (s[0] === "\\") {
+    const esc = s.slice(0, 2);
+    if (/^\\[dDwWsSbB]$/.test(esc)) return { wildcard: true, key: null };
+    return { wildcard: false, key: esc };
+  }
+  return { wildcard: false, key: s[0] };
+}
+
+/**
+ * 정규식 소스 문자열의 길이 상한 및 중첩/모호한 교차 수량자(ReDoS) 위험을 검사한다.
  * @param {string} source
  */
 function assertSafeRegexSource(source) {
@@ -66,7 +91,7 @@ function assertSafeRegexSource(source) {
     throw new Error(`안전하지 않은 정규식 길이(${source.length}): 상한 ${MAX_PATTERN_LENGTH}자 초과`);
   }
   let inCharClass = false;
-  /** @type {Array<{ hasInnerQuantifier: boolean }>} */
+  /** @type {Array<{ hasInnerQuantifier: boolean, currentBranch: string, branches: string[] }>} */
   const stack = [];
   const isRepeat = (idx) => {
     const c = source[idx];
@@ -86,34 +111,64 @@ function assertSafeRegexSource(source) {
   for (let i = 0; i < source.length; i += 1) {
     const ch = source[i];
     if (ch === "\\") {
+      if (stack.length > 0 && !inCharClass) {
+        stack[stack.length - 1].currentBranch += source.slice(i, i + 2);
+      }
       i += 1;
       continue;
     }
     if (inCharClass) {
       if (ch === "]") inCharClass = false;
+      if (stack.length > 0) stack[stack.length - 1].currentBranch += ch;
       continue;
     }
     if (ch === "[") {
       inCharClass = true;
+      if (stack.length > 0) stack[stack.length - 1].currentBranch += ch;
       continue;
     }
     if (ch === "(") {
-      stack.push({ hasInnerQuantifier: false });
+      stack.push({ hasInnerQuantifier: false, currentBranch: "", branches: [] });
+      continue;
+    }
+    if (ch === "|" && stack.length > 0) {
+      const top = stack[stack.length - 1];
+      top.branches.push(top.currentBranch);
+      top.currentBranch = "";
       continue;
     }
     if (ch === ")") {
       const top = stack.pop();
       const outerRep = isRepeat(i + 1);
-      if (top?.hasInnerQuantifier && outerRep) {
-        throw new Error(`ReDoS 위험 중첩 수량자 정규식이 거부됐습니다: ${source}`);
+      if (top) {
+        top.branches.push(top.currentBranch);
+        if (top.hasInnerQuantifier && outerRep) {
+          throw new Error(`ReDoS 위험 중첩 수량자 정규식이 거부됐습니다: ${source}`);
+        }
+        if (outerRep && top.branches.length >= 2) {
+          const seen = new Set();
+          for (const br of top.branches) {
+            const info = classifyBranchStart(br);
+            if (info.wildcard || (info.key && seen.has(info.key))) {
+              throw new Error(`ReDoS 위험 모호한 반복 분기 정규식이 거부됐습니다: ${source}`);
+            }
+            if (info.key) seen.add(info.key);
+          }
+        }
       }
-      if (stack.length > 0 && (top?.hasInnerQuantifier || outerRep)) {
-        stack[stack.length - 1].hasInnerQuantifier = true;
+      if (stack.length > 0) {
+        stack[stack.length - 1].currentBranch += "()";
+        if (top?.hasInnerQuantifier || outerRep) {
+          stack[stack.length - 1].hasInnerQuantifier = true;
+        }
       }
       continue;
     }
-    if (isRepeat(i) && stack.length > 0) {
-      stack[stack.length - 1].hasInnerQuantifier = true;
+    if (stack.length > 0) {
+      stack[stack.length - 1].currentBranch += ch;
+      if (isRepeat(i)) {
+        stack[stack.length - 1].hasInnerQuantifier = true;
+      }
     }
   }
 }
@@ -136,7 +191,7 @@ function compilePatterns(patterns = []) {
 }
 
 /**
- * 가설 또는 커밋 제목 문자열에서 멀티라인 개행·제어문자·Git 트레일러 주입을 기본 정화한다.
+ * 가설 또는 커밋 제목 문자열에서 멀티라인 개행·ANSI 이스케이프·모든 제어문자(`/g`)·Git 트레일러 주입을 정화한다.
  * @param {unknown} raw
  * @param {number} [maxLen]
  * @returns {string}
@@ -144,7 +199,8 @@ function compilePatterns(patterns = []) {
 function defaultSanitizeHypothesis(raw, maxLen = 120) {
   const firstLine = String(raw ?? "").split(/\r?\n/)[0] || "";
   const cleaned = firstLine
-    .replace(CONTROL_CHAR_RE, " ")
+    .replace(ANSI_ESCAPE_GLOBAL_RE, " ")
+    .replace(CONTROL_CHAR_GLOBAL_RE, " ")
     .replace(/`/g, "'")
     .replace(/@/g, "")
     .replace(INLINE_TRAILER_RE, (m) => m.replace(":", " -"))
@@ -168,7 +224,7 @@ function checkPathSafety(rawFile) {
   if (rawFile.length > 4096) {
     return { valid: false, normalized: rawFile.slice(0, 80), reason: "경로 길이 상한 초과" };
   }
-  if (CONTROL_CHAR_RE.test(rawFile)) {
+  if (CONTROL_CHAR_CHECK_RE.test(rawFile)) {
     return { valid: false, normalized: JSON.stringify(rawFile), reason: "제어문자 포함 경로" };
   }
   if (rawFile !== rawFile.trim()) {
@@ -331,7 +387,10 @@ export function decideKeepOrRevert(ctx) {
   if (ctx.frozenCheck && !ctx.frozenCheck.intact) {
     return {
       action: "REVERT",
-      reasonCode: ctx.frozenCheck.reasonCode === "EMPTY_MANIFEST" ? "EMPTY_MANIFEST" : "TAMPERED_FROZEN_FILES",
+      reasonCode:
+        ctx.frozenCheck.reasonCode === "EMPTY_MANIFEST"
+          ? "EMPTY_MANIFEST"
+          : "TAMPERED_FROZEN_FILES",
       trainDelta,
       holdoutDelta,
       details: `보호 파일 해시 변조 감지: ${(ctx.frozenCheck.tamperedFiles || []).join(", ")}`,
@@ -448,7 +507,8 @@ export function decideKeepOrRevert(ctx) {
 
 /**
  * 격리 자식 Git 워크트리에서 안전한 Keep(commit) / Revert(reset --hard & clean)를 수행하는 어댑터를 생성한다.
- * 메인 브랜치(`main`, `master`) 및 운영 체크아웃에서는 실행을 거부한다.
+ * 메인 브랜치(`main`, `master`) 및 운영 체크아웃에서는 실행을 거부하며,
+ * 고정된 `GIT_DIR`·브랜치 심볼릭 참조 검증·NUL(`-z`) 파싱·기본 커밋 identity 폴백을 내장한다.
  *
  * @param {string} repoDir
  * @param {{ allowMainBranch?: boolean, requireCleanStart?: boolean, expectedBranch?: string }} [options]
@@ -461,11 +521,45 @@ export function createGitWorkspaceAdapter(repoDir, options = {}) {
     "-c",
     "core.fsmonitor=false",
     "-c",
+    "core.untrackedCache=false",
+    "-c",
+    "core.excludesFile=/dev/null",
+    "-c",
+    "diff.external=",
+    "-c",
+    "core.attributesFile=/dev/null",
+    "-c",
+    "protocol.allow=never",
+    "-c",
     "core.quotePath=false",
   ];
-  const gitBuf = (...args) =>
-    execFileSync("git", [...gitBaseArgs, ...args], { cwd, timeout: 15000 });
-  const gitRaw = (...args) => gitBuf(...args).toString("utf8");
+  const baseEnv = {
+    PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin",
+    HOME: "/nonexistent",
+    LANG: process.env.LANG || "C.UTF-8",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_OPTIONAL_LOCKS: "0",
+    GIT_WORK_TREE: cwd,
+  };
+  const pinnedGitDir = path.resolve(
+    cwd,
+    execFileSync("git", ["-C", cwd, ...gitBaseArgs, "rev-parse", "--absolute-git-dir"], {
+      encoding: "utf8",
+      env: baseEnv,
+      timeout: 15000,
+    }).trim()
+  );
+  const pinnedEnv = Object.freeze({ ...baseEnv, GIT_DIR: pinnedGitDir });
+
+  const gitBuf = (args, extraEnv) =>
+    execFileSync("git", [...gitBaseArgs, ...args], {
+      cwd,
+      env: extraEnv ? { ...pinnedEnv, ...extraEnv } : pinnedEnv,
+      timeout: 15000,
+    });
+  const gitRaw = (...args) => gitBuf(args).toString("utf8");
   const git = (...args) => gitRaw(...args).trim();
 
   const assertSafeBranch = () => {
@@ -484,6 +578,12 @@ export function createGitWorkspaceAdapter(repoDir, options = {}) {
   };
 
   const initialBranch = assertSafeBranch();
+  let initialSymbolicRef = "";
+  try {
+    initialSymbolicRef = git("symbolic-ref", "-q", "HEAD");
+  } catch {
+    initialSymbolicRef = "";
+  }
 
   if (!options.allowMainBranch && cwd.includes("/llm-projects/")) {
     throw new Error(
@@ -491,8 +591,50 @@ export function createGitWorkspaceAdapter(repoDir, options = {}) {
     );
   }
 
+  const assertPinnedRef = () => {
+    assertSafeBranch();
+    if (initialSymbolicRef) {
+      let curRef = "";
+      try {
+        curRef = git("symbolic-ref", "-q", "HEAD");
+      } catch {
+        curRef = "";
+      }
+      if (curRef !== initialSymbolicRef) {
+        const err = new Error(
+          `안전 차단: 초기 브랜치 심볼릭 참조 이탈 감지(기대: ${initialSymbolicRef}, 실제: ${curRef || "DETACHED"}).`
+        );
+        err.code = "GIT_CONTROL_TAMPERED";
+        throw err;
+      }
+    }
+  };
+
+  const resolveAuthorFallbackEnv = () => {
+    let userName = "RSI Runner";
+    let userEmail = "rsi-runner@localhost";
+    try {
+      const n = git("config", "--get", "user.name");
+      if (n) userName = n;
+    } catch {
+      // 로컬 user.name 미설정 시 폴백 사용
+    }
+    try {
+      const e = git("config", "--get", "user.email");
+      if (e) userEmail = e;
+    } catch {
+      // 로컬 user.email 미설정 시 폴백 사용
+    }
+    return {
+      GIT_AUTHOR_NAME: userName,
+      GIT_AUTHOR_EMAIL: userEmail,
+      GIT_COMMITTER_NAME: userName,
+      GIT_COMMITTER_EMAIL: userEmail,
+    };
+  };
+
   const readChangedFiles = () => {
-    const buf = gitBuf("status", "--porcelain=v1", "-z", "-uall");
+    const buf = gitBuf(["status", "--porcelain=v1", "-z", "-uall"]);
     if (!buf || buf.length === 0) return [];
     const tokens = buf.toString("utf8").split("\0");
     if (tokens.length > 0 && tokens[tokens.length - 1] === "") {
@@ -506,7 +648,6 @@ export function createGitWorkspaceAdapter(repoDir, options = {}) {
       const xy = entry.slice(0, 2);
       const firstPath = entry.slice(3);
       if (firstPath) out.push(firstPath);
-      // `-z` 모드에서 Rename(R) / Copy(C)는 바로 다음 NUL 토큰에 원본(삭제 측) 경로가 위치함
       if (xy[0] === "R" || xy[1] === "R" || xy[0] === "C" || xy[1] === "C") {
         const origPath = tokens[i + 1] ?? "";
         i += 1;
@@ -526,21 +667,46 @@ export function createGitWorkspaceAdapter(repoDir, options = {}) {
     },
     getChangedFiles: readChangedFiles,
     keepChange(commitMessage) {
-      assertSafeBranch();
+      assertPinnedRef();
       if (initialBranch && git("rev-parse", "--abbrev-ref", "HEAD") !== initialBranch) {
         throw new Error("안전 차단: 초기 등반 브랜치 이탈로 커밋이 거부됐습니다.");
       }
       const singleLineMsg = defaultSanitizeHypothesis(commitMessage, 160);
-      git("add", "-A");
-      git("commit", "--no-verify", "--no-gpg-sign", "-m", singleLineMsg);
+      gitBuf(["add", "-A"]);
+      gitBuf(
+        ["commit", "--no-verify", "--no-gpg-sign", "-m", singleLineMsg],
+        resolveAuthorFallbackEnv()
+      );
       return git("rev-parse", "HEAD");
     },
     revertTo(targetSha) {
-      assertSafeBranch();
-      git("reset", "--hard", targetSha);
-      git("clean", "-fd");
+      assertPinnedRef();
+      gitBuf(["reset", "--hard", targetSha]);
+      gitBuf(["clean", "-ffd"]);
     },
   };
+}
+
+/**
+ * 제안기에 전달할 기본 화이트리스트 히스토리 정화기 (`details` 및 Holdout 관련 정보 완전 제거).
+ * @param {Array<Record<string, any>>} history
+ */
+function defaultRedactHistory(history) {
+  const holdoutReasons = new Set([
+    "HOLDOUT_REGRESSION",
+    "CUMULATIVE_HOLDOUT_REGRESSION",
+    "MISSING_REQUIRED_HOLDOUT",
+  ]);
+  return (history || []).map((h) => ({
+    iteration: typeof h.iteration === "number" ? h.iteration : 0,
+    hypothesis: typeof h.hypothesis === "string" ? defaultSanitizeHypothesis(h.hypothesis) : "",
+    changedFiles: Array.isArray(h.changedFiles) ? h.changedFiles.map(String) : [],
+    action: String(h.action || "REVERT"),
+    reasonCode: holdoutReasons.has(String(h.reasonCode || ""))
+      ? "REJECTED_GENERALIZATION"
+      : String(h.reasonCode || ""),
+    trainDelta: typeof h.trainDelta === "number" && Number.isFinite(h.trainDelta) ? h.trainDelta : 0,
+  }));
 }
 
 /**
@@ -567,6 +733,7 @@ export function createGitWorkspaceAdapter(repoDir, options = {}) {
  *     revertTo: (sha: string) => void,
  *   },
  *   guard?: {
+ *     onStopOrException?: (ctx: { iteration: number, safeSha: string, reason: string }) => Promise<any> | any,
  *     beforeEvaluate?: (ctx: { iteration: number, safeSha: string }) => Promise<any> | any,
  *     afterEvaluate?: (ctx: { iteration: number, safeSha: string, changeSet?: any }) => Promise<any> | any,
  *     beforeKeep?: (ctx: { iteration: number, safeSha: string, changeSet?: any }) => Promise<any> | any,
@@ -597,7 +764,7 @@ export async function runHillClimbLoop(config) {
   const holdoutTolerance = config.holdoutTolerance ?? 0;
   const nowFn = config.nowFn ?? Date.now;
   const sanitizeFn = config.sanitizeHypothesis ?? defaultSanitizeHypothesis;
-  const redactFn = config.redactHistory ?? config.guard?.redactHistory ?? null;
+  const redactFn = config.redactHistory ?? config.guard?.redactHistory ?? defaultRedactHistory;
 
   const startedAt = nowFn();
   const initialTrain = await config.evaluateTrain();
@@ -666,7 +833,7 @@ export async function runHillClimbLoop(config) {
     let shouldBreakLoop = false;
 
     try {
-      const proposerHistory = redactFn ? redactFn(history) : history;
+      const proposerHistory = redactFn(history);
       const proposal = await config.proposeMutation({
         iteration: i,
         baselineTrainScore,
@@ -675,10 +842,54 @@ export async function runHillClimbLoop(config) {
       });
 
       if (!proposal || !proposal.hypothesis) {
-        try {
+        if (config.guard?.onStopOrException) {
+          const stopCheck = await config.guard.onStopOrException({
+            iteration: i,
+            safeSha,
+            reason: "NO_MORE_HYPOTHESES",
+          });
+          if (stopCheck && stopCheck.ok === false && stopCheck.fatal) {
+            revertedCount += 1;
+            stopReason = stopCheck.stopReason || stopCheck.reasonCode || "GIT_CONTROL_TAMPERED";
+            await persistRecord(
+              {
+                iteration: i,
+                hypothesis: "(stop_tampered)",
+                changedFiles: stopCheck.changedFiles || [],
+                action: "REVERT",
+                reasonCode: stopCheck.reasonCode || "GIT_CONTROL_TAMPERED",
+                trainScoreAfter: baselineTrainScore,
+                candidateTrainScore: 0,
+                trainDelta: 0,
+                holdoutDelta: null,
+                headSha: safeSha,
+                details: stopCheck.details || "제안 중단 시점 제어면 변조 감지",
+              },
+              { parentSha, candidateSha: null, fatal: true }
+            );
+            break;
+          }
+          if (stopCheck?.ignoredTamperedBeforeStop) {
+            revertedCount += 1;
+            await persistRecord(
+              {
+                iteration: i,
+                hypothesis: "(stop_after_ignored_write)",
+                changedFiles: stopCheck.changedIgnored || [],
+                action: "REVERT",
+                reasonCode: "IGNORED_PATH_WRITE",
+                trainScoreAfter: baselineTrainScore,
+                candidateTrainScore: 0,
+                trainDelta: 0,
+                holdoutDelta: null,
+                headSha: safeSha,
+                details: `제안 중단 직전 ignored 경로 변조 감지 및 복원: ${(stopCheck.changedIgnored || []).join(", ")}`,
+              },
+              { parentSha, candidateSha: null }
+            );
+          }
+        } else {
           config.workspace.revertTo(safeSha);
-        } catch {
-          // 워크트리 정리 중 부수 오류 무시
         }
         stopReason = "NO_MORE_HYPOTHESES";
         break;
@@ -690,13 +901,10 @@ export async function runHillClimbLoop(config) {
         ? await config.guard.beforeEvaluate({ iteration: i, safeSha })
         : { ok: true };
 
+      // 치명적 제어면·센티널·런타임 변조(fatal: true) 시에는 기본적으로 파괴적 revertTo를 호출하지 않고 즉시 격리 중단한다.
       if (guardBefore && guardBefore.ok === false && guardBefore.fatal) {
-        if (guardBefore.skipWorkspaceRevert !== true) {
-          try {
-            config.workspace.revertTo(safeSha);
-          } catch {
-            // 제어면 변조 시 워크트리 복구 실패 무시
-          }
+        if (guardBefore.skipWorkspaceRevert === false) {
+          config.workspace.revertTo(safeSha);
         }
         revertedCount += 1;
         consecutiveReverts += 1;
@@ -712,7 +920,7 @@ export async function runHillClimbLoop(config) {
           trainDelta: 0,
           holdoutDelta: null,
           headSha: safeSha,
-          details: guardBefore.details || "치명적 보안 가드 위반으로 즉시 중단",
+          details: guardBefore.details || "치명적 보안 가드 위반으로 즉시 격리 중단",
         };
         await persistRecord(fatalRecord, {
           parentSha,
@@ -746,7 +954,6 @@ export async function runHillClimbLoop(config) {
         frozenCheck.intact &&
         scopeCheck.allowed;
 
-      // 범위·해시·사전 가드레일을 모두 통과한 경우에만 평가기를 실행해 연산을 절약한다.
       if (preEvalOk) {
         candidateTrain = await config.evaluateTrain();
         if (
@@ -817,9 +1024,31 @@ export async function runHillClimbLoop(config) {
           } catch (bkErr) {
             keepBlockedVerdict = {
               ok: false,
+              fatal: bkErr?.code === "GIT_CONTROL_TAMPERED",
               reasonCode: bkErr?.code || "CHANGESET_DRIFT_AFTER_EVAL",
               details: bkErr instanceof Error ? bkErr.message : String(bkErr),
             };
+          }
+        }
+
+        if (!keepBlockedVerdict) {
+          try {
+            safeSha = config.workspace.keepChange(
+              `perf(rsi): ${cleanHypothesis} (+${verdict.trainDelta})`,
+              guardBefore?.changeSet
+            );
+            candidateSha = safeSha;
+          } catch (keepErr) {
+            if (keepErr && typeof keepErr === "object" && keepErr.code === "CHANGESET_DRIFT_AFTER_EVAL") {
+              keepBlockedVerdict = {
+                ok: false,
+                fatal: false,
+                reasonCode: "CHANGESET_DRIFT_AFTER_EVAL",
+                details: keepErr instanceof Error ? keepErr.message : String(keepErr),
+              };
+            } else {
+              throw keepErr;
+            }
           }
         }
 
@@ -831,19 +1060,15 @@ export async function runHillClimbLoop(config) {
             holdoutDelta: verdict.holdoutDelta,
             details: keepBlockedVerdict.details || "커밋 직전 TOCTOU 검증 실패로 기각",
           };
-          config.workspace.revertTo(safeSha);
+          if (keepBlockedVerdict.fatal || keepBlockedVerdict.reasonCode === "GIT_CONTROL_TAMPERED") {
+            shouldBreakLoop = true;
+            stopReason = keepBlockedVerdict.reasonCode || "GIT_CONTROL_TAMPERED";
+          } else {
+            config.workspace.revertTo(safeSha);
+          }
           revertedCount += 1;
           consecutiveReverts += 1;
-          if (keepBlockedVerdict.reasonCode === "GIT_CONTROL_TAMPERED") {
-            shouldBreakLoop = true;
-            stopReason = "GIT_CONTROL_TAMPERED";
-          }
         } else {
-          safeSha = config.workspace.keepChange(
-            `perf(rsi): ${cleanHypothesis} (+${verdict.trainDelta})`,
-            guardBefore?.changeSet
-          );
-          candidateSha = safeSha;
           baselineTrainScore = candidateTrain.totalScore;
           if (
             typeof candidateTrain.deterministicScore === "number" &&
@@ -858,7 +1083,11 @@ export async function runHillClimbLoop(config) {
           consecutiveErrors = 0;
         }
       } else {
-        config.workspace.revertTo(safeSha);
+        if (effectiveGuardVerdict?.fatal && effectiveGuardVerdict?.skipWorkspaceRevert !== false) {
+          // 치명적 제어면 변조 시 revertTo 생략
+        } else {
+          config.workspace.revertTo(safeSha);
+        }
         revertedCount += 1;
         consecutiveReverts += 1;
         consecutiveErrors = 0;
@@ -894,20 +1123,50 @@ export async function runHillClimbLoop(config) {
         break;
       }
     } catch (err) {
-      try {
-        config.workspace.revertTo(safeSha);
-      } catch {
-        // 치명적 워크트리 예외 시 무시
+      let recoveryFailedCode = null;
+      let recoveryFailedMsg = "";
+
+      if (
+        err &&
+        typeof err === "object" &&
+        (err.code === "GIT_CONTROL_TAMPERED" || err.code === "IGNORED_TREE_CORRUPTED")
+      ) {
+        recoveryFailedCode = err.code;
+        recoveryFailedMsg = err instanceof Error ? err.message : String(err);
+      } else if (config.guard?.onStopOrException) {
+        try {
+          const checkRes = await config.guard.onStopOrException({
+            iteration: i,
+            safeSha,
+            reason: "ITERATION_EXCEPTION",
+          });
+          if (checkRes && checkRes.ok === false && checkRes.fatal) {
+            recoveryFailedCode = checkRes.reasonCode || "GIT_CONTROL_TAMPERED";
+            recoveryFailedMsg = checkRes.details || "예외 복구 전 제어면 변조 감지";
+          }
+        } catch (recErr) {
+          recoveryFailedCode = recErr?.code || "WORKSPACE_RECOVERY_FAILED";
+          recoveryFailedMsg = recErr instanceof Error ? recErr.message : String(recErr);
+        }
+      } else {
+        try {
+          config.workspace.revertTo(safeSha);
+        } catch (recErr) {
+          recoveryFailedCode = recErr?.code || "WORKSPACE_RECOVERY_FAILED";
+          recoveryFailedMsg = recErr instanceof Error ? recErr.message : String(recErr);
+        }
       }
+
       errorCount += 1;
       revertedCount += 1;
       consecutiveErrors += 1;
       consecutiveReverts += 1;
 
       const errCode =
-        err && typeof err === "object" && typeof err.code === "string"
+        recoveryFailedCode ||
+        (err && typeof err === "object" && typeof err.code === "string"
           ? err.code
-          : "ITERATION_EXCEPTION";
+          : "ITERATION_EXCEPTION");
       const errorRecord = {
         iteration: i,
         hypothesis: cleanHypothesis || "(mutation_exception)",
@@ -919,15 +1178,20 @@ export async function runHillClimbLoop(config) {
         trainDelta: 0,
         holdoutDelta: null,
         headSha: safeSha,
-        details: err instanceof Error ? err.message : String(err),
+        details: recoveryFailedMsg || (err instanceof Error ? err.message : String(err)),
       };
 
       await persistRecord(errorRecord, {
         parentSha,
         candidateSha: null,
         error: err,
+        fatal: Boolean(recoveryFailedCode),
       });
 
+      if (recoveryFailedCode) {
+        stopReason = recoveryFailedCode;
+        break;
+      }
       if (consecutiveErrors >= maxConsecutiveErrors) {
         stopReason = "STOPPED_ERROR_BUDGET";
         break;
