@@ -15,6 +15,7 @@ import { randomBytes } from "node:crypto";
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   realpathSync,
@@ -37,6 +38,7 @@ import {
 } from "./rsi-exec.mjs";
 import {
   assertIsolatedRsiWorktree,
+  computeImportClosure,
   createGuardedGitWorkspace,
   createHardenedGit,
   readRegularFileNoFollow,
@@ -814,162 +816,194 @@ export async function executeRsiRun(options) {
         metricVector: {},
       });
 
+      const forbiddenScriptBasenames = new Set([
+        ".npmrc",
+        ".netrc",
+        ".git-credentials",
+        ".claude.json",
+        "auth.json",
+        ".credentials.json",
+        "hosts.yml",
+        "id_rsa",
+        "id_ed25519",
+      ]);
+
+      /**
+       * 인자 배열에서 은닉 경로(/tmp, /mnt/data/tmp, 호스트 TMPDIR, $HOME 등) 아래에 있는
+       * 안전한 외부 스크립트 정규 파일만 파일 단위로 추출한다(Claude N2).
+       * @param {string[]} tokens
+       * @returns {string[]}
+       */
+      const collectSafeSingleFileBinds = (tokens) => {
+        /** @type {string[]} */
+        const fileBinds = [];
+        for (const rawTok of tokens || []) {
+          const tok = String(rawTok || "").trim();
+          if (!tok || !path.isAbsolute(tok) || !existsSync(tok)) continue;
+          try {
+            const realTok = realpathSync(tok);
+            if (!lstatSync(realTok).isFile()) continue;
+            if (realTok.startsWith("/run/") || realTok.startsWith("/var/run/")) continue;
+            if (forbiddenScriptBasenames.has(path.basename(realTok))) continue;
+            if (
+              allSecretHoldoutPaths.some(
+                (hp) =>
+                  realTok === hp ||
+                  realTok.startsWith(`${hp}${path.sep}`) ||
+                  tok === hp ||
+                  tok.startsWith(`${hp}${path.sep}`)
+              )
+            ) {
+              continue;
+            }
+            if (realTok.startsWith(`${runDir}${path.sep}`)) {
+              if (realTok.startsWith(`${programLock.evalDir}${path.sep}`)) {
+                if (/\.(?:[cm]?js)$/i.test(realTok)) {
+                  fileBinds.push(...computeImportClosure([realTok]));
+                } else {
+                  fileBinds.push(realTok);
+                }
+              }
+              continue;
+            }
+            fileBinds.push(realTok);
+          } catch {
+            // 무시
+          }
+        }
+        return [...new Set(fileBinds)];
+      };
+
       for (let r = 0; r < runs; r += 1) {
         evalCallSeq += 1;
 
-        if (spec.subject && spec.scorer) {
-          // 2단계 물리 분리 모드:
-          // ① Subject: 읽기 전용 워크트리, 결과 채널 없음, Holdout 전수 은닉
-          const captureFilePath = path.join(evalOutRoot, `capture-${splitKind}-${evalCallSeq}.json`);
-          const subjArgv = replaceEvalPlaceholders(spec.subject.argv, "");
-          const subjSandbox = useSandbox
+        if (!spec.subject || !spec.scorer) {
+          lastEvalDurationMs = +(performance.now() - evalStart).toFixed(2);
+          return failResult();
+        }
+
+        // 2단계 물리 분리 강제 모드 (Claude R1 = Astra Blocker 1 & Claude Minor 1):
+        // ① Subject: 읽기 전용 워크트리, 결과 채널 없음, Holdout 전수 은닉,
+        //    {EVAL_DIR} 전체가 아닌 subject 참조 동결 파일(및 상대 import 폐포)만 파일 단위 --ro-bind!
+        //    또한 비참조 동결 파일(scorer.mjs 등)의 워크트리 내부 사본도 hidePaths로 마스킹해 정답 노출 차단!
+        const captureFilePath = path.join(evalOutRoot, `capture-${splitKind}-${evalCallSeq}.json`);
+        const subjArgv = replaceEvalPlaceholders(spec.subject.argv, "");
+        const subjAllowedRelList =
+          splitKind === "holdout"
+            ? programLock.subjectAccess?.holdoutRelPaths || []
+            : programLock.subjectAccess?.trainRelPaths || [];
+        const subjAllowedRelSet = new Set(subjAllowedRelList);
+        const subjFrozenFileBinds = subjAllowedRelList
+          .map((rel) => path.join(programLock.evalDir, rel))
+          .filter((p) => existsSync(p));
+        const subjExtraFileBinds = collectSafeSingleFileBinds(subjArgv);
+        const hiddenNonSubjectRepoFiles = (programLock.subjectAccess?.allRepoFrozenRelPaths || [])
+          .filter((rel) => !subjAllowedRelSet.has(rel))
+          .map((rel) => path.join(wtInfo.worktree, rel));
+
+        const subjSandbox = useSandbox
+          ? {
+              worktree: wtInfo.worktree,
+              gitDir: hardenedGit.gitDir,
+              gitCommonDir: hardenedGit.commonGitDir,
+              readOnlyWorktree: true,
+              maskWorktree: false,
+              shareNet: false,
+              runDir,
+              holdoutDir: effectiveHoldoutDir,
+              holdoutSnapDir: programLock.holdoutSnapDir,
+              externalHoldoutPaths: allSecretHoldoutPaths,
+              hidePaths: hiddenNonSubjectRepoFiles,
+              roBinds: [...new Set([...subjFrozenFileBinds, ...subjExtraFileBinds])],
+              writableExtra: [],
+            }
+          : null;
+
+        const subjEnv = buildMutationEnv({
+          kind: "eval",
+          extraFixed: { RSI_SPLIT: splitKind, RSI_EVAL_STAGE: "subject" },
+        });
+
+        const subjRes = await runBoundedProcess({
+          argv: subjArgv,
+          cwd: wtInfo.worktree,
+          env: subjEnv,
+          timeoutMs: spec.subject.timeoutMs,
+          failOnTruncation: true,
+          sandbox: subjSandbox,
+          bwrapBin: sandboxCheck.bwrapBin,
+        });
+
+        if (subjRes.lingeringProcesses || Boolean(subjRes.killError)) {
+          lastEvalDurationMs = +(performance.now() - evalStart).toFixed(2);
+          return failResult();
+        }
+
+        const capturePayload = JSON.stringify({
+          exitCode: subjRes.exitCode,
+          signal: subjRes.signal,
+          timedOut: subjRes.timedOut,
+          truncated: subjRes.truncated,
+          durationMs: subjRes.durationMs,
+          stdout: subjRes.stdout,
+          stderr: subjRes.stderr,
+        });
+        writeFileSync(captureFilePath, `${capturePayload}\n`, { encoding: "utf8", mode: 0o444 });
+        chmodSync(captureFilePath, 0o444);
+
+        // ② Scorer: 워크트리 미마운트(maskWorktree: true -> --tmpfs <worktree>) 상태로 캡처 파일만 채점!
+        const scorerArgv = replaceEvalPlaceholders(spec.scorer.argv, captureFilePath);
+        const scorerSandbox = useSandbox
+          ? splitKind === "holdout"
             ? {
                 worktree: wtInfo.worktree,
                 readOnlyWorktree: true,
-                maskWorktree: false,
+                maskWorktree: true,
+                shareNet: false,
+                runDir,
+                holdoutDir: null,
+                holdoutSnapDir: null,
+                externalHoldoutPaths: [],
+                roBinds: [
+                  programLock.evalDir,
+                  captureFilePath,
+                  programLock.holdoutSnapDir,
+                  ...(existsSync(effectiveHoldoutDir) ? [effectiveHoldoutDir] : []),
+                  ...contract.frozen.externalPaths.filter((p) => existsSync(p)),
+                ],
+                writableExtra: [],
+              }
+            : {
+                worktree: wtInfo.worktree,
+                readOnlyWorktree: true,
+                maskWorktree: true,
                 shareNet: false,
                 runDir,
                 holdoutDir: effectiveHoldoutDir,
                 holdoutSnapDir: programLock.holdoutSnapDir,
                 externalHoldoutPaths: allSecretHoldoutPaths,
-                roBinds: [programLock.evalDir],
+                roBinds: [programLock.evalDir, captureFilePath],
                 writableExtra: [],
               }
-            : null;
+          : null;
 
-          const subjEnv = buildMutationEnv({
-            kind: "eval",
-            extraFixed: { RSI_SPLIT: splitKind, RSI_EVAL_STAGE: "subject" },
-          });
+        const parsedSample = await runSealedScorerProcess({
+          resolvedArgv: scorerArgv,
+          timeoutMs: spec.scorer.timeoutMs,
+          evalSandbox: scorerSandbox,
+          splitKind,
+          extraSafeEnv: {
+            RSI_EVAL_STAGE: "scorer",
+            RSI_SAMPLE_INDEX: String(r + 1),
+            RSI_SUBJECT_CAPTURE_FILE: captureFilePath,
+          },
+        });
 
-          const subjRes = await runBoundedProcess({
-            argv: subjArgv,
-            cwd: wtInfo.worktree,
-            env: subjEnv,
-            timeoutMs: spec.subject.timeoutMs,
-            failOnTruncation: true,
-            sandbox: subjSandbox,
-            bwrapBin: sandboxCheck.bwrapBin,
-          });
-
-          if (subjRes.lingeringProcesses || Boolean(subjRes.killError)) {
-            lastEvalDurationMs = +(performance.now() - evalStart).toFixed(2);
-            return failResult();
-          }
-
-          const capturePayload = JSON.stringify({
-            exitCode: subjRes.exitCode,
-            signal: subjRes.signal,
-            timedOut: subjRes.timedOut,
-            truncated: subjRes.truncated,
-            durationMs: subjRes.durationMs,
-            stdout: subjRes.stdout,
-            stderr: subjRes.stderr,
-          });
-          writeFileSync(captureFilePath, `${capturePayload}\n`, { encoding: "utf8", mode: 0o444 });
-          chmodSync(captureFilePath, 0o444);
-
-          // ② Scorer: 워크트리 미마운트(maskWorktree: true -> --tmpfs <worktree>) 상태로 캡처 파일만 채점!
-          const scorerArgv = replaceEvalPlaceholders(spec.scorer.argv, captureFilePath);
-          const scorerSandbox = useSandbox
-            ? splitKind === "holdout"
-              ? {
-                  worktree: wtInfo.worktree,
-                  readOnlyWorktree: true,
-                  maskWorktree: true,
-                  shareNet: false,
-                  runDir,
-                  holdoutDir: null,
-                  holdoutSnapDir: null,
-                  externalHoldoutPaths: [],
-                  roBinds: [
-                    programLock.evalDir,
-                    captureFilePath,
-                    programLock.holdoutSnapDir,
-                    ...(existsSync(effectiveHoldoutDir) ? [effectiveHoldoutDir] : []),
-                    ...contract.frozen.externalPaths.filter((p) => existsSync(p)),
-                  ],
-                  writableExtra: [],
-                }
-              : {
-                  worktree: wtInfo.worktree,
-                  readOnlyWorktree: true,
-                  maskWorktree: true,
-                  shareNet: false,
-                  runDir,
-                  holdoutDir: effectiveHoldoutDir,
-                  holdoutSnapDir: programLock.holdoutSnapDir,
-                  externalHoldoutPaths: allSecretHoldoutPaths,
-                  roBinds: [programLock.evalDir, captureFilePath],
-                  writableExtra: [],
-                }
-            : null;
-
-          const parsedSample = await runSealedScorerProcess({
-            resolvedArgv: scorerArgv,
-            timeoutMs: spec.scorer.timeoutMs,
-            evalSandbox: scorerSandbox,
-            splitKind,
-            extraSafeEnv: {
-              RSI_EVAL_STAGE: "scorer",
-              RSI_SAMPLE_INDEX: String(r + 1),
-              RSI_SUBJECT_CAPTURE_FILE: captureFilePath,
-            },
-          });
-
-          if (!parsedSample) {
-            lastEvalDurationMs = +(performance.now() - evalStart).toFixed(2);
-            return failResult();
-          }
-          samples.push(parsedSample);
-        } else {
-          // 단일 argv 모드: 쓰기 가능 공유 디렉터리 마운트 제거 + 비공개 fd 3 nonce 서명 부트스트랩 강제!
-          const resolvedArgv = replaceEvalPlaceholders(/** @type {string[]} */ (spec.argv), "");
-          const evalSandbox = useSandbox
-            ? splitKind === "holdout"
-              ? {
-                  worktree: wtInfo.worktree,
-                  readOnlyWorktree: true,
-                  shareNet: false,
-                  runDir,
-                  holdoutDir: null,
-                  holdoutSnapDir: null,
-                  externalHoldoutPaths: [],
-                  roBinds: [
-                    programLock.evalDir,
-                    programLock.holdoutSnapDir,
-                    ...(existsSync(effectiveHoldoutDir) ? [effectiveHoldoutDir] : []),
-                    ...contract.frozen.externalPaths.filter((p) => existsSync(p)),
-                  ],
-                  writableExtra: [],
-                }
-              : {
-                  worktree: wtInfo.worktree,
-                  readOnlyWorktree: true,
-                  shareNet: false,
-                  runDir,
-                  holdoutDir: effectiveHoldoutDir,
-                  holdoutSnapDir: programLock.holdoutSnapDir,
-                  externalHoldoutPaths: allSecretHoldoutPaths,
-                  roBinds: [programLock.evalDir],
-                  writableExtra: [],
-                }
-            : null;
-
-          const parsedSample = await runSealedScorerProcess({
-            resolvedArgv,
-            timeoutMs: spec.timeoutMs,
-            evalSandbox,
-            splitKind,
-            extraSafeEnv: { RSI_SAMPLE_INDEX: String(r + 1) },
-          });
-
-          if (!parsedSample) {
-            lastEvalDurationMs = +(performance.now() - evalStart).toFixed(2);
-            return failResult();
-          }
-          samples.push(parsedSample);
+        if (!parsedSample) {
+          lastEvalDurationMs = +(performance.now() - evalStart).toFixed(2);
+          return failResult();
         }
+        samples.push(parsedSample);
       }
 
       lastEvalDurationMs = +(performance.now() - evalStart).toFixed(2);
@@ -1064,7 +1098,7 @@ export async function executeRsiRun(options) {
       };
     }
 
-    // 7. 변이 어댑터 생성 (Holdout 3경로 전수 은닉 보장)
+    // 7. 변이 어댑터 생성 (Claude N2: /tmp, /mnt/data/tmp, 호스트 TMPDIR, $HOME 등 은닉 경로 내 외부 스크립트 파일 단위 --ro-bind!)
     const resolveMutArgv = (rawArr) =>
       (rawArr || []).map((tok) => String(tok).replaceAll("{EVAL_DIR}", programLock.evalDir));
 
@@ -1073,22 +1107,59 @@ export async function executeRsiRun(options) {
       ? resolveMutArgv(contract.mutation.argvTemplate)
       : null;
 
+    const forbiddenMutBasenames = new Set([
+      ".npmrc",
+      ".netrc",
+      ".git-credentials",
+      ".claude.json",
+      "auth.json",
+      ".credentials.json",
+      "hosts.yml",
+      "id_rsa",
+      "id_ed25519",
+    ]);
+
     const extraMutRoBinds = [];
-    for (const tok of resolvedMutArgv || resolvedMutTemplate || []) {
-      if (tok.startsWith("/tmp/") && existsSync(tok) && !tok.startsWith(`${runDir}${path.sep}`)) {
-        // 외부 제안기 스크립트가 Holdout 경로가 아닐 때만 읽기 바인드
-        if (!allSecretHoldoutPaths.some((hp) => tok === hp || tok.startsWith(`${hp}${path.sep}`))) {
-          extraMutRoBinds.push(tok);
+    for (const rawTok of resolvedMutArgv || resolvedMutTemplate || []) {
+      const tok = String(rawTok || "").trim();
+      if (!tok || !path.isAbsolute(tok) || !existsSync(tok)) continue;
+      try {
+        const realTok = realpathSync(tok);
+        if (!lstatSync(realTok).isFile()) continue;
+        if (realTok.startsWith("/run/") || realTok.startsWith("/var/run/")) continue;
+        if (forbiddenMutBasenames.has(path.basename(realTok))) continue;
+        if (
+          allSecretHoldoutPaths.some(
+            (hp) =>
+              realTok === hp ||
+              realTok.startsWith(`${hp}${path.sep}`) ||
+              tok === hp ||
+              tok.startsWith(`${hp}${path.sep}`)
+          )
+        ) {
+          continue;
         }
-      }
-      if (tok.startsWith(programLock.evalDir) && existsSync(programLock.evalDir)) {
-        extraMutRoBinds.push(programLock.evalDir);
+        if (realTok.startsWith(`${runDir}${path.sep}`)) {
+          if (realTok.startsWith(`${programLock.evalDir}${path.sep}`)) {
+            if (/\.(?:[cm]?js)$/i.test(realTok)) {
+              extraMutRoBinds.push(...computeImportClosure([realTok]));
+            } else {
+              extraMutRoBinds.push(realTok);
+            }
+          }
+          continue;
+        }
+        extraMutRoBinds.push(realTok);
+      } catch {
+        // 무시
       }
     }
 
     const baseMutationSandbox = useSandbox
       ? {
           worktree: wtInfo.worktree,
+          gitDir: hardenedGit.gitDir,
+          gitCommonDir: hardenedGit.commonGitDir,
           readOnlyWorktree: false,
           shareNet: contract.mutation.network === "shared",
           runDir,
@@ -1490,6 +1561,9 @@ export function verifyRunDirectory(options) {
       const snap = readRegularFileNoFollow(spec.snapshotPath);
       if ((snap.mode & 0o222) !== 0) {
         issues.push(`스냅샷 파일 쓰기 비트 노출: ${key}`);
+      }
+      if (spec.gitMode === "100755" && (snap.mode & 0o111) === 0) {
+        issues.push(`실행형 스냅샷 파일 실행 비트 손실: ${key}`);
       }
       if (sha256Hex(snap.buffer) !== spec.sha256) {
         issues.push(`스냅샷 해시 불일치: ${key}`);

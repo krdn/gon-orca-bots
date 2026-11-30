@@ -243,43 +243,148 @@ function resolveHideTargetAndArgs(hideAbs, assumeExistingDirs) {
 }
 
 /**
- * `$HOME`이 `--tmpfs`로 초기화된 뒤 허용 목록에 있는 런타임 툴체인 디렉터리만 선별 반환한다.
+ * 호스트 `.git/config` 및 `config.worktree` 내 원격 URL 토큰·credential helper 노출을 원천 차단하기 위해
+ * 샌드박스 내부에 읽기 전용 덮어쓰기(`--ro-bind`)할 최소 무해 Git 설정 스냅샷 파일을 준비한다(Claude N1).
  *
- * @param {string} homeDirAbs
+ * @param {boolean} [isSha256Repo]
+ * @returns {string}
+ */
+function ensureSanitizedGitConfigFile(isSha256Repo = false) {
+  const fileName = isSha256Repo
+    ? "orca-rsi-sanitized-gitconfig-sha256-v1.cfg"
+    : "orca-rsi-sanitized-gitconfig-sha1-v1.cfg";
+  const cfgPath = path.join("/tmp", fileName);
+  const body = isSha256Repo
+    ? "[core]\n\trepositoryformatversion = 1\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n[extensions]\n\tobjectformat = sha256\n"
+    : "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n";
+
+  try {
+    if (!existsSync(cfgPath) || readFileSync(cfgPath, "utf8") !== body) {
+      writeFileSync(cfgPath, body, { encoding: "utf8", mode: 0o444 });
+      chmodSync(cfgPath, 0o444);
+    }
+  } catch {
+    // 다중 프로세스 동시 생성 경합 시 이미 생성된 동일 파일 재사용
+  }
+  return cfgPath;
+}
+
+/**
+ * 호스트에서 하드닝된 Git 조회로 워크트리의 실제 `gitDir`과 `gitCommonDir` 실경로를 해석한다(Claude N1).
+ *
+ * @param {string} worktreeAbs
+ * @param {string | null | undefined} explicitGitDir
+ * @param {string | null | undefined} explicitGitCommonDir
+ * @returns {{ gitDir: string | null, gitCommonDir: string | null, isSha256: boolean }}
+ */
+function resolveWorktreeGitDirs(worktreeAbs, explicitGitDir, explicitGitCommonDir) {
+  if (explicitGitDir && explicitGitCommonDir) {
+    try {
+      const gd = existsSync(explicitGitDir)
+        ? realpathSync(path.resolve(explicitGitDir))
+        : path.resolve(explicitGitDir);
+      const gcd = existsSync(explicitGitCommonDir)
+        ? realpathSync(path.resolve(explicitGitCommonDir))
+        : path.resolve(explicitGitCommonDir);
+      return { gitDir: gd, gitCommonDir: gcd, isSha256: false };
+    } catch {
+      return { gitDir: null, gitCommonDir: null, isSha256: false };
+    }
+  }
+
+  const dotGit = path.join(worktreeAbs, ".git");
+  if (!existsSync(dotGit)) {
+    return { gitDir: null, gitCommonDir: null, isSha256: false };
+  }
+
+  try {
+    const res = spawnSync(
+      "git",
+      [
+        "-C",
+        worktreeAbs,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "rev-parse",
+        "--git-dir",
+        "--git-common-dir",
+        "--show-object-format",
+      ],
+      {
+        encoding: "utf8",
+        timeout: 5000,
+        env: {
+          PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin",
+          HOME: "/nonexistent",
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_GLOBAL: "/dev/null",
+          GIT_TERMINAL_PROMPT: "0",
+          GIT_OPTIONAL_LOCKS: "0",
+        },
+      }
+    );
+    if (res.status !== 0 || !res.stdout) {
+      return { gitDir: null, gitCommonDir: null, isSha256: false };
+    }
+    const lines = res.stdout
+      .trim()
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (lines.length < 2) {
+      return { gitDir: null, gitCommonDir: null, isSha256: false };
+    }
+    const gd = realpathSync(path.resolve(worktreeAbs, lines[0]));
+    const gcd = realpathSync(path.resolve(worktreeAbs, lines[1]));
+    const isSha256 = lines[2] === "sha256";
+    return { gitDir: gd, gitCommonDir: gcd, isSha256 };
+  } catch {
+    return { gitDir: null, gitCommonDir: null, isSha256: false };
+  }
+}
+
+/**
+ * `$HOME` 후보 디렉터리들이 `--tmpfs`로 초기화된 뒤 허용 목록에 있는 런타임 툴체인 디렉터리만 선별 반환한다.
+ *
+ * @param {string[]} homeDirs
  * @param {boolean} assumeExisting
  * @returns {string[]}
  */
-function resolveHomeToolchainAllowlist(homeDirAbs, assumeExisting) {
+function resolveHomeToolchainAllowlist(homeDirs, assumeExisting) {
   if (assumeExisting) return [];
   /** @type {string[]} */
   const allowed = [];
-  for (const rel of ALLOWED_HOME_TOOLCHAIN_REL_DIRS) {
-    const candidate = path.join(homeDirAbs, rel);
+  for (const homeDirAbs of homeDirs) {
+    for (const rel of ALLOWED_HOME_TOOLCHAIN_REL_DIRS) {
+      const candidate = path.join(homeDirAbs, rel);
+      try {
+        if (existsSync(candidate)) {
+          const real = realpathSync(candidate);
+          if (lstatSync(real).isDirectory()) {
+            allowed.push(real);
+          }
+        }
+      } catch {
+        // 무시
+      }
+    }
+    // 현재 Node 실행 바이너리가 해당 홈 하위에 설치된 경우 해당 설치 디렉터리(bin의 부모)만 읽기 전용 개방
     try {
-      if (existsSync(candidate)) {
-        const real = realpathSync(candidate);
-        if (lstatSync(real).isDirectory()) {
-          allowed.push(real);
+      const realExec = realpathSync(process.execPath);
+      if (realExec.startsWith(`${homeDirAbs}${path.sep}`)) {
+        const nodeInstallRoot = path.dirname(path.dirname(realExec));
+        if (
+          nodeInstallRoot.startsWith(`${homeDirAbs}${path.sep}`) &&
+          nodeInstallRoot !== homeDirAbs
+        ) {
+          allowed.push(nodeInstallRoot);
         }
       }
     } catch {
       // 무시
     }
-  }
-  // 현재 Node 실행 바이너리가 $HOME 하위에 설치된 경우 해당 설치 디렉터리(bin의 부모)만 읽기 전용 개방
-  try {
-    const realExec = realpathSync(process.execPath);
-    if (realExec.startsWith(`${homeDirAbs}${path.sep}`)) {
-      const nodeInstallRoot = path.dirname(path.dirname(realExec));
-      if (
-        nodeInstallRoot.startsWith(`${homeDirAbs}${path.sep}`) &&
-        nodeInstallRoot !== homeDirAbs
-      ) {
-        allowed.push(nodeInstallRoot);
-      }
-    }
-  } catch {
-    // 무시
   }
   return [...new Set(allowed)];
 }
@@ -287,17 +392,21 @@ function resolveHomeToolchainAllowlist(homeDirAbs, assumeExisting) {
 /**
  * `bwrap` 커널 격리 실행 인자 배열을 생성한다.
  *
- * 절대 불변 마운트 순서 (2차 증분 감사 R3 & Astra B1 완결):
+ * 절대 불변 마운트 순서 (3차 감사 완결):
  * 1. `--ro-bind / /` · `--dev /dev` · `--proc /proc`
  * 2. **전역 기본 은닉(Default-Deny `--tmpfs`)**: `/tmp`, `/run`, `/var/run`(실경로), `/var/tmp`, `/mnt/data/tmp`,
- *    호스트 `process.env.TMPDIR`(`!= /tmp`), 그리고 **`$HOME` 전체(`homeDir`)**를 빈 `--tmpfs`로 덮어 모든 호스트 소켓·자격증명을 차단한다.
- * 3. 노출 대상의 엄격 조상 컨테이너(예: `<runDir>` 바깥 위치 시) 초기화 후, `$HOME` 필수 툴체인 Allowlist · `authRoBinds` · `roBinds` ·
- *    `worktree`(`maskWorktree: true`일 때는 `--tmpfs`로 워크트리 자체 비가시화) · `writableExtra`를 마운트한다.
- * 4. 워크트리 내부 `node_modules` 및 `.git`을 읽기 전용(`--ro-bind`)으로 잠근다.
- * 5. **최후미 절대 봉인**: 모든 노출 및 `node_modules` 바인드가 끝난 맨 마지막에 비밀 `hidePaths`(Holdout 원본·스냅샷 등)를 마스킹한다!
+ *    호스트 `process.env.TMPDIR`(`!= /tmp`), 그리고 **`profile.homeDir` ∪ `process.env.HOME` ∪ `os.homedir()` ∪ `os.userInfo().homedir` 합집합 전체**를
+ *    빈 `--tmpfs`로 덮어 별도 `HOME` 실행 시에도 OS 계정 홈을 빠짐없이 차단한다(Astra Major 1).
+ * 3. 노출 대상 조상 초기화 후, `$HOME` 필수 툴체인 Allowlist · `authRoBinds` · `roBinds` ·
+ *    `worktree`(`maskWorktree: true`일 때는 `--tmpfs`로 워크트리 비가시화) · `writableExtra`를 마운트한다.
+ * 4. 워크트리 내부 `node_modules` · `.git` 읽기 전용 고정 및 링크 워크트리의 실제 `gitCommonDir`·`gitDir`을 읽기 전용(`--ro-bind`)으로 열고
+ *    `.git/config`·`config.worktree`를 무해 스냅샷으로 덮어 자격증명 노출 없이 샌드박스 내 Git 조회를 보장한다(Claude N1).
+ * 5. **최후미 절대 봉인**: 모든 노출·Git·`node_modules` 바인드가 끝난 맨 마지막에 비밀 `hidePaths`(Holdout 원본·스냅샷 등)를 마스킹한다!
  *
  * @param {{
  *   worktree: string,
+ *   gitDir?: string | null,
+ *   gitCommonDir?: string | null,
  *   readOnlyWorktree?: boolean,
  *   maskWorktree?: boolean,
  *   protectWorktreeNodeModules?: boolean,
@@ -332,11 +441,44 @@ export function buildBwrapArgs(profile) {
   const shareNet = Boolean(profile.shareNet);
   const protectNodeModules = profile.protectWorktreeNodeModules ?? true;
 
-  const rawHome = profile.homeDir || process.env.GON_ORCA_BOTS_HOME || os.homedir();
-  const homeDirAbs =
-    !assumeExisting && existsSync(rawHome)
-      ? realpathSync(path.resolve(rawHome))
-      : path.resolve(rawHome);
+  // Astra Major 1: 설정된 HOME뿐 아니라 os.homedir(), os.userInfo().homedir, process.env.HOME의 실경로를 모두 합집합으로 은닉!
+  let osUserHome = "";
+  try {
+    osUserHome = os.userInfo().homedir || "";
+  } catch {
+    osUserHome = "";
+  }
+  const rawPrimaryHome = profile.homeDir || process.env.GON_ORCA_BOTS_HOME || os.homedir();
+  const primaryHomeAbs =
+    !assumeExisting && existsSync(rawPrimaryHome)
+      ? realpathSync(path.resolve(rawPrimaryHome))
+      : path.resolve(rawPrimaryHome);
+
+  /** @type {string[]} */
+  const allHomeDirs = [];
+  for (const cand of [
+    profile.homeDir,
+    process.env.GON_ORCA_BOTS_HOME,
+    process.env.HOME,
+    os.homedir(),
+    osUserHome,
+  ]) {
+    if (!cand || typeof cand !== "string" || !cand.trim()) continue;
+    const absCand = path.resolve(cand.trim());
+    if (absCand === "/") continue;
+    if (assumeExisting) {
+      allHomeDirs.push(absCand);
+    } else if (existsSync(absCand)) {
+      try {
+        const realCand = realpathSync(absCand);
+        if (realCand !== "/") allHomeDirs.push(realCand);
+      } catch {
+        // 무시
+      }
+      allHomeDirs.push(absCand);
+    }
+  }
+  const uniqueHomeDirs = [...new Set(allHomeDirs)];
 
   const explicitRoBinds = (profile.roBinds || [])
     .filter(Boolean)
@@ -347,17 +489,42 @@ export function buildBwrapArgs(profile) {
   const explicitRwBinds = (profile.writableExtra || [])
     .filter(Boolean)
     .map((p) => (!assumeExisting && existsSync(p) ? realpathSync(path.resolve(p)) : path.resolve(p)));
-  const toolchainRoBinds = resolveHomeToolchainAllowlist(homeDirAbs, assumeExisting);
+  const toolchainRoBinds = resolveHomeToolchainAllowlist(uniqueHomeDirs, assumeExisting);
+
+  // Claude N1: 링크 워크트리의 실제 gitDir / gitCommonDir 해석 (scorer는 maskWorktree이므로 제외)
+  const gitDirsInfo =
+    !maskWorktree && !assumeExisting
+      ? resolveWorktreeGitDirs(worktreeAbs, profile.gitDir, profile.gitCommonDir)
+      : { gitDir: null, gitCommonDir: null, isSha256: false };
+
+  /** @type {string[]} */
+  const externalGitRoDirs = [];
+  if (gitDirsInfo.gitCommonDir) {
+    const gcd = gitDirsInfo.gitCommonDir;
+    if (gcd !== worktreeAbs && !gcd.startsWith(`${worktreeAbs}${path.sep}`)) {
+      externalGitRoDirs.push(gcd);
+    }
+  }
+  if (gitDirsInfo.gitDir && gitDirsInfo.gitDir !== gitDirsInfo.gitCommonDir) {
+    const gd = gitDirsInfo.gitDir;
+    const insideCommon =
+      gitDirsInfo.gitCommonDir && gd.startsWith(`${gitDirsInfo.gitCommonDir}${path.sep}`);
+    const insideWt = gd === worktreeAbs || gd.startsWith(`${worktreeAbs}${path.sep}`);
+    if (!insideCommon && !insideWt) {
+      externalGitRoDirs.push(gd);
+    }
+  }
 
   const exposedTargets = [
     ...(maskWorktree ? [] : [worktreeAbs]),
+    ...externalGitRoDirs,
     ...toolchainRoBinds,
     ...explicitAuthRoBinds,
     ...explicitRoBinds,
     ...explicitRwBinds,
   ];
 
-  // 1단계 & 2단계: 루트 바인드 + 전역 기본 tmpfs 마스킹 (/tmp, /run, 호스트 임시경로, $HOME 전체!)
+  // 1단계 & 2단계: 루트 바인드 + 전역 기본 tmpfs 마스킹 (/tmp, /run, 호스트 임시경로, 모든 HOME 디렉터리 합집합!)
   /** @type {string[]} */
   const args = [
     "--ro-bind",
@@ -413,8 +580,10 @@ export function buildBwrapArgs(profile) {
     }
   }
 
-  if (assumeExisting || existsSync(homeDirAbs)) {
-    baseTmpfsRoots.push(homeDirAbs);
+  for (const hDir of uniqueHomeDirs) {
+    if (assumeExisting || existsSync(hDir)) {
+      baseTmpfsRoots.push(hDir);
+    }
   }
 
   const uniqueBaseTmpfs = [...new Set(baseTmpfsRoots)];
@@ -435,7 +604,7 @@ export function buildBwrapArgs(profile) {
   }
 
   const defaultHides = getDefaultSandboxHidePaths({
-    homeDir: homeDirAbs,
+    homeDir: primaryHomeAbs,
     uid: profile.uid,
     runDir: profile.runDir,
     holdoutDir: profile.holdoutDir,
@@ -521,7 +690,7 @@ export function buildBwrapArgs(profile) {
     }
   }
 
-  // 4단계: 워크트리 내부 node_modules 및 .git 읽기 전용 고정 (Astra B1: 비밀 봉인보다 반드시 먼저 실행!)
+  // 4단계: 워크트리 내부 node_modules · .git 읽기 전용 고정 + 링크 워크트리 gitCommonDir/gitDir 읽기 전용 재노출 및 config 무해화(Claude N1)
   /** @type {string[]} */
   const reexposedRoots = [...exposedTargets];
   if (!maskWorktree && !readOnlyWorktree && protectNodeModules && !assumeExisting) {
@@ -539,6 +708,33 @@ export function buildBwrapArgs(profile) {
 
   if (!maskWorktree && (assumeExisting || existsSync(dotGitAbs))) {
     args.push("--ro-bind", dotGitAbs, dotGitAbs);
+  }
+
+  if (!maskWorktree && !assumeExisting) {
+    for (const extGitDir of externalGitRoDirs) {
+      if (existsSync(extGitDir)) {
+        args.push("--ro-bind", extGitDir, extGitDir);
+      }
+    }
+    if (gitDirsInfo.gitCommonDir || gitDirsInfo.gitDir) {
+      const sanitizedCfg = ensureSanitizedGitConfigFile(gitDirsInfo.isSha256);
+      const cfgCandidates = new Set(
+        [
+          gitDirsInfo.gitCommonDir ? path.join(gitDirsInfo.gitCommonDir, "config") : null,
+          gitDirsInfo.gitDir ? path.join(gitDirsInfo.gitDir, "config") : null,
+          gitDirsInfo.gitDir ? path.join(gitDirsInfo.gitDir, "config.worktree") : null,
+        ].filter(Boolean)
+      );
+      for (const cfgFile of cfgCandidates) {
+        try {
+          if (cfgFile && existsSync(cfgFile) && lstatSync(cfgFile).isFile()) {
+            args.push("--ro-bind", sanitizedCfg, cfgFile);
+          }
+        } catch {
+          // 무시
+        }
+      }
+    }
   }
 
   // 5단계(최후미 절대 봉인): 모든 노출 및 node_modules 바인드가 끝난 맨 마지막에 비밀 경로 마스킹!

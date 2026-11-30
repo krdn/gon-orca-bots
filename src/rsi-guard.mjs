@@ -26,6 +26,7 @@ import {
   fstatSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   openSync,
   readdirSync,
   readFileSync,
@@ -35,6 +36,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -1705,9 +1707,9 @@ export function createGuardedGitWorkspace(worktree, options = {}) {
       return collectChangeSet(hardenedGit, safeSha).changedFiles;
     },
     /**
-     * 검증된 변경집합만 스테이징한 뒤 즉시 단일 불변 `treeOid`(`git write-tree`)를 생성하고,
-     * `git diff-tree -r -z --no-renames <safeSha> <treeOid>`의 `(mode, gitBlobSha, path)`가 평가 당시와 100% 일치할 때만
-     * 워킹트리/인덱스 재조회 없이 바로 그 `treeOid`만 `commit-tree` + `update-ref`로 원자적 승격한다(Astra M1).
+     * 전용 임시 인덱스(`GIT_INDEX_FILE`)에서 검증된 변경집합만 스테이징해 단일 불변 `treeOid`(`git write-tree`)를 생성하고,
+     * `git diff-tree -r -z --no-renames <safeSha> <treeOid>` 대조 후 **경로 없는 `git reset` 호출 없이**
+     * 오직 단일 원자적 CAS(`git update-ref <branchRef> <commitOid> <safeSha>`)와 `git read-tree --reset -u <treeOid>`로만 승격한다(Astra Major 2).
      *
      * @param {string} commitMessage
      * @param {ReturnType<typeof collectChangeSet>} [explicitChangeSet]
@@ -1729,39 +1731,37 @@ export function createGuardedGitWorkspace(worktree, options = {}) {
         throw err;
       }
 
-      const curHead = hardenedGit.execText(["rev-parse", "HEAD"]).trim();
-      if (curHead !== cs.safeSha) {
-        const err = new Error(
-          `승격 직전 HEAD 이동 감지(expected=${cs.safeSha}, actual=${curHead})`
-        );
-        err.code = "CHANGESET_DRIFT_AFTER_EVAL";
-        throw err;
-      }
-
       const cleanMsg = sanitizeSubject(commitMessage, 160);
       const verifiedPaths = cs.entries.map((e) => e.path);
       const nulPaths = Buffer.from(`${verifiedPaths.join("\0")}\0`, "utf8");
 
-      // 기존 인덱스를 기준 커밋으로 리셋한 뒤 검증된 경로만 스테이징하고, 즉시 단일 불변 트리 객체를 생성
-      hardenedGit.execBuffer(["reset", "-q", cs.safeSha]);
-      hardenedGit.execBuffer(["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"], {
-        input: nulPaths,
-      });
+      // 기본 인덱스나 브랜치 ref를 건드리지 않도록 전용 임시 인덱스에서 스테이징 및 write-tree 수행!
+      const tempIdxDir = mkdtempSync(path.join(os.tmpdir(), "rsi-keep-idx-"));
+      const tempIndexFile = path.join(tempIdxDir, "index");
+      let candidateTree = "";
+      try {
+        const idxEnv = { GIT_INDEX_FILE: tempIndexFile };
+        hardenedGit.execBuffer(["read-tree", cs.safeSha], { envOverrides: idxEnv });
+        hardenedGit.execBuffer(["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"], {
+          input: nulPaths,
+          envOverrides: idxEnv,
+        });
 
-      // 충돌(unmerged stage != 0) 엔트리가 없음을 먼저 확인
-      const stagedMap = parseStagedIndexMap(
-        hardenedGit.execBuffer(["ls-files", "--stage", "-z"])
-      );
-      for (const [sp, si] of stagedMap.entries()) {
-        if (si.stage !== "0") {
-          hardenedGit.execBuffer(["reset", "-q", cs.safeSha]);
-          const err = new Error(`비정상 스테이지 슬롯(${si.stage}) 감지: ${sp}`);
-          err.code = "CHANGESET_DRIFT_AFTER_EVAL";
-          throw err;
+        const stagedMap = parseStagedIndexMap(
+          hardenedGit.execBuffer(["ls-files", "--stage", "-z"], { envOverrides: idxEnv })
+        );
+        for (const [sp, si] of stagedMap.entries()) {
+          if (si.stage !== "0") {
+            const err = new Error(`비정상 스테이지 슬롯(${si.stage}) 감지: ${sp}`);
+            err.code = "CHANGESET_DRIFT_AFTER_EVAL";
+            throw err;
+          }
         }
-      }
 
-      const candidateTree = hardenedGit.execText(["write-tree"]).trim();
+        candidateTree = hardenedGit.execText(["write-tree"], { envOverrides: idxEnv }).trim();
+      } finally {
+        rmSync(tempIdxDir, { recursive: true, force: true });
+      }
 
       // 불변 트리 객체(candidateTree) 자체를 safeSha 트리와 직접 비교해 (mode, blobSha, path) 100% 일치 검증!
       const diffTreeTokens = splitNulBuffer(
@@ -1774,7 +1774,6 @@ export function createGuardedGitWorkspace(worktree, options = {}) {
         const filePath = diffTreeTokens[i + 1];
         const m = meta.match(/^:(\d{6}) (\d{6}) ([0-9a-f]{40,64}) ([0-9a-f]{40,64}) ([A-Z])\d*$/i);
         if (!m || !filePath) {
-          hardenedGit.execBuffer(["reset", "-q", cs.safeSha]);
           const err = new Error(`diff-tree 메타데이터 파싱 실패: ${meta}`);
           err.code = "CHANGESET_DRIFT_AFTER_EVAL";
           throw err;
@@ -1789,7 +1788,6 @@ export function createGuardedGitWorkspace(worktree, options = {}) {
       }
 
       if (treeDiffMap.size !== cs.entries.length) {
-        hardenedGit.execBuffer(["reset", "-q", cs.safeSha]);
         const err = new Error("스테이징된 파일 경로 집합이 검증된 변경집합과 일치하지 않습니다.");
         err.code = "CHANGESET_DRIFT_AFTER_EVAL";
         throw err;
@@ -1798,14 +1796,12 @@ export function createGuardedGitWorkspace(worktree, options = {}) {
       for (const ent of cs.entries) {
         const td = treeDiffMap.get(ent.path);
         if (!td) {
-          hardenedGit.execBuffer(["reset", "-q", cs.safeSha]);
           const err = new Error(`스테이징된 트리에서 검증 경로가 누락됐습니다: ${ent.path}`);
           err.code = "CHANGESET_DRIFT_AFTER_EVAL";
           throw err;
         }
         if (ent.status === "D") {
           if (td.status !== "D" || td.newMode !== "000000") {
-            hardenedGit.execBuffer(["reset", "-q", cs.safeSha]);
             const err = new Error(`삭제 검증된 경로가 스테이지 트리에 남아 있습니다: ${ent.path}`);
             err.code = "CHANGESET_DRIFT_AFTER_EVAL";
             throw err;
@@ -1813,7 +1809,6 @@ export function createGuardedGitWorkspace(worktree, options = {}) {
           continue;
         }
         if (td.newMode !== ent.gitMode || td.newBlob !== ent.gitBlobSha) {
-          hardenedGit.execBuffer(["reset", "-q", cs.safeSha]);
           const err = new Error(
             `스테이지 blob/모드가 평가 시점 값과 불일치합니다(${ent.path}: expected=${ent.gitMode}:${ent.gitBlobSha}, actual=${td.newMode}:${td.newBlob})`
           );
@@ -1838,13 +1833,25 @@ export function createGuardedGitWorkspace(worktree, options = {}) {
         });
       }
 
-      hardenedGit.execBuffer([
-        "update-ref",
-        initialSymbolicRef,
-        expectedCommit,
-        cs.safeSha,
-      ]);
-      hardenedGit.execBuffer(["reset", "-q", expectedCommit]);
+      // 단 한 번의 원자적 CAS(update-ref)로만 브랜치 ref를 전진시킨다! 외부에서 ref가 이동했으면 덮어쓰지 않고 즉시 격리 오류!
+      try {
+        hardenedGit.execBuffer([
+          "update-ref",
+          initialSymbolicRef,
+          expectedCommit,
+          cs.safeSha,
+        ]);
+      } catch (casErr) {
+        verifiedChangeSet = null;
+        const err = new Error(
+          `원자적 브랜치 ref CAS 승격 실패(외부 동시 ref 이동 감지, 기존 ref 보존 격리): ${casErr instanceof Error ? casErr.message : String(casErr)}`
+        );
+        err.code = "GIT_CONTROL_TAMPERED";
+        throw err;
+      }
+
+      // 브랜치 ref를 절대 변경하지 않는 read-tree --reset -u로 기본 인덱스와 워킹트리 동기화
+      hardenedGit.execBuffer(["read-tree", "--reset", "-u", candidateTree]);
       verifiedChangeSet = null;
       return expectedCommit;
     },

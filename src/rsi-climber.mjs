@@ -15,8 +15,9 @@
 
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstatSync, readFileSync } from "node:fs";
+import { lstatSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { appendFile, mkdir } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { verifyFrozenManifest } from "./eval-harness.mjs";
 
@@ -757,10 +758,9 @@ export function createGitWorkspaceAdapter(repoDir, options = {}) {
       }
 
       const snap = explicitChangeSet || lastPreEvalSnap || captureSnapshotAgainst(git("rev-parse", "HEAD"));
-      const curHead = git("rev-parse", "HEAD");
-      if (snap.headMoved || curHead !== snap.safeSha) {
+      if (snap.headMoved) {
         const err = new Error(
-          `안전 차단: 커밋 전 비정상 HEAD 이동 감지(${snap.safeSha.slice(0, 7)} -> ${curHead.slice(0, 7)})`
+          `안전 차단: 커밋 전 비정상 HEAD 이동 감지(${snap.safeSha.slice(0, 7)} -> ${snap.currentHead.slice(0, 7)})`
         );
         err.code = "HEAD_MOVED_BY_MUTATOR";
         throw err;
@@ -775,10 +775,18 @@ export function createGitWorkspaceAdapter(repoDir, options = {}) {
       const verifiedPaths = snap.entries.map((e) => e.path);
       const nulPaths = Buffer.from(`${verifiedPaths.join("\0")}\0`, "utf8");
 
-      // 무차별 git add -A 대신 검증된 경로만 스테이징 후 단일 불변 treeOid 생성·검증·승격 (Astra M6)
-      gitBuf(["reset", "-q", snap.safeSha]);
-      gitBuf(["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"], undefined, nulPaths);
-      const candidateTree = git("write-tree");
+      // 전용 임시 인덱스(GIT_INDEX_FILE)에서 스테이징·write-tree를 수행하고 경로 없는 git reset을 완전 제거(Astra Major 2)
+      const tempIdxDir = mkdtempSync(path.join(os.tmpdir(), "rsi-climber-idx-"));
+      const tempIndexFile = path.join(tempIdxDir, "index");
+      let candidateTree = "";
+      try {
+        const idxEnv = { GIT_INDEX_FILE: tempIndexFile };
+        gitBuf(["read-tree", snap.safeSha], idxEnv);
+        gitBuf(["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"], idxEnv, nulPaths);
+        candidateTree = gitBuf(["write-tree"], idxEnv).toString("utf8").trim();
+      } finally {
+        rmSync(tempIdxDir, { recursive: true, force: true });
+      }
 
       const diffToks = splitNul(
         gitBuf(["diff-tree", "-r", "-z", "--no-renames", snap.safeSha, candidateTree])
@@ -792,7 +800,6 @@ export function createGitWorkspaceAdapter(repoDir, options = {}) {
         }
       }
       if (treeMap.size !== snap.entries.length) {
-        gitBuf(["reset", "-q", snap.safeSha]);
         const err = new Error("스테이징된 트리 경로 집합이 평가 시점 변경집합과 다릅니다.");
         err.code = "CHANGESET_DRIFT_AFTER_EVAL";
         throw err;
@@ -805,7 +812,6 @@ export function createGitWorkspaceAdapter(repoDir, options = {}) {
             ? td.status !== "D"
             : td.newMode !== ent.gitMode || td.newBlob !== ent.gitBlobSha)
         ) {
-          gitBuf(["reset", "-q", snap.safeSha]);
           const err = new Error(`스테이지 blob/모드가 평가 시점 값과 불일치합니다: ${ent.path}`);
           err.code = "CHANGESET_DRIFT_AFTER_EVAL";
           throw err;
@@ -819,12 +825,22 @@ export function createGitWorkspaceAdapter(repoDir, options = {}) {
         .toString("utf8")
         .trim();
 
-      if (initialSymbolicRef) {
-        gitBuf(["update-ref", initialSymbolicRef, commitOid, snap.safeSha]);
-      } else {
-        gitBuf(["update-ref", "HEAD", commitOid, snap.safeSha]);
+      try {
+        if (initialSymbolicRef) {
+          gitBuf(["update-ref", initialSymbolicRef, commitOid, snap.safeSha]);
+        } else {
+          gitBuf(["update-ref", "HEAD", commitOid, snap.safeSha]);
+        }
+      } catch (casErr) {
+        lastPreEvalSnap = null;
+        const err = new Error(
+          `원자적 브랜치 ref CAS 승격 실패(외부 동시 ref 이동 보존 격리): ${casErr instanceof Error ? casErr.message : String(casErr)}`
+        );
+        err.code = "GIT_CONTROL_TAMPERED";
+        throw err;
       }
-      gitBuf(["reset", "-q", commitOid]);
+
+      gitBuf(["read-tree", "--reset", "-u", candidateTree]);
       lastPreEvalSnap = null;
       return commitOid;
     },

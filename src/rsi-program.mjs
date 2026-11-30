@@ -406,12 +406,13 @@ function validateFloatRange(val, name, min, max) {
  * - `argv[0]`은 순수 허용 인터프리터(`node`, `python3`, `bash`, `sh` 및 표준 시스템 경로) 또는 `{EVAL_DIR}/...`만 허용하며,
  *   `npm`, `npx`, `pnpm`, `yarn`, `bun`, `cargo`, `make`, `env` 및 워크트리 내부 경로를 전면 거부한다(Claude R2 / Astra M7).
  * - 인터프리터 옵션은 무해한 순수 플래그 화이트리스트만 허용하고 `--import`, `--require`, `-r`, `--loader`, `-e` 등은 즉시 거부한다.
- * - 최소 1개 이상의 `{EVAL_DIR}/...` 동결 스크립트 인자가 반드시 포함되어야 한다.
+ * - `isSubject === true`일 때는 `{HOLDOUT_DIR}` 및 `{CAPTURE_FILE}` 플레이스홀더 사용을 즉시 거부한다(Claude Minor 1).
  *
  * @param {unknown} rawArgv
  * @param {string} label
+ * @param {{ isSubject?: boolean }} [opts]
  */
-function validateSingleEvalArgv(rawArgv, label) {
+function validateSingleEvalArgv(rawArgv, label, opts = {}) {
   if (!Array.isArray(rawArgv) || rawArgv.length === 0) {
     throw contractError("INVALID_EVAL_SPEC", `계약 '${label}'는 비어 있지 않은 문자열 배열이어야 합니다.`);
   }
@@ -433,6 +434,12 @@ function validateSingleEvalArgv(rawArgv, label) {
         throw contractError(
           "INVALID_EVAL_PLACEHOLDER",
           `계약 '${label}'에 허용되지 않은 플레이스홀더('${ph}')가 사용됐습니다.`
+        );
+      }
+      if (opts.isSubject && (ph === "{HOLDOUT_DIR}" || ph === "{CAPTURE_FILE}")) {
+        throw contractError(
+          "FORBIDDEN_SUBJECT_PLACEHOLDER",
+          `계약 '${label}'(subject 후보 실행 단계)에는 '${ph}' 플레이스홀더를 사용할 수 없습니다.`
         );
       }
     }
@@ -537,7 +544,8 @@ function validateSingleEvalArgv(rawArgv, label) {
 
 /**
  * 평가 명령 스펙(`train` / `holdout`)을 검증한다.
- * 단일 `argv` 모드와 후보 실행(`subject`) · 무워크트리 채점(`scorer`) 2단계 분리 모드를 모두 지원한다.
+ * 3차 감사(Claude R1 = Astra Blocker 1)에 따라 단일 `argv` 모드는 `SINGLE_COMMAND_EVAL_FORBIDDEN`으로 전면 금지하며,
+ * 반드시 후보 실행(`subject`)과 무워크트리 채점(`scorer`) 두 단계 분리 형식을 강제한다.
  *
  * @param {unknown} rawSpec
  * @param {string} label
@@ -549,18 +557,16 @@ function validateEvalCommandSpec(rawSpec, label) {
   const spec = /** @type {Record<string, unknown>} */ (rawSpec);
   assertAllowedKeys(spec, ALLOWED_EVAL_CMD_KEYS, label);
 
-  const hasArgv = spec.argv !== undefined;
-  const hasSplit = spec.subject !== undefined || spec.scorer !== undefined;
-  if (hasArgv && hasSplit) {
+  if (spec.argv !== undefined) {
     throw contractError(
-      "INVALID_EVAL_SPEC",
-      `계약 '${label}'에서 단일 'argv'와 2단계 'subject/scorer'는 동시에 지정할 수 없습니다.`
+      "SINGLE_COMMAND_EVAL_FORBIDDEN",
+      `계약 '${label}'에 단일 'argv' 평가는 후보-채점 프로세스 권한 공유 위험으로 금지됩니다. 반드시 'subject'와 'scorer' 2단계 분리 형식을 지정하세요.`
     );
   }
-  if (!hasArgv && (!spec.subject || !spec.scorer)) {
+  if (!spec.subject || !spec.scorer) {
     throw contractError(
-      "INVALID_EVAL_SPEC",
-      `계약 '${label}'에는 'argv' 또는 ('subject'와 'scorer') 쌍이 필수입니다.`
+      "SINGLE_COMMAND_EVAL_FORBIDDEN",
+      `계약 '${label}'에는 후보 실행('subject')과 격리 채점('scorer') 두 객체가 모두 필수입니다.`
     );
   }
 
@@ -576,18 +582,6 @@ function validateEvalCommandSpec(rawSpec, label) {
     );
   }
 
-  if (hasArgv) {
-    const single = validateSingleEvalArgv(spec.argv, `${label}.argv`);
-    return {
-      argv: single.argv,
-      subject: null,
-      scorer: null,
-      timeoutMs,
-      parser: /** @type {"json-stdout"} */ (parser),
-      referencedEvalRelPaths: single.referencedEvalRelPaths,
-    };
-  }
-
   const rawSubj = spec.subject;
   const rawScorer = spec.scorer;
   if (!rawSubj || typeof rawSubj !== "object" || Array.isArray(rawSubj)) {
@@ -601,11 +595,13 @@ function validateEvalCommandSpec(rawSpec, label) {
 
   const subjValidated = validateSingleEvalArgv(
     /** @type {Record<string, unknown>} */ (rawSubj).argv,
-    `${label}.subject.argv`
+    `${label}.subject.argv`,
+    { isSubject: true }
   );
   const scorerValidated = validateSingleEvalArgv(
     /** @type {Record<string, unknown>} */ (rawScorer).argv,
-    `${label}.scorer.argv`
+    `${label}.scorer.argv`,
+    { isSubject: false }
   );
   const subjTimeoutMs =
     /** @type {Record<string, unknown>} */ (rawSubj).timeoutMs !== undefined
@@ -631,10 +627,12 @@ function validateEvalCommandSpec(rawSpec, label) {
     subject: {
       argv: subjValidated.argv,
       timeoutMs: subjTimeoutMs,
+      referencedEvalRelPaths: [...new Set(subjValidated.referencedEvalRelPaths)].sort(),
     },
     scorer: {
       argv: scorerValidated.argv,
       timeoutMs: scorerTimeoutMs,
+      referencedEvalRelPaths: [...new Set(scorerValidated.referencedEvalRelPaths)].sort(),
     },
     timeoutMs,
     parser: /** @type {"json-stdout"} */ (parser),
@@ -1450,6 +1448,20 @@ export function createProgramLock(options) {
       ...contract.frozen.repoPaths,
     ]);
 
+    // subject 단계에 파일 단위로만 노출할 최소 동결 스크립트 폐포 계산 (Claude Minor 1: scorer 정답지 비가시화)
+    const trainSubjectRelPaths = expandRepoFrozenImportClosure(
+      git,
+      trustedBaseSha,
+      contract.evaluation.train.subject?.referencedEvalRelPaths || []
+    );
+    const holdoutSubjectRelPaths = contract.evaluation.holdout?.subject
+      ? expandRepoFrozenImportClosure(
+          git,
+          trustedBaseSha,
+          contract.evaluation.holdout.subject.referencedEvalRelPaths || []
+        )
+      : [];
+
     mkdirSync(evalDir, { recursive: true, mode: 0o700 });
     mkdirSync(holdoutSnapDir, { recursive: true, mode: 0o700 });
 
@@ -1462,11 +1474,12 @@ export function createProgramLock(options) {
     writeFileSync(bootstrapSnapPath, bootstrapBuf, { mode: 0o444 });
     chmodSync(bootstrapSnapPath, 0o444);
 
-    /** @type {Record<string, { sha256: string, gitBlobSha: string | null, snapshotPath: string, origin: "repo" | "external" | "bootstrap", originalPath: string }>} */
+    /** @type {Record<string, { sha256: string, gitBlobSha: string | null, gitMode?: string | null, snapshotPath: string, origin: "repo" | "external" | "bootstrap", originalPath: string }>} */
     const files = {
       "runtime:__rsi_eval_bootstrap.mjs": {
         sha256: sha256Hex(bootstrapBuf),
         gitBlobSha: null,
+        gitMode: null,
         snapshotPath: bootstrapSnapPath,
         origin: "bootstrap",
         originalPath: "__rsi_eval_bootstrap.mjs",
@@ -1475,8 +1488,18 @@ export function createProgramLock(options) {
 
     for (const relPath of allRepoFrozen) {
       let gitBlobSha;
+      let gitTreeMode = "100644";
       let blobBuf;
       try {
+        const lsTreeLine = git
+          .execText(["ls-tree", "-z", trustedBaseSha, "--", relPath])
+          .split("\0")[0];
+        if (lsTreeLine) {
+          const modePart = lsTreeLine.trim().split(/\s+/)[0];
+          if (modePart === "100755" || modePart === "100644") {
+            gitTreeMode = modePart;
+          }
+        }
         gitBlobSha = git.execText(["rev-parse", "--verify", `${trustedBaseSha}:${relPath}`]).trim();
         blobBuf = git.execBuffer(["cat-file", "blob", `${trustedBaseSha}:${relPath}`]);
       } catch {
@@ -1502,14 +1525,17 @@ export function createProgramLock(options) {
         );
       }
 
+      // Astra Major 3: 100755 실행 파일은 스냅샷에 0o555(읽기+실행, 쓰기 불가), 일반 파일은 0o444 부여!
+      const snapMode = gitTreeMode === "100755" ? 0o555 : 0o444;
       const snapAbs = path.join(evalDir, relPath);
       mkdirSync(path.dirname(snapAbs), { recursive: true, mode: 0o755 });
-      writeFileSync(snapAbs, blobBuf, { mode: 0o444 });
-      chmodSync(snapAbs, 0o444);
+      writeFileSync(snapAbs, blobBuf, { mode: snapMode });
+      chmodSync(snapAbs, snapMode);
 
       files[`repo:${relPath}`] = {
         sha256: sha256Hex(blobBuf),
         gitBlobSha,
+        gitMode: gitTreeMode,
         snapshotPath: snapAbs,
         origin: "repo",
         originalPath: relPath,
@@ -1584,6 +1610,11 @@ export function createProgramLock(options) {
       contract,
       instructions,
       effectiveForbiddenPatterns,
+      subjectAccess: {
+        trainRelPaths: trainSubjectRelPaths,
+        holdoutRelPaths: holdoutSubjectRelPaths,
+        allRepoFrozenRelPaths: allRepoFrozen,
+      },
       files,
       evaluatorRuntime,
     };
@@ -1633,6 +1664,9 @@ export function verifyProgramLock(lock, options) {
       const snap = readRegularFileNoFollow(spec.snapshotPath);
       if ((snap.mode & 0o222) !== 0) {
         tamperedFiles.push(`${key}:snapshot_writable_mode(${snap.mode.toString(8)})`);
+      }
+      if (spec.gitMode === "100755" && (snap.mode & 0o111) === 0) {
+        tamperedFiles.push(`${key}:snapshot_exec_bit_lost(${snap.mode.toString(8)})`);
       }
       if (sha256Hex(snap.buffer) !== spec.sha256) {
         tamperedFiles.push(`${key}:snapshot_sha256_mismatch`);

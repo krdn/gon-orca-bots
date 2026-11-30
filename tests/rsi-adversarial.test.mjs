@@ -1126,6 +1126,47 @@ test("Audit-2nd-B2-m2-M1-M6. 미백업 ignored 파일 선삭제 금지 보존 �
     assert.equal(headMoveSummary.keptCount, 0);
     assert.equal(headMoveSummary.history[0].action, "REVERT");
     assert.equal(headMoveSummary.history[0].reasonCode, "HEAD_MOVED_BY_MUTATOR");
+
+    // 5) Astra Major 2 (핀셋 5): keepChange 진입 시 외부에서 브랜치 ref가 먼저 전진한 경우,
+    // 경로 없는 git reset으로 외부 커밋을 절대 덮어쓰지 않고 기존 ref를 100% 보존한 채 즉시 GIT_CONTROL_TAMPERED 격리 오류 반환!
+    await writeFile(
+      path.join(fx.worktreeDir, "src/algo.mjs"),
+      "export const weight = 108;\n",
+      "utf8"
+    );
+    const casTargetCs = collectChangeSet(guarded.hardenedGit, guarded.workspace.getHeadSha());
+    // 평가 직후 외부 작성자가 같은 브랜치 ref를 새 커밋(externalAdvanceSha)으로 전진시킨 경쟁 상황 재현
+    const externalTree = guarded.hardenedGit.execText(["rev-parse", "HEAD^{tree}"]).trim();
+    const externalAdvanceSha = guarded.hardenedGit
+      .execText(["commit-tree", externalTree, "-p", casTargetCs.safeSha, "-m", "external advance"], {
+        envOverrides: {
+          GIT_AUTHOR_NAME: "External",
+          GIT_AUTHOR_EMAIL: "ext@x",
+          GIT_COMMITTER_NAME: "External",
+          GIT_COMMITTER_EMAIL: "ext@x",
+        },
+      })
+      .trim();
+    guarded.hardenedGit.execBuffer([
+      "update-ref",
+      "refs/heads/rsi/tune-weight",
+      externalAdvanceSha,
+      casTargetCs.safeSha,
+    ]);
+
+    assert.throws(
+      () => guarded.workspace.keepChange("perf: must fail CAS without overwriting ref", casTargetCs),
+      (err) => err?.code === "GIT_CONTROL_TAMPERED"
+    );
+    const preservedBranchSha = execFileSync("git", ["rev-parse", "refs/heads/rsi/tune-weight"], {
+      cwd: fx.worktreeDir,
+      encoding: "utf8",
+    }).trim();
+    assert.equal(
+      preservedBranchSha,
+      externalAdvanceSha,
+      "CAS 실패 시 외부에서 전진시킨 브랜치 ref가 1비트도 훼손되지 않고 보존되어야 합니다!"
+    );
   } finally {
     await fx.cleanup();
   }
