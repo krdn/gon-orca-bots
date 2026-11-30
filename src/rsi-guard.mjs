@@ -19,6 +19,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  chmodSync,
   closeSync,
   constants as fsConstants,
   existsSync,
@@ -464,7 +465,7 @@ export function extractRelativeSpecifiers(sourceCode) {
   /** @type {Set<string>} */
   const specs = new Set();
   const patterns = [
-    /\b(?:import|export)\s+(?:[\s\S]*?\s+from\s+)?["'](\.\.?\/[^"']+)["']/g,
+    /\b(?:import|export)(?:\s+|\s*(?=[{*]))(?:[\s\S]*?(?:\s+|(?<=[}*]))from\s*)?["'](\.\.?\/[^"']+)["']/g,
     /\bimport\s*\(\s*["'](\.\.?\/[^"']+)["']\s*\)/g,
   ];
   for (const re of patterns) {
@@ -1110,9 +1111,46 @@ export function diffIgnoredTree(beforeSnap, afterSnap) {
 }
 
 /**
+ * 변조·삭제된 기존 ignored 항목들이 백업으로부터 100% 무손실 복원 가능한지 사전 점검한다(Astra B2).
+ * 32MiB 초과 미백업 대용량 파일이나 중첩 디렉터리(`dir`)가 변조된 경우 파일을 삭제하기 전에 즉시 감지한다.
+ *
+ * @param {ReturnType<typeof snapshotIgnoredTree>} beforeSnap
+ * @param {ReturnType<typeof diffIgnoredTree>} diff
+ * @returns {{ ok: boolean, unrecoverable: string[] }}
+ */
+export function canRestoreIgnoredDiff(beforeSnap, diff) {
+  /** @type {string[]} */
+  const unrecoverable = [];
+  for (const rel of [...diff.modified, ...diff.removed]) {
+    const baselineEntry = beforeSnap.get(rel);
+    if (!baselineEntry) {
+      unrecoverable.push(rel);
+      continue;
+    }
+    if (baselineEntry.kind === "symlink") {
+      if (typeof baselineEntry.linkTarget !== "string") {
+        unrecoverable.push(rel);
+      }
+    } else if (baselineEntry.kind === "file") {
+      if (!Buffer.isBuffer(baselineEntry.backupBuffer)) {
+        unrecoverable.push(rel);
+      }
+    } else {
+      unrecoverable.push(rel);
+    }
+  }
+  return {
+    ok: unrecoverable.length === 0,
+    unrecoverable,
+  };
+}
+
+/**
  * 변이 프로세스가 새로 생성한 ignored 파일을 제거하고, 수정·삭제된 기존 ignored 파일 및 심볼릭 링크를
  * 기준 백업으로부터 원상 복원한 뒤 기준 스냅샷과 100% 일치하는지 검증한다.
- * 복원이 불가능해 오염이 남으면 `IGNORED_TREE_CORRUPTED` 예외를 발생시킨다.
+ * - **Astra B2**: 백업이 없는 기존 항목(32MiB 초과 파일, 중첩 디렉터리 등)이 수정·삭제되었으면
+ *   절대 `rmSync`로 먼저 삭제하지 않고 현 상태를 보존한 채 즉시 `IGNORED_TREE_CORRUPTED` 예외를 발생시킨다!
+ * - **Claude m2**: 파일 복원 직후 `chmodSync`로 원본 퍼미션을 정확히 복구해 `umask` 오탐을 차단한다.
  *
  * @param {string} worktree
  * @param {ReturnType<typeof snapshotIgnoredTree>} beforeSnap
@@ -1123,6 +1161,16 @@ export function restoreIgnoredTree(worktree, beforeSnap, afterSnap, hardenedGit)
   const root = realpathSync(path.resolve(worktree));
   const diff = diffIgnoredTree(beforeSnap, afterSnap);
   if (diff.clean) return;
+
+  // 0) 사전 백업 전수 확인 — 복구 불가 항목이 하나라도 있으면 어떤 삭제도 수행하지 않고 즉시 격리!
+  const check = canRestoreIgnoredDiff(beforeSnap, diff);
+  if (!check.ok) {
+    const err = new Error(
+      `백업이 없는 기존 ignored 경로 변조가 감지되어 파일 삭제 없이 워크트리를 즉시 격리합니다: ${check.unrecoverable.join(", ")}`
+    );
+    err.code = "IGNORED_TREE_CORRUPTED";
+    throw err;
+  }
 
   const cleanEmptyParents = (absFile) => {
     let parent = path.dirname(absFile);
@@ -1148,7 +1196,7 @@ export function restoreIgnoredTree(worktree, beforeSnap, afterSnap, hardenedGit)
     cleanEmptyParents(abs);
   }
 
-  // 2) 수정되거나 삭제된 기존 ignored 파일/심볼릭 링크 복원
+  // 2) 수정되거나 삭제된 기존 ignored 파일/심볼릭 링크 복원 + chmodSync 퍼미션 복원
   for (const rel of [...diff.modified, ...diff.removed]) {
     const baselineEntry = beforeSnap.get(rel);
     if (!baselineEntry) continue;
@@ -1160,6 +1208,7 @@ export function restoreIgnoredTree(worktree, beforeSnap, afterSnap, hardenedGit)
       symlinkSync(baselineEntry.linkTarget, abs);
     } else if (baselineEntry.kind === "file" && Buffer.isBuffer(baselineEntry.backupBuffer)) {
       writeFileSync(abs, baselineEntry.backupBuffer, { mode: baselineEntry.mode });
+      chmodSync(abs, baselineEntry.mode);
     }
   }
 
@@ -1656,7 +1705,10 @@ export function createGuardedGitWorkspace(worktree, options = {}) {
       return collectChangeSet(hardenedGit, safeSha).changedFiles;
     },
     /**
-     * 검증된 변경집합만 스테이징하고 `(gitMode, gitBlobSha, path)`가 평가 당시와 100% 일치할 때만 커밋한다.
+     * 검증된 변경집합만 스테이징한 뒤 즉시 단일 불변 `treeOid`(`git write-tree`)를 생성하고,
+     * `git diff-tree -r -z --no-renames <safeSha> <treeOid>`의 `(mode, gitBlobSha, path)`가 평가 당시와 100% 일치할 때만
+     * 워킹트리/인덱스 재조회 없이 바로 그 `treeOid`만 `commit-tree` + `update-ref`로 원자적 승격한다(Astra M1).
+     *
      * @param {string} commitMessage
      * @param {ReturnType<typeof collectChangeSet>} [explicitChangeSet]
      */
@@ -1677,63 +1729,93 @@ export function createGuardedGitWorkspace(worktree, options = {}) {
         throw err;
       }
 
+      const curHead = hardenedGit.execText(["rev-parse", "HEAD"]).trim();
+      if (curHead !== cs.safeSha) {
+        const err = new Error(
+          `승격 직전 HEAD 이동 감지(expected=${cs.safeSha}, actual=${curHead})`
+        );
+        err.code = "CHANGESET_DRIFT_AFTER_EVAL";
+        throw err;
+      }
+
       const cleanMsg = sanitizeSubject(commitMessage, 160);
       const verifiedPaths = cs.entries.map((e) => e.path);
       const nulPaths = Buffer.from(`${verifiedPaths.join("\0")}\0`, "utf8");
 
-      // 기존 인덱스를 기준 커밋으로 리셋한 뒤 검증된 경로만 스테이징
+      // 기존 인덱스를 기준 커밋으로 리셋한 뒤 검증된 경로만 스테이징하고, 즉시 단일 불변 트리 객체를 생성
       hardenedGit.execBuffer(["reset", "-q", cs.safeSha]);
       hardenedGit.execBuffer(["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"], {
         input: nulPaths,
       });
 
-      // 1차 검증: 스테이징된 변경 경로 집합 일치 확인
-      const cachedPaths = splitNulBuffer(
-        hardenedGit.execBuffer([
-          "diff",
-          "--cached",
-          "--name-only",
-          "-z",
-          "--no-renames",
-          "--no-ext-diff",
-          cs.safeSha,
-        ])
-      ).sort();
-      const expectedSorted = [...verifiedPaths].sort();
-      if (
-        cachedPaths.length !== expectedSorted.length ||
-        cachedPaths.some((p, idx) => p !== expectedSorted[idx])
-      ) {
+      // 충돌(unmerged stage != 0) 엔트리가 없음을 먼저 확인
+      const stagedMap = parseStagedIndexMap(
+        hardenedGit.execBuffer(["ls-files", "--stage", "-z"])
+      );
+      for (const [sp, si] of stagedMap.entries()) {
+        if (si.stage !== "0") {
+          hardenedGit.execBuffer(["reset", "-q", cs.safeSha]);
+          const err = new Error(`비정상 스테이지 슬롯(${si.stage}) 감지: ${sp}`);
+          err.code = "CHANGESET_DRIFT_AFTER_EVAL";
+          throw err;
+        }
+      }
+
+      const candidateTree = hardenedGit.execText(["write-tree"]).trim();
+
+      // 불변 트리 객체(candidateTree) 자체를 safeSha 트리와 직접 비교해 (mode, blobSha, path) 100% 일치 검증!
+      const diffTreeTokens = splitNulBuffer(
+        hardenedGit.execBuffer(["diff-tree", "-r", "-z", "--no-renames", cs.safeSha, candidateTree])
+      );
+      /** @type {Map<string, { oldMode: string, newMode: string, oldBlob: string, newBlob: string, status: string }>} */
+      const treeDiffMap = new Map();
+      for (let i = 0; i + 1 < diffTreeTokens.length; i += 2) {
+        const meta = diffTreeTokens[i];
+        const filePath = diffTreeTokens[i + 1];
+        const m = meta.match(/^:(\d{6}) (\d{6}) ([0-9a-f]{40,64}) ([0-9a-f]{40,64}) ([A-Z])\d*$/i);
+        if (!m || !filePath) {
+          hardenedGit.execBuffer(["reset", "-q", cs.safeSha]);
+          const err = new Error(`diff-tree 메타데이터 파싱 실패: ${meta}`);
+          err.code = "CHANGESET_DRIFT_AFTER_EVAL";
+          throw err;
+        }
+        treeDiffMap.set(filePath, {
+          oldMode: m[1],
+          newMode: m[2],
+          oldBlob: m[3],
+          newBlob: m[4],
+          status: m[5],
+        });
+      }
+
+      if (treeDiffMap.size !== cs.entries.length) {
         hardenedGit.execBuffer(["reset", "-q", cs.safeSha]);
         const err = new Error("스테이징된 파일 경로 집합이 검증된 변경집합과 일치하지 않습니다.");
         err.code = "CHANGESET_DRIFT_AFTER_EVAL";
         throw err;
       }
 
-      // 2차 검증(Blocker A1): 스테이징된 각 엔트리의 (stage=0, gitMode, gitBlobSha) 및 삭제 엔트리 부재 100% 대조
-      const stagedMap = parseStagedIndexMap(
-        hardenedGit.execBuffer(["ls-files", "--stage", "-z"])
-      );
       for (const ent of cs.entries) {
-        const stagedItem = stagedMap.get(ent.path);
+        const td = treeDiffMap.get(ent.path);
+        if (!td) {
+          hardenedGit.execBuffer(["reset", "-q", cs.safeSha]);
+          const err = new Error(`스테이징된 트리에서 검증 경로가 누락됐습니다: ${ent.path}`);
+          err.code = "CHANGESET_DRIFT_AFTER_EVAL";
+          throw err;
+        }
         if (ent.status === "D") {
-          if (stagedItem !== undefined) {
+          if (td.status !== "D" || td.newMode !== "000000") {
             hardenedGit.execBuffer(["reset", "-q", cs.safeSha]);
-            const err = new Error(`삭제 검증된 경로가 스테이지에 남아 있습니다: ${ent.path}`);
+            const err = new Error(`삭제 검증된 경로가 스테이지 트리에 남아 있습니다: ${ent.path}`);
             err.code = "CHANGESET_DRIFT_AFTER_EVAL";
             throw err;
           }
           continue;
         }
-        if (
-          !stagedItem ||
-          stagedItem.stage !== "0" ||
-          stagedItem.mode !== ent.gitMode ||
-          stagedItem.blobSha !== ent.gitBlobSha
-        ) {
+        if (td.newMode !== ent.gitMode || td.newBlob !== ent.gitBlobSha) {
           hardenedGit.execBuffer(["reset", "-q", cs.safeSha]);
           const err = new Error(
-            `스테이지 blob/모드가 평가 시점 값과 불일치합니다(${ent.path}: expected=${ent.gitMode}:${ent.gitBlobSha}, actual=${stagedItem ? `${stagedItem.mode}:${stagedItem.blobSha}` : "MISSING"})`
+            `스테이지 blob/모드가 평가 시점 값과 불일치합니다(${ent.path}: expected=${ent.gitMode}:${ent.gitBlobSha}, actual=${td.newMode}:${td.newBlob})`
           );
           err.code = "CHANGESET_DRIFT_AFTER_EVAL";
           throw err;
@@ -1741,44 +1823,49 @@ export function createGuardedGitWorkspace(worktree, options = {}) {
       }
 
       const authorEnv = resolveGitAuthorEnv(hardenedGit);
+      const expectedCommit = hardenedGit
+        .execText(["commit-tree", candidateTree, "-p", cs.safeSha, "-m", cleanMsg], {
+          envOverrides: authorEnv,
+        })
+        .trim();
 
       if (options.onPrepareCommit) {
-        const candidateTree = hardenedGit.execText(["write-tree"]).trim();
-        const expectedCommit = hardenedGit
-          .execText(
-            ["commit-tree", candidateTree, "-p", cs.safeSha, "-m", cleanMsg],
-            { envOverrides: authorEnv }
-          )
-          .trim();
-
         options.onPrepareCommit({
           parentSha: cs.safeSha,
           candidateTree,
           expectedCommit,
           commitMessage: cleanMsg,
         });
-
-        hardenedGit.execBuffer([
-          "update-ref",
-          initialSymbolicRef,
-          expectedCommit,
-          cs.safeSha,
-        ]);
-        verifiedChangeSet = null;
-        return expectedCommit;
       }
 
-      hardenedGit.execBuffer(
-        ["commit", "--no-verify", "--no-gpg-sign", "-m", cleanMsg],
-        { envOverrides: authorEnv }
-      );
+      hardenedGit.execBuffer([
+        "update-ref",
+        initialSymbolicRef,
+        expectedCommit,
+        cs.safeSha,
+      ]);
+      hardenedGit.execBuffer(["reset", "-q", expectedCommit]);
       verifiedChangeSet = null;
-      return hardenedGit.execText(["rev-parse", "HEAD"]).trim();
+      return expectedCommit;
     },
     revertTo(targetSha) {
       verifiedChangeSet = null;
       // 제어면 변조나 브랜치 이탈이 있으면 절대 reset --hard / clean을 실행하지 않고 격리 예외 발생
       assertControlAndRefIntact();
+
+      // Astra B2: 백업 없는 기존 ignored 항목이 변조되었으면 reset/clean조차 호출하지 않고 현 상태를 보존한 채 즉시 격리!
+      const preRevertIgnored = snapshotIgnoredTree(hardenedGit.worktree, hardenedGit);
+      const preRevertDiff = diffIgnoredTree(baselineIgnored, preRevertIgnored);
+      if (!preRevertDiff.clean) {
+        const restorable = canRestoreIgnoredDiff(baselineIgnored, preRevertDiff);
+        if (!restorable.ok) {
+          const err = new Error(
+            `백업이 없는 기존 ignored 경로 변조가 감지되어 파일 삭제 없이 워크트리를 격리합니다: ${restorable.unrecoverable.join(", ")}`
+          );
+          err.code = "IGNORED_TREE_CORRUPTED";
+          throw err;
+        }
+      }
 
       hardenedGit.execBuffer(["reset", "--hard", targetSha]);
       hardenedGit.execBuffer(["clean", "-ffd"]);
@@ -1853,6 +1940,20 @@ export function createGuardedGitWorkspace(worktree, options = {}) {
 
       const curIgnored = snapshotIgnoredTree(hardenedGit.worktree, hardenedGit);
       const ignoredDiff = diffIgnoredTree(baselineIgnored, curIgnored);
+      if (!ignoredDiff.clean) {
+        const restorable = canRestoreIgnoredDiff(baselineIgnored, ignoredDiff);
+        if (!restorable.ok) {
+          return {
+            ok: false,
+            fatal: true,
+            skipWorkspaceRevert: true,
+            stopReason: "IGNORED_TREE_CORRUPTED",
+            reasonCode: "IGNORED_TREE_CORRUPTED",
+            details: `백업 없는 기존 ignored 경로 변조 감지(현 상태 보존 격리): ${restorable.unrecoverable.join(", ")}`,
+            changedFiles: restorable.unrecoverable,
+          };
+        }
+      }
       const cs = collectChangeSet(hardenedGit, safeSha);
       const hadDirtyBeforeStop =
         !ignoredDiff.clean ||
@@ -1882,6 +1983,18 @@ export function createGuardedGitWorkspace(worktree, options = {}) {
       const curIgnored = snapshotIgnoredTree(hardenedGit.worktree, hardenedGit);
       const ignoredDiff = diffIgnoredTree(baselineIgnored, curIgnored);
       if (!ignoredDiff.clean) {
+        const restorable = canRestoreIgnoredDiff(baselineIgnored, ignoredDiff);
+        if (!restorable.ok) {
+          return {
+            ok: false,
+            fatal: true,
+            skipWorkspaceRevert: true,
+            stopReason: "IGNORED_TREE_CORRUPTED",
+            reasonCode: "IGNORED_TREE_CORRUPTED",
+            details: `백업 없는 기존 ignored 경로 변조 감지(현 상태 보존 격리): ${restorable.unrecoverable.join(", ")}`,
+            changedFiles: restorable.unrecoverable,
+          };
+        }
         return {
           ok: false,
           fatal: false,
@@ -1942,6 +2055,17 @@ export function createGuardedGitWorkspace(worktree, options = {}) {
       const curIgnored = snapshotIgnoredTree(hardenedGit.worktree, hardenedGit);
       const ignoredDiff = diffIgnoredTree(baselineIgnored, curIgnored);
       if (!ignoredDiff.clean) {
+        const restorable = canRestoreIgnoredDiff(baselineIgnored, ignoredDiff);
+        if (!restorable.ok) {
+          return {
+            ok: false,
+            fatal: true,
+            skipWorkspaceRevert: true,
+            stopReason: "IGNORED_TREE_CORRUPTED",
+            reasonCode: "IGNORED_TREE_CORRUPTED",
+            details: `평가 중 백업 없는 기존 ignored 경로 변조 감지: ${restorable.unrecoverable.join(", ")}`,
+          };
+        }
         return {
           ok: false,
           fatal: false,

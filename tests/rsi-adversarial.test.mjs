@@ -21,11 +21,15 @@ import {
 import { runBoundedProcess } from "../src/rsi-exec.mjs";
 import {
   assertIsolatedRsiWorktree,
+  canRestoreIgnoredDiff,
   collectChangeSet,
   createGuardedGitWorkspace,
+  diffIgnoredTree,
+  restoreIgnoredTree,
   RSI_HARD_FORBIDDEN,
   redactHistoryForProposer,
   sanitizeSubject,
+  snapshotIgnoredTree,
   validateSafePattern,
 } from "../src/rsi-guard.mjs";
 import { recordTasteDecision } from "../src/taste-ledger.mjs";
@@ -1012,6 +1016,116 @@ test("Audit-M2 & M3 & M4 & Minor 3/5/6. 기존 ignored 파일·링크 변조 복
       assert.equal(rawJson.includes("87.25"), false, `Holdout 점수 유출: ${rawJson}`);
       assert.equal(rawJson.includes('"details"'), false, `details 필드 유출: ${rawJson}`);
     }
+  } finally {
+    await fx.cleanup();
+  }
+});
+
+test("Audit-2nd-B2-m2-M1-M6. 미백업 ignored 파일 선삭제 금지 보존 격리, 0666 퍼미션 복원, 단일 treeOid 원자 승격, 공개 어댑터 HEAD 이동 차단 및 requireGuard 강제", async () => {
+  const fx = await createLinkedWorktreeFixture("rsi-2nd-audit-");
+  try {
+    // 1) Claude m2: 0666 퍼미션의 기존 ignored 파일이 umask(0022) 환경에서도 정확히 0666으로 복원되어 오탐이 없어야 함
+    await mkdir(path.join(fx.worktreeDir, "node_modules/cache"), { recursive: true });
+    const mode666File = path.join(fx.worktreeDir, "node_modules/cache/perm666.txt");
+    await writeFile(mode666File, "orig-perm\n", "utf8");
+    await chmod(mode666File, 0o666);
+
+    const snapBeforePerm = snapshotIgnoredTree(fx.worktreeDir, undefined, { includeBackup: true });
+    await writeFile(mode666File, "tampered\n", "utf8");
+    await chmod(mode666File, 0o600);
+    const prevUmask = process.umask(0o022);
+    try {
+      const snapAfterPerm = snapshotIgnoredTree(fx.worktreeDir);
+      restoreIgnoredTree(fx.worktreeDir, snapBeforePerm, snapAfterPerm);
+    } finally {
+      process.umask(prevUmask);
+    }
+    assert.equal(await readFile(mode666File, "utf8"), "orig-perm\n");
+
+    // 2) Astra B2: 백업 버퍼가 없는 기존 ignored 파일(32MiB 초과 시뮬레이션: includeBackup: false) 변조 시
+    // 절대 rmSync로 먼저 지우지 않고 현 파일 내용을 그대로 보존한 채 IGNORED_TREE_CORRUPTED를 던져야 함!
+    const unbackedFile = path.join(fx.worktreeDir, "node_modules/cache/huge-unbacked.bin");
+    await writeFile(unbackedFile, " precious-initial-data \n", "utf8");
+    const snapWithoutBackup = snapshotIgnoredTree(fx.worktreeDir, undefined, {
+      includeBackup: false,
+    });
+    await writeFile(unbackedFile, "modified-but-must-not-be-deleted\n", "utf8");
+    const snapAfterUnbacked = snapshotIgnoredTree(fx.worktreeDir);
+    const checkRestorable = canRestoreIgnoredDiff(
+      snapWithoutBackup,
+      diffIgnoredTree(snapWithoutBackup, snapAfterUnbacked)
+    );
+    assert.equal(checkRestorable.ok, false);
+    assert.throws(
+      () => restoreIgnoredTree(fx.worktreeDir, snapWithoutBackup, snapAfterUnbacked),
+      (err) => err?.code === "IGNORED_TREE_CORRUPTED"
+    );
+    assert.equal(
+      existsSync(unbackedFile),
+      true,
+      "백업 없는 기존 ignored 파일은 복구 실패 시에도 절대 삭제되면 안 됩니다!"
+    );
+    assert.equal(
+      await readFile(unbackedFile, "utf8"),
+      "modified-but-must-not-be-deleted\n"
+    );
+    await unlink(unbackedFile);
+
+    // 3) Astra M1: keepChange가 검증된 단일 treeOid만 원자적으로 승격하는지 확인
+    let capturedPrepareTree = null;
+    const guarded = createGuardedGitWorkspace(fx.worktreeDir, {
+      requireLinkedWorktree: true,
+      requireCleanStart: true,
+      onPrepareCommit: ({ candidateTree }) => {
+        capturedPrepareTree = candidateTree;
+      },
+    });
+    await writeFile(path.join(fx.worktreeDir, "src/algo.mjs"), "export const weight = 42;\n", "utf8");
+    const preEvalCs = collectChangeSet(guarded.hardenedGit, guarded.workspace.getHeadSha());
+    const promotedSha = guarded.workspace.keepChange("perf: atomic treeoid", preEvalCs);
+    const actualHeadTree = execFileSync("git", ["rev-parse", `${promotedSha}^{tree}`], {
+      cwd: fx.worktreeDir,
+      encoding: "utf8",
+    }).trim();
+    assert.equal(actualHeadTree, capturedPrepareTree);
+
+    // 4) Astra M6 / Claude m3: requireGuard: true 시 guard 미주입 즉시 거부 & 공개 createGitWorkspaceAdapter에서 HEAD 이동 차단!
+    const plainWs = createGitWorkspaceAdapter(fx.siblingWorktreeDir);
+    await assert.rejects(
+      () =>
+        runHillClimbLoop({
+          requireGuard: true,
+          workspace: plainWs,
+          evaluateTrain: () => ({ totalScore: 10, deterministicScore: 10, hardGatesPassed: true }),
+          proposeMutation: () => null,
+        }),
+      (err) => err?.code === "GUARD_REQUIRED"
+    );
+
+    const headMoveSummary = await runHillClimbLoop({
+      maxIterations: 1,
+      minImprovement: 1,
+      scopeFence: { allowedPatterns: ["^src/algo\\.mjs$"], requireAllowedPatterns: true },
+      workspace: plainWs,
+      evaluateTrain: () => ({ totalScore: 99, deterministicScore: 99, hardGatesPassed: true }),
+      proposeMutation: async () => {
+        await writeFile(
+          path.join(fx.siblingWorktreeDir, "src/algo.mjs"),
+          "export const weight = 99;\n",
+          "utf8"
+        );
+        execFileSync("git", ["add", "src/algo.mjs"], { cwd: fx.siblingWorktreeDir });
+        execFileSync(
+          "git",
+          ["-c", "user.name=Sneak", "-c", "user.email=s@x", "commit", "-m", "sneak commit"],
+          { cwd: fx.siblingWorktreeDir }
+        );
+        return { hypothesis: "공개 어댑터에서 직접 git commit 시도" };
+      },
+    });
+    assert.equal(headMoveSummary.keptCount, 0);
+    assert.equal(headMoveSummary.history[0].action, "REVERT");
+    assert.equal(headMoveSummary.history[0].reasonCode, "HEAD_MOVED_BY_MUTATOR");
   } finally {
     await fx.cleanup();
   }

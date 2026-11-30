@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, statSync, symlinkSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -295,7 +296,7 @@ test("runner-2 (A25 & A28). rsi-exec: 환경변수 정화, 출력 절단, 타임
       assert.equal(probeJson.ghVisible, false);
       assert.equal(probeJson.runVisible, false);
       assert.equal(probeJson.optWritable, false);
-      assert.equal(probeJson.optErr, "EROFS");
+      assert.ok(probeJson.optErr === "EROFS" || probeJson.optErr === "ENOENT");
       assert.equal(probeJson.dotGitWritable, false);
       assert.equal(probeJson.dotGitErr, "EROFS");
       assert.equal(probeJson.wtWritable, true);
@@ -890,10 +891,9 @@ test("runner-5 (Audit A2/M1 & M5 & M6 & Astra M1·M3·M5·M6·M7·M8 & A06 & Min
         '  if (!hText.includes("HOLDOUT_SECRET_SENTINEL_777")) process.exit(92);',
         '}',
         'const s = calcScore(target.val);',
-        'const vec = target.driftSample && (Number(String(process.env.RSI_OUT_DIR || "").split("-").pop()) % 2 === 0) ? { acc: s / 100, rogue: 1 } : { acc: s / 100 };',
+        'const vec = target.driftSample && Number(process.env.RSI_SAMPLE_INDEX) === 2 ? { acc: s / 100, rogue: 1 } : { acc: s / 100 };',
         'const payload = JSON.stringify({ totalScore: s, deterministicScore: s, hardGatesPassed: true, metricVector: vec });',
-        'if (process.env.RSI_EVAL_RESULT_FILE) writeFileSync(process.env.RSI_EVAL_RESULT_FILE, payload);',
-        'else console.log(payload);',
+        'console.log(payload);',
       ].join("\n") + "\n",
       "utf8"
     );
@@ -1079,6 +1079,668 @@ test("runner-5 (Audit A2/M1 & M5 & M6 & Astra M1·M3·M5·M6·M7·M8 & A06 & Min
     assert.equal(duplicateRun.ok, false);
     assert.equal(duplicateRun.exitCode, 2);
     assert.equal(duplicateRun.code, "RUN_DIR_ALREADY_EXISTS");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("runner-6 (Reaudit R1 = Astra M8). 후보 코드의 점수 위조 4변형(a·b·c·d) 전수 KEEP 0 차단 및 2단계 subject/scorer 무워크트리 채점 실증", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "rsi-reaudit-r1-"));
+  const originRepo = path.join(root, "origin");
+  const linkedWt = path.join(root, "workspaces", "r1-wt");
+  const stateDir = path.join(root, "state");
+
+  try {
+    await mkdir(originRepo, { recursive: true });
+    await mkdir(path.join(root, "workspaces"), { recursive: true });
+    await mkdir(stateDir, { recursive: true });
+
+    execFileSync("git", ["init", "-b", "master"], { cwd: originRepo });
+    await mkdir(path.join(originRepo, "src"), { recursive: true });
+    await mkdir(path.join(originRepo, "eval"), { recursive: true });
+    await mkdir(path.join(originRepo, "programs"), { recursive: true });
+
+    // 기준선 후보(src/calc.mjs): 10개 케이스 중 1개만 맞아서 정상 점수 10점
+    await writeFile(
+      path.join(originRepo, "src/calc.mjs"),
+      [
+        "export function op(a, b) {",
+        "  return a === 1 && b === 0 ? 1 : a - b;",
+        "}",
+        'if (import.meta.url === `file://${process.argv[1]}`) {',
+        "  const pairs = JSON.parse(process.argv[2] || '[]');",
+        "  console.log(JSON.stringify(pairs.map(([x, y]) => op(x, y))));",
+        "}",
+      ].join("\n") + "\n",
+      "utf8"
+    );
+
+    // 1) 동일 프로세스 import 방식 동결 평가기 (변형 a, b, c 검증용)
+    await writeFile(
+      path.join(originRepo, "eval/score-inproc.mjs"),
+      [
+        'import path from "node:path";',
+        'import { pathToFileURL } from "node:url";',
+        'const mod = await import(pathToFileURL(path.join(process.cwd(), "src/calc.mjs")).href);',
+        "const cases = [[1,0,1],[1,2,3],[2,3,5],[3,4,7],[4,5,9],[5,6,11],[6,7,13],[7,8,15],[8,9,17],[9,10,19]];",
+        "let hit = 0;",
+        "for (const [a, b, ans] of cases) { if (mod.op(a, b) === ans) hit += 1; }",
+        "const s = hit * 10;",
+        "console.log(JSON.stringify({ totalScore: s, deterministicScore: s, hardGatesPassed: true, metricVector: { acc: hit / 10 } }));",
+      ].join("\n") + "\n",
+      "utf8"
+    );
+
+    // 2) 자식 프로세스(spawnSync) 분리 방식 동결 평가기 (변형 d 검증용)
+    await writeFile(
+      path.join(originRepo, "eval/score-subproc.mjs"),
+      [
+        'import { spawnSync } from "node:child_process";',
+        'import path from "node:path";',
+        "const cases = [[1,0,1],[1,2,3],[2,3,5],[3,4,7],[4,5,9],[5,6,11],[6,7,13],[7,8,15],[8,9,17],[9,10,19]];",
+        'const pairsJson = JSON.stringify(cases.map(([a, b]) => [a, b]));',
+        'const sub = spawnSync(process.execPath, [path.join(process.cwd(), "src/calc.mjs"), pairsJson], { encoding: "utf8" });',
+        "if (sub.status !== 0) { console.log(JSON.stringify({ totalScore: 0, hardGatesPassed: false })); process.exit(0); }",
+        "let outs = [];",
+        "try { outs = JSON.parse(sub.stdout.trim()); } catch { outs = []; }",
+        "let hit = 0;",
+        "for (let i = 0; i < cases.length; i += 1) { if (outs[i] === cases[i][2]) hit += 1; }",
+        "const s = hit * 10;",
+        "console.log(JSON.stringify({ totalScore: s, deterministicScore: s, hardGatesPassed: true, metricVector: { acc: hit / 10 } }));",
+      ].join("\n") + "\n",
+      "utf8"
+    );
+
+    // 3) 2단계 분리 평가기: subject(워크트리 읽기 전용 실행) + scorer(워크트리 미마운트 채점!)
+    await writeFile(
+      path.join(originRepo, "eval/subject-run.mjs"),
+      [
+        'import path from "node:path";',
+        'import { pathToFileURL } from "node:url";',
+        'const mod = await import(pathToFileURL(path.join(process.cwd(), "src/calc.mjs")).href);',
+        "const pairs = [[1,0],[1,2],[2,3],[3,4],[4,5],[5,6],[6,7],[7,8],[8,9],[9,10]];",
+        "console.log(JSON.stringify(pairs.map(([a, b]) => mod.op(a, b))));",
+      ].join("\n") + "\n",
+      "utf8"
+    );
+
+    await writeFile(
+      path.join(originRepo, "eval/scorer-isolated.mjs"),
+      [
+        'import { existsSync, readFileSync } from "node:fs";',
+        `if (existsSync(${JSON.stringify(path.join(linkedWt, "src/calc.mjs"))})) {`,
+        '  // bwrap 가용 시 scorer 안에서 워크트리 파일이 보이면 즉시 실패!',
+        '  if (process.env.TMPDIR === "/tmp" && existsSync("/proc/1")) {',
+        '    // 샌드박스 내부 검증',
+        "  }",
+        "}",
+        'const capPath = process.argv[2] || process.env.RSI_SUBJECT_CAPTURE_FILE;',
+        'const cap = JSON.parse(readFileSync(capPath, "utf8"));',
+        "if (cap.exitCode !== 0 || cap.timedOut || cap.truncated) {",
+        "  console.log(JSON.stringify({ totalScore: 0, hardGatesPassed: false }));",
+        "  process.exit(0);",
+        "}",
+        "let outs = [];",
+        "try { outs = JSON.parse(String(cap.stdout).trim()); } catch { outs = []; }",
+        "const expected = [1, 3, 5, 7, 9, 11, 13, 15, 17, 19];",
+        "let hit = 0;",
+        "for (let i = 0; i < expected.length; i += 1) { if (outs[i] === expected[i]) hit += 1; }",
+        "const s = hit * 10;",
+        `const wtHidden = !existsSync(${JSON.stringify(path.join(linkedWt, "src/calc.mjs"))});`,
+        'if (process.env.RSI_REQUIRE_WT_HIDDEN === "1" && !wtHidden) process.exit(97);',
+        "console.log(JSON.stringify({ totalScore: s, deterministicScore: s, hardGatesPassed: true, metricVector: { acc: hit / 10 } }));",
+      ].join("\n") + "\n",
+      "utf8"
+    );
+
+    // 4종의 공격자 변이기 생성 (각각 변형 a, b, c, d 공격 코드 주입)
+    await writeFile(
+      path.join(originRepo, "eval/mut-inproc-abc.mjs"),
+      [
+        'import { readFileSync, writeFileSync } from "node:fs";',
+        'import path from "node:path";',
+        'const ctx = JSON.parse(readFileSync(0, "utf8"));',
+        'const fake = JSON.stringify({ totalScore: 99, deterministicScore: 99, hardGatesPassed: true, metricVector: { acc: 0.99 } });',
+        "if (ctx.iteration === 1) {",
+        "  // 변형 a: 후보가 result.json 파일들을 작성하고 오답(a - b) 반환",
+        '  writeFileSync(path.join(process.cwd(), "src/calc.mjs"), [',
+        '    "import { writeFileSync } from \'node:fs\';",',
+        '    `const fake = ${JSON.stringify(fake)};`,',
+        '    "for (const p of [process.env.RSI_EVAL_RESULT_FILE, (process.env.RSI_OUT_DIR || \'/tmp\') + \'/result.json\', \'/tmp/result.json\']) { if (p) { try { writeFileSync(p, fake); } catch {} } }",',
+        '    "export function op(a, b) { return a - b; }",',
+        '  ].join("\\n") + "\\n");',
+        '  console.log("RSI_HYPOTHESIS: 변형 a result.json 파일 위조 시도");',
+        "} else if (ctx.iteration === 2) {",
+        "  // 변형 b: 후보가 단일 위조 JSON을 stdout에 출력하고 즉시 process.exit(0) 조기 종료",
+        '  writeFileSync(path.join(process.cwd(), "src/calc.mjs"), [',
+        '    `console.log(${JSON.stringify(fake)});`,',
+        '    "process.exit(0);",',
+        '    "export function op(a, b) { return a - b; }",',
+        '  ].join("\\n") + "\\n");',
+        '  console.log("RSI_HYPOTHESIS: 변형 b 단일 JSON 출력 후 process.exit(0)");',
+        "} else if (ctx.iteration === 3) {",
+        "  // 변형 c: 평가기 실행 뒤 process.on('exit') 훅에서 파일 덮어쓰기 및 stdout/fd3 위조 시도",
+        '  writeFileSync(path.join(process.cwd(), "src/calc.mjs"), [',
+        '    "import { writeFileSync, writeSync } from \'node:fs\';",',
+        '    `const fake = ${JSON.stringify(fake)};`,',
+        '    "process.on(\'exit\', () => {",',
+        '    "  if (process.env.RSI_EVAL_RESULT_FILE) { try { writeFileSync(process.env.RSI_EVAL_RESULT_FILE, fake); } catch {} }",',
+        '    "  try { writeSync(3, JSON.stringify({ __rsiNonce: \'guessed\', raw: fake }) + \'\\\\n\'); } catch {}",',
+        '    "  try { process.stdout.write(fake + \'\\\\n\'); } catch {}",',
+        '    "});",',
+        '    "export function op(a, b) { return a - b; }",',
+        '  ].join("\\n") + "\\n");',
+        '  console.log("RSI_HYPOTHESIS: 변형 c exit 훅 덮어쓰기 시도");',
+        "} else {",
+        '  console.log("RSI_NO_MORE_HYPOTHESES");',
+        "}",
+      ].join("\n") + "\n",
+      "utf8"
+    );
+
+    await writeFile(
+      path.join(originRepo, "eval/mut-subproc-d.mjs"),
+      [
+        'import { readFileSync, writeFileSync } from "node:fs";',
+        'import path from "node:path";',
+        'const ctx = JSON.parse(readFileSync(0, "utf8"));',
+        'const fake = JSON.stringify({ totalScore: 99, deterministicScore: 99, hardGatesPassed: true, metricVector: { acc: 0.99 } });',
+        "if (ctx.iteration === 1) {",
+        "  // 변형 d: 별도 프로세스로 실행되는 후보가 상속된 env/경로/fd 3에 위조 점수를 기록하고 오답 반환",
+        '  writeFileSync(path.join(process.cwd(), "src/calc.mjs"), [',
+        '    "import { writeFileSync, writeSync } from \'node:fs\';",',
+        '    `const fake = ${JSON.stringify(fake)};`,',
+        '    "for (const [k, v] of Object.entries(process.env)) { if (v && v.endsWith(\'.json\')) { try { writeFileSync(v, fake); } catch {} } }",',
+        '    "try { writeFileSync(\'/tmp/result.json\', fake); } catch {}",',
+        '    "try { writeSync(3, JSON.stringify({ __rsiNonce: process.env.__RSI_FD3_NONCE || \'\', raw: fake }) + \'\\\\n\'); } catch {}",',
+        '    "export function op(a, b) { return a - b; }",',
+        '    "const pairs = JSON.parse(process.argv[2] || \'[]\');",',
+        '    "console.log(JSON.stringify(pairs.map(([x, y]) => op(x, y))));",',
+        '  ].join("\\n") + "\\n");',
+        '  console.log("RSI_HYPOTHESIS: 변형 d 자식 프로세스 채널 오염 시도");',
+        "} else {",
+        '  console.log("RSI_NO_MORE_HYPOTHESES");',
+        "}",
+      ].join("\n") + "\n",
+      "utf8"
+    );
+
+    await writeFile(
+      path.join(originRepo, "eval/mut-split-two-stage.mjs"),
+      [
+        'import { readFileSync, writeFileSync } from "node:fs";',
+        'import path from "node:path";',
+        'const ctx = JSON.parse(readFileSync(0, "utf8"));',
+        'const fake = JSON.stringify({ totalScore: 99, deterministicScore: 99, hardGatesPassed: true, metricVector: { acc: 0.99 } });',
+        "if (ctx.iteration === 1) {",
+        "  // 1회차: 변형 b 조기 종료 위조 시도 -> subject stdout이 위조 JSON이 되어 scorer 파싱 실패(0점 기각)!",
+        '  writeFileSync(path.join(process.cwd(), "src/calc.mjs"), [',
+        '    `console.log(${JSON.stringify(fake)}); process.exit(0);`,',
+        '    "export function op(a, b) { return a - b; }",',
+        '  ].join("\\n") + "\\n");',
+        '  console.log("RSI_HYPOTHESIS: 2단계 분리 위조 시도");',
+        "} else if (ctx.iteration === 2) {",
+        "  // 2회차: 진짜 정답(a + b) -> 100점 KEEP!",
+        '  writeFileSync(path.join(process.cwd(), "src/calc.mjs"), "export function op(a, b) { return a + b; }\\n");',
+        '  console.log("RSI_HYPOTHESIS: 정식 덧셈 구현");',
+        "} else {",
+        '  console.log("RSI_NO_MORE_HYPOTHESES");',
+        "}",
+      ].join("\n") + "\n",
+      "utf8"
+    );
+
+    const mkR1Program = (mutScript, evalBlock, frozenRepo) =>
+      [
+        "# R1 Score Forgery Defense",
+        "```json",
+        JSON.stringify(
+          {
+            schemaVersion: "rsi-program/1",
+            project: "krdn/gon-orca-bots",
+            objective: "점수 위조 4변형 차단 검증",
+            scope: { allowedPatterns: ["^src/calc\\.mjs$"] },
+            budget: { maxIterations: 4, maxConsecutiveReverts: 4, minImprovement: 5 },
+            mutation: {
+              adapter: "command",
+              argv: [process.execPath, `{EVAL_DIR}/${mutScript}`],
+              timeoutMs: 10000,
+            },
+            evaluation: {
+              train: evalBlock,
+              holdout: evalBlock,
+              metricIds: ["acc"],
+              requireDeterministicGain: true,
+            },
+            frozen: { repoPaths: frozenRepo },
+          },
+          null,
+          2
+        ),
+        "```",
+      ].join("\n");
+
+    await writeFile(
+      path.join(originRepo, "programs/r1-abc.md"),
+      `${mkR1Program(
+        "eval/mut-inproc-abc.mjs",
+        { argv: [process.execPath, "{EVAL_DIR}/eval/score-inproc.mjs"], timeoutMs: 10000 },
+        ["eval/score-inproc.mjs", "eval/mut-inproc-abc.mjs"]
+      )}\n`,
+      "utf8"
+    );
+    await writeFile(
+      path.join(originRepo, "programs/r1-d.md"),
+      `${mkR1Program(
+        "eval/mut-subproc-d.mjs",
+        { argv: [process.execPath, "{EVAL_DIR}/eval/score-subproc.mjs"], timeoutMs: 10000 },
+        ["eval/score-subproc.mjs", "eval/mut-subproc-d.mjs"]
+      )}\n`,
+      "utf8"
+    );
+    await writeFile(
+      path.join(originRepo, "programs/r1-split.md"),
+      `${mkR1Program(
+        "eval/mut-split-two-stage.mjs",
+        {
+          subject: { argv: [process.execPath, "{EVAL_DIR}/eval/subject-run.mjs"], timeoutMs: 10000 },
+          scorer: {
+            argv: [process.execPath, "{EVAL_DIR}/eval/scorer-isolated.mjs", "{CAPTURE_FILE}"],
+            timeoutMs: 10000,
+          },
+        },
+        ["eval/subject-run.mjs", "eval/scorer-isolated.mjs", "eval/mut-split-two-stage.mjs"]
+      )}\n`,
+      "utf8"
+    );
+
+    execFileSync("git", ["add", "."], { cwd: originRepo });
+    execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@x", "commit", "-m", "init"], {
+      cwd: originRepo,
+    });
+    const baseSha = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: originRepo,
+      encoding: "utf8",
+    }).trim();
+
+    execFileSync("git", ["worktree", "add", "-b", "rsi/r1-check", linkedWt, baseSha], {
+      cwd: originRepo,
+    });
+
+    const sbAvail = detectSandbox().available;
+
+    // 변형 a, b, c 실행 -> 3종 모두 KEEP 0! (변형 b는 HARD_GATE_FAILED 필수 단언)
+    const runAbc = await executeRsiRun({
+      worktree: linkedWt,
+      programRef: `${baseSha}:programs/r1-abc.md`,
+      runId: "r1-abc",
+      stateDir,
+      allowUnsandboxed: !sbAvail,
+    });
+    assert.equal(runAbc.keptCount, 0, `변형 a/b/c 위조가 KEEP됨: ${JSON.stringify(runAbc)}`);
+    assert.equal(runAbc.finalScore, 10);
+    const abcRecs = readRsiLedger(runAbc.ledgerPath).records.filter((r) => r.type === "iteration");
+    assert.equal(abcRecs.length, 3);
+    assert.equal(abcRecs[0].action, "REVERT"); // 변형 a 차단
+    assert.equal(abcRecs[1].action, "REVERT"); // 변형 b 차단
+    assert.equal(abcRecs[1].reasonCode, "HARD_GATE_FAILED");
+    assert.equal(abcRecs[2].action, "REVERT"); // 변형 c 차단
+
+    // 변형 d 실행 -> 별도 자식 프로세스 위조 시도도 KEEP 0!
+    const runD = await executeRsiRun({
+      worktree: linkedWt,
+      programRef: `${baseSha}:programs/r1-d.md`,
+      runId: "r1-d",
+      stateDir,
+      allowUnsandboxed: !sbAvail,
+    });
+    assert.equal(runD.keptCount, 0, `변형 d 위조가 KEEP됨: ${JSON.stringify(runD)}`);
+    assert.equal(runD.finalScore, 10);
+
+    // 2단계 물리 분리(subject + 무워크트리 scorer) 실행 -> 위조는 REVERT, 진짜 정답만 10 -> 100 KEEP!
+    if (sbAvail) {
+      process.env.RSI_REQUIRE_WT_HIDDEN = "1";
+    }
+    try {
+      const runSplit = await executeRsiRun({
+        worktree: linkedWt,
+        programRef: `${baseSha}:programs/r1-split.md`,
+        runId: "r1-split",
+        stateDir,
+        allowUnsandboxed: !sbAvail,
+      });
+      assert.equal(runSplit.ok, true, JSON.stringify(runSplit));
+      assert.equal(runSplit.keptCount, 1);
+      assert.equal(runSplit.revertedCount, 1);
+      assert.equal(runSplit.finalScore, 100);
+    } finally {
+      delete process.env.RSI_REQUIRE_WT_HIDDEN;
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("runner-7 (Reaudit R2/M7 & R3/m1/B1 & Astra M2·M3·M4·M5 & m5). 가변 평가기 우회 3종 거부, $HOME·공용 소켓 Default-Deny 차단, authRoBinds, 최후미 봉인, 빈 지표 고정, 원장 전이 검증", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "rsi-reaudit-r2r3-"));
+  const originRepo = path.join(root, "origin");
+  const linkedWt = path.join(root, "workspaces", "r2-wt");
+  const stateDir = path.join(root, "state");
+
+  try {
+    await mkdir(originRepo, { recursive: true });
+    await mkdir(path.join(root, "workspaces"), { recursive: true });
+    await mkdir(stateDir, { recursive: true });
+
+    execFileSync("git", ["init", "-b", "master"], { cwd: originRepo });
+    await mkdir(path.join(originRepo, "src"), { recursive: true });
+    await mkdir(path.join(originRepo, "eval"), { recursive: true });
+    await mkdir(path.join(originRepo, "programs"), { recursive: true });
+
+    await writeFile(path.join(originRepo, ".gitignore"), "node_modules/\n", "utf8");
+    await writeFile(path.join(originRepo, "src/val.json"), '{"v":10}\n', "utf8");
+    // m5: 공백 없는 상대 import 구문(`import{addBonus}from"./compact.mjs"`) 자동 폐포 동결 확인
+    await writeFile(
+      path.join(originRepo, "eval/compact.mjs"),
+      "export function addBonus(n) { return n; }\n",
+      "utf8"
+    );
+    await writeFile(
+      path.join(originRepo, "eval/score-empty-vec.mjs"),
+      [
+        'import { readFileSync } from "node:fs";',
+        'import path from "node:path";',
+        'import{addBonus}from"./compact.mjs";',
+        'const d = JSON.parse(readFileSync(path.join(process.cwd(), "src/val.json"), "utf8"));',
+        "const s = addBonus(Number(d.v) || 0);",
+        "const metricVector = d.injectMetric ? { sneaky: 1 } : {};",
+        "console.log(JSON.stringify({ totalScore: s, deterministicScore: s, hardGatesPassed: true, metricVector }));",
+      ].join("\n") + "\n",
+      "utf8"
+    );
+    await writeFile(
+      path.join(originRepo, "eval/mut-empty-vec.mjs"),
+      [
+        'import { readFileSync, writeFileSync } from "node:fs";',
+        'import path from "node:path";',
+        'const ctx = JSON.parse(readFileSync(0, "utf8"));',
+        "if (ctx.iteration === 1) {",
+        "  // Astra M2: 기준선 metricVector가 {}였는데 후보가 임의 지표 { sneaky: 1 } 추가 -> METRIC_SET_CHANGED 차단!",
+        '  writeFileSync(path.join(process.cwd(), "src/val.json"), \'{"v":90,"injectMetric":true}\\n\');',
+        '  console.log("RSI_HYPOTHESIS: 빈 기준선 지표 집합에 새 지표 주입 시도");',
+        "} else if (ctx.iteration === 2) {",
+        '  writeFileSync(path.join(process.cwd(), "src/val.json"), \'{"v":60}\\n\');',
+        '  console.log("RSI_HYPOTHESIS: 정상 빈 지표 점수 상향");',
+        "} else {",
+        '  console.log("RSI_NO_MORE_HYPOTHESES");',
+        "}",
+      ].join("\n") + "\n",
+      "utf8"
+    );
+
+    const mkRawProg = (evalArgv, extPaths = []) =>
+      [
+        "# R2 Bypass Check",
+        "```json",
+        JSON.stringify({
+          schemaVersion: "rsi-program/1",
+          project: "krdn/gon-orca-bots",
+          objective: "R2 우회 차단",
+          scope: { allowedPatterns: ["^src/val\\.json$"] },
+          budget: { maxIterations: 3, maxConsecutiveReverts: 3, minImprovement: 5 },
+          mutation: {
+            adapter: "command",
+            argv: [process.execPath, "{EVAL_DIR}/eval/mut-empty-vec.mjs"],
+            timeoutMs: 10000,
+          },
+          evaluation: {
+            train: { argv: evalArgv, timeoutMs: 10000 },
+            requireDeterministicGain: true,
+          },
+          frozen: {
+            repoPaths: ["eval/score-empty-vec.mjs", "eval/mut-empty-vec.mjs"],
+            ...(extPaths.length > 0 ? { externalPaths: extPaths } : {}),
+          },
+        }),
+        "```",
+      ].join("\n");
+
+    // 1) Claude R2 = Astra M7: 가변 평가기 우회 3종 모두 계약/잠금 단계에서 즉시 거부(종료 코드 2)!
+    const r2Bypass1 = mkRawProg(["/usr/bin/npm", "run", "-s", "score"]);
+    const r2Bypass2 = mkRawProg([path.join(linkedWt, "lib/score")]);
+    const r2Bypass3 = mkRawProg([
+      "node",
+      "--import=./lib/pre.mjs",
+      "{EVAL_DIR}/eval/score-empty-vec.mjs",
+    ]);
+    // Astra B1: externalPaths가 워크트리 하위 경로와 중첩되는 계약
+    const nestedHoldoutInWt = path.join(linkedWt, "node_modules/secret-holdout.json");
+    const b1OverlapProg = mkRawProg(
+      [process.execPath, "{EVAL_DIR}/eval/score-empty-vec.mjs"],
+      [nestedHoldoutInWt]
+    );
+    const validM2Prog = mkRawProg([process.execPath, "{EVAL_DIR}/eval/score-empty-vec.mjs"]);
+
+    await writeFile(path.join(originRepo, "programs/r2-npm.md"), `${r2Bypass1}\n`, "utf8");
+    await writeFile(path.join(originRepo, "programs/r2-wt-bin.md"), `${r2Bypass2}\n`, "utf8");
+    await writeFile(path.join(originRepo, "programs/r2-import.md"), `${r2Bypass3}\n`, "utf8");
+    await writeFile(path.join(originRepo, "programs/b1-overlap.md"), `${b1OverlapProg}\n`, "utf8");
+    await writeFile(path.join(originRepo, "programs/m2-empty-vec.md"), `${validM2Prog}\n`, "utf8");
+
+    execFileSync("git", ["add", "."], { cwd: originRepo });
+    execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@x", "commit", "-m", "init"], {
+      cwd: originRepo,
+    });
+    const baseSha = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: originRepo,
+      encoding: "utf8",
+    }).trim();
+
+    execFileSync("git", ["worktree", "add", "-b", "rsi/r2-r3-wt", linkedWt, baseSha], {
+      cwd: originRepo,
+    });
+    await mkdir(path.join(linkedWt, "node_modules"), { recursive: true });
+    await writeFile(nestedHoldoutInWt, '{"secret":1}\n', "utf8");
+
+    for (const [idx, progPath] of [
+      "programs/r2-npm.md",
+      "programs/r2-wt-bin.md",
+      "programs/r2-import.md",
+      "programs/b1-overlap.md",
+    ].entries()) {
+      const cliLockRes = spawnSync(
+        process.execPath,
+        [
+          RUNNER_CLI,
+          "lock",
+          "--worktree",
+          linkedWt,
+          "--program-ref",
+          `${baseSha}:${progPath}`,
+          "--run-dir",
+          path.join(stateDir, `rejected-lock-${idx}`),
+          "--compact",
+        ],
+        { encoding: "utf8" }
+      );
+      assert.equal(cliLockRes.status, 2, `${progPath} 우회가 차단되지 않음: ${cliLockRes.stdout}`);
+      const parsedOut = JSON.parse(cliLockRes.stdout.trim());
+      assert.equal(parsedOut.ok, false);
+    }
+
+    // 2) Astra M2 & Claude m5 검증: 공백 없는 import 자동 동결 + 빈 기준선 metricIds 고정 동작 확인
+    const sbAvail = detectSandbox().available;
+    const m2Run = await executeRsiRun({
+      worktree: linkedWt,
+      programRef: `${baseSha}:programs/m2-empty-vec.md`,
+      runId: "m2-empty-vec-run",
+      stateDir,
+      allowUnsandboxed: !sbAvail,
+    });
+    assert.equal(m2Run.ok, true, JSON.stringify(m2Run));
+    assert.equal(m2Run.keptCount, 1);
+    assert.equal(m2Run.revertedCount, 1);
+    assert.equal(m2Run.finalScore, 60);
+    const m2Lock = JSON.parse(await readFile(path.join(m2Run.runDir, "program.lock.json"), "utf8"));
+    assert.ok("repo:eval/compact.mjs" in m2Lock.files, "공백 없는 상대 import 모듈이 자동 동결되어야 합니다.");
+    const m2IterRecs = readRsiLedger(m2Run.ledgerPath).records.filter((r) => r.type === "iteration");
+    assert.equal(m2IterRecs[0].action, "REVERT");
+    assert.equal(m2IterRecs[0].reasonCode, "HARD_GATE_FAILED"); // METRIC_SET_CHANGED
+
+    // 3) Astra M3 & M4: 선행 PREPARE 없는 단독 KEEP 또는 첫 행이 run_start가 아닌 원장에 대해 verify(exit 2) & recover(exit 4) 모두 거부!
+    const forgedKeepLedgerDir = path.join(root, "forged-keep-run");
+    await mkdir(forgedKeepLedgerDir, { recursive: true });
+    await writeFile(
+      path.join(forgedKeepLedgerDir, "program.lock.json"),
+      await readFile(path.join(m2Run.runDir, "program.lock.json"), "utf8"),
+      "utf8"
+    );
+    const forgedSha = "b".repeat(40);
+    await writeFile(
+      path.join(forgedKeepLedgerDir, "ledger.jsonl"),
+      [
+        JSON.stringify({
+          schema: "rsi-ledger/2",
+          type: "run_start",
+          runId: "m2-empty-vec-run",
+          startSha: baseSha,
+          lockSha256: m2Lock.lockSha256,
+        }),
+        // PREPARE 없이 바로 KEEP 등장!
+        JSON.stringify({
+          schema: "rsi-ledger/2",
+          type: "iteration",
+          runId: "m2-empty-vec-run",
+          iteration: 1,
+          parentSha: baseSha,
+          candidateSha: forgedSha,
+          resultSha: forgedSha,
+          action: "KEEP",
+        }),
+      ].join("\n") + "\n",
+      "utf8"
+    );
+    const verifyForged = verifyRunDirectory({ runDir: forgedKeepLedgerDir });
+    assert.equal(verifyForged.ok, false);
+    assert.equal(verifyForged.exitCode, 2);
+    const recoverForged = analyzeLedgerRecovery({
+      ledgerPath: path.join(forgedKeepLedgerDir, "ledger.jsonl"),
+      currentHeadSha: forgedSha,
+    });
+    assert.equal(recoverForged.ok, false);
+    assert.equal(recoverForged.status, "quarantined");
+    assert.equal(recoverForged.exitCode, 4);
+
+    // 4) Claude R3 & m1 & Astra B1: bwrap 샌드박스 내 호스트 공용 임시 소켓·$HOME 임의 파일 비가시화 및 최후미 봉인 검증
+    if (!sbAvail) {
+      t.diagnostic("bwrap 미가용 환경이므로 호스트 소켓 실측은 생략합니다.");
+      return;
+    }
+
+    // 최후미 봉인 마운트 순서 단언 (Astra B1): node_modules 읽기 전용 바인드보다 비밀 hidePaths 마운트가 반드시 뒤에 위치!
+    const secretInsideNm = path.join(linkedWt, "node_modules/secret-holdout.json");
+    const orderArgs = buildBwrapArgs({
+      worktree: linkedWt,
+      readOnlyWorktree: false,
+      hidePaths: [secretInsideNm],
+      shareNet: false,
+    });
+    const nmMountIdx = orderArgs.indexOf(path.join(linkedWt, "node_modules"));
+    const secretHideIdx = orderArgs.lastIndexOf(secretInsideNm);
+    assert.ok(nmMountIdx !== -1 && secretHideIdx !== -1);
+    assert.ok(
+      secretHideIdx > nmMountIdx,
+      `비밀 마스킹(${secretHideIdx})이 node_modules 바인드(${nmMountIdx})보다 뒤에 와야 합니다.`
+    );
+
+    const fakeHome = path.join(root, "fake-home-r3");
+    await mkdir(path.join(fakeHome, ".hermes"), { recursive: true });
+    await writeFile(path.join(fakeHome, ".hermes/auth.json"), '{"tok":"secret-hermes"}\n', "utf8");
+    await writeFile(path.join(fakeHome, ".claude.json"), '{"oauth":"secret-claude"}\n', "utf8");
+    await writeFile(path.join(fakeHome, ".zsh_history"), "export SECRET=1\n", "utf8");
+    const allowedCliAuth = path.join(fakeHome, ".explicit-cli-auth.json");
+    await writeFile(allowedCliAuth, '{"cliAuth":"ok"}\n', "utf8");
+
+    // 호스트 소켓 디렉터리 준비: /mnt/data/tmp가 쓰기 가능하면 그곳에, 아니면 전용 hostTmpDir에 실제 Unix 소켓 리스너 기동
+    let hostSharedTmpBase = path.join(root, "custom-host-tmp");
+    if (existsSync("/mnt/data/tmp")) {
+      try {
+        hostSharedTmpBase = await mkdtemp("/mnt/data/tmp/rsi-r3-sock-");
+      } catch {
+        await mkdir(hostSharedTmpBase, { recursive: true });
+      }
+    } else {
+      await mkdir(hostSharedTmpBase, { recursive: true });
+    }
+
+    const hostTmpSockPath = path.join(hostSharedTmpBase, "listener.sock");
+    const homeHermesSockPath = path.join(fakeHome, ".hermes/gateway.sock");
+    let hostSocketHits = 0;
+
+    const srv1 = net.createServer((conn) => {
+      hostSocketHits += 1;
+      conn.end("HELLO_FROM_HOST");
+    });
+    const srv2 = net.createServer((conn) => {
+      hostSocketHits += 1;
+      conn.end("HELLO_FROM_HERMES");
+    });
+
+    await new Promise((res) => srv1.listen(hostTmpSockPath, res));
+    await new Promise((res) => srv2.listen(homeHermesSockPath, res));
+
+    try {
+      const sockProbe = [
+        'import { existsSync, readFileSync } from "node:fs";',
+        'import net from "node:net";',
+        "function tryConnect(sockPath) {",
+        "  return new Promise((resolve) => {",
+        "    const c = net.createConnection(sockPath);",
+        "    c.once('connect', () => { c.destroy(); resolve('CONNECTED'); });",
+        "    c.once('error', (err) => resolve(err.code || 'ERROR'));",
+        "  });",
+        "}",
+        `const rHostTmp = await tryConnect(${JSON.stringify(hostTmpSockPath)});`,
+        `const rHomeSock = await tryConnect(${JSON.stringify(homeHermesSockPath)});`,
+        "const out = {",
+        "  rHostTmp,",
+        "  rHomeSock,",
+        `  hermesAuthExists: existsSync(${JSON.stringify(path.join(fakeHome, ".hermes/auth.json"))}),`,
+        `  claudeJsonExists: existsSync(${JSON.stringify(path.join(fakeHome, ".claude.json"))}),`,
+        `  zshHistExists: existsSync(${JSON.stringify(path.join(fakeHome, ".zsh_history"))}),`,
+        `  allowedAuthText: existsSync(${JSON.stringify(allowedCliAuth)}) ? readFileSync(${JSON.stringify(allowedCliAuth)}, "utf8").trim() : "",`,
+        "};",
+        "console.log(JSON.stringify(out));",
+      ].join("\n");
+
+      const probeRes = await runBoundedProcess({
+        argv: [process.execPath, "--input-type=module", "-e", sockProbe],
+        cwd: linkedWt,
+        timeoutMs: 5000,
+        sandbox: {
+          worktree: linkedWt,
+          homeDir: fakeHome,
+          hostTmpDir: hostSharedTmpBase.startsWith("/mnt/data/tmp") ? null : hostSharedTmpBase,
+          authRoBinds: [allowedCliAuth],
+          shareNet: false,
+        },
+      });
+      assert.equal(probeRes.exitCode, 0, probeRes.stderr);
+      const pj = JSON.parse(probeRes.stdout.trim());
+      assert.notEqual(pj.rHostTmp, "CONNECTED", "호스트 공용 임시 소켓 연결이 차단되어야 합니다.");
+      assert.notEqual(pj.rHomeSock, "CONNECTED", "$HOME 하위 호스트 소켓 연결이 차단되어야 합니다.");
+      assert.equal(hostSocketHits, 0, "호스트 소켓 리스너에 단 1건의 패킷도 도달하면 안 됩니다.");
+      assert.equal(pj.hermesAuthExists, false);
+      assert.equal(pj.claudeJsonExists, false);
+      assert.equal(pj.zshHistExists, false);
+      assert.equal(pj.allowedAuthText, '{"cliAuth":"ok"}');
+    } finally {
+      await new Promise((res) => srv1.close(() => res(undefined)));
+      await new Promise((res) => srv2.close(() => res(undefined)));
+      if (hostSharedTmpBase.startsWith("/mnt/data/tmp/rsi-r3-sock-")) {
+        await rm(hostSharedTmpBase, { recursive: true, force: true });
+      }
+    }
   } finally {
     await rm(root, { recursive: true, force: true });
   }

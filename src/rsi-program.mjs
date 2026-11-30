@@ -21,6 +21,7 @@ import {
   openSync,
   readFileSync,
   realpathSync,
+  rmSync,
   writeFileSync,
   writeSync,
 } from "node:fs";
@@ -78,6 +79,7 @@ const ALLOWED_MUTATION_KEYS = new Set([
   "adapter",
   "argv",
   "argvTemplate",
+  "authRoBinds",
   "timeoutMs",
   "network",
   "passEnv",
@@ -89,25 +91,145 @@ const ALLOWED_EVAL_KEYS = new Set([
   "requireDeterministicGain",
   "noiseRuns",
 ]);
-const ALLOWED_EVAL_CMD_KEYS = new Set(["argv", "timeoutMs", "parser"]);
+const ALLOWED_EVAL_CMD_KEYS = new Set(["argv", "subject", "scorer", "timeoutMs", "parser"]);
+const ALLOWED_EVAL_SUBSTEP_KEYS = new Set(["argv", "timeoutMs"]);
 const ALLOWED_FROZEN_KEYS = new Set(["repoPaths", "externalPaths"]);
 const ALLOWED_ANTI_BLOAT_KEYS = new Set(["maxNetAddedLines", "maxNetAddedBytes"]);
 const ALLOWED_LINEAGE_KEYS = new Set(["lineageId", "parentNodeId"]);
-const ALLOWED_EVAL_PLACEHOLDERS = new Set(["{EVAL_DIR}", "{HOLDOUT_DIR}", "{OUT_DIR}"]);
+const ALLOWED_EVAL_PLACEHOLDERS = new Set([
+  "{EVAL_DIR}",
+  "{HOLDOUT_DIR}",
+  "{OUT_DIR}",
+  "{CAPTURE_FILE}",
+]);
 
-const INTERPRETER_BASENAMES = new Set([
+/** 평가기에 허용되는 순수 인터프리터 기본 바이너리명 (npm/npx/pnpm/yarn/bun/cargo/make/env 등 전면 금지) */
+const ALLOWED_EVAL_INTERPRETERS = new Set([
   "node",
   "nodejs",
-  "python",
   "python3",
-  "sh",
+  "python",
   "bash",
-  "zsh",
-  "deno",
-  "bun",
+  "sh",
 ]);
-const INLINE_EXEC_FLAGS = new Set(["-e", "--eval", "-p", "--print", "-c"]);
+
+/** 표준 시스템 인터프리터 설치 디렉터리 허용 목록 */
+const ALLOWED_SYSTEM_BIN_DIRS = new Set(["/usr/bin", "/bin", "/usr/local/bin"]);
+
+/** 인터프리터별 무해한 순수 플래그 허용 목록 (--import/--require/-r/--loader/-e/-c/--inspect 등 전면 금지) */
+const ALLOWED_INTERPRETER_FLAGS = {
+  node: new Set([
+    "--no-warnings",
+    "--input-type=module",
+    "--input-type=commonjs",
+    "--enable-source-maps",
+    "--expose-gc",
+  ]),
+  nodejs: new Set([
+    "--no-warnings",
+    "--input-type=module",
+    "--input-type=commonjs",
+    "--enable-source-maps",
+    "--expose-gc",
+  ]),
+  python3: new Set(["-u", "-B", "-I", "-S", "-E"]),
+  python: new Set(["-u", "-B", "-I", "-S", "-E"]),
+  bash: new Set(["-e", "-u", "-x"]),
+  sh: new Set(["-e", "-u", "-x"]),
+};
+
+const FORBIDDEN_CODE_LOAD_OR_EXEC_FLAG_RE =
+  /^(?:-e|--eval|-p|--print|-c|-r|--require|--import|--loader|--experimental-loader|--experimental-specifier-resolution|--inspect|--inspect-brk|--env-file)(?:=|$)/;
+
 const SCRIPT_FILE_EXT_RE = /\.(?:[cm]?[jt]sx?|py|sh|rb|pl)$/i;
+
+/**
+ * 동결 평가 부트스트랩 스크립트 원문(`__rsi_eval_bootstrap.mjs`, `0444` 읽기 전용 스냅샷).
+ * - 시작 즉시 일회용 256-bit `nonce`와 대상 정보를 클로저에 가두고 `process.env`에서 완전 삭제해 후보/자식 프로세스 유출을 원천 차단한다.
+ * - Node 평가기는 `process.stdout.write`·`console.log`를 읽기 전용 잠금으로 캡처하고 `await import(evalScript)`가 정상 완료된 뒤에만
+ *   비공개 fd 3 파이프에 서명 봉투를 단 1회 전송 후 닫는다(후보의 조기 `process.exit(0)` 변형 b 및 `exit` 훅 변형 c 원천 차단).
+ * - 비-Node 평가기는 fd 3 미상속(`stdio: ["ignore", "pipe", "pipe"]`) 자식 프로세스로 실행하고 정상 종료 시에만 fd 3에 서명 전송한다.
+ */
+export const EVAL_BOOTSTRAP_SOURCE = [
+  'import { spawnSync } from "node:child_process";',
+  'import { closeSync, writeSync } from "node:fs";',
+  'import { pathToFileURL } from "node:url";',
+  "",
+  'const secretNonce = process.env.__RSI_FD3_NONCE || "";',
+  'const mode = process.env.__RSI_FD3_MODE || "node-import";',
+  'const targetJson = process.env.__RSI_FD3_TARGET_JSON || "[]";',
+  "delete process.env.__RSI_FD3_NONCE;",
+  "delete process.env.__RSI_FD3_MODE;",
+  "delete process.env.__RSI_FD3_TARGET_JSON;",
+  "",
+  "const writeSyncFn = writeSync;",
+  "const closeSyncFn = closeSync;",
+  "const jsonStringify = JSON.stringify;",
+  "const bufferFrom = Buffer.from;",
+  "const bufferConcat = Buffer.concat;",
+  "const origProcessOnce = process.once;",
+  "let sealed = false;",
+  "",
+  "function emitSealedResult(rawText) {",
+  "  if (sealed) return;",
+  "  sealed = true;",
+  '  const buf = bufferFrom(jsonStringify({ __rsiNonce: secretNonce, raw: String(rawText || "") }) + "\\n", "utf8");',
+  "  writeSyncFn(3, buf, 0, buf.length);",
+  "  try { closeSyncFn(3); } catch {}",
+  "}",
+  "",
+  "const parsedTarget = JSON.parse(targetJson);",
+  'if (mode === "spawn-sub") {',
+  "  const sub = spawnSync(parsedTarget[0], parsedTarget.slice(1), {",
+  '    stdio: ["ignore", "pipe", "pipe"],',
+  "    env: process.env,",
+  "    maxBuffer: 4 * 1024 * 1024,",
+  "  });",
+  "  if (sub.stderr && sub.stderr.length > 0) {",
+  "    try { writeSyncFn(2, sub.stderr, 0, sub.stderr.length); } catch {}",
+  "  }",
+  "  if (sub.error || sub.signal || sub.status !== 0) {",
+  "    try { closeSyncFn(3); } catch {}",
+  "    process.exit(typeof sub.status === 'number' && sub.status !== 0 ? sub.status : 1);",
+  "  }",
+  '  emitSealedResult(sub.stdout ? sub.stdout.toString("utf8") : "");',
+  "  process.exit(0);",
+  "} else {",
+  "  const [evalScriptPath, ...scriptArgs] = parsedTarget;",
+  "  const capturedChunks = [];",
+  "  const origStdoutWrite = process.stdout.write.bind(process.stdout);",
+  "  const lockedStdoutWrite = function (chunk, encoding, cb) {",
+  '    const buf = Buffer.isBuffer(chunk) ? chunk : bufferFrom(String(chunk ?? ""), typeof encoding === "string" ? encoding : "utf8");',
+  "    capturedChunks.push(buf);",
+  "    return origStdoutWrite(chunk, encoding, cb);",
+  "  };",
+  '  Object.defineProperty(process.stdout, "write", {',
+  "    value: lockedStdoutWrite,",
+  "    writable: false,",
+  "    configurable: false,",
+  "  });",
+  "  const lockedConsoleLog = (...items) => {",
+  '    const line = items.map((x) => (typeof x === "string" ? x : jsonStringify(x))).join(" ") + "\\n";',
+  '    lockedStdoutWrite(line, "utf8");',
+  "  };",
+  '  Object.defineProperty(console, "log", {',
+  "    value: lockedConsoleLog,",
+  "    writable: false,",
+  "    configurable: false,",
+  "  });",
+  "  process.argv = [process.execPath, evalScriptPath, ...scriptArgs];",
+  "  await import(pathToFileURL(evalScriptPath).href);",
+  '  if (bufferConcat(capturedChunks).toString("utf8").trim() === "") {',
+  '    await new Promise((resolve) => origProcessOnce.call(process, "beforeExit", resolve));',
+  "  }",
+  "  if (process.exitCode && process.exitCode !== 0) {",
+  "    try { closeSyncFn(3); } catch {}",
+  "    process.exit(process.exitCode);",
+  "  }",
+  '  emitSealedResult(bufferConcat(capturedChunks).toString("utf8"));',
+  "}",
+  "",
+].join("\n");
 
 /**
  * 객체를 재귀적으로 완전 동결(`Object.freeze`)한다.
@@ -280,8 +402,142 @@ function validateFloatRange(val, name, min, max) {
 }
 
 /**
+ * 단일 평가 명령 배열(`argv`)을 엄격 검증하고 참조된 `{EVAL_DIR}/<path>` 목록을 반환한다.
+ * - `argv[0]`은 순수 허용 인터프리터(`node`, `python3`, `bash`, `sh` 및 표준 시스템 경로) 또는 `{EVAL_DIR}/...`만 허용하며,
+ *   `npm`, `npx`, `pnpm`, `yarn`, `bun`, `cargo`, `make`, `env` 및 워크트리 내부 경로를 전면 거부한다(Claude R2 / Astra M7).
+ * - 인터프리터 옵션은 무해한 순수 플래그 화이트리스트만 허용하고 `--import`, `--require`, `-r`, `--loader`, `-e` 등은 즉시 거부한다.
+ * - 최소 1개 이상의 `{EVAL_DIR}/...` 동결 스크립트 인자가 반드시 포함되어야 한다.
+ *
+ * @param {unknown} rawArgv
+ * @param {string} label
+ */
+function validateSingleEvalArgv(rawArgv, label) {
+  if (!Array.isArray(rawArgv) || rawArgv.length === 0) {
+    throw contractError("INVALID_EVAL_SPEC", `계약 '${label}'는 비어 있지 않은 문자열 배열이어야 합니다.`);
+  }
+
+  for (const arg of rawArgv) {
+    if (typeof arg !== "string" || !arg.trim()) {
+      throw contractError("INVALID_EVAL_SPEC", `계약 '${label}'에 빈 인자가 있습니다.`);
+    }
+    const trimmed = arg.trim();
+    if (FORBIDDEN_CODE_LOAD_OR_EXEC_FLAG_RE.test(trimmed)) {
+      throw contractError(
+        "FORBIDDEN_EVAL_INTERPRETER_FLAG",
+        `계약 '${label}'에 코드 로드 또는 인라인 실행 플래그('${trimmed}')는 허용되지 않습니다.`
+      );
+    }
+    const placeholders = trimmed.match(/\{[A-Z0-9_]+\}/g) || [];
+    for (const ph of placeholders) {
+      if (!ALLOWED_EVAL_PLACEHOLDERS.has(ph)) {
+        throw contractError(
+          "INVALID_EVAL_PLACEHOLDER",
+          `계약 '${label}'에 허용되지 않은 플레이스홀더('${ph}')가 사용됐습니다.`
+        );
+      }
+    }
+  }
+
+  const bin0 = String(rawArgv[0]).trim();
+  /** @type {string[]} */
+  const referencedEvalRelPaths = [];
+  let scriptIndex = -1;
+
+  if (bin0.startsWith("{EVAL_DIR}/")) {
+    const relPart = bin0.slice("{EVAL_DIR}/".length);
+    referencedEvalRelPaths.push(normalizeRepoPath(relPart));
+    scriptIndex = 0;
+  } else {
+    const normalizedBin = bin0.replace(/\\/g, "/");
+    const binBase = path.posix.basename(normalizedBin).toLowerCase();
+    const binDir = path.posix.dirname(normalizedBin);
+    const isBareInterpreter = !normalizedBin.includes("/") && ALLOWED_EVAL_INTERPRETERS.has(binBase);
+    const isStandardSystemInterpreter =
+      path.posix.isAbsolute(normalizedBin) &&
+      ALLOWED_SYSTEM_BIN_DIRS.has(binDir) &&
+      ALLOWED_EVAL_INTERPRETERS.has(binBase);
+    const isCurrentNodeExec =
+      path.isAbsolute(bin0) &&
+      path.resolve(bin0) === path.resolve(process.execPath) &&
+      (binBase === "node" || binBase === "nodejs");
+
+    if (!isBareInterpreter && !isStandardSystemInterpreter && !isCurrentNodeExec) {
+      throw contractError(
+        "UNFROZEN_WORKTREE_EVALUATOR",
+        `계약 '${label}[0]'('${bin0}')은 허용된 순수 시스템 인터프리터(node/python3/bash/sh) 또는 '{EVAL_DIR}/<path>'만 사용할 수 있습니다(패키지 실행기 및 외부/워크트리 바이너리 금지).`
+      );
+    }
+
+    const allowedFlags = ALLOWED_INTERPRETER_FLAGS[binBase] || new Set();
+    for (let idx = 1; idx < rawArgv.length; idx += 1) {
+      const tok = String(rawArgv[idx]).trim();
+      if (tok.startsWith("-")) {
+        if (!allowedFlags.has(tok)) {
+          throw contractError(
+            "FORBIDDEN_EVAL_INTERPRETER_FLAG",
+            `계약 '${label}'의 인터프리터 플래그('${tok}')는 허용 목록에 없어 거부됐습니다.`
+          );
+        }
+        continue;
+      }
+      if (!tok.startsWith("{EVAL_DIR}/")) {
+        throw contractError(
+          "UNFROZEN_WORKTREE_EVALUATOR",
+          `계약 '${label}'의 평가 엔트리 스크립트('${tok}')는 반드시 '{EVAL_DIR}/<path>' 동결 스냅샷 경로여야 합니다.`
+        );
+      }
+      const relPart = tok.slice("{EVAL_DIR}/".length);
+      referencedEvalRelPaths.push(normalizeRepoPath(relPart));
+      scriptIndex = idx;
+      break;
+    }
+
+    if (scriptIndex === -1) {
+      throw contractError(
+        "UNFROZEN_WORKTREE_EVALUATOR",
+        `계약 '${label}'에 '{EVAL_DIR}/<path>' 동결 평가 스크립트가 지정되지 않았습니다.`
+      );
+    }
+  }
+
+  for (let idx = scriptIndex + 1; idx < rawArgv.length; idx += 1) {
+    const tok = String(rawArgv[idx]).trim();
+    if (tok.startsWith("{EVAL_DIR}/")) {
+      const relPart = tok.slice("{EVAL_DIR}/".length);
+      referencedEvalRelPaths.push(normalizeRepoPath(relPart));
+      continue;
+    }
+    if (
+      tok.startsWith("{HOLDOUT_DIR}") ||
+      tok.startsWith("{OUT_DIR}") ||
+      tok.startsWith("{CAPTURE_FILE}")
+    ) {
+      continue;
+    }
+    if (tok.includes("/") || tok.includes("\\") || SCRIPT_FILE_EXT_RE.test(tok)) {
+      throw contractError(
+        "UNFROZEN_WORKTREE_EVALUATOR",
+        `계약 '${label}'에 비동결 파일 경로 인자('${tok}')가 감지되어 거부됐습니다.`
+      );
+    }
+  }
+
+  if (referencedEvalRelPaths.length === 0) {
+    throw contractError(
+      "UNFROZEN_WORKTREE_EVALUATOR",
+      `계약 '${label}'에는 최소 1개의 '{EVAL_DIR}/<path>' 동결 스크립트가 포함되어야 합니다.`
+    );
+  }
+
+  return {
+    argv: rawArgv.map((a) => String(a)),
+    referencedEvalRelPaths,
+  };
+}
+
+/**
  * 평가 명령 스펙(`train` / `holdout`)을 검증한다.
- * 워크트리 내부의 가변 스크립트(예: `["node", "lib/score.mjs"]`) 실행을 금지하고 `{EVAL_DIR}/...` 동결 스크립트만 허용한다.
+ * 단일 `argv` 모드와 후보 실행(`subject`) · 무워크트리 채점(`scorer`) 2단계 분리 모드를 모두 지원한다.
  *
  * @param {unknown} rawSpec
  * @param {string} label
@@ -293,74 +549,19 @@ function validateEvalCommandSpec(rawSpec, label) {
   const spec = /** @type {Record<string, unknown>} */ (rawSpec);
   assertAllowedKeys(spec, ALLOWED_EVAL_CMD_KEYS, label);
 
-  if (!Array.isArray(spec.argv) || spec.argv.length === 0) {
-    throw contractError("INVALID_EVAL_SPEC", `계약 '${label}.argv'는 비어 있지 않은 문자열 배열이어야 합니다.`);
-  }
-
-  for (const arg of spec.argv) {
-    if (typeof arg !== "string" || !arg.trim()) {
-      throw contractError("INVALID_EVAL_SPEC", `계약 '${label}.argv'에 빈 인자가 있습니다.`);
-    }
-    if (INLINE_EXEC_FLAGS.has(arg.trim())) {
-      throw contractError(
-        "INLINE_EVAL_FORBIDDEN",
-        `계약 '${label}.argv'에 인라인 코드 실행 플래그('${arg}')는 허용되지 않습니다.`
-      );
-    }
-    const placeholders = arg.match(/\{[A-Z0-9_]+\}/g) || [];
-    for (const ph of placeholders) {
-      if (!ALLOWED_EVAL_PLACEHOLDERS.has(ph)) {
-        throw contractError(
-          "INVALID_EVAL_PLACEHOLDER",
-          `계약 '${label}.argv'에 허용되지 않은 플레이스홀더('${ph}')가 사용됐습니다(허용: {EVAL_DIR}, {HOLDOUT_DIR}, {OUT_DIR}).`
-        );
-      }
-    }
-  }
-
-  // 실행 대상 스크립트가 반드시 {EVAL_DIR}/... 스냅샷 경로에 위치하는지 검증(워크트리 가변 스크립트 차단!)
-  const bin0 = String(spec.argv[0]).trim();
-  const binBase = path.posix.basename(bin0.replace(/\\/g, "/")).toLowerCase();
-  /** @type {string[]} */
-  const referencedEvalRelPaths = [];
-
-  if (INTERPRETER_BASENAMES.has(binBase)) {
-    const firstNonFlag = spec.argv.slice(1).find((a) => !String(a).trim().startsWith("-"));
-    if (!firstNonFlag || !String(firstNonFlag).startsWith("{EVAL_DIR}/")) {
-      throw contractError(
-        "UNFROZEN_WORKTREE_EVALUATOR",
-        `계약 '${label}.argv'의 평가 스크립트('${String(firstNonFlag || "")}')는 반드시 '{EVAL_DIR}/<path>' 동결 스냅샷 경로여야 합니다.`
-      );
-    }
-  } else if (!bin0.startsWith("{EVAL_DIR}/") && !path.isAbsolute(bin0)) {
+  const hasArgv = spec.argv !== undefined;
+  const hasSplit = spec.subject !== undefined || spec.scorer !== undefined;
+  if (hasArgv && hasSplit) {
     throw contractError(
-      "UNFROZEN_WORKTREE_EVALUATOR",
-      `계약 '${label}.argv[0]'('${bin0}')에 워크트리 상대 경로 실행 파일은 허용되지 않습니다('{EVAL_DIR}/<path>' 또는 시스템 절대경로 필요).`
+      "INVALID_EVAL_SPEC",
+      `계약 '${label}'에서 단일 'argv'와 2단계 'subject/scorer'는 동시에 지정할 수 없습니다.`
     );
   }
-
-  for (let idx = 0; idx < spec.argv.length; idx += 1) {
-    const tok = String(spec.argv[idx]).trim();
-    if (tok.startsWith("{EVAL_DIR}/")) {
-      const relPart = tok.slice("{EVAL_DIR}/".length);
-      referencedEvalRelPaths.push(normalizeRepoPath(relPart));
-      continue;
-    }
-    if (
-      tok.startsWith("-") ||
-      tok.startsWith("{HOLDOUT_DIR}") ||
-      tok.startsWith("{OUT_DIR}") ||
-      (idx === 0 && path.isAbsolute(tok))
-    ) {
-      continue;
-    }
-    // 나머지 인자 중 상대 경로 슬래시나 스크립트 확장자가 있으면 워크트리 가변 파일 참조로 거부
-    if (tok.includes("/") || tok.includes("\\") || SCRIPT_FILE_EXT_RE.test(tok)) {
-      throw contractError(
-        "UNFROZEN_WORKTREE_EVALUATOR",
-        `계약 '${label}.argv'에 비동결 파일 경로 인자('${tok}')가 감지되어 거부됐습니다.`
-      );
-    }
+  if (!hasArgv && (!spec.subject || !spec.scorer)) {
+    throw contractError(
+      "INVALID_EVAL_SPEC",
+      `계약 '${label}'에는 'argv' 또는 ('subject'와 'scorer') 쌍이 필수입니다.`
+    );
   }
 
   const timeoutMs =
@@ -375,11 +576,74 @@ function validateEvalCommandSpec(rawSpec, label) {
     );
   }
 
+  if (hasArgv) {
+    const single = validateSingleEvalArgv(spec.argv, `${label}.argv`);
+    return {
+      argv: single.argv,
+      subject: null,
+      scorer: null,
+      timeoutMs,
+      parser: /** @type {"json-stdout"} */ (parser),
+      referencedEvalRelPaths: single.referencedEvalRelPaths,
+    };
+  }
+
+  const rawSubj = spec.subject;
+  const rawScorer = spec.scorer;
+  if (!rawSubj || typeof rawSubj !== "object" || Array.isArray(rawSubj)) {
+    throw contractError("INVALID_EVAL_SPEC", `계약 '${label}.subject'는 객체여야 합니다.`);
+  }
+  if (!rawScorer || typeof rawScorer !== "object" || Array.isArray(rawScorer)) {
+    throw contractError("INVALID_EVAL_SPEC", `계약 '${label}.scorer'는 객체여야 합니다.`);
+  }
+  assertAllowedKeys(/** @type {Record<string, unknown>} */ (rawSubj), ALLOWED_EVAL_SUBSTEP_KEYS, `${label}.subject`);
+  assertAllowedKeys(/** @type {Record<string, unknown>} */ (rawScorer), ALLOWED_EVAL_SUBSTEP_KEYS, `${label}.scorer`);
+
+  const subjValidated = validateSingleEvalArgv(
+    /** @type {Record<string, unknown>} */ (rawSubj).argv,
+    `${label}.subject.argv`
+  );
+  const scorerValidated = validateSingleEvalArgv(
+    /** @type {Record<string, unknown>} */ (rawScorer).argv,
+    `${label}.scorer.argv`
+  );
+  const subjTimeoutMs =
+    /** @type {Record<string, unknown>} */ (rawSubj).timeoutMs !== undefined
+      ? validateIntRange(
+          /** @type {Record<string, unknown>} */ (rawSubj).timeoutMs,
+          `${label}.subject.timeoutMs`,
+          100,
+          600000
+        )
+      : timeoutMs;
+  const scorerTimeoutMs =
+    /** @type {Record<string, unknown>} */ (rawScorer).timeoutMs !== undefined
+      ? validateIntRange(
+          /** @type {Record<string, unknown>} */ (rawScorer).timeoutMs,
+          `${label}.scorer.timeoutMs`,
+          100,
+          600000
+        )
+      : timeoutMs;
+
   return {
-    argv: [...spec.argv],
+    argv: null,
+    subject: {
+      argv: subjValidated.argv,
+      timeoutMs: subjTimeoutMs,
+    },
+    scorer: {
+      argv: scorerValidated.argv,
+      timeoutMs: scorerTimeoutMs,
+    },
     timeoutMs,
     parser: /** @type {"json-stdout"} */ (parser),
-    referencedEvalRelPaths,
+    referencedEvalRelPaths: [
+      ...new Set([
+        ...subjValidated.referencedEvalRelPaths,
+        ...scorerValidated.referencedEvalRelPaths,
+      ]),
+    ],
   };
 }
 
@@ -546,6 +810,38 @@ export function validateProgramContract(rawContract) {
   }
 
   /** @type {string[]} */
+  const authRoBinds = [];
+  if (c.mutation.authRoBinds !== undefined) {
+    if (adapter !== "agent-cli") {
+      throw contractError(
+        "INVALID_MUTATION",
+        "mutation.authRoBinds는 'agent-cli' 어댑터에서만 지정할 수 있습니다."
+      );
+    }
+    if (!Array.isArray(c.mutation.authRoBinds)) {
+      throw contractError("INVALID_MUTATION", "mutation.authRoBinds는 절대경로 문자열 배열이어야 합니다.");
+    }
+    for (const rawAuth of c.mutation.authRoBinds) {
+      if (typeof rawAuth !== "string" || !path.isAbsolute(rawAuth)) {
+        throw contractError(
+          "INVALID_MUTATION",
+          `mutation.authRoBinds 원소는 절대 경로여야 합니다: '${String(rawAuth)}'`
+        );
+      }
+      const resolvedAuth = path.resolve(rawAuth);
+      for (const forbiddenSocketRoot of ["/run", "/var/run", "/tmp", "/var/tmp", "/mnt/data/tmp"]) {
+        if (resolvedAuth === forbiddenSocketRoot || resolvedAuth.startsWith(`${forbiddenSocketRoot}/`)) {
+          throw contractError(
+            "FORBIDDEN_AUTH_RO_BIND",
+            `호스트 소켓·공용 임시경로('${resolvedAuth}')는 mutation.authRoBinds로 열 수 없습니다.`
+          );
+        }
+      }
+      authRoBinds.push(resolvedAuth);
+    }
+  }
+
+  /** @type {string[]} */
   const passEnv = [];
   if (c.mutation.passEnv !== undefined) {
     if (!Array.isArray(c.mutation.passEnv)) {
@@ -708,6 +1004,7 @@ export function validateProgramContract(rawContract) {
       adapter,
       argv: mutationArgv,
       argvTemplate: mutationArgvTemplate,
+      authRoBinds: [...new Set(authRoBinds)].sort(),
       timeoutMs: mutationTimeoutMs,
       network,
       passEnv,
@@ -715,12 +1012,16 @@ export function validateProgramContract(rawContract) {
     evaluation: {
       train: {
         argv: trainSpecFull.argv,
+        subject: trainSpecFull.subject,
+        scorer: trainSpecFull.scorer,
         timeoutMs: trainSpecFull.timeoutMs,
         parser: trainSpecFull.parser,
       },
       holdout: holdoutSpecFull
         ? {
             argv: holdoutSpecFull.argv,
+            subject: holdoutSpecFull.subject,
+            scorer: holdoutSpecFull.scorer,
             timeoutMs: holdoutSpecFull.timeoutMs,
             parser: holdoutSpecFull.parser,
           }
@@ -1012,189 +1313,298 @@ export function createProgramLock(options) {
   const evalDir = path.join(runDir, "eval");
   const holdoutSnapDir = path.join(runDir, "holdout-snap");
   const lockJsonPath = path.join(runDir, "program.lock.json");
-  const ledgerPath = path.join(runDir, "ledger.jsonl");
+  const bootstrapSnapPath = path.join(evalDir, "__rsi_eval_bootstrap.mjs");
+  const wtReal = git.worktree;
 
-  // 완료되었거나 진행 중인 runDir 재사용 차단 (Astra M8)
-  if (
-    existsSync(lockJsonPath) ||
-    existsSync(ledgerPath) ||
-    existsSync(evalDir) ||
-    existsSync(holdoutSnapDir)
-  ) {
-    throw contractError(
-      "RUN_DIR_ALREADY_EXISTS",
-      `지정된 런 디렉터리(${runDir})에 이미 기존 잠금 또는 원장이 존재하여 재사용할 수 없습니다.`
-    );
-  }
-
-  let trustedBaseSha;
+  // 1) 원자적 runDir 디렉터리 선점 (Astra M5: 동시 호출 경쟁 및 재사용 원천 차단!)
+  mkdirSync(path.dirname(runDir), { recursive: true, mode: 0o700 });
   try {
-    trustedBaseSha = git.execText(["rev-parse", "--verify", `${baseRef}^{commit}`]).trim();
-  } catch {
-    throw contractError("INVALID_BASE_COMMIT", `신뢰 기준 커밋('${baseRef}')을 찾을 수 없습니다.`);
+    mkdirSync(runDir, { recursive: false, mode: 0o700 });
+  } catch (err) {
+    if (err && typeof err === "object" && err.code === "EEXIST") {
+      throw contractError(
+        "RUN_DIR_ALREADY_EXISTS",
+        `지정된 런 디렉터리(${runDir})가 이미 존재하여 동시 실행 또는 재사용할 수 없습니다.`
+      );
+    }
+    throw err;
   }
 
+  let lockSucceeded = false;
   try {
-    git.execBuffer(["merge-base", "--is-ancestor", trustedBaseSha, "HEAD"]);
-  } catch {
-    throw contractError(
-      "BASE_NOT_ANCESTOR",
-      `기준 커밋(${trustedBaseSha.slice(0, 12)})이 현재 워크트리 HEAD의 조상이 아닙니다.`
-    );
-  }
-
-  let programBlobBuf;
-  try {
-    programBlobBuf = git.execBuffer(["cat-file", "blob", `${trustedBaseSha}:${programPath}`]);
-  } catch {
-    throw contractError(
-      "PROGRAM_BLOB_NOT_FOUND",
-      `Git 객체 '${trustedBaseSha.slice(0, 12)}:${programPath}'를 읽을 수 없습니다.`
-    );
-  }
-
-  const { contract, instructions, programSha256 } = parseProgramMarkdown(
-    programBlobBuf.toString("utf8")
-  );
-
-  // 평가기 상대 import 폐포를 자동 확장하여 모두 동결·금지 대상에 편입 (Claude M6)
-  const allRepoFrozen = expandRepoFrozenImportClosure(git, trustedBaseSha, [
-    programPath,
-    ...contract.frozen.repoPaths,
-  ]);
-
-  mkdirSync(runDir, { recursive: true, mode: 0o700 });
-  mkdirSync(evalDir, { recursive: true, mode: 0o700 });
-  mkdirSync(holdoutSnapDir, { recursive: true, mode: 0o700 });
-
-  const programSnapPath = path.join(runDir, "program.md");
-  writeFileSync(programSnapPath, programBlobBuf, { mode: 0o444 });
-  chmodSync(programSnapPath, 0o444);
-
-  /** @type {Record<string, { sha256: string, gitBlobSha: string | null, snapshotPath: string, origin: "repo" | "external", originalPath: string }>} */
-  const files = {};
-
-  for (const relPath of allRepoFrozen) {
-    let gitBlobSha;
-    let blobBuf;
+    let trustedBaseSha;
     try {
-      gitBlobSha = git.execText(["rev-parse", "--verify", `${trustedBaseSha}:${relPath}`]).trim();
-      blobBuf = git.execBuffer(["cat-file", "blob", `${trustedBaseSha}:${relPath}`]);
+      trustedBaseSha = git.execText(["rev-parse", "--verify", `${baseRef}^{commit}`]).trim();
+    } catch {
+      throw contractError("INVALID_BASE_COMMIT", `신뢰 기준 커밋('${baseRef}')을 찾을 수 없습니다.`);
+    }
+
+    try {
+      git.execBuffer(["merge-base", "--is-ancestor", trustedBaseSha, "HEAD"]);
     } catch {
       throw contractError(
-        "FROZEN_BLOB_NOT_FOUND",
-        `고정 보호 대상 '${trustedBaseSha.slice(0, 12)}:${relPath}' blob이 존재하지 않습니다.`
+        "BASE_NOT_ANCESTOR",
+        `기준 커밋(${trustedBaseSha.slice(0, 12)})이 현재 워크트리 HEAD의 조상이 아닙니다.`
       );
     }
 
-    const wtAbs = path.join(git.worktree, relPath);
-    if (!existsSync(wtAbs)) {
+    let programBlobBuf;
+    try {
+      programBlobBuf = git.execBuffer(["cat-file", "blob", `${trustedBaseSha}:${programPath}`]);
+    } catch {
       throw contractError(
-        "WORKTREE_FROZEN_MISSING_AT_START",
-        `워크트리에 보호 대상 파일이 누락되어 있습니다: ${relPath}`
-      );
-    }
-    readRegularFileNoFollow(wtAbs);
-    const wtBlobSha = git.execText(["hash-object", "--no-filters", "--", wtAbs]).trim();
-    if (wtBlobSha !== gitBlobSha) {
-      throw contractError(
-        "WORKTREE_FROZEN_TAMPERED_AT_START",
-        `런 시작 전 워크트리 보호 파일('${relPath}')이 신뢰 기준(${trustedBaseSha.slice(0, 8)})과 다릅니다.`
+        "PROGRAM_BLOB_NOT_FOUND",
+        `Git 객체 '${trustedBaseSha.slice(0, 12)}:${programPath}'를 읽을 수 없습니다.`
       );
     }
 
-    const snapAbs = path.join(evalDir, relPath);
-    mkdirSync(path.dirname(snapAbs), { recursive: true, mode: 0o755 });
-    writeFileSync(snapAbs, blobBuf, { mode: 0o444 });
-    chmodSync(snapAbs, 0o444);
+    const { contract, instructions, programSha256 } = parseProgramMarkdown(
+      programBlobBuf.toString("utf8")
+    );
 
-    files[`repo:${relPath}`] = {
-      sha256: sha256Hex(blobBuf),
-      gitBlobSha,
-      snapshotPath: snapAbs,
-      origin: "repo",
-      originalPath: relPath,
+    // 2) 평가기 인자 내 워크트리 절대경로 참조 차단 (Claude R2 #2)
+    const collectAllEvalArgvs = (spec) => {
+      if (!spec) return [];
+      /** @type {string[]} */
+      const toks = [];
+      if (Array.isArray(spec.argv)) toks.push(...spec.argv);
+      if (spec.subject?.argv) toks.push(...spec.subject.argv);
+      if (spec.scorer?.argv) toks.push(...spec.scorer.argv);
+      return toks;
     };
-  }
-
-  // 외부 고정 데이터(Holdout 등)는 evalDir 밖 형제 디렉터리 holdout-snap/으로 물리 분리!
-  contract.frozen.externalPaths.forEach((extAbs, idx) => {
-    if (!existsSync(extAbs)) {
-      throw contractError(
-        "EXTERNAL_FROZEN_MISSING",
-        `외부 보호 데이터 파일을 찾을 수 없습니다: ${extAbs}`
-      );
+    const rawWtInput = path.resolve(options.worktree);
+    for (const tok of [
+      ...collectAllEvalArgvs(contract.evaluation.train),
+      ...collectAllEvalArgvs(contract.evaluation.holdout),
+    ]) {
+      const resolvedTok = path.isAbsolute(tok) ? path.resolve(tok) : tok;
+      if (
+        resolvedTok === wtReal ||
+        resolvedTok.startsWith(`${wtReal}${path.sep}`) ||
+        resolvedTok === rawWtInput ||
+        resolvedTok.startsWith(`${rawWtInput}${path.sep}`)
+      ) {
+        throw contractError(
+          "UNFROZEN_WORKTREE_EVALUATOR",
+          `평가 명령 인자('${tok}')가 가변 워크트리 경로를 직접 참조하고 있어 거부됐습니다.`
+        );
+      }
     }
-    const { buffer } = readRegularFileNoFollow(extAbs);
-    const snapAbs = path.join(holdoutSnapDir, `${idx}_${path.basename(extAbs)}`);
-    writeFileSync(snapAbs, buffer, { mode: 0o444 });
-    chmodSync(snapAbs, 0o444);
 
-    files[`ext:${extAbs}`] = {
-      sha256: sha256Hex(buffer),
-      gitBlobSha: null,
-      snapshotPath: snapAbs,
-      origin: "external",
-      originalPath: extAbs,
+    // 3) 외부 Holdout 경로(externalPaths)와 워크트리 중첩 전면 거부 (Astra B1)
+    for (const extAbs of contract.frozen.externalPaths) {
+      let extResolved = path.resolve(extAbs);
+      if (existsSync(extResolved)) {
+        try {
+          extResolved = realpathSync(extResolved);
+        } catch {
+          // 무시
+        }
+      }
+      if (
+        extResolved === wtReal ||
+        extResolved.startsWith(`${wtReal}${path.sep}`) ||
+        wtReal.startsWith(`${extResolved}${path.sep}`) ||
+        extAbs === rawWtInput ||
+        extAbs.startsWith(`${rawWtInput}${path.sep}`)
+      ) {
+        throw contractError(
+          "EXTERNAL_PATH_OVERLAPS_WORKTREE",
+          `외부 보호 데이터 경로('${extAbs}')는 가변 워크트리('${wtReal}')와 중첩될 수 없습니다.`
+        );
+      }
+    }
+
+    // 4) authRoBinds가 워크트리·runDir·externalPaths와 중첩되는지 검증 (Claude m1)
+    for (const authPath of contract.mutation.authRoBinds || []) {
+      const authResolved = existsSync(authPath) ? realpathSync(authPath) : path.resolve(authPath);
+      if (
+        authResolved === wtReal ||
+        authResolved.startsWith(`${wtReal}${path.sep}`) ||
+        wtReal.startsWith(`${authResolved}${path.sep}`) ||
+        authResolved === runDir ||
+        authResolved.startsWith(`${runDir}${path.sep}`)
+      ) {
+        throw contractError(
+          "FORBIDDEN_AUTH_RO_BIND",
+          `mutation.authRoBinds('${authPath}')가 워크트리 또는 런 디렉터리와 중첩됩니다.`
+        );
+      }
+      for (const extAbs of contract.frozen.externalPaths) {
+        if (
+          authResolved === extAbs ||
+          authResolved.startsWith(`${extAbs}${path.sep}`) ||
+          extAbs.startsWith(`${authResolved}${path.sep}`)
+        ) {
+          throw contractError(
+            "FORBIDDEN_AUTH_RO_BIND",
+            `mutation.authRoBinds('${authPath}')가 외부 보호 데이터 경로와 중첩됩니다.`
+          );
+        }
+      }
+    }
+
+    // 5) 평가기 상대 import 폐포를 자동 확장하여 모두 동결·금지 대상에 편입 (Claude M6)
+    const allRepoFrozen = expandRepoFrozenImportClosure(git, trustedBaseSha, [
+      programPath,
+      ...contract.frozen.repoPaths,
+    ]);
+
+    mkdirSync(evalDir, { recursive: true, mode: 0o700 });
+    mkdirSync(holdoutSnapDir, { recursive: true, mode: 0o700 });
+
+    const programSnapPath = path.join(runDir, "program.md");
+    writeFileSync(programSnapPath, programBlobBuf, { mode: 0o444 });
+    chmodSync(programSnapPath, 0o444);
+
+    // 6) 동결 평가 부트스트랩 스냅샷(0444) 생성 및 해시 매니페스트 편입 (Claude R1 / Astra M8)
+    const bootstrapBuf = Buffer.from(EVAL_BOOTSTRAP_SOURCE, "utf8");
+    writeFileSync(bootstrapSnapPath, bootstrapBuf, { mode: 0o444 });
+    chmodSync(bootstrapSnapPath, 0o444);
+
+    /** @type {Record<string, { sha256: string, gitBlobSha: string | null, snapshotPath: string, origin: "repo" | "external" | "bootstrap", originalPath: string }>} */
+    const files = {
+      "runtime:__rsi_eval_bootstrap.mjs": {
+        sha256: sha256Hex(bootstrapBuf),
+        gitBlobSha: null,
+        snapshotPath: bootstrapSnapPath,
+        origin: "bootstrap",
+        originalPath: "__rsi_eval_bootstrap.mjs",
+      },
     };
-  });
 
-  const entryModules =
-    options.runtimeEntryFiles && options.runtimeEntryFiles.length > 0
-      ? options.runtimeEntryFiles
-      : [__filename];
-  const closureAbs = computeImportClosure(entryModules);
-  /** @type {Record<string, string>} */
-  const evaluatorRuntime = {};
-  for (const modAbs of closureAbs) {
-    const { buffer } = readRegularFileNoFollow(modAbs);
-    evaluatorRuntime[modAbs] = sha256Hex(buffer);
+    for (const relPath of allRepoFrozen) {
+      let gitBlobSha;
+      let blobBuf;
+      try {
+        gitBlobSha = git.execText(["rev-parse", "--verify", `${trustedBaseSha}:${relPath}`]).trim();
+        blobBuf = git.execBuffer(["cat-file", "blob", `${trustedBaseSha}:${relPath}`]);
+      } catch {
+        throw contractError(
+          "FROZEN_BLOB_NOT_FOUND",
+          `고정 보호 대상 '${trustedBaseSha.slice(0, 12)}:${relPath}' blob이 존재하지 않습니다.`
+        );
+      }
+
+      const wtAbs = path.join(git.worktree, relPath);
+      if (!existsSync(wtAbs)) {
+        throw contractError(
+          "WORKTREE_FROZEN_MISSING_AT_START",
+          `워크트리에 보호 대상 파일이 누락되어 있습니다: ${relPath}`
+        );
+      }
+      readRegularFileNoFollow(wtAbs);
+      const wtBlobSha = git.execText(["hash-object", "--no-filters", "--", wtAbs]).trim();
+      if (wtBlobSha !== gitBlobSha) {
+        throw contractError(
+          "WORKTREE_FROZEN_TAMPERED_AT_START",
+          `런 시작 전 워크트리 보호 파일('${relPath}')이 신뢰 기준(${trustedBaseSha.slice(0, 8)})과 다릅니다.`
+        );
+      }
+
+      const snapAbs = path.join(evalDir, relPath);
+      mkdirSync(path.dirname(snapAbs), { recursive: true, mode: 0o755 });
+      writeFileSync(snapAbs, blobBuf, { mode: 0o444 });
+      chmodSync(snapAbs, 0o444);
+
+      files[`repo:${relPath}`] = {
+        sha256: sha256Hex(blobBuf),
+        gitBlobSha,
+        snapshotPath: snapAbs,
+        origin: "repo",
+        originalPath: relPath,
+      };
+    }
+
+    // 외부 고정 데이터(Holdout 등)는 evalDir 밖 형제 디렉터리 holdout-snap/으로 물리 분리!
+    contract.frozen.externalPaths.forEach((extAbs, idx) => {
+      if (!existsSync(extAbs)) {
+        throw contractError(
+          "EXTERNAL_FROZEN_MISSING",
+          `외부 보호 데이터 파일을 찾을 수 없습니다: ${extAbs}`
+        );
+      }
+      const { buffer } = readRegularFileNoFollow(extAbs);
+      const snapAbs = path.join(holdoutSnapDir, `${idx}_${path.basename(extAbs)}`);
+      writeFileSync(snapAbs, buffer, { mode: 0o444 });
+      chmodSync(snapAbs, 0o444);
+
+      files[`ext:${extAbs}`] = {
+        sha256: sha256Hex(buffer),
+        gitBlobSha: null,
+        snapshotPath: snapAbs,
+        origin: "external",
+        originalPath: extAbs,
+      };
+    });
+
+    const entryModules =
+      options.runtimeEntryFiles && options.runtimeEntryFiles.length > 0
+        ? options.runtimeEntryFiles
+        : [__filename];
+    const closureAbs = computeImportClosure(entryModules);
+    /** @type {Record<string, string>} */
+    const evaluatorRuntime = {};
+    for (const modAbs of closureAbs) {
+      const { buffer } = readRegularFileNoFollow(modAbs);
+      evaluatorRuntime[modAbs] = sha256Hex(buffer);
+    }
+    const evaluatorRuntimeSha256 = sha256Hex(JSON.stringify(evaluatorRuntime));
+
+    const lockSha256 = computeLockDigestSha256({
+      trustedBaseSha,
+      programPath,
+      programSha256,
+      contract,
+      files,
+      evaluatorRuntimeSha256,
+    });
+
+    const autoForbiddenRepoPatterns = allRepoFrozen.map(
+      (rel) => `^${rel.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`
+    );
+    const effectiveForbiddenPatterns = [
+      ...RSI_HARD_FORBIDDEN,
+      ...contract.scope.extraForbiddenPatterns,
+      ...autoForbiddenRepoPatterns,
+    ];
+
+    const lockObject = {
+      schema: "rsi-program-lock/1",
+      runId: options.runId || null,
+      runDir,
+      evalDir,
+      bootstrapSnapPath,
+      holdoutSnapDir,
+      trustedBaseSha,
+      programPath,
+      programSha256,
+      lockSha256,
+      evaluatorRuntimeSha256,
+      contract,
+      instructions,
+      effectiveForbiddenPatterns,
+      files,
+      evaluatorRuntime,
+    };
+
+    writeFileSync(lockJsonPath, `${JSON.stringify(lockObject, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o444,
+    });
+    chmodSync(lockJsonPath, 0o444);
+    lockSucceeded = true;
+
+    return deepFreeze(lockObject);
+  } finally {
+    if (!lockSucceeded) {
+      try {
+        rmSync(runDir, { recursive: true, force: true });
+      } catch {
+        // 무시
+      }
+    }
   }
-  const evaluatorRuntimeSha256 = sha256Hex(JSON.stringify(evaluatorRuntime));
-
-  const lockSha256 = computeLockDigestSha256({
-    trustedBaseSha,
-    programPath,
-    programSha256,
-    contract,
-    files,
-    evaluatorRuntimeSha256,
-  });
-
-  const autoForbiddenRepoPatterns = allRepoFrozen.map(
-    (rel) => `^${rel.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`
-  );
-  const effectiveForbiddenPatterns = [
-    ...RSI_HARD_FORBIDDEN,
-    ...contract.scope.extraForbiddenPatterns,
-    ...autoForbiddenRepoPatterns,
-  ];
-
-  const lockObject = {
-    schema: "rsi-program-lock/1",
-    runId: options.runId || null,
-    runDir,
-    evalDir,
-    holdoutSnapDir,
-    trustedBaseSha,
-    programPath,
-    programSha256,
-    lockSha256,
-    evaluatorRuntimeSha256,
-    contract,
-    instructions,
-    effectiveForbiddenPatterns,
-    files,
-    evaluatorRuntime,
-  };
-
-  writeFileSync(lockJsonPath, `${JSON.stringify(lockObject, null, 2)}\n`, {
-    encoding: "utf8",
-    mode: 0o444,
-  });
-  chmodSync(lockJsonPath, 0o444);
-
-  return deepFreeze(lockObject);
 }
 
 /**
@@ -1461,50 +1871,70 @@ export function readRsiLedger(ledgerPath) {
 }
 
 /**
- * 중단되었거나 완료된 런의 v2 저널과 현재 워크트리 HEAD SHA를 대조해 마지막 확정 상태를 판별한다(무변경 읽기 전용).
- * 손상 행(`corruptLines > 0`), 복수 `run_start`, `runId` 불일치, 부모-자식 SHA 체인 단절이 하나라도 있으면
- * 절대 정상 확정하지 않고 즉시 `quarantined`(종료 코드 `4`)로 격리 보류한다.
+ * `verify`와 `recover`가 공통으로 사용하는 v2 원장(`ledger.jsonl`) 구조·상태 전이 엄격 검증기(Astra M3 & M4).
  *
- * @param {{ ledgerPath: string, currentHeadSha: string }} input
+ * 강제 불변식:
+ * 1. 손상 행(`corruptLines > 0`) 또는 불완전 마지막 행이 없어야 한다.
+ * 2. 비어 있지 않고 **첫 번째 레코드(`records[0]`)가 반드시 유일한 `type === "run_start"`**여야 한다.
+ * 3. 이후 모든 레코드(`PREPARE`, `iteration`, `run_end`)는 `run_start.runId`와 정확히 일치해야 하며, `run_end` 이후 추가 행이 없어야 한다.
+ * 4. 단조 증가 `iteration`과 연속된 `parentSha === lastConfirmedSha`를 만족해야 하며,
+ *    **모든 `action === "KEEP"` 레코드 직전에는 반드시 정확히 일치하는 단일 미결 `PREPARE` 레코드가 선행**해야 한다!
+ *
+ * @param {ReturnType<typeof readRsiLedger>} parsedLedger
  */
-export function analyzeLedgerRecovery(input) {
-  const { records, corruptLines, middleCorruptLines, trailingPartialLine } = readRsiLedger(
-    input.ledgerPath
-  );
-  const currentHeadSha = String(input.currentHeadSha || "").trim();
+export function validateLedgerTransitions(parsedLedger) {
+  const { records, corruptLines, middleCorruptLines, trailingPartialLine } = parsedLedger;
 
   if (corruptLines > 0 || middleCorruptLines > 0 || trailingPartialLine) {
     return {
-      ok: false,
-      status: /** @type {const} */ ("quarantined"),
-      confirmedSha: null,
-      currentHeadSha,
+      valid: false,
       runId: null,
-      pendingPrepare: null,
+      startRec: null,
+      endRec: null,
+      lastConfirmedSha: null,
+      openPrepare: null,
       corruptLines,
-      exitCode: 4,
-      reason: `원장에 손상되었거나 불완전한 행(${corruptLines}건)이 감지되어 자동 확정 없이 격리 보류합니다.`,
+      reason: `원장에 손상되었거나 불완전한 행(${corruptLines}건)이 감지되었습니다.`,
     };
   }
 
-  const startRecs = records.filter((r) => r.type === "run_start");
-  if (startRecs.length !== 1 || typeof startRecs[0].startSha !== "string" || !startRecs[0].runId) {
+  if (!Array.isArray(records) || records.length === 0) {
     return {
-      ok: false,
-      status: /** @type {const} */ ("quarantined"),
-      confirmedSha: null,
-      currentHeadSha,
+      valid: false,
       runId: null,
-      pendingPrepare: null,
-      corruptLines,
-      exitCode: 4,
-      reason: `유효한 단일 run_start 레코드가 없어(발견=${startRecs.length}건) 격리 보류합니다.`,
+      startRec: null,
+      endRec: null,
+      lastConfirmedSha: null,
+      openPrepare: null,
+      corruptLines: 0,
+      reason: "원장에 레코드가 없습니다.",
     };
   }
 
-  const startRec = startRecs[0];
-  const expectedRunId = startRec.runId;
-  let lastConfirmedSha = startRec.startSha;
+  const firstRec = records[0];
+  const allStartRecs = records.filter((r) => r.type === "run_start");
+  if (
+    firstRec.type !== "run_start" ||
+    allStartRecs.length !== 1 ||
+    typeof firstRec.startSha !== "string" ||
+    !/^[a-f0-9]{40,64}$/i.test(firstRec.startSha) ||
+    typeof firstRec.runId !== "string" ||
+    !firstRec.runId.trim()
+  ) {
+    return {
+      valid: false,
+      runId: null,
+      startRec: null,
+      endRec: null,
+      lastConfirmedSha: null,
+      openPrepare: null,
+      corruptLines: 0,
+      reason: `원장의 첫 행이 유효한 단일 run_start 레코드가 아닙니다(발견 run_start=${allStartRecs.length}건, 첫 행 type=${String(firstRec?.type)}).`,
+    };
+  }
+
+  const expectedRunId = firstRec.runId;
+  let lastConfirmedSha = firstRec.startSha;
   let lastIteration = 0;
   /** @type {Record<string, any> | null} */
   let openPrepare = null;
@@ -1515,27 +1945,26 @@ export function analyzeLedgerRecovery(input) {
     const rec = records[idx];
     if (endRec) {
       return {
-        ok: false,
-        status: /** @type {const} */ ("quarantined"),
-        confirmedSha: null,
-        currentHeadSha,
+        valid: false,
         runId: expectedRunId,
-        pendingPrepare: null,
-        corruptLines,
-        exitCode: 4,
-        reason: "run_end 이후에 추가 원장 행이 발견되어 이력 혼합으로 격리 보류합니다.",
+        startRec: firstRec,
+        endRec,
+        lastConfirmedSha: null,
+        openPrepare: null,
+        corruptLines: 0,
+        reason: "run_end 이후에 추가 원장 행이 발견되어 이력 혼합이 의심됩니다.",
       };
     }
+
     if (rec.runId !== expectedRunId) {
       return {
-        ok: false,
-        status: /** @type {const} */ ("quarantined"),
-        confirmedSha: null,
-        currentHeadSha,
+        valid: false,
         runId: expectedRunId,
-        pendingPrepare: null,
-        corruptLines,
-        exitCode: 4,
+        startRec: firstRec,
+        endRec: null,
+        lastConfirmedSha: null,
+        openPrepare: null,
+        corruptLines: 0,
         reason: `원장 내 runId 불일치 감지(기대=${expectedRunId}, 실제=${String(rec.runId)}).`,
       };
     }
@@ -1543,108 +1972,195 @@ export function analyzeLedgerRecovery(input) {
     if (rec.type === "PREPARE") {
       if (openPrepare) {
         return {
-          ok: false,
-          status: /** @type {const} */ ("quarantined"),
-          confirmedSha: null,
-          currentHeadSha,
+          valid: false,
           runId: expectedRunId,
-          pendingPrepare: openPrepare,
-          corruptLines,
-          exitCode: 4,
-          reason: "확정되지 않은 연속 중복 PREPARE 행이 감지되어 격리 보류합니다.",
+          startRec: firstRec,
+          endRec: null,
+          lastConfirmedSha: null,
+          openPrepare,
+          corruptLines: 0,
+          reason: "확정되지 않은 연속 중복 PREPARE 행이 감지되었습니다.",
         };
       }
-      if (rec.parentSha !== lastConfirmedSha) {
+      if (
+        typeof rec.iteration !== "number" ||
+        rec.iteration <= lastIteration ||
+        rec.parentSha !== lastConfirmedSha ||
+        typeof rec.expectedCommit !== "string" ||
+        !/^[a-f0-9]{40,64}$/i.test(rec.expectedCommit)
+      ) {
         return {
-          ok: false,
-          status: /** @type {const} */ ("quarantined"),
-          confirmedSha: null,
-          currentHeadSha,
+          valid: false,
           runId: expectedRunId,
-          pendingPrepare: rec,
-          corruptLines,
-          exitCode: 4,
-          reason: `PREPARE.parentSha(${String(rec.parentSha).slice(0, 8)})가 직전 확정 SHA(${lastConfirmedSha.slice(0, 8)})와 이어지지 않습니다.`,
+          startRec: firstRec,
+          endRec: null,
+          lastConfirmedSha: null,
+          openPrepare: rec,
+          corruptLines: 0,
+          reason: `PREPARE 전이 불일치 감지(iteration=${String(rec.iteration)}, parentSha=${String(rec.parentSha).slice(0, 8)}, expected=${lastConfirmedSha.slice(0, 8)}).`,
         };
       }
       openPrepare = rec;
     } else if (rec.type === "iteration") {
       if (typeof rec.iteration !== "number" || rec.iteration <= lastIteration) {
         return {
-          ok: false,
-          status: /** @type {const} */ ("quarantined"),
-          confirmedSha: null,
-          currentHeadSha,
+          valid: false,
           runId: expectedRunId,
-          pendingPrepare: openPrepare,
-          corruptLines,
-          exitCode: 4,
-          reason: `비단조 iteration 번호(${String(rec.iteration)})가 감지되어 격리 보류합니다.`,
+          startRec: firstRec,
+          endRec: null,
+          lastConfirmedSha: null,
+          openPrepare,
+          corruptLines: 0,
+          reason: `비단조 iteration 번호(${String(rec.iteration)})가 감지되었습니다.`,
         };
       }
-      if (rec.parentSha && rec.parentSha !== lastConfirmedSha) {
+      if (typeof rec.parentSha !== "string" || rec.parentSha !== lastConfirmedSha) {
         return {
-          ok: false,
-          status: /** @type {const} */ ("quarantined"),
-          confirmedSha: null,
-          currentHeadSha,
+          valid: false,
           runId: expectedRunId,
-          pendingPrepare: openPrepare,
-          corruptLines,
-          exitCode: 4,
+          startRec: firstRec,
+          endRec: null,
+          lastConfirmedSha: null,
+          openPrepare,
+          corruptLines: 0,
           reason: `iteration.parentSha 불일치 감지(기대=${lastConfirmedSha.slice(0, 8)}, 실제=${String(rec.parentSha).slice(0, 8)}).`,
         };
       }
-      if (openPrepare) {
-        if (rec.iteration !== openPrepare.iteration) {
+
+      if (rec.action === "KEEP") {
+        // Astra M4: 일치하는 단일 선행 PREPARE가 없는 KEEP는 즉시 위변조/불일치로 거부!
+        if (
+          !openPrepare ||
+          openPrepare.iteration !== rec.iteration ||
+          openPrepare.parentSha !== lastConfirmedSha ||
+          typeof rec.candidateSha !== "string" ||
+          rec.candidateSha !== openPrepare.expectedCommit ||
+          rec.resultSha !== rec.candidateSha
+        ) {
           return {
-            ok: false,
-            status: /** @type {const} */ ("quarantined"),
-            confirmedSha: null,
-            currentHeadSha,
+            valid: false,
             runId: expectedRunId,
-            pendingPrepare: openPrepare,
-            corruptLines,
-            exitCode: 4,
-            reason: "미결 PREPARE와 후속 iteration 번호가 일치하지 않아 격리 보류합니다.",
+            startRec: firstRec,
+            endRec: null,
+            lastConfirmedSha: null,
+            openPrepare,
+            corruptLines: 0,
+            reason: "선행 PREPARE와 정확히 일치하지 않거나 PREPARE가 누락된 KEEP 레코드가 감지되었습니다.",
           };
         }
-        if (rec.action === "KEEP" && rec.candidateSha !== openPrepare.expectedCommit) {
-          return {
-            ok: false,
-            status: /** @type {const} */ ("quarantined"),
-            confirmedSha: null,
-            currentHeadSha,
-            runId: expectedRunId,
-            pendingPrepare: openPrepare,
-            corruptLines,
-            exitCode: 4,
-            reason: "PREPARE.expectedCommit과 KEEP.candidateSha가 불일치하여 격리 보류합니다.",
-          };
-        }
+        lastConfirmedSha = rec.candidateSha;
         openPrepare = null;
+      } else if (rec.action === "REVERT" || rec.action === "ERROR") {
+        if (openPrepare) {
+          if (openPrepare.iteration !== rec.iteration) {
+            return {
+              valid: false,
+              runId: expectedRunId,
+              startRec: firstRec,
+              endRec: null,
+              lastConfirmedSha: null,
+              openPrepare,
+              corruptLines: 0,
+              reason: "미결 PREPARE와 후속 REVERT/ERROR iteration 번호가 일치하지 않습니다.",
+            };
+          }
+          openPrepare = null;
+        }
+        if (rec.resultSha && rec.resultSha !== lastConfirmedSha) {
+          return {
+            valid: false,
+            runId: expectedRunId,
+            startRec: firstRec,
+            endRec: null,
+            lastConfirmedSha: null,
+            openPrepare: null,
+            corruptLines: 0,
+            reason: "REVERT/ERROR 레코드의 resultSha가 직전 확정 SHA와 일치하지 않습니다.",
+          };
+        }
+      } else {
+        return {
+          valid: false,
+          runId: expectedRunId,
+          startRec: firstRec,
+          endRec: null,
+          lastConfirmedSha: null,
+          openPrepare,
+          corruptLines: 0,
+          reason: `알 수 없는 iteration.action('${String(rec.action)}')이 감지되었습니다.`,
+        };
       }
       lastIteration = rec.iteration;
-      if (rec.action === "KEEP" && typeof rec.candidateSha === "string" && rec.candidateSha) {
-        lastConfirmedSha = rec.candidateSha;
-      }
     } else if (rec.type === "run_end") {
       if (openPrepare || rec.finalHeadSha !== lastConfirmedSha) {
         return {
-          ok: false,
-          status: /** @type {const} */ ("quarantined"),
-          confirmedSha: null,
-          currentHeadSha,
+          valid: false,
           runId: expectedRunId,
-          pendingPrepare: openPrepare,
-          corruptLines,
-          exitCode: 4,
+          startRec: firstRec,
+          endRec: null,
+          lastConfirmedSha: null,
+          openPrepare,
+          corruptLines: 0,
           reason: "run_end 시점에 미결 PREPARE가 남았거나 finalHeadSha가 마지막 확정 SHA와 일치하지 않습니다.",
         };
       }
       endRec = rec;
+    } else {
+      return {
+        valid: false,
+        runId: expectedRunId,
+        startRec: firstRec,
+        endRec: null,
+        lastConfirmedSha: null,
+        openPrepare,
+        corruptLines: 0,
+        reason: `알 수 없는 원장 레코드 타입('${String(rec.type)}')이 감지되었습니다.`,
+      };
     }
   }
+
+  return {
+    valid: true,
+    runId: expectedRunId,
+    startRec: firstRec,
+    endRec,
+    lastConfirmedSha,
+    openPrepare,
+    corruptLines: 0,
+    reason: "정상 전이",
+  };
+}
+
+/**
+ * 중단되었거나 완료된 런의 v2 저널과 현재 워크트리 HEAD SHA를 대조해 마지막 확정 상태를 판별한다(무변경 읽기 전용).
+ * 손상 행, 첫 행 `run_start` 위반, `runId` 불일치, 선행 `PREPARE` 없는 `KEEP`, 부모-자식 SHA 단절이 하나라도 있으면
+ * 절대 정상 확정하지 않고 즉시 `quarantined`(종료 코드 `4`)로 격리 보류한다.
+ *
+ * @param {{ ledgerPath: string, currentHeadSha: string }} input
+ */
+export function analyzeLedgerRecovery(input) {
+  const parsed = readRsiLedger(input.ledgerPath);
+  const currentHeadSha = String(input.currentHeadSha || "").trim();
+  const check = validateLedgerTransitions(parsed);
+
+  if (!check.valid || !check.lastConfirmedSha) {
+    return {
+      ok: false,
+      status: /** @type {const} */ ("quarantined"),
+      confirmedSha: null,
+      currentHeadSha,
+      runId: check.runId,
+      pendingPrepare: check.openPrepare,
+      corruptLines: check.corruptLines,
+      exitCode: 4,
+      reason: check.reason,
+    };
+  }
+
+  const expectedRunId = /** @type {string} */ (check.runId);
+  const lastConfirmedSha = check.lastConfirmedSha;
+  const openPrepare = check.openPrepare;
+  const endRec = check.endRec;
 
   if (endRec) {
     if (currentHeadSha === endRec.finalHeadSha) {

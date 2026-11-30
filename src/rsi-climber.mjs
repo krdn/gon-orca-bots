@@ -14,6 +14,8 @@
  */
 
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { lstatSync, readFileSync } from "node:fs";
 import { appendFile, mkdir } from "node:fs/promises";
 import path from "node:path";
 import { verifyFrozenManifest } from "./eval-harness.mjs";
@@ -553,10 +555,11 @@ export function createGitWorkspaceAdapter(repoDir, options = {}) {
   );
   const pinnedEnv = Object.freeze({ ...baseEnv, GIT_DIR: pinnedGitDir });
 
-  const gitBuf = (args, extraEnv) =>
+  const gitBuf = (args, extraEnv, inputBuf) =>
     execFileSync("git", [...gitBaseArgs, ...args], {
       cwd,
       env: extraEnv ? { ...pinnedEnv, ...extraEnv } : pinnedEnv,
+      input: inputBuf,
       timeout: 15000,
     });
   const gitRaw = (...args) => gitBuf(args).toString("utf8");
@@ -657,6 +660,80 @@ export function createGitWorkspaceAdapter(repoDir, options = {}) {
     return out;
   };
 
+  const splitNul = (buf) => {
+    if (!buf || buf.length === 0) return [];
+    const arr = buf.toString("utf8").split("\0");
+    if (arr.length > 0 && arr[arr.length - 1] === "") arr.pop();
+    return arr;
+  };
+
+  const computeBlobOid = (buf, objectFormat = "sha1") => {
+    const header = Buffer.from(`blob ${buf.length}\0`, "utf8");
+    return createHash(objectFormat).update(header).update(buf).digest("hex");
+  };
+
+  /** @type {any} */
+  let lastPreEvalSnap = null;
+
+  const captureSnapshotAgainst = (expectedSafeSha) => {
+    const curHead = git("rev-parse", "HEAD");
+    const headMoved = curHead !== expectedSafeSha;
+    const objectFormat = expectedSafeSha.length === 64 ? "sha256" : "sha1";
+
+    /** @type {Map<string, string>} */
+    const statusMap = new Map();
+    const diffToks = splitNul(
+      gitBuf(["diff", "--name-status", "-z", "--no-renames", "--no-ext-diff", expectedSafeSha])
+    );
+    for (let i = 0; i + 1 < diffToks.length; i += 2) {
+      const st = diffToks[i] ? diffToks[i][0] : "M";
+      const fp = diffToks[i + 1];
+      if (fp) statusMap.set(fp, st);
+    }
+    const untrackedToks = splitNul(gitBuf(["ls-files", "--others", "--exclude-standard", "-z"]));
+    for (const up of untrackedToks) {
+      if (up && !statusMap.has(up)) statusMap.set(up, "A");
+    }
+
+    let hasInvalid = false;
+    /** @type {Array<{ path: string, status: string, gitMode: string | null, gitBlobSha: string | null }>} */
+    const entries = [];
+    for (const [relPath, st] of [...statusMap.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+      if (st === "D") {
+        entries.push({ path: relPath, status: "D", gitMode: null, gitBlobSha: null });
+        continue;
+      }
+      const fullAbs = path.join(cwd, relPath);
+      try {
+        const lst = lstatSync(fullAbs);
+        if (!lst.isFile() || lst.isSymbolicLink()) {
+          hasInvalid = true;
+          entries.push({ path: relPath, status: st, gitMode: null, gitBlobSha: null });
+          continue;
+        }
+        const content = readFileSync(fullAbs);
+        entries.push({
+          path: relPath,
+          status: st,
+          gitMode: (lst.mode & 0o111) !== 0 ? "100755" : "100644",
+          gitBlobSha: computeBlobOid(content, objectFormat),
+        });
+      } catch {
+        hasInvalid = true;
+        entries.push({ path: relPath, status: st, gitMode: null, gitBlobSha: null });
+      }
+    }
+
+    return {
+      safeSha: expectedSafeSha,
+      currentHead: curHead,
+      headMoved,
+      hasInvalid,
+      changedFiles: entries.map((e) => e.path),
+      entries,
+    };
+  };
+
   if (options.requireCleanStart && readChangedFiles().length > 0) {
     throw new Error("안전 차단: 등반 시작 전 워킹트리에 미커밋 변경사항이 존재합니다.");
   }
@@ -665,21 +742,94 @@ export function createGitWorkspaceAdapter(repoDir, options = {}) {
     getHeadSha() {
       return git("rev-parse", "HEAD");
     },
-    getChangedFiles: readChangedFiles,
-    keepChange(commitMessage) {
+    getChangedFiles() {
+      if (lastPreEvalSnap) return [...lastPreEvalSnap.changedFiles];
+      return readChangedFiles();
+    },
+    capturePreEvalSnapshot(safeSha) {
+      lastPreEvalSnap = captureSnapshotAgainst(safeSha);
+      return lastPreEvalSnap;
+    },
+    keepChange(commitMessage, explicitChangeSet) {
       assertPinnedRef();
       if (initialBranch && git("rev-parse", "--abbrev-ref", "HEAD") !== initialBranch) {
         throw new Error("안전 차단: 초기 등반 브랜치 이탈로 커밋이 거부됐습니다.");
       }
+
+      const snap = explicitChangeSet || lastPreEvalSnap || captureSnapshotAgainst(git("rev-parse", "HEAD"));
+      const curHead = git("rev-parse", "HEAD");
+      if (snap.headMoved || curHead !== snap.safeSha) {
+        const err = new Error(
+          `안전 차단: 커밋 전 비정상 HEAD 이동 감지(${snap.safeSha.slice(0, 7)} -> ${curHead.slice(0, 7)})`
+        );
+        err.code = "HEAD_MOVED_BY_MUTATOR";
+        throw err;
+      }
+      if (!snap.entries || snap.entries.length === 0 || snap.hasInvalid) {
+        const err = new Error("검증된 유효 변경집합 없이 커밋할 수 없습니다.");
+        err.code = "CHANGESET_DRIFT_AFTER_EVAL";
+        throw err;
+      }
+
       const singleLineMsg = defaultSanitizeHypothesis(commitMessage, 160);
-      gitBuf(["add", "-A"]);
-      gitBuf(
-        ["commit", "--no-verify", "--no-gpg-sign", "-m", singleLineMsg],
-        resolveAuthorFallbackEnv()
+      const verifiedPaths = snap.entries.map((e) => e.path);
+      const nulPaths = Buffer.from(`${verifiedPaths.join("\0")}\0`, "utf8");
+
+      // 무차별 git add -A 대신 검증된 경로만 스테이징 후 단일 불변 treeOid 생성·검증·승격 (Astra M6)
+      gitBuf(["reset", "-q", snap.safeSha]);
+      gitBuf(["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"], undefined, nulPaths);
+      const candidateTree = git("write-tree");
+
+      const diffToks = splitNul(
+        gitBuf(["diff-tree", "-r", "-z", "--no-renames", snap.safeSha, candidateTree])
       );
-      return git("rev-parse", "HEAD");
+      /** @type {Map<string, { newMode: string, newBlob: string, status: string }>} */
+      const treeMap = new Map();
+      for (let i = 0; i + 1 < diffToks.length; i += 2) {
+        const m = diffToks[i].match(/^:\d{6} (\d{6}) [0-9a-f]{40,64} ([0-9a-f]{40,64}) ([A-Z])\d*$/i);
+        if (m && diffToks[i + 1]) {
+          treeMap.set(diffToks[i + 1], { newMode: m[1], newBlob: m[2], status: m[3] });
+        }
+      }
+      if (treeMap.size !== snap.entries.length) {
+        gitBuf(["reset", "-q", snap.safeSha]);
+        const err = new Error("스테이징된 트리 경로 집합이 평가 시점 변경집합과 다릅니다.");
+        err.code = "CHANGESET_DRIFT_AFTER_EVAL";
+        throw err;
+      }
+      for (const ent of snap.entries) {
+        const td = treeMap.get(ent.path);
+        if (
+          !td ||
+          (ent.status === "D"
+            ? td.status !== "D"
+            : td.newMode !== ent.gitMode || td.newBlob !== ent.gitBlobSha)
+        ) {
+          gitBuf(["reset", "-q", snap.safeSha]);
+          const err = new Error(`스테이지 blob/모드가 평가 시점 값과 불일치합니다: ${ent.path}`);
+          err.code = "CHANGESET_DRIFT_AFTER_EVAL";
+          throw err;
+        }
+      }
+
+      const commitOid = gitBuf(
+        ["commit-tree", candidateTree, "-p", snap.safeSha, "-m", singleLineMsg],
+        resolveAuthorFallbackEnv()
+      )
+        .toString("utf8")
+        .trim();
+
+      if (initialSymbolicRef) {
+        gitBuf(["update-ref", initialSymbolicRef, commitOid, snap.safeSha]);
+      } else {
+        gitBuf(["update-ref", "HEAD", commitOid, snap.safeSha]);
+      }
+      gitBuf(["reset", "-q", commitOid]);
+      lastPreEvalSnap = null;
+      return commitOid;
     },
     revertTo(targetSha) {
+      lastPreEvalSnap = null;
       assertPinnedRef();
       gitBuf(["reset", "--hard", targetSha]);
       gitBuf(["clean", "-ffd"]);
@@ -756,6 +906,14 @@ function defaultRedactHistory(history) {
  * }} config
  */
 export async function runHillClimbLoop(config) {
+  if (config.requireGuard && !config.guard) {
+    const err = new Error(
+      "안전 차단: 무인 실행 모드(requireGuard: true)에서는 보안 guard 객체 주입이 필수입니다."
+    );
+    err.code = "GUARD_REQUIRED";
+    throw err;
+  }
+
   const maxIterations = config.maxIterations ?? 5;
   const maxWallTimeMs = config.maxWallTimeMs ?? 15 * 60 * 1000;
   const maxConsecutiveReverts = config.maxConsecutiveReverts ?? 3;
@@ -899,7 +1057,32 @@ export async function runHillClimbLoop(config) {
 
       const guardBefore = config.guard?.beforeEvaluate
         ? await config.guard.beforeEvaluate({ iteration: i, safeSha })
-        : { ok: true };
+        : typeof config.workspace.capturePreEvalSnapshot === "function"
+          ? (() => {
+              const snap = config.workspace.capturePreEvalSnapshot(safeSha);
+              if (snap.headMoved) {
+                return {
+                  ok: false,
+                  fatal: false,
+                  reasonCode: "HEAD_MOVED_BY_MUTATOR",
+                  details: `변이 프로세스가 임의로 HEAD를 이동시켰습니다(${safeSha.slice(0, 7)} -> ${snap.currentHead.slice(0, 7)})`,
+                  changedFiles: snap.changedFiles,
+                  changeSet: snap,
+                };
+              }
+              if (snap.hasInvalid) {
+                return {
+                  ok: false,
+                  fatal: false,
+                  reasonCode: "OUT_OF_SCOPE_EDIT",
+                  details: "비정규 파일 또는 심볼릭 링크 변경 감지",
+                  changedFiles: snap.changedFiles,
+                  changeSet: snap,
+                };
+              }
+              return { ok: true, changedFiles: snap.changedFiles, changeSet: snap };
+            })()
+          : { ok: true };
 
       // 치명적 제어면·센티널·런타임 변조(fatal: true) 시에는 기본적으로 파괴적 revertTo를 호출하지 않고 즉시 격리 중단한다.
       if (guardBefore && guardBefore.ok === false && guardBefore.fatal) {

@@ -53,7 +53,23 @@ export const DEFAULT_MAX_STDOUT_BYTES = 2 * 1024 * 1024;
 export const DEFAULT_MAX_STDERR_BYTES = 512 * 1024;
 
 /**
- * 샌드박스 내부에서 반드시 가려야 하는 기본 민감 자격증명·호스트 소켓·상태 경로 목록을 생성한다.
+ * `$HOME` 전체가 `--tmpfs`로 마스킹된 뒤 개발 도구 실행을 위해 읽기 전용(`--ro-bind`)으로만 다시 열 수 있는
+ * 사용자 런타임 툴체인 상대 경로 허용 목록(자격증명·소켓 디렉터리는 절대 포함하지 않음).
+ */
+const ALLOWED_HOME_TOOLCHAIN_REL_DIRS = [
+  ".nvm",
+  ".volta",
+  ".fnm",
+  ".asdf",
+  ".cargo/bin",
+  ".rustup",
+  ".local/bin",
+];
+
+/**
+ * 샌드박스 내부에서 기본 은닉되어야 하는 대표 경로 목록을 반환한다(정적 검증 및 최후미 봉인 보조용).
+ * 실제 런타임 격리에서는 `$HOME`, `/tmp`, `/run`, `/var/run`, `/mnt/data/tmp`, 호스트 `TMPDIR` 전체가
+ * 기본 `--tmpfs`로 백지화(Default-Deny)된다.
  *
  * @param {{
  *   homeDir?: string,
@@ -98,7 +114,6 @@ export function getDefaultSandboxHidePaths(opts = {}) {
     path.join(homeDir, ".local/state/gon-orca-bots"),
   ];
 
-  // /var/run이 /run의 심볼릭 링크가 아닌 독립 디렉터리인 시스템 대비
   try {
     if (existsSync("/var/run")) {
       const realVarRun = realpathSync("/var/run");
@@ -183,23 +198,23 @@ export function detectSandbox(options = {}) {
 }
 
 /**
- * 단일 은닉 대상 경로를 `bwrap` 마운트 인자로 변환한다.
- * 심볼릭 링크인 경우 끊어진 링크 생성 오류를 피하기 위해 `realpathSync` 실경로를 해석해 마스킹한다.
+ * 은닉 대상 경로의 실제 타깃 경로와 `bwrap` 마운트 인자를 계산한다.
+ * 심볼릭 링크인 경우 `realpathSync`로 실경로를 해석해 마스킹한다.
  *
  * @param {string} hideAbs
  * @param {boolean} assumeExistingDirs
- * @returns {string[]}
+ * @returns {{ resolvedTarget: string | null, mountArgs: string[] }}
  */
-function buildSingleHideMountArgs(hideAbs, assumeExistingDirs) {
+function resolveHideTargetAndArgs(hideAbs, assumeExistingDirs) {
   if (assumeExistingDirs) {
-    return ["--tmpfs", hideAbs];
+    return { resolvedTarget: hideAbs, mountArgs: ["--tmpfs", hideAbs] };
   }
 
   let lst = null;
   try {
     lst = lstatSync(hideAbs);
   } catch {
-    return [];
+    return { resolvedTarget: null, mountArgs: [] };
   }
 
   if (lst.isSymbolicLink()) {
@@ -207,42 +222,86 @@ function buildSingleHideMountArgs(hideAbs, assumeExistingDirs) {
     try {
       realTarget = realpathSync(hideAbs);
     } catch {
-      // 끊어진 심볼릭 링크는 이미 읽을 대상이 없으므로 마운트 불필요
-      return [];
+      return { resolvedTarget: null, mountArgs: [] };
     }
     let targetStat = null;
     try {
       targetStat = lstatSync(realTarget);
     } catch {
-      return [];
+      return { resolvedTarget: null, mountArgs: [] };
     }
     if (targetStat.isDirectory()) {
-      return ["--tmpfs", realTarget];
+      return { resolvedTarget: realTarget, mountArgs: ["--tmpfs", realTarget] };
     }
-    return ["--ro-bind", "/dev/null", realTarget];
+    return { resolvedTarget: realTarget, mountArgs: ["--ro-bind", "/dev/null", realTarget] };
   }
 
   if (lst.isDirectory()) {
-    return ["--tmpfs", hideAbs];
+    return { resolvedTarget: hideAbs, mountArgs: ["--tmpfs", hideAbs] };
   }
-  return ["--ro-bind", "/dev/null", hideAbs];
+  return { resolvedTarget: hideAbs, mountArgs: ["--ro-bind", "/dev/null", hideAbs] };
+}
+
+/**
+ * `$HOME`이 `--tmpfs`로 초기화된 뒤 허용 목록에 있는 런타임 툴체인 디렉터리만 선별 반환한다.
+ *
+ * @param {string} homeDirAbs
+ * @param {boolean} assumeExisting
+ * @returns {string[]}
+ */
+function resolveHomeToolchainAllowlist(homeDirAbs, assumeExisting) {
+  if (assumeExisting) return [];
+  /** @type {string[]} */
+  const allowed = [];
+  for (const rel of ALLOWED_HOME_TOOLCHAIN_REL_DIRS) {
+    const candidate = path.join(homeDirAbs, rel);
+    try {
+      if (existsSync(candidate)) {
+        const real = realpathSync(candidate);
+        if (lstatSync(real).isDirectory()) {
+          allowed.push(real);
+        }
+      }
+    } catch {
+      // 무시
+    }
+  }
+  // 현재 Node 실행 바이너리가 $HOME 하위에 설치된 경우 해당 설치 디렉터리(bin의 부모)만 읽기 전용 개방
+  try {
+    const realExec = realpathSync(process.execPath);
+    if (realExec.startsWith(`${homeDirAbs}${path.sep}`)) {
+      const nodeInstallRoot = path.dirname(path.dirname(realExec));
+      if (
+        nodeInstallRoot.startsWith(`${homeDirAbs}${path.sep}`) &&
+        nodeInstallRoot !== homeDirAbs
+      ) {
+        allowed.push(nodeInstallRoot);
+      }
+    }
+  } catch {
+    // 무시
+  }
+  return [...new Set(allowed)];
 }
 
 /**
  * `bwrap` 커널 격리 실행 인자 배열을 생성한다.
  *
- * 마운트 순서 불변식:
- * 1. `--ro-bind / /` · `/dev` · `/proc` · `--tmpfs /tmp`
- * 2. 노출 대상(`roBinds` · `writableExtra` · `worktree`)의 직계/간접 부모인 컨테이너 `hidePaths`(예: `<runDir>`)를 먼저 `--tmpfs`로 비움
- * 3. `roBinds` 읽기 전용 마운트
- * 4. `worktree` 및 `writableExtra` 마운트
- * 5. **맨 마지막 봉인**: `/run`(호스트 `docker.sock`·`systemd`·`keyring`·`bus` 소켓 전수 차단),
- *    모든 비-조상 `hidePaths`(Holdout 원본·스냅샷·민감 `$HOME` 경로), 워크트리 `node_modules` 읽기 전용 보호, `worktree/.git` 읽기 전용 잠금!
+ * 절대 불변 마운트 순서 (2차 증분 감사 R3 & Astra B1 완결):
+ * 1. `--ro-bind / /` · `--dev /dev` · `--proc /proc`
+ * 2. **전역 기본 은닉(Default-Deny `--tmpfs`)**: `/tmp`, `/run`, `/var/run`(실경로), `/var/tmp`, `/mnt/data/tmp`,
+ *    호스트 `process.env.TMPDIR`(`!= /tmp`), 그리고 **`$HOME` 전체(`homeDir`)**를 빈 `--tmpfs`로 덮어 모든 호스트 소켓·자격증명을 차단한다.
+ * 3. 노출 대상의 엄격 조상 컨테이너(예: `<runDir>` 바깥 위치 시) 초기화 후, `$HOME` 필수 툴체인 Allowlist · `authRoBinds` · `roBinds` ·
+ *    `worktree`(`maskWorktree: true`일 때는 `--tmpfs`로 워크트리 자체 비가시화) · `writableExtra`를 마운트한다.
+ * 4. 워크트리 내부 `node_modules` 및 `.git`을 읽기 전용(`--ro-bind`)으로 잠근다.
+ * 5. **최후미 절대 봉인**: 모든 노출 및 `node_modules` 바인드가 끝난 맨 마지막에 비밀 `hidePaths`(Holdout 원본·스냅샷 등)를 마스킹한다!
  *
  * @param {{
  *   worktree: string,
  *   readOnlyWorktree?: boolean,
+ *   maskWorktree?: boolean,
  *   protectWorktreeNodeModules?: boolean,
+ *   authRoBinds?: string[],
  *   writableExtra?: string[],
  *   roBinds?: string[],
  *   hidePaths?: string[],
@@ -253,6 +312,7 @@ function buildSingleHideMountArgs(hideAbs, assumeExistingDirs) {
  *   runDir?: string | null,
  *   holdoutDir?: string | null,
  *   holdoutSnapDir?: string | null,
+ *   hostTmpDir?: string | null,
  *   assumeExistingDirs?: boolean,
  * }} profile
  * @returns {string[]}
@@ -268,56 +328,36 @@ export function buildBwrapArgs(profile) {
       : path.resolve(profile.worktree);
   const dotGitAbs = path.join(worktreeAbs, ".git");
   const readOnlyWorktree = Boolean(profile.readOnlyWorktree);
+  const maskWorktree = Boolean(profile.maskWorktree);
   const shareNet = Boolean(profile.shareNet);
   const protectNodeModules = profile.protectWorktreeNodeModules ?? true;
 
+  const rawHome = profile.homeDir || process.env.GON_ORCA_BOTS_HOME || os.homedir();
+  const homeDirAbs =
+    !assumeExisting && existsSync(rawHome)
+      ? realpathSync(path.resolve(rawHome))
+      : path.resolve(rawHome);
+
   const explicitRoBinds = (profile.roBinds || [])
+    .filter(Boolean)
+    .map((p) => (!assumeExisting && existsSync(p) ? realpathSync(path.resolve(p)) : path.resolve(p)));
+  const explicitAuthRoBinds = (profile.authRoBinds || [])
     .filter(Boolean)
     .map((p) => (!assumeExisting && existsSync(p) ? realpathSync(path.resolve(p)) : path.resolve(p)));
   const explicitRwBinds = (profile.writableExtra || [])
     .filter(Boolean)
     .map((p) => (!assumeExisting && existsSync(p) ? realpathSync(path.resolve(p)) : path.resolve(p)));
+  const toolchainRoBinds = resolveHomeToolchainAllowlist(homeDirAbs, assumeExisting);
 
-  const exposedTargets = [worktreeAbs, ...explicitRoBinds, ...explicitRwBinds];
-  const exposedSet = new Set(exposedTargets);
+  const exposedTargets = [
+    ...(maskWorktree ? [] : [worktreeAbs]),
+    ...toolchainRoBinds,
+    ...explicitAuthRoBinds,
+    ...explicitRoBinds,
+    ...explicitRwBinds,
+  ];
 
-  const defaultHides = getDefaultSandboxHidePaths({
-    homeDir: profile.homeDir,
-    uid: profile.uid,
-    runDir: profile.runDir,
-    holdoutDir: profile.holdoutDir,
-    holdoutSnapDir: profile.holdoutSnapDir,
-    externalHoldoutPaths: profile.externalHoldoutPaths,
-  });
-  const mergedHidePaths = [...new Set([...defaultHides, ...(profile.hidePaths || [])])]
-    .filter(Boolean)
-    .map((p) => path.resolve(p));
-
-  // 조상 컨테이너(예: <runDir> 내부의 <runDir>/eval만 열어야 할 때)와 최종 덮어쓰기 은닉 경로 분리
-  /** @type {string[]} */
-  const ancestorContainerHides = [];
-  /** @type {string[]} */
-  const finalLeafHides = [];
-
-  for (const hideAbs of mergedHidePaths) {
-    // 명시적으로 노출 요청된 경로 자체는 가리지 않음(예: Holdout 평가 시 holdoutSnapDir가 roBinds에 있는 경우)
-    if (exposedSet.has(hideAbs)) continue;
-
-    // 워크트리가 은닉 경로 내부인 경우(예: /tmp 테스트 환경) 워크트리 보호를 위해 건너뜀
-    if (worktreeAbs === hideAbs || worktreeAbs.startsWith(`${hideAbs}${path.sep}`)) {
-      continue;
-    }
-
-    const isStrictAncestorOfExposed = exposedTargets.some((exp) =>
-      exp.startsWith(`${hideAbs}${path.sep}`)
-    );
-    if (isStrictAncestorOfExposed) {
-      ancestorContainerHides.push(hideAbs);
-    } else {
-      finalLeafHides.push(hideAbs);
-    }
-  }
-
+  // 1단계 & 2단계: 루트 바인드 + 전역 기본 tmpfs 마스킹 (/tmp, /run, 호스트 임시경로, $HOME 전체!)
   /** @type {string[]} */
   const args = [
     "--ro-bind",
@@ -327,53 +367,62 @@ export function buildBwrapArgs(profile) {
     "/dev",
     "--proc",
     "/proc",
-    "--tmpfs",
-    "/tmp",
   ];
 
-  // 테스트 등에서 homeDir가 /tmp 하위에 생성된 경우 운영(/home/*)과 동일하게 읽기 전용 홈으로 먼저 바인드
-  if (profile.homeDir) {
-    const resolvedHome = path.resolve(profile.homeDir);
-    if (resolvedHome.startsWith("/tmp/") && (assumeExisting || existsSync(resolvedHome))) {
-      args.push("--ro-bind", resolvedHome, resolvedHome);
+  /** @type {string[]} */
+  const baseTmpfsRoots = ["/tmp", "/run"];
+  if (!assumeExisting) {
+    try {
+      if (existsSync("/var/run")) {
+        const realVarRun = realpathSync("/var/run");
+        if (realVarRun !== "/run") baseTmpfsRoots.push(realVarRun);
+      }
+    } catch {
+      // 무시
     }
-  }
-
-  // 1단계: 노출할 하위 항목의 부모 컨테이너(예: <runDir>)를 먼저 빈 tmpfs로 초기화해 형제 비밀 파일(ledger/holdout-snap)을 제거
-  for (const ancHide of ancestorContainerHides) {
-    args.push(...buildSingleHideMountArgs(ancHide, assumeExisting));
-  }
-
-  // 2단계: 읽기 전용 추가 바인드 (roBinds)
-  for (const roAbs of explicitRoBinds) {
-    if (assumeExisting || existsSync(roAbs)) {
-      args.push("--ro-bind", roAbs, roAbs);
+    for (const sysTmp of ["/var/tmp", "/mnt/data/tmp"]) {
+      try {
+        if (existsSync(sysTmp) && lstatSync(sysTmp).isDirectory()) {
+          baseTmpfsRoots.push(realpathSync(sysTmp));
+        }
+      } catch {
+        // 무시
+      }
     }
-  }
-
-  // 3단계: 워크트리 및 쓰기 가능 추가 바인드
-  if (readOnlyWorktree) {
-    args.push("--ro-bind", worktreeAbs, worktreeAbs);
   } else {
-    args.push("--bind", worktreeAbs, worktreeAbs);
+    baseTmpfsRoots.push("/var/tmp", "/mnt/data/tmp");
   }
 
-  for (const rwAbs of explicitRwBinds) {
-    if (assumeExisting || existsSync(rwAbs)) {
-      args.push("--bind", rwAbs, rwAbs);
+  const rawHostTmp =
+    profile.hostTmpDir !== undefined ? profile.hostTmpDir : process.env.TMPDIR || null;
+  if (rawHostTmp) {
+    try {
+      const resolvedHostTmp =
+        !assumeExisting && existsSync(rawHostTmp)
+          ? realpathSync(path.resolve(rawHostTmp))
+          : path.resolve(rawHostTmp);
+      if (
+        resolvedHostTmp !== "/tmp" &&
+        !resolvedHostTmp.startsWith("/tmp/") &&
+        (assumeExisting || (existsSync(resolvedHostTmp) && lstatSync(resolvedHostTmp).isDirectory()))
+      ) {
+        baseTmpfsRoots.push(resolvedHostTmp);
+      }
+    } catch {
+      // 무시
     }
   }
 
-  // 4단계(최종 봉인): 호스트 소켓(/run)·모든 비-조상 hidePaths(Holdout·자격증명)·node_modules·.git을 맨 마지막에 덮어써 우회 원천 차단!
-  for (const leafHide of finalLeafHides) {
-    // /run이 이미 finalLeafHides에 있을 때 /run/user/... 하위 중복 마운트로 인한 ENOENT 방지
-    if (leafHide.startsWith("/run/") && finalLeafHides.includes("/run") && !assumeExisting) {
-      continue;
-    }
-    args.push(...buildSingleHideMountArgs(leafHide, assumeExisting));
+  if (assumeExisting || existsSync(homeDirAbs)) {
+    baseTmpfsRoots.push(homeDirAbs);
   }
 
-  // shareNet: true(agent-cli)일 때 systemd-resolved stub DNS 설정 파일 단 1개만 읽기 전용 복원(소켓 노출 0건)
+  const uniqueBaseTmpfs = [...new Set(baseTmpfsRoots)];
+  for (const tmpRoot of uniqueBaseTmpfs) {
+    args.push("--tmpfs", tmpRoot);
+  }
+
+  // shareNet: true일 때만 systemd-resolved stub DNS 일반 파일 1개 읽기 전용 복원 (소켓 노출 0건)
   const stubResolv = "/run/systemd/resolve/stub-resolv.conf";
   if (shareNet && !assumeExisting && existsSync(stubResolv)) {
     try {
@@ -385,29 +434,146 @@ export function buildBwrapArgs(profile) {
     }
   }
 
-  // 변이 모드에서 기존 node_modules 디렉터리가 있으면 읽기 전용 잠금해 의존성 오염 원천 차단
-  if (!readOnlyWorktree && protectNodeModules && !assumeExisting) {
+  const defaultHides = getDefaultSandboxHidePaths({
+    homeDir: homeDirAbs,
+    uid: profile.uid,
+    runDir: profile.runDir,
+    holdoutDir: profile.holdoutDir,
+    holdoutSnapDir: profile.holdoutSnapDir,
+    externalHoldoutPaths: profile.externalHoldoutPaths,
+  });
+
+  // 명시적 비밀 경로(Holdout 원본·스냅샷·사용자 hidePaths)는 어떤 노출 바인드보다 항상 최우선으로 가린다(Astra B1)
+  const highPrioritySecretSet = new Set(
+    [
+      profile.holdoutDir,
+      profile.holdoutSnapDir,
+      ...(profile.externalHoldoutPaths || []),
+      ...(profile.hidePaths || []),
+    ]
+      .filter(Boolean)
+      .map((p) => path.resolve(String(p)))
+  );
+
+  const mergedHidePaths = [...new Set([...defaultHides, ...highPrioritySecretSet])];
+  /** @type {string[]} */
+  const ancestorContainerHides = [];
+  /** @type {Array<{ raw: string, highPriority: boolean }>} */
+  const finalLeafHideSpecs = [];
+
+  for (const hideAbs of mergedHidePaths) {
+    const isHighPriority = highPrioritySecretSet.has(hideAbs);
+    if (
+      !maskWorktree &&
+      !isHighPriority &&
+      (worktreeAbs === hideAbs || worktreeAbs.startsWith(`${hideAbs}${path.sep}`))
+    ) {
+      continue;
+    }
+
+    const isStrictAncestorOfExposed = exposedTargets.some((exp) =>
+      exp.startsWith(`${hideAbs}${path.sep}`)
+    );
+    if (isStrictAncestorOfExposed && !isHighPriority) {
+      if (!uniqueBaseTmpfs.includes(hideAbs)) {
+        ancestorContainerHides.push(hideAbs);
+      }
+    } else {
+      finalLeafHideSpecs.push({ raw: hideAbs, highPriority: isHighPriority });
+    }
+  }
+
+  // 3단계-A: 노출 대상의 조상 컨테이너(baseTmpfs 밖일 때)를 먼저 빈 tmpfs로 초기화
+  for (const ancHide of ancestorContainerHides) {
+    const { mountArgs } = resolveHideTargetAndArgs(ancHide, assumeExisting);
+    args.push(...mountArgs);
+  }
+
+  // 3단계-B: $HOME 필수 툴체인 Allowlist 및 agent-cli 명시적 authRoBinds 읽기 전용 마운트
+  for (const tcDir of toolchainRoBinds) {
+    args.push("--ro-bind", tcDir, tcDir);
+  }
+  for (const authAbs of explicitAuthRoBinds) {
+    if (assumeExisting || existsSync(authAbs)) {
+      args.push("--ro-bind", authAbs, authAbs);
+    }
+  }
+
+  // 3단계-C: 일반 읽기 전용 바인드 (roBinds)
+  for (const roAbs of explicitRoBinds) {
+    if (assumeExisting || existsSync(roAbs)) {
+      args.push("--ro-bind", roAbs, roAbs);
+    }
+  }
+
+  // 3단계-D: 워크트리 마운트 (scorer 격리 시 --tmpfs로 완전 비가시화) 및 쓰기 가능 추가 바인드
+  if (maskWorktree) {
+    args.push("--tmpfs", worktreeAbs);
+  } else if (readOnlyWorktree) {
+    args.push("--ro-bind", worktreeAbs, worktreeAbs);
+  } else {
+    args.push("--bind", worktreeAbs, worktreeAbs);
+  }
+
+  for (const rwAbs of explicitRwBinds) {
+    if (assumeExisting || existsSync(rwAbs)) {
+      args.push("--bind", rwAbs, rwAbs);
+    }
+  }
+
+  // 4단계: 워크트리 내부 node_modules 및 .git 읽기 전용 고정 (Astra B1: 비밀 봉인보다 반드시 먼저 실행!)
+  /** @type {string[]} */
+  const reexposedRoots = [...exposedTargets];
+  if (!maskWorktree && !readOnlyWorktree && protectNodeModules && !assumeExisting) {
     const wtNodeModules = path.join(worktreeAbs, "node_modules");
     try {
       const nmStat = lstatSync(wtNodeModules);
       if (nmStat.isDirectory() && !nmStat.isSymbolicLink()) {
         args.push("--ro-bind", wtNodeModules, wtNodeModules);
+        reexposedRoots.push(wtNodeModules);
       }
     } catch {
       // node_modules 부재 시 무시
     }
   }
 
-  // 워크트리 .git 포인터/디렉터리를 맨 마지막에 읽기 전용으로 고정
-  if (assumeExisting || existsSync(dotGitAbs)) {
+  if (!maskWorktree && (assumeExisting || existsSync(dotGitAbs))) {
     args.push("--ro-bind", dotGitAbs, dotGitAbs);
+  }
+
+  // 5단계(최후미 절대 봉인): 모든 노출 및 node_modules 바인드가 끝난 맨 마지막에 비밀 경로 마스킹!
+  const mountedFinalTargets = new Set();
+  for (const spec of finalLeafHideSpecs) {
+    const { resolvedTarget, mountArgs } = resolveHideTargetAndArgs(spec.raw, assumeExisting);
+    if (!resolvedTarget || mountArgs.length === 0 || mountedFinalTargets.has(resolvedTarget)) {
+      continue;
+    }
+
+    if (!assumeExisting) {
+      const isUnderBaseTmpfs = uniqueBaseTmpfs.some(
+        (r) => resolvedTarget === r || resolvedTarget.startsWith(`${r}${path.sep}`)
+      );
+      const touchesReexposed = reexposedRoots.some(
+        (r) =>
+          resolvedTarget === r ||
+          resolvedTarget.startsWith(`${r}${path.sep}`) ||
+          r.startsWith(`${resolvedTarget}${path.sep}`)
+      );
+      // 이미 기본 tmpfs($HOME, /tmp, /run, /mnt/data/tmp 등)로 백지화되었고 재노출 경로와 무관하면 이미 ENOENT 비가시 상태
+      if (isUnderBaseTmpfs && !touchesReexposed) {
+        continue;
+      }
+    }
+
+    mountedFinalTargets.add(resolvedTarget);
+    args.push(...mountArgs);
   }
 
   args.push("--unshare-pid", "--unshare-ipc", "--unshare-uts");
   if (!shareNet) {
     args.push("--unshare-net");
   }
-  args.push("--die-with-parent", "--new-session", "--chdir", worktreeAbs, "--");
+  args.push("--die-with-parent", "--new-session", "--chdir", maskWorktree ? "/tmp" : worktreeAbs, "--");
   return args;
 }
 
@@ -582,11 +748,13 @@ export async function killProcessGroup(pid, graceMs = 1500) {
 /**
  * 시간·출력 바이트·프로세스 그룹 수명이 엄격히 제한된 단일 자식 프로세스를 실행한다.
  * 종료 시 비동기 그룹 정리 작업을 반드시 `await`로 완료 확인하고 `lingeringProcesses` 여부를 반환한다.
+ * `enableSecretFd3 === true`일 때는 동결 평가 부트스트랩 전용 비공개 fd 3 파이프를 열어 서명 봉투만 수집한다.
  *
  * @param {{
  *   argv: string[],
  *   cwd: string,
  *   env?: Record<string, string>,
+ *   extraInternalEnv?: Record<string, string>,
  *   stdinText?: string,
  *   maxStdinBytes?: number,
  *   timeoutMs: number,
@@ -594,6 +762,8 @@ export async function killProcessGroup(pid, graceMs = 1500) {
  *   maxStdoutBytes?: number,
  *   maxStderrBytes?: number,
  *   maxOutputBytes?: number,
+ *   maxFd3Bytes?: number,
+ *   enableSecretFd3?: boolean,
  *   failOnTruncation?: boolean,
  *   sandbox?: Parameters<typeof buildBwrapArgs>[0] | null,
  *   bwrapBin?: string,
@@ -603,11 +773,13 @@ export async function killProcessGroup(pid, graceMs = 1500) {
  *   signal: string | null,
  *   timedOut: boolean,
  *   truncated: boolean,
+ *   fd3Truncated: boolean,
  *   lingeringProcesses: boolean,
  *   killError: string | null,
  *   durationMs: number,
  *   stdout: string,
  *   stderr: string,
+ *   fd3Output: string,
  *   pid: number | null,
  *   argvResolved: string[],
  * }>}
@@ -628,11 +800,16 @@ export async function runBoundedProcess(spec) {
   const cwd = path.resolve(spec.cwd);
   const baseEnv = spec.env ?? buildMutationEnv();
   // 샌드박스 내부에서는 /tmp가 전용 tmpfs이므로 TMPDIR="/tmp"를 항상 보장
-  const env = spec.sandbox ? { ...baseEnv, TMPDIR: "/tmp" } : baseEnv;
+  const env = {
+    ...(spec.sandbox ? { ...baseEnv, TMPDIR: "/tmp" } : baseEnv),
+    ...(spec.extraInternalEnv || {}),
+  };
 
   const maxStdinBytes = spec.maxStdinBytes ?? DEFAULT_MAX_STDIN_BYTES;
   const maxStdoutBytes = spec.maxOutputBytes ?? spec.maxStdoutBytes ?? DEFAULT_MAX_STDOUT_BYTES;
   const maxStderrBytes = spec.maxOutputBytes ?? spec.maxStderrBytes ?? DEFAULT_MAX_STDERR_BYTES;
+  const maxFd3Bytes = spec.maxFd3Bytes ?? 512 * 1024;
+  const enableSecretFd3 = Boolean(spec.enableSecretFd3);
   const killGraceMs = spec.killGraceMs ?? 1500;
 
   const stdinBuf =
@@ -655,12 +832,13 @@ export async function runBoundedProcess(spec) {
     env,
     detached: true,
     shell: false,
-    stdio: ["pipe", "pipe", "pipe"],
+    stdio: enableSecretFd3 ? ["pipe", "pipe", "pipe", "pipe"] : ["pipe", "pipe", "pipe"],
   });
 
   const pid = typeof child.pid === "number" ? child.pid : null;
   let timedOut = false;
   let truncated = false;
+  let fd3Truncated = false;
   /** @type {Promise<{ lingering: boolean, killError: string | null }> | null} */
   let abortPromise = null;
 
@@ -670,6 +848,9 @@ export async function runBoundedProcess(spec) {
   /** @type {Buffer[]} */
   const errChunks = [];
   let errBytes = 0;
+  /** @type {Buffer[]} */
+  const fd3Chunks = [];
+  let fd3Bytes = 0;
 
   const triggerGroupAbort = () => {
     if (abortPromise) return;
@@ -711,6 +892,30 @@ export async function runBoundedProcess(spec) {
       if (spec.failOnTruncation) triggerGroupAbort();
     }
   });
+
+  const fd3Stream = enableSecretFd3 ? /** @type {any} */ (child.stdio[3]) : null;
+  if (fd3Stream && typeof fd3Stream.on === "function") {
+    fd3Stream.on("data", (/** @type {Buffer} */ chunk) => {
+      const remaining = maxFd3Bytes - fd3Bytes;
+      if (remaining > 0) {
+        if (chunk.length <= remaining) {
+          fd3Chunks.push(chunk);
+          fd3Bytes += chunk.length;
+        } else {
+          fd3Chunks.push(chunk.subarray(0, remaining));
+          fd3Bytes += remaining;
+          fd3Truncated = true;
+          triggerGroupAbort();
+        }
+      } else {
+        fd3Truncated = true;
+        triggerGroupAbort();
+      }
+    });
+    fd3Stream.on("error", () => {
+      // 무시
+    });
+  }
 
   child.stdin.on("error", () => {
     // 자식이 먼저 종료하여 발생하는 EPIPE 무시
@@ -781,11 +986,13 @@ export async function runBoundedProcess(spec) {
     signal,
     timedOut,
     truncated,
+    fd3Truncated,
     lingeringProcesses,
     killError,
     durationMs,
     stdout: Buffer.concat(outChunks).toString("utf8"),
     stderr: Buffer.concat(errChunks).toString("utf8"),
+    fd3Output: Buffer.concat(fd3Chunks).toString("utf8"),
     pid,
     argvResolved,
   };

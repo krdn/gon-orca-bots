@@ -13,6 +13,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -56,6 +57,7 @@ import {
   DEFAULT_MAX_TOTAL_PATCH_BYTES,
   formatKstTimestamp,
   readRsiLedger,
+  validateLedgerTransitions,
   verifyProgramLock,
 } from "./rsi-program.mjs";
 
@@ -560,6 +562,25 @@ export async function executeRsiRun(options) {
       ? path.resolve(options.holdoutDir)
       : programLock.holdoutSnapDir;
 
+    if (options.holdoutDir) {
+      const resolvedOptHoldout = existsSync(effectiveHoldoutDir)
+        ? realpathSync(effectiveHoldoutDir)
+        : effectiveHoldoutDir;
+      if (
+        resolvedOptHoldout === wtInfo.worktree ||
+        resolvedOptHoldout.startsWith(`${wtInfo.worktree}${path.sep}`) ||
+        wtInfo.worktree.startsWith(`${resolvedOptHoldout}${path.sep}`)
+      ) {
+        return {
+          ok: false,
+          exitCode: 2,
+          code: "EXTERNAL_PATH_OVERLAPS_WORKTREE",
+          error: `--holdout-dir('${effectiveHoldoutDir}')는 워크트리('${wtInfo.worktree}')와 중첩될 수 없습니다.`,
+          runId,
+        };
+      }
+    }
+
     // 변이 및 Train 평가에서 완전히 가려야 할 모든 Holdout 관련 경로 목록
     const allSecretHoldoutPaths = [
       ...new Set([
@@ -658,7 +679,7 @@ export async function executeRsiRun(options) {
       };
     }
 
-    // 6. 평가 명령 실행 클로저 (전용 result.json 우선, 단일 JSON 엄격 파싱, noiseRuns 전수 샘플 검증, Holdout 격리)
+    // 6. 평가 명령 실행 클로저 (비공개 fd 3 + 일회용 256-bit nonce 봉투 서명, subject/scorer 2단계 격리, 빈 기준선 metricIds 고정)
     let evalCallSeq = 0;
     /** @type {Set<string> | null} */
     let pinnedMetricIds = contract.evaluation.metricIds
@@ -667,125 +688,288 @@ export async function executeRsiRun(options) {
     /** @type {Record<string, number>} */
     let baselineMetricVector = {};
 
+    const replaceEvalPlaceholders = (rawArgv, captureFilePath = "") =>
+      rawArgv.map((arg) =>
+        String(arg)
+          .replaceAll("{EVAL_DIR}", programLock.evalDir)
+          .replaceAll("{HOLDOUT_DIR}", effectiveHoldoutDir)
+          .replaceAll("{OUT_DIR}", "/tmp")
+          .replaceAll("{CAPTURE_FILE}", captureFilePath)
+      );
+
+    /**
+     * 동결 부트스트랩(`__rsi_eval_bootstrap.mjs`)과 비공개 fd 3 + 일회용 256-bit `nonce` 채널로
+     * 채점 명령을 실행하고 서명이 검증된 단일 JSON 결과만 반환한다(Claude R1 = Astra M8).
+     */
+    const runSealedScorerProcess = async ({
+      resolvedArgv,
+      timeoutMs,
+      evalSandbox,
+      splitKind,
+      extraSafeEnv,
+    }) => {
+      const secretNonce = randomBytes(32).toString("hex");
+      const bin0 = String(resolvedArgv[0]);
+      const binBase = path.posix.basename(bin0.replace(/\\/g, "/")).toLowerCase();
+      const isNodeScorer = binBase === "node" || binBase === "nodejs";
+
+      let bootstrapArgv;
+      /** @type {Record<string, string>} */
+      let extraInternalEnv;
+
+      if (isNodeScorer) {
+        let scriptIdx = -1;
+        for (let i = 1; i < resolvedArgv.length; i += 1) {
+          if (!String(resolvedArgv[i]).startsWith("-")) {
+            scriptIdx = i;
+            break;
+          }
+        }
+        const nodeFlags = scriptIdx > 1 ? resolvedArgv.slice(1, scriptIdx) : [];
+        const targetAndArgs = scriptIdx >= 1 ? resolvedArgv.slice(scriptIdx) : [];
+        bootstrapArgv = [bin0, ...nodeFlags, programLock.bootstrapSnapPath];
+        extraInternalEnv = {
+          __RSI_FD3_NONCE: secretNonce,
+          __RSI_FD3_MODE: "node-import",
+          __RSI_FD3_TARGET_JSON: JSON.stringify(targetAndArgs),
+        };
+      } else {
+        bootstrapArgv = [process.execPath, programLock.bootstrapSnapPath];
+        extraInternalEnv = {
+          __RSI_FD3_NONCE: secretNonce,
+          __RSI_FD3_MODE: "spawn-sub",
+          __RSI_FD3_TARGET_JSON: JSON.stringify(resolvedArgv),
+        };
+      }
+
+      const evalEnv = buildMutationEnv({
+        kind: "eval",
+        extraFixed: {
+          RSI_SPLIT: splitKind,
+          ...(extraSafeEnv || {}),
+        },
+      });
+
+      const procRes = await runBoundedProcess({
+        argv: bootstrapArgv,
+        cwd: wtInfo.worktree,
+        env: evalEnv,
+        extraInternalEnv,
+        timeoutMs,
+        enableSecretFd3: true,
+        failOnTruncation: true,
+        sandbox: evalSandbox,
+        bwrapBin: sandboxCheck.bwrapBin,
+      });
+
+      if (
+        procRes.lingeringProcesses ||
+        Boolean(procRes.killError) ||
+        procRes.timedOut ||
+        procRes.exitCode !== 0 ||
+        procRes.signal ||
+        procRes.truncated ||
+        procRes.fd3Truncated
+      ) {
+        return null;
+      }
+
+      const rawFd3 = String(procRes.fd3Output || "").trim();
+      if (!rawFd3 || !rawFd3.startsWith("{") || !rawFd3.endsWith("}")) {
+        return null;
+      }
+
+      let envelope = null;
+      try {
+        envelope = JSON.parse(rawFd3);
+      } catch {
+        return null;
+      }
+
+      if (
+        !envelope ||
+        typeof envelope !== "object" ||
+        Array.isArray(envelope) ||
+        envelope.__rsiNonce !== secretNonce ||
+        typeof envelope.raw !== "string"
+      ) {
+        return null;
+      }
+
+      return parseStrictEvaluationJson(envelope.raw, splitKind);
+    };
+
     const invokeEvalSpec = async (spec, splitKind) => {
       const evalStart = performance.now();
       const runs = splitKind === "train" ? contract.evaluation.noiseRuns : 1;
       /** @type {Array<ReturnType<typeof parseStrictEvaluationJson>>} */
       const samples = [];
 
+      const failResult = () => ({
+        totalScore: 0,
+        deterministicScore: undefined,
+        hardGatesPassed: false,
+        lowestComponents: [],
+        components: [],
+        metricVector: {},
+      });
+
       for (let r = 0; r < runs; r += 1) {
         evalCallSeq += 1;
-        const outDir = path.join(evalOutRoot, `${splitKind}-${evalCallSeq}`);
-        mkdirSync(outDir, { recursive: true, mode: 0o700 });
-        const resultFilePath = path.join(outDir, "result.json");
 
-        const resolvedArgv = spec.argv.map((arg) =>
-          arg
-            .replaceAll("{EVAL_DIR}", programLock.evalDir)
-            .replaceAll("{HOLDOUT_DIR}", effectiveHoldoutDir)
-            .replaceAll("{OUT_DIR}", outDir)
-        );
-
-        const evalSandbox = useSandbox
-          ? splitKind === "holdout"
+        if (spec.subject && spec.scorer) {
+          // 2단계 물리 분리 모드:
+          // ① Subject: 읽기 전용 워크트리, 결과 채널 없음, Holdout 전수 은닉
+          const captureFilePath = path.join(evalOutRoot, `capture-${splitKind}-${evalCallSeq}.json`);
+          const subjArgv = replaceEvalPlaceholders(spec.subject.argv, "");
+          const subjSandbox = useSandbox
             ? {
                 worktree: wtInfo.worktree,
                 readOnlyWorktree: true,
-                shareNet: false,
-                runDir,
-                holdoutDir: null,
-                holdoutSnapDir: null,
-                externalHoldoutPaths: [],
-                roBinds: [
-                  programLock.evalDir,
-                  programLock.holdoutSnapDir,
-                  ...(existsSync(effectiveHoldoutDir) ? [effectiveHoldoutDir] : []),
-                  ...contract.frozen.externalPaths.filter((p) => existsSync(p)),
-                ],
-                writableExtra: [outDir],
-              }
-            : {
-                // Train 평가 시에는 Holdout 원본·스냅샷·외부 경로 전부를 마지막 봉인 단계에서 마스킹!
-                worktree: wtInfo.worktree,
-                readOnlyWorktree: true,
+                maskWorktree: false,
                 shareNet: false,
                 runDir,
                 holdoutDir: effectiveHoldoutDir,
                 holdoutSnapDir: programLock.holdoutSnapDir,
                 externalHoldoutPaths: allSecretHoldoutPaths,
                 roBinds: [programLock.evalDir],
-                writableExtra: [outDir],
+                writableExtra: [],
               }
-          : null;
+            : null;
 
-        const evalEnv = buildMutationEnv({
-          kind: "eval",
-          extraFixed: {
-            RSI_SPLIT: splitKind,
-            RSI_OUT_DIR: outDir,
-            RSI_EVAL_RESULT_FILE: resultFilePath,
-          },
-        });
+          const subjEnv = buildMutationEnv({
+            kind: "eval",
+            extraFixed: { RSI_SPLIT: splitKind, RSI_EVAL_STAGE: "subject" },
+          });
 
-        const procRes = await runBoundedProcess({
-          argv: resolvedArgv,
-          cwd: wtInfo.worktree,
-          env: evalEnv,
-          timeoutMs: spec.timeoutMs,
-          failOnTruncation: true,
-          sandbox: evalSandbox,
-          bwrapBin: sandboxCheck.bwrapBin,
-        });
+          const subjRes = await runBoundedProcess({
+            argv: subjArgv,
+            cwd: wtInfo.worktree,
+            env: subjEnv,
+            timeoutMs: spec.subject.timeoutMs,
+            failOnTruncation: true,
+            sandbox: subjSandbox,
+            bwrapBin: sandboxCheck.bwrapBin,
+          });
 
-        if (
-          procRes.lingeringProcesses ||
-          procRes.timedOut ||
-          procRes.exitCode !== 0 ||
-          procRes.signal
-        ) {
-          lastEvalDurationMs = +(performance.now() - evalStart).toFixed(2);
-          return {
-            totalScore: 0,
-            deterministicScore: undefined,
-            hardGatesPassed: false,
-            lowestComponents: [],
-            components: [],
-            metricVector: {},
-          };
-        }
-
-        // 전용 결과 파일(result.json)이 생성됐으면 우선 읽고, 없을 때만 비절단 단일 JSON stdout 허용
-        let rawPayloadText = "";
-        if (existsSync(resultFilePath)) {
-          try {
-            rawPayloadText = readRegularFileNoFollow(resultFilePath).buffer.toString("utf8");
-          } catch {
+          if (subjRes.lingeringProcesses || Boolean(subjRes.killError)) {
             lastEvalDurationMs = +(performance.now() - evalStart).toFixed(2);
-            return {
-              totalScore: 0,
-              deterministicScore: undefined,
-              hardGatesPassed: false,
-              lowestComponents: [],
-              components: [],
-              metricVector: {},
-            };
+            return failResult();
           }
+
+          const capturePayload = JSON.stringify({
+            exitCode: subjRes.exitCode,
+            signal: subjRes.signal,
+            timedOut: subjRes.timedOut,
+            truncated: subjRes.truncated,
+            durationMs: subjRes.durationMs,
+            stdout: subjRes.stdout,
+            stderr: subjRes.stderr,
+          });
+          writeFileSync(captureFilePath, `${capturePayload}\n`, { encoding: "utf8", mode: 0o444 });
+          chmodSync(captureFilePath, 0o444);
+
+          // ② Scorer: 워크트리 미마운트(maskWorktree: true -> --tmpfs <worktree>) 상태로 캡처 파일만 채점!
+          const scorerArgv = replaceEvalPlaceholders(spec.scorer.argv, captureFilePath);
+          const scorerSandbox = useSandbox
+            ? splitKind === "holdout"
+              ? {
+                  worktree: wtInfo.worktree,
+                  readOnlyWorktree: true,
+                  maskWorktree: true,
+                  shareNet: false,
+                  runDir,
+                  holdoutDir: null,
+                  holdoutSnapDir: null,
+                  externalHoldoutPaths: [],
+                  roBinds: [
+                    programLock.evalDir,
+                    captureFilePath,
+                    programLock.holdoutSnapDir,
+                    ...(existsSync(effectiveHoldoutDir) ? [effectiveHoldoutDir] : []),
+                    ...contract.frozen.externalPaths.filter((p) => existsSync(p)),
+                  ],
+                  writableExtra: [],
+                }
+              : {
+                  worktree: wtInfo.worktree,
+                  readOnlyWorktree: true,
+                  maskWorktree: true,
+                  shareNet: false,
+                  runDir,
+                  holdoutDir: effectiveHoldoutDir,
+                  holdoutSnapDir: programLock.holdoutSnapDir,
+                  externalHoldoutPaths: allSecretHoldoutPaths,
+                  roBinds: [programLock.evalDir, captureFilePath],
+                  writableExtra: [],
+                }
+            : null;
+
+          const parsedSample = await runSealedScorerProcess({
+            resolvedArgv: scorerArgv,
+            timeoutMs: spec.scorer.timeoutMs,
+            evalSandbox: scorerSandbox,
+            splitKind,
+            extraSafeEnv: {
+              RSI_EVAL_STAGE: "scorer",
+              RSI_SAMPLE_INDEX: String(r + 1),
+              RSI_SUBJECT_CAPTURE_FILE: captureFilePath,
+            },
+          });
+
+          if (!parsedSample) {
+            lastEvalDurationMs = +(performance.now() - evalStart).toFixed(2);
+            return failResult();
+          }
+          samples.push(parsedSample);
         } else {
-          if (procRes.truncated) {
-            lastEvalDurationMs = +(performance.now() - evalStart).toFixed(2);
-            return {
-              totalScore: 0,
-              deterministicScore: undefined,
-              hardGatesPassed: false,
-              lowestComponents: [],
-              components: [],
-              metricVector: {},
-            };
-          }
-          rawPayloadText = procRes.stdout;
-        }
+          // 단일 argv 모드: 쓰기 가능 공유 디렉터리 마운트 제거 + 비공개 fd 3 nonce 서명 부트스트랩 강제!
+          const resolvedArgv = replaceEvalPlaceholders(/** @type {string[]} */ (spec.argv), "");
+          const evalSandbox = useSandbox
+            ? splitKind === "holdout"
+              ? {
+                  worktree: wtInfo.worktree,
+                  readOnlyWorktree: true,
+                  shareNet: false,
+                  runDir,
+                  holdoutDir: null,
+                  holdoutSnapDir: null,
+                  externalHoldoutPaths: [],
+                  roBinds: [
+                    programLock.evalDir,
+                    programLock.holdoutSnapDir,
+                    ...(existsSync(effectiveHoldoutDir) ? [effectiveHoldoutDir] : []),
+                    ...contract.frozen.externalPaths.filter((p) => existsSync(p)),
+                  ],
+                  writableExtra: [],
+                }
+              : {
+                  worktree: wtInfo.worktree,
+                  readOnlyWorktree: true,
+                  shareNet: false,
+                  runDir,
+                  holdoutDir: effectiveHoldoutDir,
+                  holdoutSnapDir: programLock.holdoutSnapDir,
+                  externalHoldoutPaths: allSecretHoldoutPaths,
+                  roBinds: [programLock.evalDir],
+                  writableExtra: [],
+                }
+            : null;
 
-        samples.push(parseStrictEvaluationJson(rawPayloadText, splitKind));
+          const parsedSample = await runSealedScorerProcess({
+            resolvedArgv,
+            timeoutMs: spec.timeoutMs,
+            evalSandbox,
+            splitKind,
+            extraSafeEnv: { RSI_SAMPLE_INDEX: String(r + 1) },
+          });
+
+          if (!parsedSample) {
+            lastEvalDurationMs = +(performance.now() - evalStart).toFixed(2);
+            return failResult();
+          }
+          samples.push(parsedSample);
+        }
       }
 
       lastEvalDurationMs = +(performance.now() - evalStart).toFixed(2);
@@ -823,31 +1007,17 @@ export async function executeRsiRun(options) {
         }
       }
 
-      // 전수 샘플 지표 집합 일치 및 pinnedMetricIds 불변성 검증
+      // 전수 샘플 지표 집합 일치 및 pinnedMetricIds 불변성 검증 (Astra M2: 빈 집합 []도 그대로 고정!)
       if (splitKind === "train") {
         const firstKeys = Object.keys(samples[0].metricVector).sort();
-        if (!pinnedMetricIds) {
-          if (firstKeys.length > 0) {
-            pinnedMetricIds = new Set(firstKeys);
-          }
+        if (pinnedMetricIds === null) {
+          pinnedMetricIds = new Set(firstKeys);
         }
         for (const s of samples) {
           const curKeys = Object.keys(s.metricVector).sort();
-          if (pinnedMetricIds) {
-            const sameLen = curKeys.length === pinnedMetricIds.size;
-            const allMatch = sameLen && curKeys.every((k) => pinnedMetricIds?.has(k));
-            if (!allMatch) {
-              return {
-                totalScore: 0,
-                deterministicScore: undefined,
-                hardGatesPassed: false,
-                failedGates: ["METRIC_SET_CHANGED"],
-                lowestComponents: samples[0].lowestComponents,
-                components: samples[0].components,
-                metricVector: s.metricVector,
-              };
-            }
-          } else if (curKeys.length !== firstKeys.length || curKeys.some((k, idx) => k !== firstKeys[idx])) {
+          const sameLen = curKeys.length === pinnedMetricIds.size;
+          const allMatch = sameLen && curKeys.every((k) => pinnedMetricIds?.has(k));
+          if (!allMatch) {
             return {
               totalScore: 0,
               deterministicScore: undefined,
@@ -925,6 +1095,10 @@ export async function executeRsiRun(options) {
           holdoutDir: effectiveHoldoutDir,
           holdoutSnapDir: programLock.holdoutSnapDir,
           externalHoldoutPaths: allSecretHoldoutPaths,
+          authRoBinds:
+            contract.mutation.adapter === "agent-cli"
+              ? contract.mutation.authRoBinds || []
+              : [],
           roBinds: [...new Set(extraMutRoBinds)],
         }
       : null;
@@ -1021,6 +1195,7 @@ export async function executeRsiRun(options) {
         cumulativeHoldoutTolerance: contract.budget.cumulativeHoldoutTolerance,
         requireHoldout: Boolean(contract.evaluation.holdout),
         requireDeterministicGain: contract.evaluation.requireDeterministicGain,
+        requireGuard: true,
         scopeFence: {
           allowedPatterns: contract.scope.allowedPatterns,
           forbiddenPatterns: programLock.effectiveForbiddenPatterns,
@@ -1331,24 +1506,28 @@ export function verifyRunDirectory(options) {
     }
   }
 
-  // 원장 필수 존재 및 패치 무결성 검사 (Astra M5)
+  // 원장 필수 존재 · 상태 전이(`validateLedgerTransitions`) · 패치 무결성 검사 (Astra M3 & M5)
   if (!existsSync(ledgerPath)) {
     if (!options.allowMissingLedger) {
       issues.push(`필수 실행 원장(ledger.jsonl)이 존재하지 않습니다: ${ledgerPath}`);
     }
   } else {
-    const { records, corruptLines } = readRsiLedger(ledgerPath);
-    if (corruptLines > 0) {
-      issues.push(`원장에 손상된 JSONL 행이 ${corruptLines}건 존재합니다.`);
-    }
-    const startRecs = records.filter((r) => r.type === "run_start");
-    if (startRecs.length !== 1) {
-      issues.push(`원장 내 유효한 단일 run_start 레코드가 없습니다(발견=${startRecs.length}건).`);
-    } else if (lockData?.lockSha256 && startRecs[0].lockSha256 !== lockData.lockSha256) {
-      issues.push("원장 run_start.lockSha256과 program.lock.json이 일치하지 않습니다.");
+    const parsedLedger = readRsiLedger(ledgerPath);
+    const transCheck = validateLedgerTransitions(parsedLedger);
+    if (!transCheck.valid) {
+      issues.push(transCheck.reason);
+    } else {
+      if (lockData?.runId && transCheck.runId !== lockData.runId) {
+        issues.push(
+          `원장 runId(${transCheck.runId})와 program.lock.json runId(${lockData.runId})가 일치하지 않습니다.`
+        );
+      }
+      if (lockData?.lockSha256 && transCheck.startRec?.lockSha256 !== lockData.lockSha256) {
+        issues.push("원장 run_start.lockSha256과 program.lock.json이 일치하지 않습니다.");
+      }
     }
 
-    for (const rec of records) {
+    for (const rec of parsedLedger.records) {
       if (rec.type === "iteration" && rec.patchPath && rec.patchSha256) {
         const absPatch = path.join(runDir, rec.patchPath);
         try {
