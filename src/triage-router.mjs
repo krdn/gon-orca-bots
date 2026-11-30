@@ -16,6 +16,8 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
+  GENERIC_FLEET_BOTS,
+  GON_STOCK03_FLEET_BOTS,
   GON_STOCK03_KIS_LOCK_PATH,
   SHARED_FLEET_BOTS,
   resolveExclusiveLockPath,
@@ -269,7 +271,14 @@ export function normalizeProfile(rawProfile) {
     typeof rawProfile.project === "string" && rawProfile.project.trim()
       ? rawProfile.project.trim()
       : DEFAULT_PROFILE_NAME;
-  const isStock03 = project === "gon-stock03";
+  const explicitCanonical =
+    typeof rawProfile.canonicalRepoKey === "string" && rawProfile.canonicalRepoKey.trim()
+      ? rawProfile.canonicalRepoKey.trim().toLowerCase()
+      : null;
+  // 동명 타 조직 저장소(예: other-org/gon-stock03)가 금융 프로파일이나 KIS 잠금을 우회 점유하지 못하도록 canonicalRepoKey까지 검증한다.
+  const isStock03 =
+    project === "gon-stock03" && (!explicitCanonical || explicitCanonical === "krdn/gon-stock03");
+  const isPresetTemplate = project === "standard-web-docker" || project === "minimal-3bot";
   // 타 프로젝트에 KIS 주식 문구·경로가 오염되지 않도록 중립 기본 프로파일(standard-web-docker)을 상속한다.
   const base = isStock03
     ? BUILTIN_PROFILES[DEFAULT_PROFILE_NAME]
@@ -288,6 +297,19 @@ export function normalizeProfile(rawProfile) {
         ? rawProfile.exclusiveLockKey.trim()
         : null;
 
+  const fallbackFleet = isStock03
+    ? GON_STOCK03_FLEET_BOTS
+    : isPresetTemplate
+      ? {
+          orchestrator: `bot:${project}-orchestrator`,
+          core: `bot:${project}-core`,
+          ui: `bot:${project}-ui`,
+          reviewer: `bot:${project}-reviewer`,
+          ops: `bot:${project}-ops`,
+          optimizer: GENERIC_FLEET_BOTS.optimizer,
+        }
+      : GENERIC_FLEET_BOTS;
+
   const hasExplicitBots = Boolean(
     rawProfile.bots && typeof rawProfile.bots === "object" && !Array.isArray(rawProfile.bots)
   );
@@ -295,27 +317,22 @@ export function normalizeProfile(rawProfile) {
   const bots = hasExplicitBots
     ? {
         orchestrator:
-          rawBots.orchestrator !== undefined ? rawBots.orchestrator : `bot:${project}-orchestrator`,
-        core: rawBots.core !== undefined ? rawBots.core : `bot:${project}-core`,
-        ui: rawBots.ui !== undefined ? rawBots.ui : `bot:${project}-ui`,
-        reviewer: rawBots.reviewer !== undefined ? rawBots.reviewer : `bot:${project}-reviewer`,
-        ops: rawBots.ops !== undefined ? rawBots.ops : `bot:${project}-ops`,
+          rawBots.orchestrator !== undefined ? rawBots.orchestrator : fallbackFleet.orchestrator,
+        core: rawBots.core !== undefined ? rawBots.core : fallbackFleet.core,
+        ui: rawBots.ui !== undefined ? rawBots.ui : fallbackFleet.ui,
+        reviewer: rawBots.reviewer !== undefined ? rawBots.reviewer : fallbackFleet.reviewer,
+        ops: rawBots.ops !== undefined ? rawBots.ops : fallbackFleet.ops,
         optimizer:
-          rawBots.optimizer !== undefined ? rawBots.optimizer : SHARED_FLEET_BOTS.optimizer,
+          rawBots.optimizer !== undefined ? rawBots.optimizer : GENERIC_FLEET_BOTS.optimizer,
       }
-    : isStock03
-      ? {
-          ...BUILTIN_PROFILES["gon-stock03"].bots,
-          optimizer: SHARED_FLEET_BOTS.optimizer,
-        }
-      : {
-          orchestrator: SHARED_FLEET_BOTS.orchestrator,
-          core: SHARED_FLEET_BOTS.core,
-          ui: SHARED_FLEET_BOTS.ui,
-          reviewer: SHARED_FLEET_BOTS.reviewer,
-          ops: SHARED_FLEET_BOTS.ops,
-          optimizer: SHARED_FLEET_BOTS.optimizer,
-        };
+    : {
+        orchestrator: fallbackFleet.orchestrator,
+        core: fallbackFleet.core,
+        ui: fallbackFleet.ui,
+        reviewer: fallbackFleet.reviewer,
+        ops: fallbackFleet.ops,
+        optimizer: fallbackFleet.optimizer,
+      };
 
   const rawDesc =
     rawProfile.descriptions && typeof rawProfile.descriptions === "object"
@@ -365,7 +382,7 @@ export function normalizeProfile(rawProfile) {
     exclusiveLockPath = rawProfile.exclusiveLockPath.trim();
   } else if (exclusiveLockKey) {
     try {
-      exclusiveLockPath = resolveExclusiveLockPath(project, exclusiveLockKey);
+      exclusiveLockPath = resolveExclusiveLockPath(project, exclusiveLockKey, explicitCanonical);
     } catch {
       exclusiveLockPath = null;
     }
@@ -1128,26 +1145,31 @@ export function runTriage(inputState, options = {}) {
         return buildFailClosedResult(resolvedCtx.error, "unverified");
       }
 
-      if (!resolvedCtx.explicit || resolvedCtx.slug === "gon-stock03") {
+      if (!resolvedCtx.explicit || resolvedCtx.canonicalRepoKey === "krdn/gon-stock03") {
         profile = loadProfile({ profile: "gon-stock03", profilesDir: options.profilesDir });
       } else {
-        // 사용자 정의 profiles/<slug>.json 파일이 있으면 우선 사용하고, 없으면 동적 스캔 프로파일 또는 중립 공유 프로파일을 사용한다.
+        // 사용자 정의 profiles/<slug>.json 파일이 있으면 우선 사용한다(단, 동명 외부 저장소가 gon-stock03.json을 읽지 못하도록 차단).
         let customLoaded = null;
-        const candidateDirs = [
-          ...(options.profilesDir ? [path.resolve(options.profilesDir)] : []),
-          path.resolve(__dirname, "..", "profiles"),
-          path.resolve(__dirname, "profiles"),
-        ];
-        for (const dir of candidateDirs) {
-          const safeFile = resolveSafeProfileFile(path.join(dir, `${resolvedCtx.slug}.json`), dir);
-          if (safeFile) {
-            const rawJson = JSON.parse(readFileSync(safeFile, "utf8"));
-            customLoaded = normalizeProfile({
-              canonicalRepoKey: resolvedCtx.canonicalRepoKey,
-              repoPath: resolvedCtx.repoPath,
-              ...rawJson,
-            });
-            break;
+        if (resolvedCtx.slug !== "gon-stock03") {
+          const candidateDirs = [
+            ...(options.profilesDir ? [path.resolve(options.profilesDir)] : []),
+            path.resolve(__dirname, "..", "profiles"),
+            path.resolve(__dirname, "profiles"),
+          ];
+          for (const dir of candidateDirs) {
+            const safeFile = resolveSafeProfileFile(
+              path.join(dir, `${resolvedCtx.slug}.json`),
+              dir
+            );
+            if (safeFile) {
+              const rawJson = JSON.parse(readFileSync(safeFile, "utf8"));
+              customLoaded = normalizeProfile({
+                canonicalRepoKey: resolvedCtx.canonicalRepoKey,
+                repoPath: resolvedCtx.repoPath,
+                ...rawJson,
+              });
+              break;
+            }
           }
         }
 

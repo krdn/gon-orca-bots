@@ -1,8 +1,8 @@
-# gon-orca-bots (v2.0.0)
+# gon-orca-bots (v2.1.0)
 
-Orca 다중 에이전트 환경을 위한 **멀티프로젝트 범용 자율 에이전트 오케스트레이션 · 이종 가문 교차검증 · 다중 언어(TS/Rust/Docker) 스칼라 정량 평가 · 재귀적 자가 개선(RSI) 코어 프레임워크**입니다.
+Orca 다중 에이전트 환경을 위한 **멀티프로젝트 분리형 자율 에이전트 오케스트레이션 · 이종 가문 교차검증 · 다중 언어(TS/Rust/Docker) 스칼라 정량 평가 · 재귀적 자가 개선(RSI) 코어 프레임워크**입니다.
 
-단일 프로젝트 전용 봇 구성을 넘어, **하나의 정예 공유 역할 봇 군단(`orchestrator` · `core` · `ui` · `reviewer` · `ops` · `decision-arbiter` · `orca-optimizer` + 금융 전용 `analyst`)**이 `gon-stock03`, `orca-chat-tts`, `gon-orca-bots`, 그리고 고성능 **TypeScript/React + Rust(Cargo/Axum/SQLx) + Docker(`192.168.0.5` 배포 표준)** 웹 서비스들을 **세션·원장·잠금 충돌 없이 동시에 운영**할 수 있도록 외부 패키지 의존성 `0개`의 표준 Node.js 모듈 12종으로 구현했습니다.
+`Claude Opus 5.5` × `GPT-6.2 Astra` 2차 블라인드 교차 검토 합의를 통해 **금융 도메인 전용 6봇(`gon-stock03-*`)**과 **비금융 전 프로젝트 범용 중립 4봇(`dev-orchestrator · dev-core · dev-ui · dev-reviewer`, `ops: null → dev-core` 폴백)** 및 **전체 공용 3봇(`생성봇 · decision-arbiter · orca-optimizer`)**의 **13봇 물리 분리 아키텍처(`v2.1.0`)**를 완성했습니다. 이를 통해 금융 KIS/원장 규칙과 범용 TS/React·Rust(Cargo/Axum/SQLx)·Docker(`192.168.0.5`) 규칙 간의 프롬프트 오염과 GitHub 이벤트 이중 발화를 원천 차단합니다.
 
 ---
 

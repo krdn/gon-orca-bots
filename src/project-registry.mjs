@@ -47,17 +47,33 @@ const IGNORED_SCAN_DIRS = new Set([
   "coverage",
 ]);
 
-/** 단일 정예 공유 봇 군단 주소 (기존 이름 · 불변 UUID · 신규 optimizer 포함) */
-export const SHARED_FLEET_BOTS = Object.freeze({
+/** 금융 도메인 전용 `gon-stock03` 6봇 군단 주소 (`krdn/gon-stock03` 전용) */
+export const GON_STOCK03_FLEET_BOTS = Object.freeze({
   orchestrator: "bot:gon-stock03-orchestrator",
   core: "bot:gon-stock03-core",
   ui: "bot:gon-stock03-ui",
   reviewer: "bot:gon-stock03-reviewer",
   ops: "bot:gon-stock03-ops",
+  analyst: "bot:gon-stock03-analyst",
   optimizer: "bot:orca-optimizer",
   arbiter: "bot:decision-arbiter",
   factory: "bot:생성봇",
 });
+
+/** 비주식 모든 소프트웨어 프로젝트용 범용 중립 4봇 정예 군단 (`ops: null` → `dev-core` 자동 폴백) */
+export const GENERIC_FLEET_BOTS = Object.freeze({
+  orchestrator: "bot:dev-orchestrator",
+  core: "bot:dev-core",
+  ui: "bot:dev-ui",
+  reviewer: "bot:dev-reviewer",
+  ops: null,
+  optimizer: "bot:orca-optimizer",
+  arbiter: "bot:decision-arbiter",
+  factory: "bot:생성봇",
+});
+
+/** 하위 호환 별칭 (범용 기본 군단) */
+export const SHARED_FLEET_BOTS = GENERIC_FLEET_BOTS;
 
 /** `gon-stock03` 전용 물리 잠금 파일 절대 상수 (슬러그 조합 금지) */
 export const GON_STOCK03_KIS_LOCK_PATH = "/tmp/gon-stock03-kis.lock";
@@ -209,9 +225,11 @@ export function buildSafeExecEnv(sourceEnv = process.env, policy = DEFAULT_SAFE_
  * @param {string | null | undefined} exclusiveLockKey
  * @returns {string | null}
  */
-export function resolveExclusiveLockPath(projectSlug, exclusiveLockKey) {
+export function resolveExclusiveLockPath(projectSlug, exclusiveLockKey, canonicalRepoKey) {
   const slug = validateProjectSlug(projectSlug);
-  if (slug === "gon-stock03") {
+  const normCanonical =
+    typeof canonicalRepoKey === "string" ? canonicalRepoKey.trim().toLowerCase() : "";
+  if (slug === "gon-stock03" && (!normCanonical || normCanonical === "krdn/gon-stock03")) {
     return GON_STOCK03_KIS_LOCK_PATH;
   }
   if (!exclusiveLockKey || typeof exclusiveLockKey !== "string" || !exclusiveLockKey.trim()) {
@@ -222,7 +240,11 @@ export function resolveExclusiveLockPath(projectSlug, exclusiveLockKey) {
     .toLowerCase()
     .replace(/[^a-z0-9._-]/g, "-")
     .slice(0, 48);
-  return `/tmp/orca-lock-${slug}-${cleanLock}.lock`;
+  const nsPrefix =
+    normCanonical && normCanonical.includes("/") && !normCanonical.startsWith("local/")
+      ? normCanonical.replace("/", "--").replace(/[^a-z0-9._-]/g, "-")
+      : slug;
+  return `/tmp/orca-lock-${nsPrefix}-${cleanLock}.lock`;
 }
 
 /**
@@ -657,15 +679,15 @@ export function scanProjectDirectory(repoPath, options = {}) {
     composeFiles,
     criticalDomainKey: "security_infra_db",
     exclusiveLockKey,
-    exclusiveLockPath: resolveExclusiveLockPath(slug, exclusiveLockKey),
+    exclusiveLockPath: resolveExclusiveLockPath(slug, exclusiveLockKey, canonicalRepoKey),
     verifyCommands,
     bots: {
-      orchestrator: SHARED_FLEET_BOTS.orchestrator,
-      core: SHARED_FLEET_BOTS.core,
-      ui: hasReactOrWebUi ? SHARED_FLEET_BOTS.ui : null,
-      reviewer: SHARED_FLEET_BOTS.reviewer,
-      ops: SHARED_FLEET_BOTS.ops,
-      optimizer: SHARED_FLEET_BOTS.optimizer,
+      orchestrator: GENERIC_FLEET_BOTS.orchestrator,
+      core: GENERIC_FLEET_BOTS.core,
+      ui: hasReactOrWebUi ? GENERIC_FLEET_BOTS.ui : null,
+      reviewer: GENERIC_FLEET_BOTS.reviewer,
+      ops: GENERIC_FLEET_BOTS.ops,
+      optimizer: GENERIC_FLEET_BOTS.optimizer,
     },
     descriptions: {
       criticalDomain: `인증·권한·보안, DB 스키마·마이그레이션${hasRust ? "(SQLx/Cargo build.rs 포함)" : ""}, 호스트 볼륨(./data, ./volumes), Docker/Compose 설정, .env 비밀정보 및 192.168.0.5 운영 배포 경계`,
@@ -824,7 +846,7 @@ export function resolveProjectContext(inputState, options = {}) {
     if (!registered && cur.registered) registered = cur.registered;
   }
 
-  if (registered && registered.slug === "gon-stock03") {
+  if (registered && registered.canonicalRepoKey === "krdn/gon-stock03") {
     return {
       ok: true,
       explicit: true,

@@ -3,18 +3,18 @@ name: gon-orca-bots
 description: krdn/gon-orca-bots v2.0 프레임워크의 12종 모듈(멀티프로젝트 Zero-Config 스택 레지스트리, 동적 트리아지 라우팅, 네임스페이스 의사결정 게이트, 계층형 인간 안목 원장, 범용 TS/Rust/Docker 및 금융 스칼라 정량 평가, RSI Keep-or-Revert 자동 등반, 장후 동기화, 자동화 사전 검사, 토큰·위생 감사)을 실행·점검·온보딩할 때 사용한다. "멀티프로젝트 라우팅", "스택 스캔", "Docker 포트 점검", "범용 평가기", "토큰 감사", "위생 점검", "트리아지 라우터", "의사결정 게이트", "취향 원장", "Taste Ledger", "RSI 등반", "힐클라이밍", "장전 브리핑 채점", "orca-optimizer", "gon-orca-bots" 요청 시 사용.
 ---
 
-# gon-orca-bots v2.0 멀티프로젝트 통합 운영 스킬
+# gon-orca-bots v2.1 멀티프로젝트 통합 운영 스킬
 
-`krdn/gon-orca-bots`(`~/orca/projects/gon-orca-bots`, `v2.0.0`)의 **12종 실행 모듈**을 표준 CLI로 호출해 단일 정예 공유 봇 군단(`orchestrator`, `core`, `ui`, `reviewer`, `ops`, `decision-arbiter`, `orca-optimizer` + 금융 전용 `analyst`)이 여러 프로젝트(`gon-stock03`, `orca-chat-tts`, `gon-orca-bots`, TS/React·Rust/Cargo/Axum/SQLx·Docker 웹 서비스)를 충돌 없이 동시 운영하도록 제어한다.
+`krdn/gon-orca-bots`(`~/orca/projects/gon-orca-bots`, 중립 배포 경로 `~/.local/opt/gon-orca-bots`, `v2.1.0`)의 **12종 실행 모듈**을 표준 CLI로 호출해 **범용 중립 4봇 군단(`dev-orchestrator`, `dev-core`, `dev-ui`, `dev-reviewer`)**, **금융 전용 6봇 군단(`gon-stock03-*`)**, **전 프로젝트 공용 3봇(`decision-arbiter`, `orca-optimizer`, `생성봇`)** 총 13봇 생태계를 무충돌로 운영한다.
 
-## 1. 핵심 원칙 및 멀티프로젝트 격리 불변식
+## 1. 핵심 원칙 및 군단 분리 불변식
 
-- **기본 루트**: `~/orca/projects/gon-orca-bots` (런타임 동기화 배포본: `~/.local/opt/gon-stock03-bot`, `~/.local/opt/decision-arbiter`)
-- **무의존성 · 저토큰**: 외부 npm 패키지 `0개`(순수 Node.js `>=20.0.0`), 자동화·봇 파이프라인에서는 항상 `--compact` 플래그를 우선 사용한다.
+- **기본 루트**: `~/orca/projects/gon-orca-bots` (중립 런타임 심볼릭 링크: `~/.local/opt/gon-orca-bots` → `~/.local/opt/gon-stock03-bot`, 위원회: `~/.local/opt/decision-arbiter`)
+- **무의존성 · 상시 유휴 토큰 `0`**: 외부 npm 패키지 `0개`(순수 Node.js `>=20.0.0`), 신규 범용 4봇은 `look-around --off` 및 자체 `cron 0건`으로 유휴 비용 `0`을 유지한다.
 - **멀티프로젝트 4대 안전 불변식**:
-  1. **무경합 세션 분리**: `gon-stock03` 외 타 저장소 안건은 `Home Chat` 조회 없이 처음부터 무조건 `--chat new` + 제목·Item 접두사 `[<slug>]`로 분리 발송한다.
-  2. **구조화 단서 전용 & 단일 잠금 보존**: 자유 텍스트 URL은 라우팅에 쓰지 않으며, `gon-stock03` 4종 표기는 항상 `/tmp/gon-stock03-kis.lock` 상수로 귀속되고 타 저장소는 `/tmp/orca-lock-<slug>-<lockKey>.lock`으로 분리된다.
-  3. **오프라인 검증 환경 (`192.168.0.5` 운영 DB 격리)**: 검증 명령 실행 시 `buildSafeExecEnv`로 `SQLX_OFFLINE=true`를 강제하고 `DATABASE_URL`·`*_TOKEN`·`INFISICAL_*`·`KIS_*` 환경변수를 제거한다.
+  1. **물리적 군단 이원화 (`GON_STOCK03_FLEET_BOTS` vs `GENERIC_FLEET_BOTS`)**: 오직 `canonicalRepoKey === "krdn/gon-stock03"`만 금융 6봇과 `/tmp/gon-stock03-kis.lock`을 사용하며, 그 외 모든 저장소(`orca-chat-tts`, `gon-orca-bots`, 신규 TS/Rust/Docker 서비스)는 `bot:dev-*` 범용 4봇(`ops: null → dev-core` 폴백)과 `--chat new` + `[<slug>]` 세션으로 배정된다.
+  2. **명시 저장소 ID 허용목록 기반 이벤트 분리**: GitHub 이벤트 자동화는 `in=workspace` 대신 비금융 저장소 ID 허용목록(`1474543976`, `1476186472`, ...)을 사용해 `gon-stock03`(`1457793681`)과의 이중 발화를 0토큰으로 차단한다.
+  3. **오프라인 검증 환경 & CI 미구축 가드**: `verifyCommands` 실행 시 `SQLX_OFFLINE=true` 및 `DATABASE_URL`/토큰 제거로 `192.168.0.5` 운영 DB 접촉을 차단하며, 원격 CI가 없는 저장소 PR은 `dev-reviewer`가 무검증 PASS 대신 격리 오프라인 검증을 1회 직접 수행한다.
   4. **인라인 시각 카드**: `ORCA_CHAT_SCRATCH_DIR`가 설정된 Orca 채팅 보고 시 `/opt/Orca/resources/native-chat-visuals/skills/orca-chat-visuals/SKILL.md` 규격의 HTML 시각 카드를 함께 제공한다.
 
 ## 2. 작업별 실행 명령 (12종 모듈)

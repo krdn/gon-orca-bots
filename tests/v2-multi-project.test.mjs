@@ -8,6 +8,8 @@ import test from "node:test";
 import { appendDecisionLog } from "../src/arbiter-eval.mjs";
 import { runDecisionGate } from "../src/decision-gate.mjs";
 import {
+  GENERIC_FLEET_BOTS,
+  GON_STOCK03_FLEET_BOTS,
   GON_STOCK03_KIS_LOCK_PATH,
   SHARED_FLEET_BOTS,
   buildSafeExecEnv,
@@ -27,8 +29,8 @@ import {
   loadTasteEntries,
   recordTasteDecision,
 } from "../src/taste-ledger.mjs";
-import { auditDecisionLedgers } from "../src/token-audit.mjs";
-import { loadProfile, parseCliArgs, runTriage } from "../src/triage-router.mjs";
+import { auditDecisionLedgers, classifyAntigravityRole } from "../src/token-audit.mjs";
+import { loadProfile, normalizeProfile, parseCliArgs, runTriage } from "../src/triage-router.mjs";
 import {
   evaluateUniversalProject,
   inspectComposeContent,
@@ -218,9 +220,13 @@ test("v2-4. Rust Cargo 워크스페이스 + React/TS 서브패키지 + Docker �
 
     assert.equal(scanned.project, "nexus-platform");
     assert.deepEqual(scanned.detectedStacks, ["rust", "node-ts", "web-ui", "docker"]);
-    assert.equal(scanned.exclusiveLockPath, "/tmp/orca-lock-nexus-platform-singledeployordblock.lock");
+    assert.equal(
+      scanned.exclusiveLockPath,
+      "/tmp/orca-lock-krdn--nexus-platform-singledeployordblock.lock"
+    );
     assert.equal(scanned.bots.core, SHARED_FLEET_BOTS.core);
     assert.equal(scanned.bots.ui, SHARED_FLEET_BOTS.ui);
+    assert.equal(scanned.bots.ops, null);
     assert.equal(scanned.bots.optimizer, SHARED_FLEET_BOTS.optimizer);
     assert.equal(/KIS/.test(scanned.descriptions.criticalDomain), false);
 
@@ -260,15 +266,15 @@ test("v2-4. Rust Cargo 워크스페이스 + React/TS 서브패키지 + Docker �
     );
     assert.equal(rustCritical.ok, true);
     assert.equal(rustCritical.profile, "nexus-platform");
-    assert.equal(rustCritical.decision.targetBot, "bot:gon-stock03-core");
-    assert.equal(rustCritical.decision.reviewBot, "bot:gon-stock03-reviewer");
+    assert.equal(rustCritical.decision.targetBot, "bot:dev-core");
+    assert.equal(rustCritical.decision.reviewBot, "bot:dev-reviewer");
     assert.equal(rustCritical.decision.primaryWorker?.model, "gemini-4-carbon-high");
     assert.equal(rustCritical.decision.reviewWorker?.model, "claude-opus-5-5-high");
     assert.equal(rustCritical.decision.singleKisSessionLock, false);
     assert.equal(rustCritical.decision.exclusiveResourceLock, true);
     assert.ok(rustCritical.decision.verifyCommands.length >= 4);
 
-    // 서브패키지 UI 경로 -> 공유 UI 봇 + Orca 브라우저 실측 배정
+    // 서브패키지 UI 경로 -> 범용 dev-ui 봇 + Orca 브라우저 실측 배정
     const webUi = runTriage(
       {
         repoPath: repoDir,
@@ -278,7 +284,7 @@ test("v2-4. Rust Cargo 워크스페이스 + React/TS 서브패키지 + Docker �
       { baseRef: "HEAD", trustedRoots: [tmpBase], jevBin: "/nonexistent/jev" }
     );
     assert.equal(webUi.ok, true);
-    assert.equal(webUi.decision.targetBot, "bot:gon-stock03-ui");
+    assert.equal(webUi.decision.targetBot, "bot:dev-ui");
     assert.equal(webUi.decision.useOrcaBrowser, true);
   } finally {
     await rm(tmpBase, { recursive: true, force: true });
@@ -711,4 +717,62 @@ test("v2-8. rsi-climber는 더러운 워킹트리 시작, 확장 금지 패턴(.
   } finally {
     await rm(tmpRepo, { recursive: true, force: true });
   }
+});
+
+test("v2-9. v2.1 군단 이원화: 동명 타 조직 저장소 우회 차단, ops=null->dev-core 폴백, 부분 bots 보완 및 token-audit dev-* 우선 귀속을 보장한다", () => {
+  // 1) 정식 krdn/gon-stock03은 금융 전용 군단 + 고정 KIS 잠금으로 귀속
+  const stockPr = runTriage(
+    { repo: "krdn/gon-stock03", event: "pr_opened", files: ["server/kis.ts"] },
+    { jevBin: "/nonexistent/jev" }
+  );
+  assert.equal(stockPr.decision.targetBot, GON_STOCK03_FLEET_BOTS.core);
+  assert.equal(stockPr.decision.reviewBot, GON_STOCK03_FLEET_BOTS.reviewer);
+  assert.equal(stockPr.decision.exclusiveLockPath, GON_STOCK03_KIS_LOCK_PATH);
+
+  // 2) 동명 타 조직 저장소(other-org/gon-stock03)는 절대 금융 프로파일·KIS 잠금으로 빠지지 않고 범용 dev-* 군단으로 격리됨
+  const foreignSameSlug = runTriage(
+    { repo: "other-org/gon-stock03", event: "pr_opened", files: ["Dockerfile"] },
+    { jevBin: "/nonexistent/jev" }
+  );
+  assert.equal(foreignSameSlug.ok, true);
+  assert.equal(foreignSameSlug.canonicalRepoKey, "other-org/gon-stock03");
+  assert.equal(foreignSameSlug.decision.targetBot, GENERIC_FLEET_BOTS.core);
+  assert.equal(foreignSameSlug.decision.reviewBot, GENERIC_FLEET_BOTS.reviewer);
+  assert.equal(foreignSameSlug.decision.singleKisSessionLock, false);
+  assert.notEqual(foreignSameSlug.decision.exclusiveLockPath, GON_STOCK03_KIS_LOCK_PATH);
+  assert.equal(JSON.stringify(foreignSameSlug.decision).includes("bot:gon-stock03-"), false);
+
+  // 3) 비주식 프로젝트 문서 변경(docs_chore) 시 ops=null -> bot:dev-core 자동 폴백 & gon-stock03 문자열 0건
+  const ttsDocs = runTriage(
+    { repo: "krdn/orca-chat-tts", event: "pr_opened", files: ["README.md"] },
+    { jevBin: "/nonexistent/jev" }
+  );
+  assert.equal(ttsDocs.ok, true);
+  assert.equal(ttsDocs.decision.action, "DISPATCH_LIGHTWEIGHT");
+  assert.equal(ttsDocs.decision.targetBot, "bot:dev-core");
+  assert.equal(JSON.stringify(ttsDocs.decision).includes("gon-stock03"), false);
+
+  // 4) 부분 bots 지정 시 존재하지 않는 bot:<proj>-orchestrator 대신 GENERIC_FLEET_BOTS로 안전하게 채움
+  const partialProf = normalizeProfile({
+    project: "cli-utility",
+    canonicalRepoKey: "krdn/cli-utility",
+    bots: { ui: null },
+  });
+  assert.equal(partialProf.bots.orchestrator, "bot:dev-orchestrator");
+  assert.equal(partialProf.bots.core, "bot:dev-core");
+  assert.equal(partialProf.bots.ui, null);
+  assert.equal(partialProf.bots.reviewer, "bot:dev-reviewer");
+  assert.equal(partialProf.bots.ops, null);
+
+  // 5) token-audit: gon-stock03을 본문에서 언급한 dev-reviewer 세션 오분류 차단 & orchestrator-2 디렉터리 정규화
+  assert.equal(
+    classifyAntigravityRole("# dev-reviewer\n비교 참조: gon-stock03-reviewer와 달리 범용 감사를 수행한다."),
+    "coordinator:dev-reviewer"
+  );
+  assert.equal(
+    classifyAntigravityRole(
+      "Command Working Directory: /home/gon/.orca/bots/gon-stock03-orchestrator-2\n요청 처리"
+    ),
+    "coordinator:gon-stock03-orchestrator"
+  );
 });

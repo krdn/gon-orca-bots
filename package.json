@@ -1,6 +1,6 @@
 {
   "name": "gon-orca-bots",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Orca 멀티프로젝트 범용 다중 봇(순수 Antigravity Gemini 4 ↔ Claude 5.5 이종 가문 체제) Zero-Config 스택 레지스트리, Jev 트리아지 라우터, HOTL 의사결정 위원회·네임스페이스 캐시, 계층형 Taste 원장, 범용 TS/Rust/Docker 스칼라 평가기, RSI Hill Climber 및 0-토큰 감사 도구",
   "type": "module",
   "license": "MIT",

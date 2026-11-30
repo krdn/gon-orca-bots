@@ -226,7 +226,8 @@ export function classifyAntigravityRole(headerText) {
     return `worker:${projSlug}-ag`;
   }
   if (cwd.includes("/.orca/bots/")) {
-    const botDir = cwd.split("/.orca/bots/")[1]?.split("/")[0] || "unknown-bot";
+    const rawDir = cwd.split("/.orca/bots/")[1]?.split("/")[0] || "unknown-bot";
+    const botDir = rawDir === "gon-stock03-orchestrator-2" ? "gon-stock03-orchestrator" : rawDir;
     if (isDispatchedWorker) return `worker-in-bot:${botDir}`;
     return `coordinator:${botDir}`;
   }
@@ -239,6 +240,22 @@ export function classifyAntigravityRole(headerText) {
     return `direct:${projSlug}-repo`;
   }
   // CWD가 시스템 프롬프트 외부에 있어 생략된 경우 초기 USER_INPUT의 고유 시그니처로 보조 분류
+  // 범용 4봇(dev-*) 및 orca-optimizer를 주식 키워드보다 먼저 매칭해 gon-stock03을 언급한 범용 세션 오분류를 막는다.
+  if (h.includes("to bot:dev-orchestrator") || h.includes("# dev-orchestrator")) {
+    return "coordinator:dev-orchestrator";
+  }
+  if (h.includes("to bot:dev-core") || h.includes("# dev-core")) {
+    return "coordinator:dev-core";
+  }
+  if (h.includes("to bot:dev-ui") || h.includes("# dev-ui")) {
+    return "coordinator:dev-ui";
+  }
+  if (h.includes("to bot:dev-reviewer") || h.includes("# dev-reviewer")) {
+    return "coordinator:dev-reviewer";
+  }
+  if (h.includes("to bot:orca-optimizer") || h.includes("# orca-optimizer")) {
+    return "coordinator:orca-optimizer";
+  }
   if (h.includes("krdn/gon-stock03에 새 PR이 열렸다") || h.includes("gon-stock03-reviewer")) {
     return "coordinator:gon-stock03-reviewer";
   }

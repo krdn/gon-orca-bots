@@ -18,7 +18,7 @@ description: 프로젝트별 역할 분담형 다중 봇(총괄·리뷰·CI/버�
 ```
 
 - 이미 동일 역할의 봇이 존재하면 중복 생성하지 않고 역할 조정이나 통합을 제안한다.
-  - **`gon-orca-bots v2.0` 공유 군단 우선 원칙**: 특수 도메인 전담 분석기(`analyst`)나 완전 분리 운영 요청이 없는 일반 웹·백엔드·CLI 프로젝트(TS/React, Rust/Cargo/Axum/SQLx, Docker)는 봇 5개를 중복 생성하는 대신 기존 정예 공유 군단(`gon-stock03-orchestrator·core·ui·reviewer·ops` + `decision-arbiter` + `orca-optimizer`)을 `--chat new` + `[<slug>]` 격리 세션으로 재사용하도록 우선 제안한다.
+  - **`gon-orca-bots v2.1` 범용 4봇 분리 원칙**: 금융 도메인(`gon-stock03-*` 6봇)과 비금융 범용 소프트웨어 군단(`dev-orchestrator · dev-core · dev-ui · dev-reviewer` 4봇, `ops: null → dev-core` 폴백)을 물리적으로 분리한다. 일반 웹·백엔드·CLI 프로젝트(TS/React, Rust/Cargo/Axum/SQLx, Docker)는 신규 봇을 중복 생성하지 않고 `dev-*` 범용 4봇 + `decision-arbiter` + `orca-optimizer`를 `--chat new` + `[<slug>]` 격리 세션으로 재사용하며, 신규 저장소 온보딩 시 공용 이벤트 자동화 3건의 저장소 ID 허용목록(`in=github:...`)에만 추가한다.
 - 대상 프로젝트의 `worktree` 식별자(`id:<repo-id>::<path>` 또는 `name:<displayName>`)를 확보한다.
   - 주의: 기존에 활성 에이전트가 열린 워크트리를 새 봇에 넘길 경우 소유자 의도를 확인한다.
 
