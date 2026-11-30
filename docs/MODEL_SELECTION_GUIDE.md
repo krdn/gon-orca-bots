@@ -1,7 +1,7 @@
 # Orca 다중 봇 모델 정밀 분석 및 최적 선택 가이드 (`MODEL_SELECTION_GUIDE.md`)
 
-> **작성 기준일**: `2026-11-29`  
-> **적용 범위**: `krdn/gon-orca-bots` 공용 라우터(`triage-router.mjs` · `decision-gate.mjs`), 8개 Orca 다중 봇, 8개 이벤트·스케줄 자동화 및 Home Chat 운용 표준 (순수 `Antigravity` 단일 런타임 일원화)
+> **작성 기준일**: `2026-11-30` (`v2.1.1` 현행화)  
+> **적용 범위**: `krdn/gon-orca-bots` 공용 라우터(`triage-router.mjs` · `decision-gate.mjs`), 13개 Orca 다중 봇(범용 `dev-*` 4봇 · 금융 `gon-stock03-*` 6봇 · 공용 3봇), 10개 이벤트·스케줄 자동화 및 Home Chat 운용 표준 (순수 `Antigravity` 단일 런타임 일원화)
 
 ---
 

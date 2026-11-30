@@ -22,7 +22,7 @@ flowchart TB
         Ana["bot:gon-stock03-analyst\n(정기 Neon High · 심층 Neon XHigh/Carbon High · 08:15 장전 브리핑 / 15:45 장후 평가)"]
     end
 
-    subgraph Runtime["⚙️ 로컬 런타임 엔진 (~/.local/opt/gon-stock03-bot/ · 총 10종 중 공용·도메인 모듈)"]
+    subgraph Runtime["⚙️ 로컬 런타임 엔진 (~/.local/opt/gon-stock03-bot · 중립 링크 ~/.local/opt/gon-orca-bots · 총 12종 중 금융·공용 모듈)"]
         TR["triage-router.mjs\n(profiles/gon-stock03.json · Fail-Safe · --compact)"]
         EV["gon-stock03-eval.mjs\n(브리핑 & 리플레이 0~100 스칼라 채점)"]
         RSI["rsi-climber.mjs\n(profiles/gon-stock03-rsi.json 가드레일)"]

@@ -1,15 +1,15 @@
 # 신규 프로젝트 온보딩 및 실전 운영 플레이북 (`ONBOARDING_AND_PLAYBOOK.md`)
 
-이 문서는 새로운 소프트웨어 프로젝트에 `gon-orca-bots` (`v2.0.0`) 다중 봇 체제를 도입하는 **Zero-Config 즉시 공유 방식(0분, 기본 권장)** 및 커스텀 프로파일 절차와, 일상 개발·고위험 심사·안목 축적·야간 자율 등반(RSI)의 **4대 실전 운영 시나리오**를 안내합니다.
+이 문서는 새로운 소프트웨어 프로젝트에 `gon-orca-bots` (`v2.1.1`) 다중 봇 체제를 도입하는 **Zero-Config 범용 `dev-*` 4봇 즉시 온보딩(10초, 기본 권장)** 절차 및 독립 전용 군단 생성 절차와, 일상 개발·고위험 심사·안목 축적·야간 자율 등반(RSI)의 **4대 실전 운영 시나리오**를 안내합니다.
 
-> **[v2.0 Zero-Config 즉시 온보딩 (별도 봇·프로파일 생성 불필요)]**
-> `v2.0`부터는 새 프로젝트(TS/React, Rust/Cargo/Axum/SQLx, Docker 웹 서비스 등)를 위해 봇 5개를 새로 만들지 않아도 됩니다.
-> 1. `orca repo list`에 저장소가 등록되어 있거나 신뢰 루트(`~/orca/workspaces`, `~/orca/projects`, `~/dev`) 아래에 위치하면 `project-registry.mjs`가 매니페스트를 무실행 자동 스캔합니다.
-> 2. 기존 정예 공유 5봇(`gon-stock03-orchestrator`, `core`, `ui`, `reviewer`, `ops`) + `decision-arbiter` + `orca-optimizer`에 **`--chat new`와 제목·Item 접두사 `[<slug>]`**로 요청하면 세션·잠금·원장 충돌 없이 즉시 동시 작업이 수행됩니다.
+> **[v2.1 기본 권장: 범용 `dev-*` 4봇 군단 즉시 온보딩 (신규 봇·프로파일 생성 0개)]**
+> `v2.1`부터는 금융 전용 군단(`gon-stock03-*` 6봇)과 분리된 **비금융 전 프로젝트 전용 중립 4봇(`dev-orchestrator · dev-core · dev-ui · dev-reviewer`, `ops: null → dev-core` 폴백)** + 공용 3봇(`생성봇 · decision-arbiter · orca-optimizer`)이 상시 준비되어 있습니다.
+> 1. **즉시 개발 시작**: `orca repo list`에 저장소를 등록한 뒤 **`bot:dev-orchestrator`** 채팅에 프로젝트 이름(또는 저장소 경로)과 요구사항을 입력하면 `project-registry.mjs`가 TS/React·Rust(`Cargo`/Axum/SQLx)·Docker 매니페스트를 무실행 자동 스캔하고 `[<slug>]` 전용 세션과 격리 자식 워크트리로 분배합니다.
+> 2. **GitHub 자동화 연결 (선택, 10초)**: 원격 GitHub 저장소에서 PR 오픈·CI 실패·보안 경보 자동 감지를 켜려면 **`bot:생성봇`**에게 *"새 저장소 `<owner/repo>`를 범용 자동화 3건(`7a662075`, `e7f08ce9`, `2138179c`) 허용목록에 추가해줘"*라고 한 줄만 지시하면 `gon-stock03`과 이중 발화 없이 즉시 연동됩니다.
 
 ---
 
-## Part 1. 프로젝트 규모별 다중 봇 토폴로지 선택 가이드
+## Part 1. 특수 도메인 독립 군단 신설 시 토폴로지 선택 가이드 *(선택 사항)*
 
 모든 프로젝트에 6개 봇을 만들 필요는 없습니다. 프로젝트의 복잡도와 화면 유무에 맞춰 아래 3가지 표준 프리셋 중 하나를 선택합니다(전원 순수 **`Antigravity`** 단일 런타임 기반 `Gemini 4 ↔ Claude 5.5` 이종 가문 교차 체제).
 
