@@ -1,8 +1,8 @@
-# gon-orca-bots (v2.1.1)
+# gon-orca-bots (v2.1.2)
 
 Orca 다중 에이전트 환경을 위한 **멀티프로젝트 물리 분리형 자율 에이전트 오케스트레이션 · 이종 가문 교차검증 · 다중 언어(TS/Rust/Docker) 스칼라 정량 평가 · 재귀적 자가 개선(RSI) 코어 프레임워크**입니다.
 
-`Claude Opus 5.5` × `GPT-6.2 Astra` 2차 블라인드 교차 검토 만장일치 합의를 통해 **비금융 전 프로젝트 범용 중립 4봇(`dev-orchestrator · dev-core · dev-ui · dev-reviewer`, `ops: null → dev-core` 자동 폴백)**, **금융 도메인 전용 6봇(`gon-stock03-*`)**, **전 프로젝트 공용 3봇(`생성봇 · decision-arbiter · orca-optimizer`)**의 **13봇 완전 물리 분리 아키텍처(`v2.1.1`)**를 구현했습니다. 외부 npm 의존성 `0개`의 표준 Node.js 실행 모듈 **12종**으로 동작합니다.
+`Claude Opus 5.5` × `GPT-6.2 Astra` 2차 블라인드 교차 검토 만장일치 합의를 통해 **비금융 전 프로젝트 범용 중립 4봇(`dev-orchestrator · dev-core · dev-ui · dev-reviewer`, `ops: null → dev-core` 자동 폴백)**, **금융 도메인 전용 6봇(`gon-stock03-*`)**, **전 프로젝트 공용 3봇(`생성봇 · decision-arbiter · orca-optimizer`)**의 **13봇 완전 물리 분리 아키텍처(`v2.1.2`)**를 구현했습니다. 외부 npm 의존성 `0개`의 표준 Node.js 실행 모듈 **12종**과 원클릭 부트스트랩 설치기([`scripts/install.mjs`](./scripts/install.mjs))로 동작합니다.
 
 ---
 
@@ -71,6 +71,7 @@ flowchart LR
 
 ## 3. 상세 문서 가이드 (`docs/`)
 
+- 📦 **[신규 시스템 전체 설치 및 부트스트랩 가이드 (`docs/INSTALLATION_GUIDE.md`)](./docs/INSTALLATION_GUIDE.md)** *(새 PC·서버 최초 설치 시 필독)*
 - 📐 **[아키텍처 및 핵심 설계 명세 (`docs/ARCHITECTURE.md`)](./docs/ARCHITECTURE.md)**
 - 🛠️ **[CLI 및 프로그래밍 API 상세 레퍼런스 (`docs/CLI_AND_API_REFERENCE.md`)](./docs/CLI_AND_API_REFERENCE.md)**
 - 🚀 **[신규 프로젝트 온보딩 및 실전 운영 플레이북 (`docs/ONBOARDING_AND_PLAYBOOK.md`)](./docs/ONBOARDING_AND_PLAYBOOK.md)**
@@ -79,15 +80,17 @@ flowchart LR
 
 ---
 
-## 4. 디렉터리 및 12종 모듈 · 10종 템플릿 구성
+## 4. 디렉터리 및 12종 모듈 · 부트스트랩 설치기 · 10종 템플릿 구성
 
 ```text
 gon-orca-bots/
-├── README.md                              # v2.1.1 13봇 분리 아키텍처 개요 및 빠른 시작 안내
-├── package.json                           # v2.1.1 ESM 패키지 및 12종 CLI bin 등록 (외부 의존성 0개)
-├── docs/                                  # 설계서·CLI/API 레퍼런스·온보딩 플레이북·모델 가이드 (5종)
+├── README.md                              # v2.1.2 13봇 분리 아키텍처 개요 및 빠른 시작 안내
+├── package.json                           # v2.1.2 ESM 패키지 · 12종 CLI + install/doctor 스크립트 (외부 의존성 0개)
+├── scripts/
+│   └── install.mjs                        # [v2.1.2] 다중 계정($HOME) 멱등 부트스트랩 설치·SOUL 주입·doctor 진단기
+├── docs/                                  # 설치 설명서·설계서·CLI/API 레퍼런스·온보딩·모델 가이드 (6종)
 ├── profiles/                              # gon-stock03 / gon-stock03-rsi / standard-web-docker / minimal-3bot
-├── src/                                   # 12종 코어·멀티프로젝트·도메인 실행 모듈 (realpathSync 심볼릭 링크 호환)
+├── src/                                   # 12종 코어·멀티프로젝트·도메인 실행 모듈 (os.homedir & realpathSync 호환)
 │   ├── project-registry.mjs               # [v2.1] 군단 이원화(GENERIC vs GON_STOCK03) & 무실행 다중 언어 스택 스캐너
 │   ├── triage-router.mjs                  # [v2.1] 동적 멀티프로젝트 트리아지 라우터 (동명 외부 저장소 우회 차단)
 │   ├── universal-eval.mjs                 # [v2.0] 범용 TS/Rust/Docker 스칼라 평가기 & Compose 루프백·볼륨 정적 검증기
@@ -111,7 +114,8 @@ gon-orca-bots/
 │   ├── multi-bot-factory.SKILL.md         # 다중 봇 팩토리 설계·온보딩 스킬
 │   ├── pr-review-checklist.SKILL.md       # 범용 TS/Rust/SQL/Docker PR 감사 체크리스트 스킬
 │   └── bug-reproduction.SKILL.md          # 최소 재현 테스트 선행 디버깅 스킬
-└── tests/                                 # 전체 단위·통합·군단 분리 보안 테스트 스위트 (총 63종 전수 통과)
+└── tests/                                 # 전체 단위·통합·군단 분리·부트스트랩 테스트 스위트 (총 66종 전수 통과)
+    ├── install-bootstrap.test.mjs         # [v2.1.2] 타 계정 임시 HOME 2회 멱등 설치·bot.json 매핑·충돌 차단 검증 (3종)
     ├── v2-multi-project.test.mjs          # [v2.1] 4종 표기·슬러그 보안·복합 스택·군단 이원화·Compose 15종 검증 (9종)
     ├── triage-router.test.mjs             # 라우터·프로파일·미분류 Fail-Safe·Gemini↔Claude 분기 테스트 (17종)
     ├── decision-arbiter.test.mjs          # 의사결정 게이트·합의 판정·원장 캐시·사건 결속 테스트 (16종)
@@ -127,12 +131,16 @@ gon-orca-bots/
 ## 5. 빠른 시작 (Quick Start)
 
 ```bash
-# 1. 전체 63종 테스트 스위트 실행 (외부 패키지 설치 불필요)
+# 0. 신규 장비 1줄 런타임·전역 스킬 설치 및 상태 진단 (상세: docs/INSTALLATION_GUIDE.md)
+npm --prefix ~/orca/projects/gon-orca-bots run install:system
+npm --prefix ~/orca/projects/gon-orca-bots run doctor
+
+# 1. 전체 66종 테스트 스위트 실행 (외부 패키지 설치 불필요)
 npm --prefix ~/orca/projects/gon-orca-bots test
 
 # 2. 중립 배포 경로(~/.local/opt/gon-orca-bots)로 임의 프로젝트 무실행 스택 스캔
 node ~/.local/opt/gon-orca-bots/project-registry.mjs scan \
-  --repo /home/gon/orca/projects/gon-orca-bots --compact
+  --repo ~/orca/projects/gon-orca-bots --compact
 
 # 3. 비금융 프로젝트 자동 식별 트리아지 라우팅 (-> bot:dev-* 배정 확인)
 node ~/.local/opt/gon-orca-bots/triage-router.mjs \

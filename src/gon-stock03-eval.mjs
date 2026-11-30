@@ -15,6 +15,7 @@ import { realpathSync } from "node:fs";
 
 import { spawnSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { computeCompositeScore, evaluateJevRubric } from "./eval-harness.mjs";
@@ -423,7 +424,7 @@ export function evaluateReplaySplit(replayOutput, options = {}) {
  * }} [options]
  */
 export function runGonStock03ReplayEvaluation(observationsJsonPath, options = {}) {
-  const repoDir = options.repoDir ?? "/home/gon/llm-projects/gon-stock03";
+  const repoDir = options.repoDir ?? path.join(os.homedir(), "llm-projects/gon-stock03");
   const scriptPath = path.join(repoDir, "scripts/morning-replay.ts");
   const proc = spawnSync(
     "node",

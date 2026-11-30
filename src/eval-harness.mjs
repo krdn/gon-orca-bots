@@ -15,12 +15,13 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {existsSync, readFileSync, realpathSync} from "node:fs";
 import { readFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { assertSafeTasteEntry } from "./taste-ledger.mjs";
 
-/** 기본 Jev CLI 경로 */
-export const DEFAULT_JEV_BIN = "/home/gon/.local/bin/jev";
+/** 기본 Jev CLI 경로 (`JEV_BIN` 환경변수 우선, 미지정 시 `~/.local/bin/jev`) */
+export const DEFAULT_JEV_BIN = process.env.JEV_BIN || path.join(os.homedir(), ".local/bin/jev");
 
 /**
  * 단일 파일의 SHA-256 해시를 계산한다.

@@ -3,7 +3,7 @@
  * 전 프로젝트 공용 판단 봇(decision-arbiter) Stage 1: Jev System One + 결정론적 진리표 게이트.
  *
  * 원칙:
- * - 판단(Judgments): `/home/gon/.local/bin/jev raw`에 원자적 질문 6종을 전달해 보정 확률을 얻는다.
+ * - 판단(Judgments): `~/.local/bin/jev raw`에 원자적 질문 6종을 전달해 보정 확률을 얻는다.
  * - 결정(Decisions): 코드 진리표(`decideGate`)가 Tier(TIER_0/1/2)와 라우팅(잠금/사실확인/Fast-Path/블라인드 패널)을 결정한다.
  * - 보안 경계: 비밀값·토큰·계좌번호 필드는 입력 단계에서 차단한다.
  */
@@ -11,11 +11,12 @@
 import { spawnSync } from "node:child_process";
 import {existsSync, readdirSync, readFileSync, statSync, realpathSync} from "node:fs";
 import { readFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-/** 기본 Jev CLI 경로 */
-export const DEFAULT_JEV_BIN = "/home/gon/.local/bin/jev";
+/** 기본 Jev CLI 경로 (`JEV_BIN` 환경변수 우선, 미지정 시 `~/.local/bin/jev`) */
+export const DEFAULT_JEV_BIN = process.env.JEV_BIN || path.join(os.homedir(), ".local/bin/jev");
 
 /** Noul 확률 임계치 (0.3-0.7 구간은 미결 경계) */
 export const THRESHOLDS = Object.freeze({

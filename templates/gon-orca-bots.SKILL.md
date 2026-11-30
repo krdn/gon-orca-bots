@@ -1,16 +1,16 @@
 ---
 name: gon-orca-bots
-description: krdn/gon-orca-bots v2.0 프레임워크의 12종 모듈(멀티프로젝트 Zero-Config 스택 레지스트리, 동적 트리아지 라우팅, 네임스페이스 의사결정 게이트, 계층형 인간 안목 원장, 범용 TS/Rust/Docker 및 금융 스칼라 정량 평가, RSI Keep-or-Revert 자동 등반, 장후 동기화, 자동화 사전 검사, 토큰·위생 감사)을 실행·점검·온보딩할 때 사용한다. "멀티프로젝트 라우팅", "스택 스캔", "Docker 포트 점검", "범용 평가기", "토큰 감사", "위생 점검", "트리아지 라우터", "의사결정 게이트", "취향 원장", "Taste Ledger", "RSI 등반", "힐클라이밍", "장전 브리핑 채점", "orca-optimizer", "gon-orca-bots" 요청 시 사용.
+description: krdn/gon-orca-bots v2.1.2 프레임워크의 12종 모듈(멀티프로젝트 Zero-Config 스택 레지스트리, 동적 트리아지 라우팅, 네임스페이스 의사결정 게이트, 계층형 인간 안목 원장, 범용 TS/Rust/Docker 및 금융 스칼라 정량 평가, RSI Keep-or-Revert 자동 등반, 장후 동기화, 자동화 사전 검사, 토큰·위생 감사)과 부트스트랩 설치·진단기(install.mjs)를 실행·점검·온보딩할 때 사용한다. "멀티프로젝트 라우팅", "스택 스캔", "Docker 포트 점검", "범용 평가기", "토큰 감사", "위생 점검", "트리아지 라우터", "의사결정 게이트", "취향 원장", "Taste Ledger", "RSI 등반", "힐클라이밍", "장전 브리핑 채점", "orca-optimizer", "gon-orca-bots" 요청 시 사용.
 ---
 
-# gon-orca-bots v2.1 멀티프로젝트 통합 운영 스킬
+# gon-orca-bots v2.1.2 멀티프로젝트 통합 운영 스킬
 
-`krdn/gon-orca-bots`(`~/orca/projects/gon-orca-bots`, 중립 배포 경로 `~/.local/opt/gon-orca-bots`, `v2.1.0`)의 **12종 실행 모듈**을 표준 CLI로 호출해 **범용 중립 4봇 군단(`dev-orchestrator`, `dev-core`, `dev-ui`, `dev-reviewer`)**, **금융 전용 6봇 군단(`gon-stock03-*`)**, **전 프로젝트 공용 3봇(`decision-arbiter`, `orca-optimizer`, `생성봇`)** 총 13봇 생태계를 무충돌로 운영한다.
+`krdn/gon-orca-bots`(`~/orca/projects/gon-orca-bots`, 중립 배포 경로 `~/.local/opt/gon-orca-bots`, `v2.1.2`)의 **12종 실행 모듈**을 표준 CLI로 호출해 **범용 중립 4봇 군단(`dev-orchestrator`, `dev-core`, `dev-ui`, `dev-reviewer`)**, **금융 전용 6봇 군단(`gon-stock03-*`)**, **전 프로젝트 공용 3봇(`decision-arbiter`, `orca-optimizer`, `생성봇`)** 총 13봇 생태계를 무충돌로 운영한다.
 
 ## 1. 핵심 원칙 및 군단 분리 불변식
 
 - **기본 루트**: `~/orca/projects/gon-orca-bots` (중립 런타임 심볼릭 링크: `~/.local/opt/gon-orca-bots` → `~/.local/opt/gon-stock03-bot`, 위원회: `~/.local/opt/decision-arbiter`)
-- **무의존성 · 상시 유휴 토큰 `0`**: 외부 npm 패키지 `0개`(순수 Node.js `>=20.0.0`), 신규 범용 4봇은 `look-around --off` 및 자체 `cron 0건`으로 유휴 비용 `0`을 유지한다.
+- **무의존성 · 상시 유휴 토큰 `0`**: 외부 npm 패키지 `0개`(순수 Node.js `>=20.0.0`), 신규 범용 4봇은 `Antigravity` 런타임(`Look around` 미실행) 및 자체 `cron 0건`으로 유휴 비용 `0`을 유지한다.
 - **멀티프로젝트 4대 안전 불변식**:
   1. **물리적 군단 이원화 (`GON_STOCK03_FLEET_BOTS` vs `GENERIC_FLEET_BOTS`)**: 오직 `canonicalRepoKey === "krdn/gon-stock03"`만 금융 6봇과 `/tmp/gon-stock03-kis.lock`을 사용하며, 그 외 모든 저장소(`orca-chat-tts`, `gon-orca-bots`, 신규 TS/Rust/Docker 서비스)는 `bot:dev-*` 범용 4봇(`ops: null → dev-core` 폴백)과 `--chat new` + `[<slug>]` 세션으로 배정된다.
   2. **명시 저장소 ID 허용목록 기반 이벤트 분리**: GitHub 이벤트 자동화는 `in=workspace` 대신 비금융 저장소 ID 허용목록(`1474543976`, `1476186472`, ...)을 사용해 `gon-stock03`(`1457793681`)과의 이중 발화를 0토큰으로 차단한다.
@@ -34,7 +34,7 @@ node ~/orca/projects/gon-orca-bots/src/project-registry.mjs resolve \
 ```
 
 ### ② 동적 멀티프로젝트 트리아지 라우팅 (`triage-router.mjs`)
-명시적 `--profile` 미지정 시에도 입력 상태의 구조화 단서로부터 대상 프로젝트를 자동 식별·스캔하여 공유 5봇 군단과 순수 `Antigravity` 내 `Gemini 4 ↔ Claude 5.5` 이종 가문 워커를 배정한다(단서 충돌 시 `ASK_USER_CLARIFICATION`으로 즉시 중단).
+명시적 `--profile` 미지정 시에도 입력 상태의 구조화 단서로부터 대상 프로젝트를 자동 식별·스캔하여 물리적 분리 군단(`gon-stock03-*` 금융 6봇 vs `dev-*` 범용 4봇)과 순수 `Antigravity` 내 `Gemini 4 ↔ Claude 5.5` 이종 가문 워커를 배정한다(단서 충돌 시 `ASK_USER_CLARIFICATION`으로 즉시 중단).
 
 ```bash
 # gon-stock03 기본 라우팅 (100% 하위 호환)
@@ -91,9 +91,11 @@ node ~/.local/opt/decision-arbiter/taste-ledger.mjs export-jev \
 node ~/orca/projects/gon-orca-bots/src/token-audit.mjs --days 7 --compact
 ```
 
-### ⑧ 전체 테스트 스위트 검증 (62종)
-코드나 프로파일을 수정한 뒤에는 반드시 62종 단위·통합·멀티프로젝트 보안 테스트를 실행한다.
+### ⑧ 부트스트랩 동기화·진단 및 전체 테스트 스위트 검증 (66종)
+코드나 프로파일을 수정한 뒤에는 로컬 런타임 동기화(`install:system`), 정합성 진단(`doctor`), 66종 단위·통합·멀티프로젝트·부트스트랩 테스트를 실행한다.
 
 ```bash
 npm --prefix ~/orca/projects/gon-orca-bots test
+npm --prefix ~/orca/projects/gon-orca-bots run install:system
+npm --prefix ~/orca/projects/gon-orca-bots run doctor
 ```

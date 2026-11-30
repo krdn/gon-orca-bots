@@ -17,8 +17,12 @@
 
 import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+
+/** 현재 실행 환경의 사용자 홈 디렉터리 (`GON_ORCA_BOTS_HOME` 환경변수로 격리 테스트 재정의 허용) */
+export const DEFAULT_HOME_DIR = path.resolve(process.env.GON_ORCA_BOTS_HOME || os.homedir());
 
 /** 허용되는 안전한 프로젝트 슬러그 정규식 */
 export const SAFE_SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
@@ -80,10 +84,10 @@ export const GON_STOCK03_KIS_LOCK_PATH = "/tmp/gon-stock03-kis.lock";
 
 /** 동적 스캔을 허용할 신뢰 루트 디렉터리 목록 */
 export const TRUSTED_SCAN_ROOTS = Object.freeze([
-  "/home/gon/orca/workspaces",
-  "/home/gon/orca/projects",
-  "/home/gon/llm-projects",
-  "/home/gon/dev",
+  path.join(DEFAULT_HOME_DIR, "orca/workspaces"),
+  path.join(DEFAULT_HOME_DIR, "orca/projects"),
+  path.join(DEFAULT_HOME_DIR, "llm-projects"),
+  path.join(DEFAULT_HOME_DIR, "dev"),
 ]);
 
 /** 확정 등록된 주요 프로젝트 정식 레지스트리 */
@@ -92,8 +96,8 @@ export const REGISTERED_PROJECTS = Object.freeze({
     slug: "gon-stock03",
     canonicalRepoKey: "krdn/gon-stock03",
     builtinProfile: "gon-stock03",
-    repoPath: "/home/gon/llm-projects/gon-stock03",
-    workspaceRoot: "/home/gon/orca/workspaces/gon-stock03",
+    repoPath: path.join(DEFAULT_HOME_DIR, "llm-projects/gon-stock03"),
+    workspaceRoot: path.join(DEFAULT_HOME_DIR, "orca/workspaces/gon-stock03"),
     exclusiveLockPath: GON_STOCK03_KIS_LOCK_PATH,
     aliases: Object.freeze(["gon-stock03", "krdn/gon-stock03"]),
   }),
@@ -101,8 +105,8 @@ export const REGISTERED_PROJECTS = Object.freeze({
     slug: "gon-orca-bots",
     canonicalRepoKey: "krdn/gon-orca-bots",
     builtinProfile: "minimal-3bot",
-    repoPath: "/home/gon/orca/projects/gon-orca-bots",
-    workspaceRoot: "/home/gon/orca/workspaces/gon-orca-bots",
+    repoPath: path.join(DEFAULT_HOME_DIR, "orca/projects/gon-orca-bots"),
+    workspaceRoot: path.join(DEFAULT_HOME_DIR, "orca/workspaces/gon-orca-bots"),
     exclusiveLockPath: null,
     aliases: Object.freeze(["gon-orca-bots", "krdn/gon-orca-bots"]),
   }),
@@ -110,8 +114,8 @@ export const REGISTERED_PROJECTS = Object.freeze({
     slug: "orca-chat-tts",
     canonicalRepoKey: "krdn/orca-chat-tts",
     builtinProfile: "minimal-3bot",
-    repoPath: "/home/gon/dev/orca-chat-tts",
-    workspaceRoot: "/home/gon/orca/workspaces/orca-chat-tts",
+    repoPath: path.join(DEFAULT_HOME_DIR, "dev/orca-chat-tts"),
+    workspaceRoot: path.join(DEFAULT_HOME_DIR, "orca/workspaces/orca-chat-tts"),
     exclusiveLockPath: null,
     aliases: Object.freeze(["orca-chat-tts", "krdn/orca-chat-tts"]),
   }),
@@ -294,8 +298,8 @@ function parseSingleHint(rawValue, kind) {
       }
     }
 
-    // `/home/gon/orca/workspaces/<slug>/<worktree>` 패턴 해석
-    const wsPrefix = "/home/gon/orca/workspaces/";
+    // `<HOME>/orca/workspaces/<slug>/<worktree>` 패턴 해석
+    const wsPrefix = `${path.join(DEFAULT_HOME_DIR, "orca/workspaces")}${path.sep}`;
     if (normPath.startsWith(wsPrefix)) {
       const rest = normPath.slice(wsPrefix.length).split("/").filter(Boolean);
       if (rest.length >= 1) {

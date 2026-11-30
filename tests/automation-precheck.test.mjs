@@ -1,29 +1,57 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  DEFAULT_CALENDAR_PATH,
   evaluateKrxTradingDayPrecheck,
   evaluateWeeklyOpsPrecheck,
 } from "../src/automation-precheck.mjs";
 
-test("1. KRX 평일 정규 거래일(2026-11-27 금요일)은 shouldSkip=false를 반환한다", () => {
-  const res = evaluateKrxTradingDayPrecheck({ isoDate: "2026-11-27" });
-  assert.equal(res.shouldSkip, false);
+const FIXTURE_KRX_CALENDAR_TS = [
+  "export const isCalendarSnapshotFresh = (year: number) => year === 2026;",
+  "const holidays = new Set('0101 0302 0505 0817 1005 1009 1225 1231'.split(' '));",
+  "",
+].join("\n");
+
+async function withFallbackCalendar(fn) {
+  if (existsSync(DEFAULT_CALENDAR_PATH)) {
+    return fn(DEFAULT_CALENDAR_PATH);
+  }
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "krx-cal-fixture-"));
+  const calPath = path.join(tmpDir, "krx-calendar.ts");
+  try {
+    await writeFile(calPath, FIXTURE_KRX_CALENDAR_TS, "utf8");
+    return await fn(calPath);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+}
+
+test("1. KRX 평일 정규 거래일(2026-11-27 금요일)은 shouldSkip=false를 반환한다", async () => {
+  await withFallbackCalendar((calendarPath) => {
+    const res = evaluateKrxTradingDayPrecheck({ isoDate: "2026-11-27", calendarPath });
+    assert.equal(res.shouldSkip, false);
+  });
 });
 
-test("2. KRX 확정 휴장일(2026-12-25 성탄절, 2026-12-31 연말 휴장)과 주말은 shouldSkip=true를 반환한다", () => {
-  assert.equal(evaluateKrxTradingDayPrecheck({ isoDate: "2026-12-25" }).shouldSkip, true);
-  assert.equal(evaluateKrxTradingDayPrecheck({ isoDate: "2026-12-31" }).shouldSkip, true);
-  assert.equal(evaluateKrxTradingDayPrecheck({ isoDate: "2026-11-28" }).shouldSkip, true);
+test("2. KRX 확정 휴장일(2026-12-25 성탄절, 2026-12-31 연말 휴장)과 주말은 shouldSkip=true를 반환한다", async () => {
+  await withFallbackCalendar((calendarPath) => {
+    assert.equal(evaluateKrxTradingDayPrecheck({ isoDate: "2026-12-25", calendarPath }).shouldSkip, true);
+    assert.equal(evaluateKrxTradingDayPrecheck({ isoDate: "2026-12-31", calendarPath }).shouldSkip, true);
+    assert.equal(evaluateKrxTradingDayPrecheck({ isoDate: "2026-11-28", calendarPath }).shouldSkip, true);
+  });
 });
 
-test("3. 달력 스냅샷 연도 만료(2027년)나 파일 부재 시에는 절대 스킵하지 않고 Fail-Open(shouldSkip=false)한다", () => {
-  const expired = evaluateKrxTradingDayPrecheck({ isoDate: "2027-01-01" });
-  assert.equal(expired.shouldSkip, false);
-  assert.match(expired.reason, /연도 만료/);
+test("3. 달력 스냅샷 연도 만료(2027년)나 파일 부재 시에는 절대 스킵하지 않고 Fail-Open(shouldSkip=false)한다", async () => {
+  await withFallbackCalendar((calendarPath) => {
+    const expired = evaluateKrxTradingDayPrecheck({ isoDate: "2027-01-01", calendarPath });
+    assert.equal(expired.shouldSkip, false);
+    assert.match(expired.reason, /연도 만료/);
+  });
 
   const missing = evaluateKrxTradingDayPrecheck({
     isoDate: "2026-12-25",

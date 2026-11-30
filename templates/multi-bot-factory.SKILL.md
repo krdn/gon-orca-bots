@@ -18,7 +18,7 @@ description: 프로젝트별 역할 분담형 다중 봇(총괄·리뷰·CI/버�
 ```
 
 - 이미 동일 역할의 봇이 존재하면 중복 생성하지 않고 역할 조정이나 통합을 제안한다.
-  - **`gon-orca-bots v2.1` 범용 4봇 분리 원칙**: 금융 도메인(`gon-stock03-*` 6봇)과 비금융 범용 소프트웨어 군단(`dev-orchestrator · dev-core · dev-ui · dev-reviewer` 4봇, `ops: null → dev-core` 폴백)을 물리적으로 분리한다. 일반 웹·백엔드·CLI 프로젝트(TS/React, Rust/Cargo/Axum/SQLx, Docker)는 신규 봇을 중복 생성하지 않고 `dev-*` 범용 4봇 + `decision-arbiter` + `orca-optimizer`를 `--chat new` + `[<slug>]` 격리 세션으로 재사용하며, 신규 저장소 온보딩 시 공용 이벤트 자동화 3건의 저장소 ID 허용목록(`in=github:...`)에만 추가한다.
+  - **`gon-orca-bots v2.1.2` 범용 4봇 분리 원칙**: 금융 도메인(`gon-stock03-*` 6봇)과 비금융 범용 소프트웨어 군단(`dev-orchestrator · dev-core · dev-ui · dev-reviewer` 4봇, `ops: null → dev-core` 폴백)을 물리적으로 분리한다. 일반 웹·백엔드·CLI 프로젝트(TS/React, Rust/Cargo/Axum/SQLx, Docker)는 신규 봇을 중복 생성하지 않고 `dev-*` 범용 4봇 + `decision-arbiter` + `orca-optimizer`를 `--chat new` + `[<slug>]` 격리 세션으로 재사용하며, 신규 저장소 온보딩 시 공용 이벤트 자동화 3건의 저장소 ID 허용목록(`in=github:...`)에만 추가한다.
 - 대상 프로젝트의 `worktree` 식별자(`id:<repo-id>::<path>` 또는 `name:<displayName>`)를 확보한다.
   - 주의: 기존에 활성 에이전트가 열린 워크트리를 새 봇에 넘길 경우 소유자 의도를 확인한다.
 
@@ -79,5 +79,5 @@ description: 프로젝트별 역할 분담형 다중 봇(총괄·리뷰·CI/버�
 - **인라인 시각 카드(`::orca-visual`) 기본 제공**:
   - `ORCA_CHAT_SCRATCH_DIR` 환경변수가 설정된 Orca 채팅에서 다중 봇 토폴로지 설계안, `token-audit.mjs` 토큰·위생 감사, `gon-stock03-eval.mjs` 스칼라 채점 리포트를 보고할 때는 `/opt/Orca/resources/native-chat-visuals/skills/orca-chat-visuals/SKILL.md` 규격에 따라 `$ORCA_CHAT_SCRATCH_DIR/<name>.html`을 생성하고 본문에 `::orca-visual{file="<name>.html" title="<제목>"}`을 함께 출력한다.
   - 모든 색상은 Orca 라이브 테마 토큰(`var(--background,#fff)`, `var(--foreground,#171717)`, `var(--card,#f8fafc)`, `var(--border,#e2e8f0)`, `var(--chart-1)`-`var(--chart-5)`)과 폴백 값을 쌍으로 작성한다.
-- **`gon-orca-bots` 10종 모듈 연동**:
+- **`gon-orca-bots` 12종 모듈 연동**:
   - 봇 생성 후 운영·감사·트리아지·의사결정 게이트·RSI 등반 요청은 공용 스킬 `gon-orca-bots`(`~/.agents/skills/gon-orca-bots/SKILL.md`)의 표준 CLI로 실행한다.

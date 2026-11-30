@@ -43,8 +43,8 @@ test("v2-1. gon-stock03의 4가지 표기 모두 동일한 정규 키·내장 �
   const inputs = [
     { project: "gon-stock03" },
     { repo: "krdn/gon-stock03" },
-    { repoPath: "/home/gon/llm-projects/gon-stock03" },
-    { cwd: "/home/gon/orca/workspaces/gon-stock03/worker-child-1" },
+    { repoPath: path.join(os.homedir(), "llm-projects/gon-stock03") },
+    { cwd: path.join(os.homedir(), "orca/workspaces/gon-stock03/worker-child-1") },
   ];
 
   for (const state of inputs) {

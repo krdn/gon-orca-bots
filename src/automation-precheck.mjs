@@ -14,10 +14,11 @@
 
 import { spawnSync } from "node:child_process";
 import {readFileSync, realpathSync} from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-export const DEFAULT_REPO_PATH = "/home/gon/llm-projects/gon-stock03";
+export const DEFAULT_REPO_PATH = path.join(os.homedir(), "llm-projects/gon-stock03");
 export const DEFAULT_CALENDAR_PATH = path.join(DEFAULT_REPO_PATH, "shared/krx-calendar.ts");
 
 /**

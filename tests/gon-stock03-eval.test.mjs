@@ -155,7 +155,7 @@ test("2. 전략 리플레이 평가: 비용 0원(환상 백테스트)이나 낙�
 
 test("3. 실제 gon-stock03 morning-replay.ts CLI 연동 및 브리핑 품질 RSI Hill Climbing 통합 검증", async () => {
   // 3-A. 실제 로컬 gon-stock03 저장소가 존재하면 morning-replay.ts 서브프로세스와 직접 연동 검증
-  const gonStockRepo = "/home/gon/llm-projects/gon-stock03";
+  const gonStockRepo = path.join(os.homedir(), "llm-projects/gon-stock03");
   if (existsSync(path.join(gonStockRepo, "scripts/morning-replay.ts"))) {
     const tmpObsDir = await mkdtemp(path.join(os.tmpdir(), "gon-stock03-obs-"));
     try {

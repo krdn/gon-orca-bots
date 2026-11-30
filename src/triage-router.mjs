@@ -3,7 +3,7 @@
  * 범용 프로젝트 다중 봇 Jev System One + 결정론적 진리표 기반 트리아지 라우터.
  *
  * 설계 원칙:
- * - 판단(Judgments): `/home/gon/.local/bin/jev`에 프로젝트 프로파일 기반 구조화 질문 묶음을 전달한다.
+ * - 판단(Judgments): `~/.local/bin/jev`에 프로젝트 프로파일 기반 구조화 질문 묶음을 전달한다.
  * - 결정(Decisions): 반환된 choice와 noul 확률을 코드 진리표(`decideRoute`)로 판정한다.
  * - 모듈화(Profiles): 코어 라우팅 엔진과 프로젝트별 도메인·경로 정규식·봇 토폴로지를 분리한다.
  *   (`--profile <name>` 또는 `--config <path>`로 프로젝트 프로파일을 전환하며, 미지정 시 `gon-stock03` 기본 프로파일로 100% 하위 호환 동작한다.)
@@ -13,6 +13,7 @@
 import { spawnSync } from "node:child_process";
 import {existsSync, lstatSync, readFileSync, realpathSync} from "node:fs";
 import { readFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
@@ -29,8 +30,8 @@ import {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-/** 기본 Jev CLI 실행 경로 */
-export const DEFAULT_JEV_BIN = "/home/gon/.local/bin/jev";
+/** 기본 Jev CLI 실행 경로 (`JEV_BIN` 환경변수 우선, 미지정 시 `~/.local/bin/jev`) */
+export const DEFAULT_JEV_BIN = process.env.JEV_BIN || path.join(os.homedir(), ".local/bin/jev");
 
 /** 기본 프로파일 식별자 (기존 gon-stock03 100% 하위 호환) */
 export const DEFAULT_PROFILE_NAME = "gon-stock03";
