@@ -22,6 +22,8 @@
 8. [`gon-stock03-eval.mjs` — `gon-stock03` 도메인 전용 평가 어댑터](#8-gon-stock03-evalmjs--gon-stock03-도메인-전용-평가-어댑터)
 9. [`token-audit.mjs` — 실시간 0-토큰 실효 비용·컨텍스트 위생 감사기](#9-token-auditmjs--실시간-0-토큰-실효-비용컨텍스트-위생-감사기)
 10. [`post-close-sync.mjs` — `gon-stock03` 장후 시세·마스터 결정론 동기화 헬퍼](#10-post-close-syncmjs--gon-stock03-장후-시세마스터-결정론-동기화-헬퍼)
+11. [`rsi-runner.mjs` (및 `rsi-guard` · `rsi-exec` · `rsi-program`) — 샌드박스 무인 RSI 드라이버 & 계통 원장 v2](#11-rsi-runnermjs--샌드박스-무인-rsi-드라이버--계통-원장-v2)
+12. [`rsi-reflect.mjs` — 0-토큰 실패 부검 클러스터링 · 격리 Holdout 대기열 · 압축 게이트](#12-rsi-reflectmjs--0-토큰-실패-부검-클러스터링--격리-holdout-대기열--압축-게이트)
 
 ---
 
@@ -488,11 +490,74 @@ node ./src/post-close-sync.mjs --base-url http://127.0.0.1:4304 --limit 30
 
 ---
 
-## 11. 전체 테스트 검증 및 관련 문서
+## 11. `rsi-runner.mjs` — 샌드박스 무인 RSI 드라이버 & 계통 원장 v2
+
+`rsi-guard.mjs`(Git 하드닝·변경집합 TOCTOU 방어), `rsi-exec.mjs`(`bwrap` 커널 샌드박스·프로세스 그룹 종료·3종 변이 어댑터), `rsi-program.mjs`(`rsi-program/1` 계약 잠금·계통 원장 v2)를 결합해 격리 링크 워크트리(`rsi/` 브랜치)에서 무인 자율 등반을 수행합니다. 원격 푸시·PR 생성·시스템 설치는 절대 수행하지 않습니다.
+
+### 11.1 CLI 서브커맨드
+
+```bash
+# 1) 신뢰 기준 SHA의 Git blob에서 계약·평가기·고정 데이터를 0444 스냅샷으로 고정(사전 계획 확인)
+node ./src/rsi-runner.mjs lock --worktree /path/to/linked-wt --program-ref HEAD:programs/tune.md --compact
+
+# 2) 커널 샌드박스(bwrap) 강제 아래 무인 Keep-or-Revert 등반 실행 (미가용 시 종료 코드 4)
+node ./src/rsi-runner.mjs run --worktree /path/to/linked-wt --program-ref HEAD:programs/tune.md --compact
+
+# 3) 런 디렉터리 잠금·스냅샷·패치·원장 v2 무결성 사후 재검증
+node ./src/rsi-runner.mjs verify --run-dir ~/.local/state/gon-orca-bots/rsi/<runId> --worktree /path/to/linked-wt
+
+# 4) 중단된 런의 PREPARE / iteration / run_end 저널 대비 마지막 확정 SHA 판별
+node ./src/rsi-runner.mjs recover --run-dir ~/.local/state/gon-orca-bots/rsi/<runId> --worktree /path/to/linked-wt
+
+# 5) 원장 v2로부터 인간 보고용 STE-KO 3줄 성적표 재생성
+node ./src/rsi-runner.mjs digest --run-dir ~/.local/state/gon-orca-bots/rsi/<runId>
+```
+
+### 11.2 종료 코드 및 핵심 Export
+- **종료 코드**: `0` 정상 종료(개선 0건 포함), `2` 계약·격리 전제 오류, `3` 보안 가드 위반 중단(`GIT_CONTROL_TAMPERED` 등), `4` 샌드박스 미가용(`--allow-unsandboxed` 미지정) 또는 복구 격리 보류(`quarantined`), `1` 기타 예외.
+- **주요 Export**:
+  - `rsi-guard.mjs`: `RSI_HARD_FORBIDDEN`, `computeImportClosure`, `normalizeRepoPath`, `createHardenedGit`, `collectChangeSet`, `snapshotIgnoredTree`, `snapshotGitControlFiles`, `sanitizeSubject`, `redactHistoryForProposer`, `createGuardedGitWorkspace`.
+  - `rsi-exec.mjs`: `runBoundedProcess`, `detectSandbox`, `buildBwrapArgs`, `buildMutationEnv`, `createPatchJsonAdapter`, `createCommandAdapter`, `createAgentCliAdapter`.
+  - `rsi-program.mjs`: `parseProgramMarkdown`, `validateProgramContract`, `createProgramLock`, `verifyProgramLock`, `readRsiLedger`, `analyzeLedgerRecovery`.
+
+---
+
+## 12. `rsi-reflect.mjs` — 0-토큰 실패 부검 클러스터링 · 격리 Holdout 대기열 · 압축 게이트
+
+LLM 호출 `0토큰`·네트워크 호출 `0회`로 `decision-arbiter` 원장(PR 식별 5변종 흡수), `taste-ledger.jsonl`(`aligned === false`), `rsi` 원장 v1/v2(보안 가드 위반 분리), GitHub 리뷰/CI 스냅샷을 정규화해 사전순 고정 Union-Find(Jaccard `>= 0.6`, `minSupport`, `minDistinctRefs`) 군집화·반감기 랭킹·격리 Holdout 후보 도출 및 프롬프트 비대화 차단(`evaluateCompressionGate`)을 수행합니다.
+
+### 12.1 CLI 서브커맨드
+
+```bash
+# 1) 다중 원장·스냅샷 기반 결정론 실패 클러스터링 및 격리 Holdout 후보 대기열 산출
+node ./src/rsi-reflect.mjs summarize \
+  --project krdn/gon-orca-bots \
+  --decisions-dir ~/.orca/bots/decision-arbiter/memory/decisions \
+  --taste-ledger ~/.orca/bots/decision-arbiter/memory/taste-ledger.jsonl \
+  --rsi-dir ~/.local/state/gon-orca-bots/rsi \
+  --as-of 2026-12-01T00:00:00+09:00 \
+  --split-salt-file ~/.local/state/gon-orca-bots/sealed/split.salt \
+  --out-holdout-queue ~/.local/state/gon-orca-bots/reflect/holdout-candidates.jsonl \
+  --compact
+
+# 2) 프롬프트·문서 패치 비대화 Hard Gate 검사 (SOUL.md 영구 차단, 80% 포화 시 1-in-1-out, 5-gram 중복 > 0.5 차단)
+node ./src/rsi-reflect.mjs check-budget \
+  --path SKILL.md \
+  --before-file /tmp/before.md \
+  --after-file /tmp/after.md \
+  --score-gain 2.0 \
+  --compact
+```
+
+### 12.2 주요 Export
+- `loadReflectInputs`, `normalizeEvents`, `normalizeRepoKey`, `extractPrRefsFromRecord`, `extractSignature`, `clusterFailures`, `rankClusters`, `deriveHoldoutCandidates`, `buildReflectionDigest`, `evaluateCompressionGate`.
+
+---
+
+## 13. 전체 테스트 검증 및 관련 문서
 
 ```bash
 npm test
-# ✔ tests 50 / pass 50 / fail 0 (7개 테스트 스위트 전체 검증)
 ```
 
 - 역할·작업별 상세 모델 카탈로그, 2원 쿼터 버킷 구조 및 폴백 정책은 **[`docs/MODEL_SELECTION_GUIDE.md`](./MODEL_SELECTION_GUIDE.md)**를 참조하세요.
