@@ -1,5 +1,5 @@
-import { realpathSync } from "node:fs";
 #!/usr/bin/env node
+import { realpathSync } from "node:fs";
 /**
  * `gon-stock03` 도메인 전용 Loss Function 어댑터 (`gon-stock03-eval.mjs`).
  *
@@ -511,7 +511,7 @@ async function main() {
 
 const isDirectRun =
   Boolean(process.argv[1]) &&
-  pathToFileURL(realpathSync(process.argv[1])).href === import.meta.url;
+  pathToFileURL((() => { try { return realpathSync(process.argv[1]); } catch { return path.resolve(process.argv[1]); } })()).href === import.meta.url;
 
 if (isDirectRun) {
   main().catch((err) => {

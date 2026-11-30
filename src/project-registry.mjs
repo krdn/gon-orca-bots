@@ -938,7 +938,7 @@ async function main() {
 
 const isDirectRun =
   Boolean(process.argv[1]) &&
-  pathToFileURL(realpathSync(process.argv[1])).href === import.meta.url;
+  pathToFileURL((() => { try { return realpathSync(process.argv[1]); } catch { return path.resolve(process.argv[1]); } })()).href === import.meta.url;
 
 if (isDirectRun) {
   main().catch((err) => {
