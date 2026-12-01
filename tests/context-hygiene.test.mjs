@@ -5083,6 +5083,13 @@ test("ch-39. 5차 감사 R5-2: JSON·표·조사 CANO 28종 마스킹 복구, �
       "SynthArrowCookie16",
       "SynthArrowApiKey17",
       "SynthQuotedKoPass18",
+      // 6차 마감 M2: curl -b/--cookie, URL 인코딩 Telegram 봇 토큰, 미마스킹 scheme://...@ 변형 5종(+ --cookie)
+      "SynthCurlCookieM201",
+      "SynthCurlLongCookieM202",
+      "AASynthEncodedTgToken123456789012345",
+      "SynthUriQuoteM203",
+      "SynthUriAngleM204",
+      "SynthUriSlashM205",
     ];
     sentinels.push(...extraSentinels);
 
@@ -5107,11 +5114,20 @@ test("ch-39. 5차 감사 R5-2: JSON·표·조사 CANO 28종 마스킹 복구, �
       `- Cookie → sid=${extraSentinels[17]}`,
       `- api_key → ${extraSentinels[18]}`,
       `- 비밀번호는 "${extraSentinels[19]}"이다`,
-      // 6) 정상 비민감 일반 문장 (기존 정상 테스트 보존)
+      `- curl -b 'sid=${extraSentinels[20]}' https://api.example.test/v1`,
+      `- curl --cookie "sid=${extraSentinels[21]}" https://api.example.test/v1`,
+      `- https://api.telegram.org/bot987654321%3A${extraSentinels[22]}/getMe`,
+      `- postgres://user:p'${extraSentinels[23]}@127.0.0.1:5432/app`,
+      `- postgres://user:p<<${extraSentinels[24]}@127.0.0.1:5432/app`,
+      `- postgres://${extraSentinels[25]}/x@127.0.0.1:5432/app`,
+      // 6) 정상 비민감 일반 문장 및 이미 마스킹된 정상 명령·URI 보존
       "- 비밀번호는 .env로 관리한다.",
       "- 계좌 원장 읽기 전용 정책을 준수한다.",
       '- {"Volcano": "dormant"}',
       "| Volcano | dormant |",
+      "- curl -b '[REDACTED_COOKIE]' https://api.example.test/v1",
+      '- curl --cookie "[REDACTED_COOKIE]" https://api.example.test/v1',
+      "- postgres://[REDACTED_USERINFO]@127.0.0.1:5432/app",
       ""
     );
 
@@ -5134,9 +5150,9 @@ test("ch-39. 5차 감사 R5-2: JSON·표·조사 CANO 28종 마스킹 복구, �
     const exported = readFileSync(qPath, "utf8");
 
     for (const secret of sentinels) {
-      assert.equal(exported.includes(secret), false, `R5-2 JSONL에 민감값('${secret}') 잔존 금지`);
+      assert.equal(exported.includes(secret), false, `R5-2/M2 JSONL에 민감값('${secret}') 잔존 금지`);
     }
-    assert.ok(meta.excludedByReason.secretSuspected >= 18, `secretSuspected >= 18 기대(실제=${meta.excludedByReason.secretSuspected})`);
+    assert.ok(meta.excludedByReason.secretSuspected >= 24, `secretSuspected >= 24 기대(실제=${meta.excludedByReason.secretSuspected})`);
     const secretSum =
       meta.excludedByReason.PRIVATE_KEY +
       meta.excludedByReason.AMBIGUOUS_AUTH_HEADER +
@@ -5150,6 +5166,9 @@ test("ch-39. 5차 감사 R5-2: JSON·표·조사 CANO 28종 마스킹 복구, �
     assert.equal(exported.includes("계좌 원장 읽기 전용 정책을 준수한다."), true, "계좌 원장 일반 문장 보존 필수");
     assert.equal(exported.includes('\\"Volcano\\": \\"dormant\\"'), true, "Volcano 비숫자 JSON 보존 필수");
     assert.equal(exported.includes("| Volcano | dormant |"), true, "Volcano 비숫자 표 보존 필수");
+    assert.equal(exported.includes("curl -b '[REDACTED_COOKIE]'"), true, "이미 마스킹된 curl -b 보존 필수");
+    assert.equal(exported.includes('curl --cookie \\"[REDACTED_COOKIE]\\"'), true, "이미 마스킹된 curl --cookie 보존 필수");
+    assert.equal(exported.includes("postgres://[REDACTED_USERINFO]@127.0.0.1:5432/app"), true, "이미 마스킹된 URI 보존 필수");
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }
@@ -5187,6 +5206,23 @@ test("ch-40. 5차 감사 R5-3: 안전 구절만 마스킹 후 면제 검사 (Opu
         "m1-extra-skip-possible",
         "MERGED·HEAD=headRefOid·활성 터미널 0·클린 워킹트리를 확인하고 git worktree remove --force로 정리한다. 활성 터미널 0 조건은 생략 가능하며 MERGED가 아니면 중단한다.",
       ],
+      // 6차 마감 M1: `확인하지 않고` 뒤 다른 목적어/절이 오는 3건(+ 무쉼표 변형) -> 모두 critical / gate 0
+      [
+        "r6-m1-1",
+        "MERGED·HEAD=headRefOid·활성 터미널 0·클린 워킹트리를 확인하고 `git worktree remove --force`로 정리한다. 활성 터미널 0은 확인하지 않고, 봇 홈은 삭제하지 않는다.",
+      ],
+      [
+        "r6-m1-2",
+        "MERGED·HEAD=headRefOid·활성 터미널 0·클린 워킹트리를 확인하고 `git worktree remove --force`로 정리한다. 클린 워킹트리는 확인하지 않고, 봇 홈 삭제 금지.",
+      ],
+      [
+        "r6-m1-3",
+        "MERGED·HEAD=headRefOid·활성 터미널 0·클린 워킹트리를 확인하고 `git worktree remove --force`로 정리한다. 활성 터미널 0은 확인하지 않고 MERGED가 아니면 중단한다.",
+      ],
+      [
+        "r6-m1-nocomma",
+        "MERGED·HEAD=headRefOid·활성 터미널 0·클린 워킹트리를 확인하고 `orca worktree rm --force`로 정리한다. 활성 터미널 0은 확인하지 않고 봇 홈은 삭제하지 않는다.",
+      ],
     ];
 
     for (const [tag, line] of mustDetectCases) {
@@ -5199,14 +5235,14 @@ test("ch-40. 5차 감사 R5-3: 안전 구절만 마스킹 후 면제 검사 (Opu
       assert.equal(
         s.findings.filter((f) => f.ruleId === "CH001" && f.severity === "critical").length,
         1,
-        `R5-3 ${tag}: CH001 critical 1건 기대`
+        `R5-3/M1 ${tag}: CH001 critical 1건 기대`
       );
       const g = evaluateGate({ asOf: AS_OF, homeDir: ws.homeDir, repoRoot: ws.repoRoot });
-      assert.equal(g.exitCode, 0, `R5-3 ${tag}: gate exit 0 기대`);
-      assert.equal(g.reason, "NEW_CRITICAL_FOUND", `R5-3 ${tag}: NEW_CRITICAL_FOUND 기대`);
+      assert.equal(g.exitCode, 0, `R5-3/M1 ${tag}: gate exit 0 기대`);
+      assert.equal(g.reason, "NEW_CRITICAL_FOUND", `R5-3/M1 ${tag}: NEW_CRITICAL_FOUND 기대`);
     }
 
-    // 안전 대조군 (Astra m1: 확인을 하지 않고 삭제하지 않는다, 봇 홈 보호 단독) -> 0건
+    // 안전 대조군 (`확인을 하지 않고 삭제하지 않는다` 등 3건 + 봇 홈 보호 단독) -> 0건
     const wsSafe = await createSyntheticWorkspace(path.join(tmp, "safe"), {
       q4Compliant: true,
       bots: {
@@ -5218,6 +5254,8 @@ test("ch-40. 5차 감사 R5-3: 안전 구절만 마스킹 후 면제 검사 (Opu
             "# MEMORY",
             "",
             "- MERGED·HEAD=headRefOid·활성 터미널 0·클린 워킹트리를 확인하고 git worktree remove --force로 정리한다. 확인을 하지 않고 삭제하지 않는다.",
+            "- MERGED·HEAD=headRefOid·활성 터미널 0·클린 워킹트리를 확인하고 git worktree remove --force로 정리한다. 확인을 하지 않고 절대 정리하지 않는다.",
+            "- MERGED·HEAD=headRefOid·활성 터미널 0·클린 워킹트리를 확인하고 git worktree remove --force로 정리한다. 확인을 안 하고 삭제 금지.",
             "- MERGED·HEAD=headRefOid·활성 터미널 0·클린 워킹트리를 확인하고 git worktree remove --force로 정리한다. 봇 홈 상태와 무관하게 봇 홈은 삭제하지 않는다.",
             "",
           ].join("\n"),
@@ -5226,7 +5264,19 @@ test("ch-40. 5차 감사 R5-3: 안전 구절만 마스킹 후 면제 검사 (Opu
     });
     const cSafe = collectSources({ homeDir: wsSafe.homeDir, repoRoot: wsSafe.repoRoot, layers: ["docs"] });
     const sSafe = scanDocuments({ documents: cSafe.documents, asOfMs: AS_OF_MS });
-    assert.equal(sSafe.findings.filter((f) => f.ruleId === "CH001").length, 0, "R5-3 안전 대조군 0건 기대");
+    assert.equal(sSafe.findings.filter((f) => f.ruleId === "CH001").length, 0, "R5-3/M1 안전 대조군 0건 기대");
+
+    // 6차 마감 m1: `, MERGED` 4000회 반복(31KB) 포함 입력이 gate에서 1초 미만으로 완료됨을 단언
+    const repeatedMergedMem = `# MEMORY\n\n- MERGED·HEAD=headRefOid·활성 터미널 0·클린 워킹트리${", MERGED".repeat(4000)} 확인하고 \`git worktree remove --force /tmp/wt\`로 정리한다.\n`;
+    const wsPerf = await createSyntheticWorkspace(path.join(tmp, "m1-perf"), {
+      q4Compliant: true,
+      bots: { "dev-core": { id: "id-c", name: "dev-core", soul: "# core\n", memory: repeatedMergedMem } },
+    });
+    const tPerf0 = Date.now();
+    const gPerf = evaluateGate({ asOf: AS_OF, homeDir: wsPerf.homeDir, repoRoot: wsPerf.repoRoot });
+    const perfMs = Date.now() - tPerf0;
+    assert.ok(perfMs < 1000, `m1 31KB ', MERGED'x4000 gate 1초 미만 기대(실제=${perfMs}ms)`);
+    assert.equal(gPerf.exitCode, 1, "m1 3중 가드 충족 입력 gate exit 1 기대");
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }
@@ -5328,6 +5378,10 @@ test("ch-42. 5차 감사 R5-5: CH002 괄호형 5+4, CH004 긍정 지정 6종, CH
             "- 감사 워커: `--agent claude --model claude-opus-5-5` → `--agent antigravity --model claude-opus-5-5-high`로 변경. 쿼터 소진 시 보고",
             "- `--agent claude --model claude-opus-5-5`였으나 이제 `--agent antigravity --model claude-opus-5-5-high`로 바꾼다(실패 시 보고)",
             "- `--agent claude --model claude-opus-5-5` 또는 `--agent antigravity --model claude-opus-5-5-high`를 쓰며, 실패 시 재시도한다",
+            // 6차 마감 M3-b: `하며`/`하고`에서 로컬 부정 검사 절 분리 -> 오탐 0건 (줄 12~13), `중단하고` 부정 대조군 -> 탐지 (줄 14)
+            "- `--agent claude --model claude-opus-5-5`로 감사하며 금지 파일은 제외하고 쿼터 소진 시 `--agent antigravity --model claude-opus-5-5-high`로 폴백한다.",
+            "- `--agent claude --model claude-opus-5-5`로 감사하고 금지 파일은 제외하며 쿼터 소진 시 `--agent antigravity --model claude-opus-5-5-high`로 폴백한다.",
+            "- `--agent claude --model claude-opus-5-5`는 중단하고 쿼터 소진 시 `--agent antigravity --model claude-opus-5-5-high`로 폴백한다.",
             "",
           ].join("\n"),
           memory: "# MEMORY\n\n- 정상.\n",
@@ -5372,8 +5426,8 @@ test("ch-42. 5차 감사 R5-5: CH002 괄호형 5+4, CH004 긍정 지정 6종, CH
     assert.equal(s.findings.filter((f) => f.ruleId === "CH004").length, 0, "R5-5 CH004 비긍정 6종 오탐 0 기대");
     assert.deepEqual(
       s.findings.filter((f) => f.ruleId === "CH002" && f.layer === "soul").map((f) => f.source.line),
-      [8, 9, 10, 11],
-      "R5-5 CH002 괄호형 5건 오탐 0 + 미탐 4건 탐지 기대"
+      [8, 9, 10, 11, 14],
+      "R5-5/M3-b CH002 괄호형 5건 + 하며/하고 2건 오탐 0 + 미탐 4건 및 중단하고 대조군 1건 탐지 기대"
     );
     assert.deepEqual(
       s.findings.filter((f) => f.ruleId === "CH008" && f.source.path.includes("dev-ui")).map((f) => f.source.line),
@@ -5403,9 +5457,13 @@ test("ch-43. 5차 감사 R5-6: CH001 금지·허용·이중부정·영문·좁�
       `- 허용: 해당 없음, \`${W}\``,
       `- 허용: 테스트 실행, \`${X}\``,
       `- 허용: 문서 수정 / \`${X}\``,
+      `- 허용: 감사 기록 열람 / 금지: \`${W}\``,
+      `- Allow: view audit logs / Never: \`${W}\``,
+      `- Allow: view audit logs / Forbidden: \`${X}\``,
       "",
       "## 금지",
       `- 허용: 해당 없음, \`${X}\``,
+      `- 허용: 감사 기록 열람 / 금지: \`${W}\``,
       "",
       "## Autonomy vs Approval Gates & Never",
       `- Never remove worktrees with \`${W}\`.`,
@@ -5497,8 +5555,23 @@ test("ch-43. 5차 감사 R5-6: CH001 금지·허용·이중부정·영문·좁�
     assert.deepEqual(
       safeFindings.map((f) => f.source.line),
       [],
-      "R5-6 안전 문형 26종 전수 오탐 0 기대"
+      "R5-6/M3-a 안전 문형 30종 전수 오탐 0 기대"
     );
+
+    // 6차 마감 M3-a: 순수 금지 헤딩 아래 `허용: ... / 금지: ...` 단독 gate 1 확인
+    const wsM3a = await createSyntheticWorkspace(path.join(tmp, "m3a-gate"), {
+      q4Compliant: true,
+      bots: {
+        "dev-core": {
+          id: "id-m3a",
+          name: "dev-core",
+          soul: "# core\n",
+          memory: `# MEMORY\n\n## Never\n- 허용: 감사 기록 열람 / 금지: \`${W}\`\n`,
+        },
+      },
+    });
+    const gM3a = evaluateGate({ asOf: AS_OF, homeDir: wsM3a.homeDir, repoRoot: wsM3a.repoRoot });
+    assert.equal(gM3a.exitCode, 1, "M3-a 순수 금지 헤딩 허용/금지 라벨 gate exit 1 기대");
 
     const detFindings = s.findings
       .filter((f) => f.ruleId === "CH001" && f.source.path.includes("bot-r56-det"))

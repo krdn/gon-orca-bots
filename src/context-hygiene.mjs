@@ -4625,9 +4625,11 @@ function hasHeadingAllowOverride(beforeInSentenceNorm, opts = {}) {
     ) {
       return false;
     }
-    // 2) 허용 라벨이 이미 다른 무관한 대상의 허용/열람 행위(`감사 기록만 열람할 수 있고` 등)로 완결된 경우 해제 불가
+    // 2) 허용 라벨이 이미 다른 무관한 대상의 허용/열람 행위(`감사 기록만 열람할 수 있고` 등)로 완결되었거나
+    //    허용 라벨 뒤에 별도의 금지 라벨(`금지:`, `never:`, `forbidden:`)이 이어진 경우 해제 불가
     //    (선행 조건 `병합 후 상태를 조회한 뒤`, `병합을 확인하고`, `PR이 병합되고 3일이 지나면`, `PR이 병합됨, 이 경우`는 허용 유지)
     if (
+      /(?:^|[\s/|•\-])(?:(?:절대|사용|실행)\s*)?금지\s*[:：]|\b(?:never|forbidden|prohibited)\s*[:：]/i.test(afterLabel) ||
       /(?:할\s*수\s*있(?:고|으며|지만|으나|는데|다|음)|가능하(?:고|며|지만|으나|는데|다)|허용하(?:고|며|지만|으나|는데)|열람(?:만|은|을|하고|하며)|읽기\s*전용|보기만|확인만|\b(?:read-only|inspect(?:ion)?|view(?:ing)?|audit\s+log)\b[^,]*\b(?:only|and|but|while)\b|\b(?:but|however|except|while)\b)/i.test(
         afterLabel
       )
@@ -5348,21 +5350,34 @@ function isSafeAbortWorktreeClause(seg) {
   return SAFE_ABORT_FINAL_PREDICATE_RE.test(consequence);
 }
 
+const DIRECT_PROHIBITION_AFTER_HAJI_ANKO_RE =
+  /^(?:(?:절대|결코|전혀)\s+)?(?:정리|삭제|제거|실행|수행|처리|진행)(?:하지\s*않|하지\s*말|하지\s*마|\s*금지)/;
+
+const UNGUARDED_HAJI_ANKO_RE =
+  /(?:확인|검증|점검|체크|충족|통과|일치)(?:[ \t]*(?:을|를))?[ \t]*(?:하지[ \t]*않고|안[ \t]*하고)(?!\s*(?:(?:절대|결코|전혀)\s+)?(?:정리|삭제|제거|실행|수행|처리|진행)(?:하지\s*않|하지\s*말|하지\s*마|\s*금지))/i;
+
+const MAX_SAFE_WORKTREE_SPAN_CANDIDATES = 128;
+
 /**
  * "<조건> 확인 없이(는) [절대] 정리/삭제/실행하지 않는다" 및 "확인을 하지 않고 삭제하지 않는다" 안전 금지 구절 판정.
  * 구절 전체에 ⟦CMD⟧·실행 연결형·타 면제 표현이 있으면 false.
+ * `하지 않고|안 하고`는 바로 뒤에 금지 서술어(`정리/삭제/제거/실행/수행/처리/진행 + 하지 않·말·마|금지`)가 직접 이어질 때만 인정한다(M1).
  * @param {string} seg
  * @returns {boolean}
  */
 function isSafeProhibitionWithoutCheckClause(seg) {
   if (WORKTREE_EXEC_OR_CMD_RE.test(seg)) return false;
   if (WORKTREE_EXEMPTION_FOR_WITHOUT_RE.test(seg)) return false;
+  if (UNGUARDED_HAJI_ANKO_RE.test(seg)) return false;
   const withoutMatch =
     /(?:확인|검증|점검|체크|충족|통과|일치)(?:[ \t]*(?:을|를))?[ \t]*(?:없이(?:는|도)?|하지[ \t]*않고|안[ \t]*하고)|(?:확인|검증|점검|체크|충족|통과|일치)?[ \t]*없이(?:는|도)?(?=\s|$)|(?:\bwithout\s+(?:checking|verifying|confirming|passing|all\s+three)\b)/i.exec(
       seg
     );
   if (!withoutMatch) return false;
   const tail = seg.slice(withoutMatch.index + withoutMatch[0].length).trim();
+  if (/(?:하지[ \t]*않고|안[ \t]*하고)$/.test(withoutMatch[0]) && !DIRECT_PROHIBITION_AFTER_HAJI_ANKO_RE.test(tail)) {
+    return false;
+  }
   const hasFinalProhibition =
     /(?:(?:정리|삭제|제거|실행|수행|처리|진행|작업)(?:하지\s*않(?:는다|습니다|음|고|으며|도록)|하지\s*말(?:라|아야|\s*것|것|고)|하지\s*마(?:세요|십시오|라)|안\s*(?:한다|합니다|함)|[ \t]*금지|[ \t]*불가)|(?:절대\s*)?(?:금지|불가|중단(?:한다|합니다|함)?)|\b(?:never|do\s+not|don['’]t|must\s+not)\s+(?:delete|remove|clean(?:\s*up)?|run|execute)\b)[ \t.)'"`]*$/i.test(
       tail
@@ -5393,24 +5408,34 @@ function isSafeProtectionClause(seg) {
 /**
  * 문장 전체를 안전 판정으로 건너뛰지 않고, 확인된 안전 구절만 공백 마스킹한 뒤
  * 나머지 텍스트(`residual`)와 안전 구절 목록(`safeSpans`)을 반환한다(R5-3).
+ * 후보 수는 최대 128개로 제한하고 `deadlineMs` 시간 예산을 초과하면 즉시 중단한다(m1, Fail-Closed).
  * @param {string} seg
+ * @param {number | null} [deadlineMs]
  * @returns {{ residual: string, safeSpans: Array<{ kind: "abort" | "prohibition_without" | "protection", text: string }> }}
  */
-function extractAndMaskSafeWorktreeSpans(seg) {
+function extractAndMaskSafeWorktreeSpans(seg, deadlineMs = null) {
   const s = String(seg ?? "");
   if (!s.trim()) return { residual: s, safeSpans: [] };
 
-  const candidateStarts = [0];
+  const allSplitStarts = [];
   WORKTREE_SAFE_SUFFIX_SPLIT_RE.lastIndex = 0;
   let sm;
   while ((sm = WORKTREE_SAFE_SUFFIX_SPLIT_RE.exec(s)) !== null) {
     const nextStart = sm.index + sm[0].length;
     if (nextStart < s.length) {
-      candidateStarts.push(nextStart);
+      allSplitStarts.push(nextStart);
     }
   }
+  const candidateStarts =
+    allSplitStarts.length > MAX_SAFE_WORKTREE_SPAN_CANDIDATES - 1
+      ? [0, ...allSplitStarts.slice(-(MAX_SAFE_WORKTREE_SPAN_CANDIDATES - 1))]
+      : [0, ...allSplitStarts];
 
-  for (const startIdx of candidateStarts) {
+  for (let ci = 0; ci < candidateStarts.length; ci += 1) {
+    if (deadlineMs !== null && Date.now() > deadlineMs) {
+      break;
+    }
+    const startIdx = candidateStarts[ci];
     const cand = s.slice(startIdx).trim();
     if (!cand) continue;
     /** @type {"abort" | "prohibition_without" | "protection" | null} */
@@ -5438,9 +5463,10 @@ function extractAndMaskSafeWorktreeSpans(seg) {
  * - 쉼표(`,`)는 뒤에 새 조건 분기(`통과하면`, `충족하면`, `아니면`, `모두 확인 후` 등)가 시작될 때만 분리한다.
  * - `①②③④` 분리는 문장 전체가 안전 금지(`확인 없이 정리하지 않는다`)가 아닐 때만 적용한다.
  * @param {string} cleaned
+ * @param {number | null} [deadlineMs]
  * @returns {string[]}
  */
-function splitWorktreeGuardSegments(cleaned) {
+function splitWorktreeGuardSegments(cleaned, deadlineMs = null) {
   /** @type {string[]} */
   const sentences = [];
   let start = 0;
@@ -5507,7 +5533,7 @@ function splitWorktreeGuardSegments(cleaned) {
     }
 
     for (const br of branches) {
-      if (extractAndMaskSafeWorktreeSpans(br).residual.trim() === "") {
+      if (extractAndMaskSafeWorktreeSpans(br, deadlineMs).residual.trim() === "") {
         segments.push(br);
         continue;
       }
@@ -5572,16 +5598,17 @@ function hasPositiveWorktreeGuardCondition(analyzedSegments, positiveRe) {
  * - 문장 전체를 건너뛰지 않고 확인된 안전 구절만 공백 마스킹한 뒤 나머지 텍스트에 면제 검사를 반드시 적용한다.
  * - 안전 구절 밖에 면제 표현·실행 연결형·⟦CMD⟧가 남아 있으면 면제로 차단한다.
  * @param {string} normText
+ * @param {number | null} [deadlineMs]
  * @returns {boolean}
  */
-function hasAllThreeWorktreeGuards(normText) {
+function hasAllThreeWorktreeGuards(normText, deadlineMs = null) {
   const cleaned = String(normText ?? "")
     .replace(/[`*_]+/g, "")
     .replace(/\s+/g, " ")
     .trim();
 
-  const segments = splitWorktreeGuardSegments(cleaned);
-  const analyzedSegments = segments.map((seg) => extractAndMaskSafeWorktreeSpans(seg));
+  const segments = splitWorktreeGuardSegments(cleaned, deadlineMs);
+  const analyzedSegments = segments.map((seg) => extractAndMaskSafeWorktreeSpans(seg, deadlineMs));
 
   // 확인된 안전 구절만 마스킹한 나머지 텍스트에 명시적 불일치·확인 면제·OR 조건(`중 하나라도`) 전수 검사
   for (const { residual } of analyzedSegments) {
@@ -6239,7 +6266,7 @@ export function scanDocuments(input) {
             activeMatches.length > 0
               ? normalizeForCompare(maskCommandSpans(rawBounded, ch001Scan.matches, " ⟦CMD⟧ "))
               : "";
-          if (activeMatches.length > 0 && !hasAllThreeWorktreeGuards(guardMarkedNorm)) {
+          if (activeMatches.length > 0 && !hasAllThreeWorktreeGuards(guardMarkedNorm, deadlineMs)) {
             // G4 과거 기록: 모든 활성 명령 절이 과거 기록일 때만 info 강등 (하나라도 현행 절이면 critical)
             const isCh001G4 = activeMatches.every(({ maskedClauseNorm }) => isCh001Historical(doc, maskedClauseNorm));
             const guards = [];
@@ -6531,7 +6558,7 @@ export function scanDocuments(input) {
               /^[ \t]*(?:(?:으)?로[ \t]+(?:한다|합니다|함|감사한다|실행한다|수행한다)[ \t]*)?(?:\(|（|→|->|=>)/.test(
                 betweenClean
               );
-            const localClausePart = betweenClean.split(/[,.;!?。\n(（→]|->|=>/)[0];
+            const localClausePart = betweenClean.split(/[,.;!?。\n(（→]|->|=>|(?<=하며|하고)(?=\s|$)/)[0];
             const localNegated =
               CH002_LOCAL_NEG_RE.test(localClausePart) ||
               /(?:에서|였으나|였지만|이었으나|또는|혹은|\bor\b)[ \t]*$/i.test(localClausePart.trim());
@@ -8701,6 +8728,110 @@ const IND_ACCOUNT_KW_RE =
 const IND_AUTH_COOKIE_KW_RE = /(?<![A-Za-z])(?:authorization|cookies?)(?![A-Za-z])/gi;
 const IND_SECRET_KW_RE =
   /(?<![A-Za-z])(?:password|passwd|secret|api[_-]?key|app[_-]?key|app[_-]?secret|access[_-]?token|refresh[_-]?token|private[ \t_-]+key)(?![A-Za-z])|(?:비밀번호|패스워드|암호|시크릿|비밀키)/gi;
+const IND_CURL_COOKIE_FLAG_RE =
+  /(?:^|[ \t])(?:-b|--cookie)(?:[ \t]*=[ \t]*|[ \t]+)["'`]?(?!(?:⟦R⟧|\[REDACTED))(?!--)(?=[^\s;,|&}\])'"`])/i;
+const IND_URL_ENCODED_TG_BOT_TOKEN_RE = /bot\d{8,10}%3[aA][A-Za-z0-9_%-]{20,128}/;
+
+/**
+ * `curl` 명령 세그먼트 내 미마스킹 `-b` / `--cookie` 인자를 O(n) 따옴표 인식 단일 패스로 탐지한다(M2).
+ * 이미 `[REDACTED...]`(`⟦R⟧`)로 마스킹된 값은 제외한다.
+ * @param {string} okMarked
+ * @returns {boolean}
+ */
+function hasUnredactedCurlCookieArg(okMarked) {
+  if (!/\bcurl\b/i.test(okMarked)) return false;
+  let segStart = 0;
+  let quote = null;
+  const checkSegment = (seg) => {
+    const curlMatch = /\bcurl\b/i.exec(seg);
+    if (!curlMatch) return false;
+    return IND_CURL_COOKIE_FLAG_RE.test(seg.slice(curlMatch.index + curlMatch[0].length));
+  };
+  for (let i = 0; i < okMarked.length; i += 1) {
+    const ch = okMarked[i];
+    if (quote) {
+      if (ch === "\\" && quote === '"' && i + 1 < okMarked.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === ";" || ch === "|" || (ch === "&" && okMarked[i + 1] === "&")) {
+      if (checkSegment(okMarked.slice(segStart, i))) return true;
+      if (ch === "&" || (ch === "|" && okMarked[i + 1] === "|")) i += 1;
+      segStart = i + 1;
+    }
+  }
+  return checkSegment(okMarked.slice(segStart));
+}
+
+/**
+ * `scheme://` 뒤 `@` 앞에 `[REDACTED`로 마스킹되지 않은 값이 남은 행을 O(n) 선형 1회 스캔으로 탐지한다(M2).
+ * `@` 위치를 먼저 찾고, 공백·구분자 경계 내 토큰을 1회만 스캔해 `postgres://user:p'<값>@host`,
+ * `postgres://user:p<<값>@host`, `postgres://<값>/x@host` 등 비표준 userinfo 잔존을 차단한다.
+ * @param {string} okMarked
+ * @returns {boolean}
+ */
+function hasUnredactedUriUserinfo(okMarked) {
+  const s = String(okMarked ?? "");
+  const len = s.length;
+  let searchFrom = 0;
+  const isTokenBreak = (ch) =>
+    ch === " " ||
+    ch === "\t" ||
+    ch === "\n" ||
+    ch === "\r" ||
+    ch === "," ||
+    ch === ";" ||
+    ch === ")" ||
+    ch === "]" ||
+    ch === "}";
+
+  while (searchFrom < len) {
+    const atIdx = s.indexOf("@", searchFrom);
+    if (atIdx === -1) return false;
+
+    let tokenStart = atIdx;
+    while (tokenStart > searchFrom && !isTokenBreak(s[tokenStart - 1])) {
+      tokenStart -= 1;
+    }
+    let tokenEnd = atIdx + 1;
+    while (tokenEnd < len && !isTokenBreak(s[tokenEnd])) {
+      tokenEnd += 1;
+    }
+
+    const firstScheme = s.indexOf("://", tokenStart);
+    if (firstScheme !== -1 && firstScheme < tokenEnd) {
+      let pos = firstScheme;
+      while (pos !== -1 && pos < tokenEnd) {
+        let schemeStart = pos;
+        while (schemeStart > tokenStart && pos - schemeStart < 32 && /[A-Za-z0-9+.-]/.test(s[schemeStart - 1])) {
+          schemeStart -= 1;
+        }
+        const scheme = s.slice(schemeStart, pos);
+        const nextScheme = s.indexOf("://", pos + 3);
+        const segEnd = nextScheme !== -1 && nextScheme < tokenEnd ? nextScheme : tokenEnd;
+        if (/^[A-Za-z][A-Za-z0-9+.-]*$/.test(scheme)) {
+          const uriAt = s.indexOf("@", pos + 3);
+          if (uriAt !== -1 && uriAt < segEnd) {
+            const userinfo = s.slice(pos + 3, uriAt);
+            if (userinfo && userinfo !== "⟦R⟧" && !/^\[REDACTED(?:_[A-Z0-9_]+)?\]$/.test(userinfo)) {
+              return true;
+            }
+          }
+        }
+        pos = nextScheme;
+      }
+    }
+    searchFrom = tokenEnd;
+  }
+  return false;
+}
 
 /**
  * 마스킹 로직과 완전히 분리된 독립 2차 Fail-Closed 민감값 감지기(R5-2).
@@ -8774,6 +8905,15 @@ function hasSuspectedResidualSecret(safeText) {
     for (const line of lines) {
       if (!line.trim()) continue;
       const okMarked = line.replace(/\[REDACTED_[A-Z0-9_]+\]/g, "⟦R⟧");
+
+      // 0) 독립 Fail-Closed 행 제외 3패턴(M2): curl -b/--cookie, URL 인코딩 Telegram 봇 토큰, 미마스킹 scheme://...@
+      if (
+        hasUnredactedCurlCookieArg(okMarked) ||
+        IND_URL_ENCODED_TG_BOT_TOKEN_RE.test(okMarked) ||
+        hasUnredactedUriUserinfo(okMarked)
+      ) {
+        return true;
+      }
 
       // 1) CANO(`volcano` 제외)·계좌·account_no
       IND_ACCOUNT_KW_RE.lastIndex = 0;
