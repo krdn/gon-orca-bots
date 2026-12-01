@@ -31,7 +31,15 @@
       "^prisma/",
       "^drizzle/",
       "(^|/)vite\\.config\\.",
-      "(^|/)next\\.config\\."
+      "(^|/)next\\.config\\.",
+      "(^|/)compose(?:[-.][^/]+)?\\.ya?ml$",
+      "(^|/)migrations/(?!.*\\.md$).+",
+      "(^|/)\\.sqlx/(?!.*\\.md$).+",
+      "(^|/)(?:prisma|drizzle)/(?!.*\\.md$).+",
+      "(^|/)build\\.rs$",
+      "(^|/)(?:\\.cargo/config\\.toml|rust-toolchain(?:\\.toml)?)$",
+      "(^|/)(?:src|server|app|api|lib)/(?:auth|security|crypto|payment|billing|db|database|ledger|migrations)/(?!.*\\.md$).+",
+      "(^|/)middleware\\.(?:[cm]?[jt]s)$"
     ],
     "backend": [
       "^\\.github/workflows/",
@@ -50,7 +58,9 @@
       "^prisma/schema\\.prisma$",
       "^(src|server)/(db|database)/schema",
       "(^|/)docker-compose.*\\.ya?ml$",
-      "^docs/(plans|adr|architecture)/"
+      "^docs/(plans|adr|architecture)/",
+      "(^|/)compose(?:[-.][^/]+)?\\.ya?ml$",
+      "(^|/)migrations/.*\\.sql$"
     ]
   }
 }
