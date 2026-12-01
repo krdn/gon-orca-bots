@@ -6,10 +6,11 @@
  * - 현재 `profiles/standard-web-docker.json`의 `pathRules` 상태를 검사해 미적용된 첫 단계(1→2→3→4)를 제안하고
  *   모두 적용 완료 시 `stop`을 반환한다(`iteration=1`로 중간 상태 재개 시에도 다음 미적용 단계를 자동 제안).
  * - 교체 대상 기준 규칙을 찾지 못하면 조용히 넘어가지 않고 명시적 예외를 던진다.
- * - 보안·결제·DB·서버·백엔드 디렉터리 규칙에는 `NOT_STD_DOC`(표준 문서 이름만 제외; `LICENSE`/`NOTICE`/`AUTHORS`는
- *   `.txt` 미제외로 키·라이선스 파일 보호)과 `^(?!docs/)` 가드를 적용해 런타임 프롬프트·코드의 문서 하향을 차단한다.
- * - UI 네임스페이스 접미사는 `-(?:web|ui|frontend|portal)`로 한정하고(`-client`/`-app` 제거), 서버/인프라/보안 E2E는
- *   UI 하향에서 제외하며, 모든 패턴은 260자 이하, 각 단계 diff는 `antiBloat`(25줄 / 2048B) 이내를 유지한다.
+ * - 모든 디렉터리 규칙에 `NOT_STD_DOC`(표준 문서 이름만 제외; `LICENSE`/`NOTICE`/`AUTHORS`는 `.txt` 미제외)을
+ *   통일 적용하고, `^app/(?:config|keys)/`는 문서 예외 없이 `backend`로 보호한다.
+ * - 모노레포 E2E UI 규칙은 전역 `\.e2e\.` 없이 확인된 프론트엔드 루트 하위 `(?:tests/(?:browser|e2e)|__e2e__|e2e)/`만
+ *   매칭하며, UI 접미사 `-client`/`-app` 제거 및 `-(?:ui|web|frontend|portal|components)` 보호를 함께 유지한다.
+ * - 모든 단일 패턴은 260자 이하, 각 단계 diff는 `antiBloat`(25줄 / 2048B) 이내를 준수한다.
  */
 
 import { readFileSync, realpathSync } from "node:fs";
@@ -19,19 +20,20 @@ import { pathToFileURL } from "node:url";
 export const TARGET_PROFILE_PATH = "profiles/standard-web-docker.json";
 
 /**
- * 보안·결제·DB·서버·백엔드 디렉터리 전용 표준 문서 제외 접두사 (193자).
+ * 표준 문서 이름만 제외하는 공통 접두사 (179자).
  * - `README`/`CHANGELOG`/`CONTRIBUTING`: 확장자 없음 또는 `.md`/`.mdx`/`.txt`/`.rst`(대소문자) 제외.
- * - `LICENSE`/`NOTICE`/`AUTHORS`: 확장자 없음 또는 `.md`/`.mdx`/`.rst`만 제외(`.txt` 미제외 → 키 파일 보호).
- * - 임의 `.md`/`.mdx`/`.rst`(예: `prompt/system.md`, `ai/instructions.md`, `agents/SKILL.md`)는 제외하지 않는다.
+ * - `LICENSE`/`NOTICE`/`AUTHORS`: 확장자 없음 또는 `.md`/`.mdx`/`.rst`만 제외(`.txt` 미제외 → 키·라이선스 파일 보호).
+ * - 비표준 `.md`/`.mdx`/`.rst`(예: `system-prompt.md`, `prompts.md`, `ai/instructions.md`, `SKILL.md`)는 제외하지 않는다.
  */
 const NOT_STD_DOC =
-  "^(?!(?:.*/)?(?:(?:README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing)(?:\\.(?:mdx?|txt|rst|MDX?|TXT|RST))?|(?:LICENSE|license|NOTICE|notice|AUTHORS|authors)(?:\\.(?:mdx?|rst|MDX?|RST))?)$)";
+  "^(?!(.*/)?((README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing)(\\.(mdx?|txt|rst|MDX?|TXT|RST))?|(LICENSE|license|NOTICE|notice|AUTHORS|authors)(\\.(mdx?|rst|MDX?|RST))?)$)";
 
 /**
- * UI 디렉터리(`pages`/`components`/`app`, 프론트엔드 E2E) 전용 순수 문서 제외 접두사 (194자).
+ * 확인된 프론트엔드 E2E 테스트 경로를 `critical`·`backend`에서 제외하기 위한 공통 선행 접두사 (160자).
+ * `STAGE4_UI_ADDITIONS`의 확인된 프론트엔드 루트 집합과 1:1 대칭을 유지한다.
  */
-const NOT_PURE_DOC =
-  "^(?!(?!(?:.*/)?[Pp]rompts/).*\\.(?:mdx?|rst|MDX?|RST)$)(?!(?:.*/)?(?:README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing|LICENSE|license|NOTICE|notice|AUTHORS|authors)(?:\\.txt|\\.TXT)?$)";
+const NOT_FE_E2E =
+  "^(?!(docs/|(((apps|packages)/)?(([^/]+-)?(web|ui|frontend|portal)|client|admin|dashboard|storefront|console|design-[^/]+)/)?(tests/(browser|e2e)|__e2e__|e2e)/))";
 
 /**
  * 배열에 중복 없이 신규 패턴을 추가한다.
@@ -87,7 +89,8 @@ const STAGE1_CRITICAL_ADDITIONS = Object.freeze([
   "\\.sql$",
   "(^|/)build\\.rs$",
   `${NOT_STD_DOC}(?!docs/)(?:.*/)?(?:prisma|drizzle)/`,
-  "^(?!docs/|tests/(?:browser|e2e)/|__e2e__/|e2e/)(?:.*/)?(?:db|database|migrations)/.*\\.(?:[cm]?[jt]sx?|rs|py|go|json|ya?ml|toml)$",
+  `${NOT_STD_DOC}(src|server|app|api)/(db|database|migrations)/`,
+  `${NOT_FE_E2E}(.*/)?(db|database|migrations)/.*\\.([cm]?[jt]sx?|rs|py|go|json|ya?ml|toml)$`,
 ]);
 
 const STAGE1_DESIGN_AUDIT_ADDITIONS = Object.freeze([
@@ -96,25 +99,26 @@ const STAGE1_DESIGN_AUDIT_ADDITIONS = Object.freeze([
   "\\.prisma$",
 ]);
 
-// Stage 2: critical 보안·인증·세션·권한·결제 경로, 보안 파일명(.tsx 포함) 및 보안 프롬프트(이중 슬래시 교정)
+// Stage 2: critical 보안·인증·세션·권한·결제 경로, 보안 파일명(.tsx 포함) 및 모노레포 보안 프롬프트
 const STAGE2_OLD_CRIT_DIR =
   "^(src|server|app|api)/(auth|security|payment|billing|db|database|migrations)/";
-const STAGE2_NEW_CRIT_DIR = `${NOT_STD_DOC}(?:src|server|app|api)/(?:auth|security|payment|billing)/`;
+const STAGE2_NEW_CRIT_DIR = `${NOT_STD_DOC}(src(/app)?|server|app|api)/(auth|security|payments?|billing)/`;
 
 const STAGE2_CRITICAL_ADDITIONS = Object.freeze([
-  `${NOT_STD_DOC}(?:src|server|app|api)/(?:db|database|migrations)/`,
-  "^(?!docs/|tests/(?:browser|e2e)/|__e2e__/|e2e/|(?:apps/web|web)/(?:tests/e2e|__e2e__)/)(?!(?:.*/)?components/.*\\.(?:[jt]sx|s?css|vue|svelte|astro)$)(?:.*/)?(?:auth(?:-[a-z0-9]+)?|security|rbac|permissions|session)/.*\\.(?:[cm]?[jt]sx?|rs|py|go)$",
-  "^(?!docs/|tests/(?:browser|e2e)/|__e2e__/|e2e/)(?!(?:.*/)?components/.*\\.[jt]sx$)(?!(?:.*/)?(?:README|CHANGELOG|CONTRIBUTING|readme|changelog|contributing)\\.(?:txt|TXT)$)(?:.*/)?(?:payments?|billing)/.*\\.(?:[cm]?[jt]sx?|rs|py|go|txt)$",
+  `${NOT_FE_E2E}(?!(.*/)?components/.*\\.[jt]sx$)(.*/)?(auth(-[^/]+)?|security)/.*\\.([cm]?[jt]sx?|rs|py|go)$`,
+  `${NOT_FE_E2E}(?!(.*/)?components/.*\\.[jt]sx$)(.*/)?(rbac|permissions|session)/.*\\.([cm]?[jt]sx?|rs|py|go)$`,
+  `${NOT_FE_E2E}(?!(.*/)?components/.*\\.[jt]sx$)(.*/)?(payments?|billing)/.*\\.([cm]?[jt]sx?|rs|py|go)$`,
+  "^(?!docs/)(?!(?:.*/)?(?:README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing)\\.(?:txt|TXT)$)(?:.*/)?(?:payments?|billing)/.*\\.(?:txt|TXT)$",
   "^(?!docs/)(?:.*/)?(?:auth(?:-[a-z0-9]+)?|security|payments?|billing|rbac|permissions|session|db|database)/(?:.*/)?(?:[Pp]rompts?|PROMPTS?|ai|agents)/.*\\.(?:mdx?|txt|rst|MDX?|TXT|RST)$",
-  "^(?!docs/|tests/(?:browser|e2e)/|__e2e__/|e2e/)(?!(?:.*/)?components/)(?:.*/)?(?:auth(?:[-.][a-z0-9]+)?|authentication|session|jwt|permissions|rbac)\\.(?:[cm]?[jt]sx?|rs|py|go)$",
+  `${NOT_FE_E2E}(?!(.*/)?components/)(.*/)?(auth([-.][^/]+)?|authentication|jwt)\\.([cm]?[jt]sx?|rs|py|go)$`,
+  `${NOT_FE_E2E}(?!(.*/)?components/)(.*/)?(session|permissions|rbac)\\.([cm]?[jt]sx?|rs|py|go)$`,
 ]);
 
-// Stage 3: backend 비-UI 언어·서버리스·미들웨어·app/ 백엔드·pages/api|app/api·런타임 프롬프트·단위 테스트
+// Stage 3: backend 비-UI 언어·서버리스·미들웨어·app/ 백엔드(config|keys 무조건 보호)·pages/api|app/api·단위 테스트
 const STAGE3_OLD_BACKEND_DIR = "^(server|api|shared|lib|scripts)/";
 const STAGE3_NEW_BACKEND_DIR = `${NOT_STD_DOC}(?:server|api|shared|lib|scripts)/`;
 const STAGE3_OLD_BACKEND_TEST = "^tests/(?!browser/|e2e/).*\\.(test|spec)\\.";
-const STAGE3_NEW_BACKEND_TEST =
-  "^(?!tests/(?:browser|e2e)/|__e2e__/|e2e/|(?:(?:apps|packages)/[^/]+|web|frontend|client)/(?:tests/(?:browser|e2e)|__e2e__|e2e)/)(?!.*\\.(?:e2e|pw)\\.[cm]?[jt]sx?$)(?:(?:.*/)?(?:__tests__|tests)/.*\\.[cm]?[jt]sx?$|.*\\.(?:test|spec)\\.[cm]?[jt]sx?$)";
+const STAGE3_NEW_BACKEND_TEST = `${NOT_FE_E2E}((.*/)?(__tests__|tests)/.*\\.[cm]?[jt]sx?$|.*\\.(test|spec)\\.[cm]?[jt]sx?$)`;
 
 const STAGE3_BACKEND_ADDITIONS = Object.freeze([
   "(^|/)Cargo\\.(?:toml|lock)$",
@@ -122,28 +126,30 @@ const STAGE3_BACKEND_ADDITIONS = Object.freeze([
   "\\.server\\.[cm]?[jt]sx?$",
   "(?:^|/)_?middleware\\.(?:[cm]?[jt]s)$",
   "^(?:netlify|supabase)/functions/",
+  "^app/(?:config|keys)/",
   "(^|/)(?:CMakeLists|requirements(?:-[^/]+)?|allowlist|constraints)\\.txt$",
   "^(?!docs/).*(?:^|/)(?:[Pp]rompts?|PROMPTS?|ai|agents)/.*\\.(?:mdx?|txt|rst|MDX?|TXT|RST)$",
   `${NOT_STD_DOC}app/(?:models|Models|Http|services|controllers|jobs)/`,
-  `${NOT_STD_DOC}app/(?:mail|providers|policies|console|config|keys)/`,
+  `${NOT_STD_DOC}app/(?:mail|providers|policies|console)/`,
   "^(?!docs/|tests/(?:browser|e2e)/)(?!(?:.*/)?(?:README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing)(?:\\.(?:mdx?|txt|rst|MDX?|TXT|RST))?$)(?:.*/)?(?:pages/api|app/api)/",
   "^(?:(?:apps|packages|services)/[^/]+/)?(?:src/)?(?:server|api|actions|trpc|jobs|workers|grpc)/.*\\.(?:[cm]?[jt]sx?|json|ya?ml)$",
   "^(?!tests/(?:browser|e2e)/|__e2e__/|e2e/).*(?:^|/)actions\\.(?:ts|js|mjs)$",
   `${NOT_STD_DOC}apps/(?:api|server|worker|workers|gateway|payments|billing)/`,
 ]);
 
-// Stage 4: ui 기본 디렉터리 + 프론트엔드 전용 E2E + 확인된 프론트엔드 네임스페이스(-client/-app 제거)·백엔드 패키지 제외
+// Stage 4: ui 기본 디렉터리(NOT_STD_DOC 통일) + 확인된 프론트엔드 E2E 한정(전역 .e2e. 제거) + UI 확장자(payment-ui/billing-web 보호)
 const STAGE4_OLD_UI_DIR = "^(src/pages|src/components|src/app|app|pages|components)/";
-const STAGE4_NEW_UI_DIR = `${NOT_PURE_DOC}(?:src/)?(?:pages|components|app)/`;
+const STAGE4_NEW_UI_DIR = `${NOT_STD_DOC}(?:src/)?(?:pages|components|app)/`;
 const STAGE4_OLD_UI_E2E = "^(tests/browser|tests/e2e|e2e)/";
-const STAGE4_NEW_UI_E2E = `${NOT_PURE_DOC}(?:tests/(?:browser|e2e)|__e2e__|e2e)/`;
+const STAGE4_NEW_UI_E2E = `${NOT_STD_DOC}(?:tests/(?:browser|e2e)|__e2e__|e2e)/`;
 
 const STAGE4_UI_ADDITIONS = Object.freeze([
-  "^(?:(?:apps|packages)/(?:web|frontend|client|ui|admin|dashboard|portal|storefront|console|design-[a-z0-9-]+|[a-z0-9-]+-(?:web|ui|frontend|portal))|web|frontend|client|ui)/(?:tests/(?:browser|e2e)|__e2e__|e2e)/.*\\.[cm]?[jt]sx?$",
-  "^(?!(?:backend|server|api|services|infra|deploy|\\.github|auth|security|payments?|billing|session|db)/)(?!(?:apps|packages)/(?:core|api|server|backend|worker|workers|gateway|payments|billing|auth(?:-[^/]+)?)/).*\\.(?:e2e|pw)\\.[cm]?[jt]sx?$",
+  "^(?:(?:apps|packages)/)?(?:web|frontend|client|ui|admin|dashboard|portal|storefront|console)/(?:tests/(?:browser|e2e)|__e2e__|e2e)/.*\\.(?:[cm]?[jt]sx?|json|html)$",
+  "^(?:(?:apps|packages)/)?(?:design-[^/]+|[^/]+-(?:web|ui|frontend|portal))/(?:tests/(?:browser|e2e)|__e2e__|e2e)/.*\\.(?:[cm]?[jt]sx?|json|html)$",
   "^(?:apps|packages)/(?:web|frontend|client|ui|admin|dashboard|portal|storefront|console)/(?:src/)?(?:components|pages|layouts|styles|hooks|widgets)/.*\\.(?:tsx|jsx|ts|js|mjs|css|scss|sass|less|vue|svelte|astro|html)$",
   "^(?:(?:apps|packages)/(?:design-[a-z0-9-]+|[a-z0-9-]+-(?:web|ui|frontend|portal))|web|frontend|client|ui)/(?:src/)?(?:components|pages|layouts|styles|hooks|widgets)/.*\\.(?:tsx|jsx|ts|js|mjs|css|scss|sass|less|vue|svelte|astro|html)$",
-  "^(?!\\.)(?!(?:services|backend|server|api|infra|deploy|scripts)/)(?!(?:apps|packages)/(?:[a-z0-9-]+-(?:core|gateway|server|api|service)|(?:api|server|backend|worker|billing|payment|auth)[a-z0-9-]*)/).*\\.(?:tsx|jsx|css|scss|sass|less|vue|svelte|astro)$",
+  "^(?:apps|packages)/(?!(?![^/]+-(?:ui|web|frontend|portal|components)/)(?:[^/]+-(?:core|gateway|server|api|service)|(?:api|server|backend|worker|billing|payment|auth)[^/]*)/).*\\.(?:[jt]sx|s?css|sass|less|vue|svelte|astro)$",
+  "^(?!\\.|(?:apps|packages|services|backend|server|api|infra|deploy|scripts)/).*\\.(?:[jt]sx|s?css|sass|less|vue|svelte|astro)$",
 ]);
 
 /**
@@ -177,9 +183,9 @@ export const MUTATION_STAGES = Object.freeze([
     },
   },
   {
-    id: "stage2-critical-security-not-std-doc-prompts",
+    id: "stage2-critical-security-not-std-doc-fe-e2e",
     hypothesis:
-      "보안·결제·DB 규칙에 NOT_STD_DOC와 docs/ 차단을 적용하고 모노레포 보안 프롬프트 이중 슬래시 교정·서버 E2E 보안 경로 및 .tsx 세션 보호 보강",
+      "보안·결제·인증 규칙에 NOT_STD_DOC와 확인된 프론트엔드 E2E 예외를 정합화하고 src/app/auth·app/payments 프롬프트 및 .tsx 세션 보호 보강",
     isApplied(profile) {
       const crit = profile.pathRules?.critical || [];
       return (
@@ -199,9 +205,9 @@ export const MUTATION_STAGES = Object.freeze([
     },
   },
   {
-    id: "stage3-backend-not-std-doc-middleware-serverless",
+    id: "stage3-backend-config-keys-middleware-fe-e2e",
     hypothesis:
-      "서버·app/ 백엔드에 NOT_STD_DOC를 적용하고 _middleware·netlify/supabase functions·pages/api·런타임 prompts/ai/agents·비브라우저 단위 테스트를 backend에 보강",
+      "app/config|keys 무조건 보호·_middleware·serverless functions·pages/api·런타임 prompts/ai/agents 및 확인된 프론트엔드 E2E 제외 단위 테스트를 backend에 보강",
     isApplied(profile) {
       const backend = profile.pathRules?.backend || [];
       return (
@@ -223,9 +229,9 @@ export const MUTATION_STAGES = Object.freeze([
     },
   },
   {
-    id: "stage4-ui-no-client-app-suffix-server-e2e-guard",
+    id: "stage4-ui-not-std-doc-frontend-e2e-only",
     hypothesis:
-      "UI 접미사에서 -client/-app을 제거하고 서버/인프라 E2E 및 백엔드 패키지 JSX를 제외한 확인된 프론트엔드 경로만 ui에 정밀 보강",
+      "기본 UI 디렉터리를 NOT_STD_DOC로 통일하고 전역 .e2e. 제거·확인된 프론트엔드 E2E 한정 및 payment-ui/billing-web 보호 규칙을 ui에 보강",
     isApplied(profile) {
       const ui = profile.pathRules?.ui || [];
       return (

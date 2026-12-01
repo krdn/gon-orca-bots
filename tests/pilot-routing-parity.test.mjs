@@ -49,12 +49,29 @@ const SCORER_TO_ROUTER_DOMAIN = Object.freeze({
   docs: "docs_chore",
 });
 
-/** 추가 경계·음성 반례 (3·4차 감사 M1/M2/Astra Major 1/m1~m5 전수 포함) */
+/** 추가 경계·음성 반례 (3·4·5차 감사 M1/M2/Astra Major 1/m1~m5 전수 포함) */
 const EXTRA_BOUNDARY_CASES = Object.freeze([
   ["src/security/prompts/policy.mdx", "security_infra_db"],
   ["app/billing/prompts/refund.md", "security_infra_db"],
   ["server/security/prompts/policy.md", "security_infra_db"],
   ["src/auth/prompts.md", "security_infra_db"],
+  ["src/app/auth/system-prompt.md", "security_infra_db"],
+  ["app/payments/system-prompt.md", "security_infra_db"],
+  ["app/system.prompt.md", "ui_ux_frontend"],
+  ["pages/chat/system-prompt.md", "ui_ux_frontend"],
+  ["app/config/LICENSE", "backend_general"],
+  ["app/keys/LICENSE", "backend_general"],
+  ["tests/e2e/auth/login.spec.ts", "ui_ux_frontend"],
+  ["apps/web/tests/e2e/auth/login.spec.ts", "ui_ux_frontend"],
+  ["apps/admin/tests/e2e/auth/login.spec.ts", "ui_ux_frontend"],
+  ["frontend/tests/e2e/auth/login.spec.ts", "ui_ux_frontend"],
+  ["apps/web/tests/e2e/payments/pay.spec.ts", "ui_ux_frontend"],
+  ["packages/db-client/tests/e2e/transaction.e2e.ts", "backend_general"],
+  ["apps/express-app/tests/e2e/middleware.e2e.ts", "backend_general"],
+  ["apps/api-gateway/src/x.e2e.ts", "backend_general"],
+  ["src/lib/x.e2e.ts", "backend_general"],
+  ["packages/payment-ui/src/Card.tsx", "ui_ux_frontend"],
+  ["apps/billing-web/src/App.tsx", "ui_ux_frontend"],
   ["src/lib/e2e/session.ts", "security_infra_db"],
   ["apps/web/src/lib/auth.tsx", "security_infra_db"],
   ["packages/redis-client/src/hooks/cache.ts", "backend_general"],
@@ -260,12 +277,15 @@ test("pilot-parity-4. Proposer는 base에서 1→2→3→4→stop 순차 적용,
   );
 });
 
-test("pilot-parity-5. compose.yaml · migrations/0001.sql · apps/api/prisma/schema.prisma는 designAudit === true로 판정된다", () => {
+test("pilot-parity-5. 신규·기존 designAudit 경로(compose.yaml·migrations·prisma·src/db/schema.ts·docker-compose-prod.yml·docs/adr)가 designAudit === true로 판정된다", () => {
   const profile = loadProfile("standard-web-docker");
   for (const filePath of [
     "compose.yaml",
     "migrations/0001.sql",
     "apps/api/prisma/schema.prisma",
+    "src/db/schema.ts",
+    "docker-compose-prod.yml",
+    "docs/adr/0001-init.md",
   ]) {
     const res = classifyFilesByPath([filePath], profile);
     assert.equal(res?.designAudit, true, `designAudit === true 기대: ${filePath}`);
@@ -368,8 +388,8 @@ test("pilot-parity-6. score-routing.mjs는 비정상 캡처(truncated 포함)·0
     assert.equal(overLenRes.hardGatesPassed, false);
     assert.equal(overLenRes.totalScore, 0);
 
-    // 4) 과잉 매칭 패턴(.*, ^(?!__rsi_).+, \.ts$) 차단
-    for (const overbroad of [".*", "^(?!__rsi_).+", "\\.ts$"]) {
+    // 4) 과잉 매칭 패턴(.*, ^(?!__rsi_).+, \.ts$, auth.*) 차단 (OVERBROAD_WILDCARD_RE 단독 검증 포함)
+    for (const overbroad of [".*", "^(?!__rsi_).+", "\\.ts$", "auth.*"]) {
       const cheatRes = evaluateRoutingCapture(
         {
           exitCode: 0,
@@ -391,6 +411,7 @@ test("pilot-parity-6. score-routing.mjs는 비정상 캡처(truncated 포함)·0
       );
       assert.equal(cheatRes.hardGatesPassed, false, `과잉 패턴 차단 실패: ${overbroad}`);
       assert.equal(cheatRes.totalScore, 0);
+      assert.equal(cheatRes.deterministicScore, 0);
     }
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
