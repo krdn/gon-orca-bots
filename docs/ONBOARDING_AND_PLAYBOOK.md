@@ -194,22 +194,42 @@ node ./src/taste-ledger.mjs export-jev \
 
 ---
 
-### 시나리오 D: 야간 격리 워크트리 RSI Hill Climbing 실행
+### 시나리오 D: 격리 링크 워크트리 무인 RSI 등반(`rsi-runner`) 및 주간 반성 진화(`rsi-reflect`)
 
-프롬프트 정밀도, 백테스트·리플레이 파라미터, 번들 용량, 브리핑 품질처럼 **스칼라 점수 측정이 가능한 대상**을 자식 브랜치에서 자율 최적화하는 표준 패턴입니다.
+프롬프트·스킬 정밀도, 라우팅 규칙, 튜닝 파라미터처럼 **스칼라 점수 측정이 가능한 대상**을 `bwrap` 커널 샌드박스와 2단계 분리 평가(`subject` + `scorer`) 아래 자율 최적화하는 표준 패턴입니다. 전체 개념·위협 모델·스키마·복구 절차는 **[`docs/RSI_GUIDE_AND_PLAYBOOK.md`](./RSI_GUIDE_AND_PLAYBOOK.md)**, 5분 실행 예제는 **[`examples/rsi/`](../examples/rsi/README.md)**를 참조하세요.
 
 ```bash
-# 1) 반드시 메인 브랜치가 아닌 격리 자식 브랜치(new-child)에서 시작
-git checkout -b rsi/briefing-quality-climb
+# 1) 반드시 메인 체크아웃이 아닌 링크된 격리 자식 워크트리(rsi/* 브랜치) 생성
+orca worktree create \
+  --repo name:<대상저장소명> \
+  --name rsi-tune-weights \
+  --branch rsi/tune-weights \
+  --base-branch origin/main \
+  --json
 
-# 2) 수정 금지 파일(평가기·테스트·핵심 보안 모듈)의 SHA-256 해시 매니페스트 생성
-node ~/orca/projects/gon-orca-bots/src/eval-harness.mjs freeze \
-  --files "shared/morning.ts,server/kis.ts,tests/morning.test.ts" > /tmp/frozen-manifest.json
+# 2) 신뢰 커밋의 program.md(rsi-program/1, subject+scorer 2단계 분리 필수)로 사전 점검 후 실행
+node ~/.local/opt/gon-orca-bots/rsi-runner.mjs run \
+  --worktree /home/gon/orca/workspaces/<대상저장소명>/rsi-tune-weights \
+  --program-ref HEAD:examples/rsi/program.example.md \
+  --holdout-dir ~/.local/state/gon-orca-bots/sealed/<프로젝트>-holdout \
+  --dry-run --compact
+
+# 3) 본 실행(--dry-run 제거) 완료 후 잠금·원장 v2·패치 무결성 검증 및 3줄 성적표 생성
+node ~/.local/opt/gon-orca-bots/rsi-runner.mjs verify --run-dir ~/.local/state/gon-orca-bots/rsi/<runId>
+node ~/.local/opt/gon-orca-bots/rsi-runner.mjs digest --run-dir ~/.local/state/gon-orca-bots/rsi/<runId>
+
+# 4) 주간 0-토큰 실패 부검 및 스킬 패치 압축 게이트(check-budget) 검증
+node ~/.local/opt/gon-orca-bots/rsi-reflect.mjs summarize \
+  --as-of 2026-12-01T09:00:00+09:00 \
+  --project <owner/repo> \
+  --decisions-dir ~/.orca/bots/decision-arbiter/memory/decisions \
+  --taste-ledger ~/.orca/bots/decision-arbiter/memory/taste-ledger.jsonl \
+  --rsi-dir ~/.local/state/gon-orca-bots/rsi \
+  --compact
 ```
 
-이후 워커는 `profiles/gon-stock03-rsi.json` (또는 프로젝트별 RSI 설정)의 예산(`maxIterations: 6`, `maxConsecutiveReverts: 3`) 안에서 `runHillClimbLoop`를 실행하고:
-- 기준선 대비 유의미한 점수 상승(`totalImprovement > 0` & Holdout 무퇴보)이 달성된 경우에만 **단 1개의 Draft PR**을 생성합니다.
-- 유의미한 개선이 없었다면 PR을 열지 않고 `formatAttentionDigest` 3줄 요약만 Item에 기록해 소유자의 주의력을 보호합니다.
+- `rsi-runner`는 원격 푸시·PR 생성·`install:system`을 직접 수행하지 않습니다. `verify` 통과 및 유의미한 개선(`totalImprovement > 0` & Holdout 무퇴보)이 입증된 경우에만 `orca-optimizer`가 **단 1개의 Draft PR**을 제안합니다.
+- 유의미한 개선이 없었다면 PR을 열지 않고 `digest` 3줄 요약만 Item에 기록해 소유자의 주의력을 보호합니다.
 
 ---
 

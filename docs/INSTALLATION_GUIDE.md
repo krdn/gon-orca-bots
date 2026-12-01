@@ -9,7 +9,7 @@
 
 ## 1. 설치 아키텍처 및 설치 범위 선택
 
-`gon-orca-bots`는 외부 npm 패키지를 단 하나도 설치하지 않는(`dependencies: 0`) 순수 Node.js 표준 모듈 12종과 Orca 에이전트 설정 템플릿 10종으로 구성됩니다. 또한 모든 모듈과 설치 스크립트가 `os.homedir()`(`$HOME`)를 동적 인식하므로 계정명이 `gon`이 아닌 장비에서도 별도 수동 치환 없이 즉시 동작합니다.
+`gon-orca-bots`는 외부 npm 패키지를 단 하나도 설치하지 않는(`dependencies: 0`) 순수 Node.js 표준 모듈 **17종**과 Orca 에이전트 설정 템플릿 10종으로 구성됩니다. 또한 모든 모듈과 설치 스크립트가 `os.homedir()`(`$HOME`)를 동적 인식하므로 계정명이 `gon`이 아닌 장비에서도 별도 수동 치환 없이 즉시 동작합니다.
 
 ### 어떤 봇 세트를 설치해야 하나요?
 
@@ -25,7 +25,7 @@ flowchart TD
     Repo["~/orca/projects/gon-orca-bots\n(Git 원본 저장소 · scripts/install.mjs)"]
 
     subgraph LocalOpt["로컬 실행 런타임 (~/.local/opt)"]
-        StockOpt["~/.local/opt/gon-stock03-bot/\n(12종 .mjs 실행 모듈 + profiles/)"]
+        StockOpt["~/.local/opt/gon-stock03-bot/\n(17종 .mjs 실행 모듈 + profiles/)"]
         NeutralLink["~/.local/opt/gon-orca-bots\n(중립 심볼릭 링크 -> gon-stock03-bot)"]
         ArbiterOpt["~/.local/opt/decision-arbiter/\n(위원회 8종 .mjs 모듈 + SOUL.template.md)"]
     end
@@ -61,9 +61,10 @@ flowchart TD
 2. **Orca 및 `Antigravity` 런타임**:
    - Orca 설치 및 실행 완료 (`orca --version` 또는 Orca 내장 터미널 확인)
    - `Antigravity` 에이전트 로그인 완료 (**`Google Gemini 4` 공유 버킷** + **`Anthropic Claude 5.5` 독립 3P 버킷** 활성화)
-3. **선택 도구 (`jev` CLI)**:
+3. **선택 도구 (`jev` CLI & Linux `bwrap`)**:
    - 모호한 비경로 자연어 질문 트리아지, `decision-gate.mjs` 6종 확률 게이트, `taste-ledger.mjs` Jev 루브릭 채점을 사용하려면 TypeSafe `jev` 실행 파일을 `~/.local/bin/jev`(또는 `JEV_BIN` 환경변수 경로)에 배치합니다.
-   - *참고:* `jev`가 없더라도 파일 경로 기반 결정론 트리아지(`triage-router.mjs`)와 TS/Rust/Docker 정적 평가(`universal-eval.mjs`)는 100% 정상 동작합니다.
+   - Linux 커널 샌드박스 기반 무인 RSI 러너(`rsi-runner.mjs`)를 실행하려면 `bubblewrap`(`bwrap --version`)이 필요하며, 상세 설정 및 실행 절차는 **[`docs/RSI_GUIDE_AND_PLAYBOOK.md`](./RSI_GUIDE_AND_PLAYBOOK.md)**를 참조하세요.
+   - *참고:* `jev`가 없더라도 파일 경로 기반 결정론 트리아지(`triage-router.mjs`), TS/Rust/Docker 정적 평가(`universal-eval.mjs`), `rsi-runner`/`rsi-reflect`는 100% 정상 동작합니다.
 
 ---
 
@@ -78,7 +79,7 @@ mkdir -p ~/orca/projects
 git clone https://github.com/krdn/gon-orca-bots.git ~/orca/projects/gon-orca-bots
 cd ~/orca/projects/gon-orca-bots
 
-# 1) 전체 단위·통합·보안·부트스트랩 테스트 검증 (66종 전항목 PASS 확인)
+# 1) 전체 단위·통합·보안·부트스트랩·문서 정합성 테스트 검증 (96종 전항목 PASS 확인)
 npm test
 
 # 2) ~/.local/opt 런타임 모듈·심볼릭 링크 및 전역 스킬 자동 설치
@@ -86,7 +87,7 @@ npm run install:system
 ```
 
 실행 즉시 아래 항목이 현재 `$HOME` 경로에 맞춰 멱등(Idempotent)하게 구성됩니다:
-- `~/.local/opt/gon-stock03-bot/*.mjs` (12종 실행 권한 `755` 부여) 및 `profiles/*.json`
+- `~/.local/opt/gon-stock03-bot/*.mjs` (17종 실행 권한 `755` 부여) 및 `profiles/*.json`
 - `~/.local/opt/gon-orca-bots` → `~/.local/opt/gon-stock03-bot` 중립 심볼릭 링크
 - `~/.local/opt/decision-arbiter/*.mjs` (위원회 8종 모듈 + `SOUL.template.md`)
 - `~/.agents/skills/gon-orca-bots/SKILL.md` (`$HOME` 자동 치환본)
@@ -181,7 +182,7 @@ npm run install:system
    ```bash
    npm --prefix ~/orca/projects/gon-orca-bots run doctor
    ```
-   출력 JSON에서 `"ok": true`, `"symlinkOk": true`, `"deployedModulesCount": 12`, `"missingCoreBots": []`가 확인되면 모든 설치가 완벽히 끝난 것입니다!
+   출력 JSON에서 `"ok": true`, `"symlinkOk": true`, `"deployedModulesCount": 17`, `"missingCoreBots": []`가 확인되면 모든 설치가 완벽히 끝난 것입니다!
 
 ---
 
