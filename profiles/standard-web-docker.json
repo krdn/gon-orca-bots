@@ -28,10 +28,18 @@
       "(^|/)\\.env",
       "(^|/)\\.secrets(/|$)",
       "^(src|server|app|api)/(auth|security|payment|billing|db|database|migrations)/",
-      "^prisma/",
-      "^drizzle/",
+      "^(?!(?:.*/)?(?:(?:README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing)(?:\\.(?:mdx?|txt|rst|MDX?|TXT|RST))?|(?:LICENSE|license|NOTICE|notice|AUTHORS|authors)(?:\\.(?:mdx?|rst|MDX?|RST))?)$)prisma/",
+      "^(?!(?:.*/)?(?:(?:README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing)(?:\\.(?:mdx?|txt|rst|MDX?|TXT|RST))?|(?:LICENSE|license|NOTICE|notice|AUTHORS|authors)(?:\\.(?:mdx?|rst|MDX?|RST))?)$)drizzle/",
       "(^|/)vite\\.config\\.",
-      "(^|/)next\\.config\\."
+      "(^|/)next\\.config\\.",
+      "(^|/)(?:docker-)?compose(?:\\.[^/]+)?\\.ya?ml$",
+      "(^|/)migrations/.*\\.sql$",
+      "(^|/)\\.sqlx/",
+      "\\.prisma$",
+      "\\.sql$",
+      "(^|/)build\\.rs$",
+      "^(?!(?:.*/)?(?:(?:README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing)(?:\\.(?:mdx?|txt|rst|MDX?|TXT|RST))?|(?:LICENSE|license|NOTICE|notice|AUTHORS|authors)(?:\\.(?:mdx?|rst|MDX?|RST))?)$)(?!docs/)(?:.*/)?(?:prisma|drizzle)/",
+      "^(?!docs/|tests/(?:browser|e2e)/|__e2e__/|e2e/)(?:.*/)?(?:db|database|migrations)/.*\\.(?:[cm]?[jt]sx?|rs|py|go|json|ya?ml|toml)$"
     ],
     "backend": [
       "^\\.github/workflows/",
@@ -50,7 +58,10 @@
       "^prisma/schema\\.prisma$",
       "^(src|server)/(db|database)/schema",
       "(^|/)docker-compose.*\\.ya?ml$",
-      "^docs/(plans|adr|architecture)/"
+      "^docs/(plans|adr|architecture)/",
+      "(^|/)(?:docker-)?compose(?:\\.[^/]+)?\\.ya?ml$",
+      "(^|/)migrations/.*\\.sql$",
+      "\\.prisma$"
     ]
   }
 }
