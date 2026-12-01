@@ -3,7 +3,7 @@
 > **`krdn/gon-orca-bots`에 구현된 재귀적 자기 개선(RSI)을 일상에서 바로 복사·붙여넣기해 쓰는 실전 빠른 참조서입니다.**
 > 보안 위협 모델·`rsi-program/1` 전체 스키마·종료 코드 상세 매뉴얼은 **[`docs/RSI_GUIDE_AND_PLAYBOOK.md`](./RSI_GUIDE_AND_PLAYBOOK.md)**를 참고하세요.
 
-- **바로가기**: [프로젝트 개요 (`README.md`)](../README.md) · [RSI 종합 가이드 (`RSI_GUIDE_AND_PLAYBOOK.md`)](./RSI_GUIDE_AND_PLAYBOOK.md) · [5분 스타터 예제 (`examples/rsi/`)](../examples/rsi/README.md) · [PR #5 실전 등반 계약 (`pilot-web-profile`)](../examples/rsi/pilot-web-profile/program.md)
+- **바로가기**: [프로젝트 개요 (`README.md`)](../README.md) · [RSI 종합 가이드 (`RSI_GUIDE_AND_PLAYBOOK.md`)](./RSI_GUIDE_AND_PLAYBOOK.md) · [설치·자동화 등록 가이드 (`INSTALLATION_GUIDE.md`)](./INSTALLATION_GUIDE.md) · [5분 스타터 예제 (`examples/rsi/`)](../examples/rsi/README.md) · [PR #5 실전 등반 계약 (`pilot-web-profile`)](../examples/rsi/pilot-web-profile/program.md)
 
 ---
 
@@ -29,7 +29,7 @@
 ```
 
 1. **봉인 Holdout 분리**: 정답 평가셋은 Git 저장소와 워크트리 바깥의 `~/.local/state/gon-orca-bots/sealed/`에 물리 격리해 변이 에이전트와 `subject` 단계에서 절대 열람할 수 없게 차단합니다.
-2. **`orca-optimizer` `bwrap` 커널 격리 무인 등반 (`KEEP` / `REVERT`)**: 링크 자식 워크트리(`rsi/*` 브랜치)와 Linux `bubblewrap`(`bwrap`) 안에서 1회 1가설로 변이를 적용하고, `Train` 결정론 이득과 `Holdout` 비회귀 조건을 모두 통과한 변경만 단일 CAS 커밋으로 `KEEP`, 미달 시 즉시 `safeSha`로 `REVERT`합니다. *(금융 도메인 `krdn/gon-stock03` 전략 등반은 `gon-stock03-orchestrator`/`analyst` 경계 규칙을 따릅니다.)*
+2. **`orca-optimizer` `bwrap` 커널 격리 무인 등반 (`KEEP` / `REVERT`)**: 링크 자식 워크트리(`rsi/*` 브랜치)와 Linux `bubblewrap`(`bwrap`) 안에서 1회 1가설로 변이를 적용합니다. `Train` 개선(`>= budget.minImprovement`), 결정론 점수 순증(`evaluation.requireDeterministicGain: true` 기본값 · 계약에서 `false` 해제 가능), 그리고 계약 내 `evaluation.holdout` 구성 시 회차·누적 하락폭이 `budget.holdoutTolerance`·`budget.cumulativeHoldoutTolerance`(기본값 모두 `0`이므로 기본 설정 시 비회귀 강제, 양수 설정 시 해당 허용치 이내 하락 허용) 이내인 조건을 모두 충족한 변경만 전용 임시 인덱스 기반 단일 CAS 커밋으로 `KEEP`하고, 하나라도 미달하면 즉시 `safeSha`로 `REVERT`합니다. *(금융 도메인 `krdn/gon-stock03`은 프로파일 구성에 따라 통합 `dev-*` 군단이 직접 전담하거나 전용 `gon-stock03-*` 프로파일([`profiles/gon-stock03.json`](../profiles/gon-stock03.json))로 매핑할 수 있으며, 어느 구성이든 단일 KIS 잠금(`/tmp/gon-stock03-kis.lock`)과 실거래·`4303`/`4304`·SQLite 원장 Hard Gate를 동일하게 강제합니다.)*
 3. **이종 가문 적대적 교차 감사 (`Codex Astra 6.2` · `Claude Opus 5.5`)**: 사후 `rsi-runner verify` 통과 결과를 초안(Draft) PR로 올린 뒤, 작성 가문과 다른 모델 가문(`Codex Astra 6.2` · `Claude Opus 5.5` 등)이 보상 해킹·경계 반례·회귀 여부를 블라인드로 교차 감사합니다.
 4. **최종 병합 직전에만 `Needs you` 승인 확인**: `rsi-runner` 내부는 원격 푸시·`master`/`main` 병합이 영구 차단되어 있으며, 모든 검증과 교차 감사가 끝난 뒤 병합 직전에만 소유자에게 `Needs you` 승인을 요청합니다.
 
@@ -51,8 +51,8 @@
 | **가변 허용 범위** | `scope.allowedPatterns` | 수정 허용 경로 정규식 배열(**`^` 시작 앵커 필수**, `^.*`·`^.+` 전면 금지) |
 | **금지·동결 경계** | `scope.extraForbiddenPatterns`, `frozen.repoPaths`, `frozen.externalPaths` | `RSI_HARD_FORBIDDEN` + 추가 금지 패턴 + 신뢰 커밋 Git blob 동결(`0444`/`0555`) 및 외부 Holdout 경로 지정 |
 | **비대화 억제** | `antiBloat.maxNetAddedLines`, `antiBloat.maxNetAddedBytes` | 단일 iteration 순증 줄·바이트 상한(초과 시 `ANTI_BLOAT_EXCEEDED`, 미적용 시 키 자체를 생략) |
-| **실행·회귀 예산** | `budget.{maxIterations, maxWallTimeMs, maxConsecutiveReverts, maxConsecutiveErrors, maxHoldoutQueries, minImprovement, holdoutTolerance, cumulativeHoldoutTolerance}` | 반복·시간·연속 기각/오류 서킷 브레이커, 최소 Train 상승폭, 단일/누적 Holdout 하락 허용폭(기본 `0` = 비회귀 강제) |
-| **변이·평가 명세** | `mutation.{adapter, argv\|argvTemplate, timeoutMs, network, passEnv}`, `evaluation.{train, holdout, metricIds, requireDeterministicGain, noiseRuns}` | `patch-json` / `command` / `agent-cli` 선택 및 2단계 분리 평가(`subject` + `scorer`)·결정론 이득(`true`) 강제 |
+| **실행·회귀 예산** | `budget.{maxIterations, maxWallTimeMs, maxConsecutiveReverts, maxConsecutiveErrors, maxHoldoutQueries, minImprovement, holdoutTolerance, cumulativeHoldoutTolerance}` | 반복·시간·연속 기각/오류 서킷 브레이커, 최소 Train 상승폭(`minImprovement`), 단일·누적 Holdout 하락 허용폭(기본값 모두 `0` = 기본 비회귀 강제, 양수 설정 시 허용치 이내 하락 허용) |
+| **변이·평가 명세** | `mutation.{adapter, argv\|argvTemplate, timeoutMs, network, passEnv}`, `evaluation.{train, holdout, metricIds, requireDeterministicGain, noiseRuns}` | `patch-json` / `command` / `agent-cli` 선택, 2단계 분리 평가(`subject` + `scorer`) 강제, `requireDeterministicGain: true`(기본값 · 계약에서 `false` 해제 가능) |
 
 ### ② 2단계 분리 평가기 (`subject` + `scorer`)
 
@@ -69,7 +69,7 @@
 
 예제 파일: [`examples/rsi/propose-weights-patch.mjs`](../examples/rsi/propose-weights-patch.mjs), [`examples/rsi/pilot-web-profile/propose-profile-mutation.mjs`](../examples/rsi/pilot-web-profile/propose-profile-mutation.mjs)
 
-- **`patch-json` 어댑터 (권장 · 최고 보안)**: 워크트리 읽기 전용·무네트워크(`network: "none"`)에서 `stdin` JSON(현재 허용 파일 원문 + `sha256` + 최약점 지표 + 비식별 6필드 이력)을 받아 아래 JSON 규약을 `stdout`으로 반환하면 러너가 `beforeSha256`·범위를 검증한 뒤 원자 적용합니다.
+- **`patch-json` 어댑터 (권장 · 최고 보안)**: 워크트리 읽기 전용·무네트워크(`network: "none"`)에서 `stdin` JSON(현재 허용 파일 원문 + `sha256` + 최약점 지표 + 비식별 6필드 이력)을 받아 아래 JSON 규약을 `stdout`으로 반환합니다. 러너(`src/rsi-exec.mjs`)는 `beforeSha256`·범위를 검증한 뒤 워크트리에 파일별 순차 기록(`writeFileSync`)하며(비정상 중단 시 `recover` 진단 또는 `safeSha` 리셋으로 복구), 평가와 잠금 재검증을 모두 통과한 승격 단계에서 **전용 임시 인덱스(`GIT_INDEX_FILE`) 단일 CAS 커밋**으로 확정합니다.
   - 패치 제안 시: `{ "kind": "patch", "hypothesis": "<한 줄 가설>", "edits": [{ "path": "<상대경로>", "beforeSha256": "<64-hex>", "utf8": "<변경 후 파일 전문>" }] }`
   - 종료 시: `{ "kind": "stop", "hypothesis": null }`
 - **`command` / `agent-cli` 어댑터**: 워크트리 허용 파일을 직접 수정한 뒤 `stdout` 마지막 줄에 `RSI_HYPOTHESIS: <한 줄 가설>`을 출력하고, 더 시도할 가설이 없으면 `RSI_NO_MORE_HYPOTHESES`를 출력합니다.
@@ -81,8 +81,8 @@
 | 항목 | 실측 결과 (`krdn/gon-orca-bots` PR #5) |
 | --- | --- |
 | **대상 파일 · 계약** | [`profiles/standard-web-docker.json`](../profiles/standard-web-docker.json) · [`examples/rsi/pilot-web-profile/program.md`](../examples/rsi/pilot-web-profile/program.md) |
-| **Train 점수 (144건)** | **`52.78 → 100.0`** (원시 `52.7778 → 100`, `+47.2222`, Keep 4건 / Revert 0건 / Error 0건, `NO_MORE_HYPOTHESES`) |
-| **외부 봉인 Holdout (20건)** | **`50.0 → 100.0`** (`+50.0`, 원문 비공개 격리 유지) |
+| **Git 공개 Train 점수 (144건)** | **`52.78 → 100.0`** (원시 `52.7778 → 100`, `+47.2222`, `KEEP 4 / REVERT 0 / ERROR 0`, `NO_MORE_HYPOTHESES`, [`train-cases.json`](../examples/rsi/pilot-web-profile/train-cases.json)) |
+| **로컬 봉인 Holdout (20건)** | **`50.0 → 100.0`** (`+50.0`, 저장소 외부 비공개 봉인 세트 기준 · 원문 미커밋) |
 | **계약·무결성 검증** | `antiBloat` (`25줄 / 2048B`) 및 단일 정규식 `<= 260자` 전 단계 준수, `rsi-runner verify` `ok: true` |
 
 ---
@@ -90,61 +90,65 @@
 ## 3. 터미널에서 직접 돌리는 표준 CLI 레시피 (`rsi-runner` & `rsi-reflect`)
 
 > **실행 전제**: 반드시 메인 체크아웃이 아닌 **링크 자식 워크트리** + **`rsi/*` 브랜치**에서 실행하고, `program.md`와 동결 평가 스크립트는 사전에 커밋되어 있어야 합니다. (`node ~/.local/opt/gon-orca-bots/rsi-exec.mjs --detect-sandbox`로 `bwrap` 가용성을 먼저 확인하세요.)
+> **주의 (`runDir` 재사용 금지)**: `src/rsi-runner.mjs`의 `lock`과 `run`은 모두 내부에서 `createProgramLock`을 호출해 기존 `runDir` 덮어쓰기를 `RUN_DIR_ALREADY_EXISTS`로 차단합니다. 따라서 `lock`은 단독 사전 검증용으로 사용하고, 본 등반은 `run`이 내부 잠금과 함께 새로 생성한 `runDir`을 받아 이후 `verify`·`digest`·`recover`에서 일관되게 재사용하세요.
 
-### ① 기준 커밋 `BASE_SHA` 추출 및 계약 3면 잠금 (`lock`)
+### ① 기준 커밋 `BASE_SHA` 추출 및 계약 3면 잠금 단독 사전 검증 (`lock`)
 
 ```bash
-WT=/home/gon/orca/workspaces/<저장소명>/rsi-<주제>
-BASE_SHA=$(git -C "$WT" rev-parse HEAD)
+WT="$HOME/orca/workspaces/my-project/rsi-tune-example"
+BASE_SHA="$(git -C "$WT" rev-parse HEAD)"
 
-# 1) 계약 스키마 검증 + 신뢰 커밋 Git blob 0444/0555 스냅샷 + program.lock.json 생성
-node ~/.local/opt/gon-orca-bots/rsi-runner.mjs lock \
+# 1) (선택) 등반 전 계약 스키마·신뢰 커밋 Git blob 0444/0555 스냅샷·잠금만 단독 사전 검증
+node "$HOME/.local/opt/gon-orca-bots/rsi-runner.mjs" lock \
   --worktree "$WT" \
   --program-ref "${BASE_SHA}:examples/rsi/program.example.md" \
   --compact
 ```
 
-*(참고: `lock`과 `run`은 기존 `runDir` 재사용을 금지(`RUN_DIR_ALREADY_EXISTS`)하므로, 별도 `--run-dir`을 재지정하지 않고 아래 `run`에서 새 `runId`를 자동 발급받습니다.)*
-
-### ② 사전 점검(`--dry-run`) 후 실제 무인 등반 실행 (`run`)
+### ② 사전 점검(`--dry-run`) 후 실제 무인 등반 실행 (`run`) 및 `RUN_DIR` 획득
 
 ```bash
-HOLDOUT_DIR=~/.local/state/gon-orca-bots/sealed/<프로젝트>-holdout
+WT="$HOME/orca/workspaces/my-project/rsi-tune-example"
+BASE_SHA="$(git -C "$WT" rev-parse HEAD)"
+HOLDOUT_DIR="$HOME/.local/state/gon-orca-bots/sealed/my-project-holdout"
 
 # 2-A) 실제 변이 없이 격리 워크트리·bwrap·계약·잠금만 사전 점검
-node ~/.local/opt/gon-orca-bots/rsi-runner.mjs run \
+node "$HOME/.local/opt/gon-orca-bots/rsi-runner.mjs" run \
   --worktree "$WT" \
   --program-ref "${BASE_SHA}:examples/rsi/program.example.md" \
   --holdout-dir "$HOLDOUT_DIR" \
   --dry-run \
   --compact
 
-# 2-B) 실제 무인 등반 실행 (필요 시 --max-iterations <N>으로 계약 상한 이하 단축 가능)
-node ~/.local/opt/gon-orca-bots/rsi-runner.mjs run \
+# 2-B) 실제 무인 등반 실행 (run이 새 runDir을 생성·잠금; 필요 시 --max-iterations N으로 단축 가능)
+RUN_JSON="$(node "$HOME/.local/opt/gon-orca-bots/rsi-runner.mjs" run \
   --worktree "$WT" \
   --program-ref "${BASE_SHA}:examples/rsi/program.example.md" \
   --holdout-dir "$HOLDOUT_DIR" \
-  --compact
+  --compact)"
+RUN_DIR="$(printf '%s' "$RUN_JSON" | node -e 'const d = JSON.parse(require("node:fs").readFileSync(0, "utf8")); process.stdout.write(d.runDir || "");')"
 ```
 
 ### ③ 사후 무결성 검증 (`verify`) · 3줄 성적표 (`digest`) · 중단 복구 판별 (`recover`)
 
 ```bash
-RUN_DIR=~/.local/state/gon-orca-bots/rsi/<runId>
+WT="$HOME/orca/workspaces/my-project/rsi-tune-example"
+# 위 2-B에서 획득한 RUN_DIR 사용 (새 터미널이라면 실행 출력의 runDir 경로를 지정)
+RUN_DIR="${RUN_DIR:-$HOME/.local/state/gon-orca-bots/rsi/rsi-20261201T1000-a1b2c3}"
 
 # 3) 잠금 해시·스냅샷 권한·원장 v2 전이·보존 패치 SHA-256 일괄 검증 (Draft PR 전 필수)
-node ~/.local/opt/gon-orca-bots/rsi-runner.mjs verify \
+node "$HOME/.local/opt/gon-orca-bots/rsi-runner.mjs" verify \
   --run-dir "$RUN_DIR" \
   --worktree "$WT" \
   --compact
 
 # 4) 소유자 보고용 STE-KO 3줄 성적표 생성 (--compact 추가 시 JSON 출력)
-node ~/.local/opt/gon-orca-bots/rsi-runner.mjs digest \
+node "$HOME/.local/opt/gon-orca-bots/rsi-runner.mjs" digest \
   --run-dir "$RUN_DIR" \
-  --label "<작업라벨>"
+  --label "my-project-rsi"
 
 # 5) 강제 종료·정전 등 중단 런의 읽기 전용 WAL 상태 판별 (워크트리 미변경)
-node ~/.local/opt/gon-orca-bots/rsi-runner.mjs recover \
+node "$HOME/.local/opt/gon-orca-bots/rsi-runner.mjs" recover \
   --run-dir "$RUN_DIR" \
   --worktree "$WT" \
   --compact
@@ -155,25 +159,26 @@ node ~/.local/opt/gon-orca-bots/rsi-runner.mjs recover \
 ```bash
 # 6) LLM 0토큰·네트워크 0회 다중 원장 실패 군집화 및 격리 Holdout 후보 대기열 생성
 #    (--as-of에는 +09:00 또는 Z 명시적 타임존 필수)
-node ~/.local/opt/gon-orca-bots/rsi-reflect.mjs summarize \
+node "$HOME/.local/opt/gon-orca-bots/rsi-reflect.mjs" summarize \
   --as-of 2026-12-01T09:00:00+09:00 \
   --project krdn/gon-orca-bots \
-  --decisions-dir ~/.orca/bots/decision-arbiter/memory/decisions \
-  --taste-ledger ~/.orca/bots/decision-arbiter/memory/taste-ledger.jsonl \
-  --rsi-dir ~/.local/state/gon-orca-bots/rsi \
-  --split-salt-file ~/.local/state/gon-orca-bots/sealed/split.salt \
-  --out-holdout-queue ~/.local/state/gon-orca-bots/reflect/holdout-candidates.jsonl \
+  --decisions-dir "$HOME/.orca/bots/decision-arbiter/memory/decisions" \
+  --taste-ledger "$HOME/.orca/bots/decision-arbiter/memory/taste-ledger.jsonl" \
+  --rsi-dir "$HOME/.local/state/gon-orca-bots/rsi" \
+  --split-salt-file "$HOME/.local/state/gon-orca-bots/sealed/split.salt" \
+  --out-holdout-queue "$HOME/.local/state/gon-orca-bots/reflect/holdout-candidates.jsonl" \
   --compact
 
 # 7) SKILL.md / MEMORY.md 패치 전 RRSI 압축 게이트 검사 (SOUL.md 영구 차단 · 80% 포화 1-in-1-out)
-git show master:templates/gon-orca-bots.SKILL.md > /tmp/before-skill.md
-node ~/.local/opt/gon-orca-bots/rsi-reflect.mjs check-budget \
+#    --score-gain은 선택 인자(생략 시 null → 순증 없을 때 생략 가능; 순증 패치일 때만 실측 양수 점수 이득 전달)
+BEFORE_TMP="$(mktemp)"
+trap 'rm -f "$BEFORE_TMP"' EXIT
+git show master:templates/gon-orca-bots.SKILL.md > "$BEFORE_TMP"
+node "$HOME/.local/opt/gon-orca-bots/rsi-reflect.mjs" check-budget \
   --path templates/gon-orca-bots.SKILL.md \
-  --before-file /tmp/before-skill.md \
+  --before-file "$BEFORE_TMP" \
   --after-file templates/gon-orca-bots.SKILL.md \
-  --score-gain 1.5 \
   --compact
-rm -f /tmp/before-skill.md
 ```
 
 ---
@@ -182,7 +187,7 @@ rm -f /tmp/before-skill.md
 
 ### 매주 월요일 `07:45` KST 자동 주간 반성 감사
 
-`orca-optimizer`는 **매주 월요일 `07:45` KST**에 자동 기동되어 아래 순서로 0-토큰 사전 검사 및 반성 감사를 수행합니다.
+현재 운영 중인 **Orca 월요일 `07:45` KST 자동화 카드** 기준(`orca-optimizer` 담당; 신규 장비 초기 수동 등록·부트스트랩 절차는 **[`docs/INSTALLATION_GUIDE.md`](./INSTALLATION_GUIDE.md)** 참조)으로 아래 순서의 0-토큰 사전 검사 및 반성 감사가 수행됩니다.
 
 1. **0-토큰 사전 스킵 게이트 (`--precheck`)**: `token-audit` 기반으로 **최근 7일 활성 세션**, **`~/.local/state/gon-orca-bots/rsi` 이력 항목**, **위생 경고**를 확인해 셋 다 없으면 토큰을 쓰지 않고 즉시 스킵(`exit 1`)합니다.
 2. **통합 위생·반성 집계**: 활동이나 이상이 있으면 `token-audit`(비용·`MEMORY.md` 3KB·원장 중복), Docker Compose 정적 드리프트, `rsi-reflect summarize`(의사결정·Taste·RSI 실패 0-토큰 군집화, 보안 가드 위반은 `securityClusters` 별도 분리)를 일괄 점검해 이상 시에만 보고합니다.
@@ -198,6 +203,7 @@ rm -f /tmp/before-skill.md
 ### 심화 레퍼런스
 
 - **종합 설계·위협 모델·전체 스키마·종료 코드**: [`docs/RSI_GUIDE_AND_PLAYBOOK.md`](./RSI_GUIDE_AND_PLAYBOOK.md)
+- **신규 장비 설치·부트스트랩·자동화 등록**: [`docs/INSTALLATION_GUIDE.md`](./INSTALLATION_GUIDE.md)
 - **프로젝트 전체 아키텍처·17종 모듈 요약**: [`README.md`](../README.md)
 - **5분 로컬 Quickstart 스타터 예제**: [`examples/rsi/README.md`](../examples/rsi/README.md)
 - **PR #5 실전 등반 계약·제안기·평가기**: [`examples/rsi/pilot-web-profile/program.md`](../examples/rsi/pilot-web-profile/program.md)

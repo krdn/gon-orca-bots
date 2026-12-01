@@ -117,7 +117,7 @@ flowchart LR
 
 | 실증 케이스 | 실행 조건 및 격리 검증 | 실측 점수 개선 결과 |
 | --- | --- | --- |
-| **실전 파일럿 등반 — `standard-web-docker` 라우팅 프로파일** ([`examples/rsi/pilot-web-profile/program.md`](./examples/rsi/pilot-web-profile/program.md), PR #5 `master` 병합) | `bwrap` 커널 샌드박스 + `patch-json` 무네트워크 + `subject`/`scorer` 2단계 분리 + 5차 이종 교차 감사 (`profiles/standard-web-docker.json`, `rsi-runner verify` `ok: true`) | **`Train 144건 52.78 → 100.0`** (원시 `52.7778 → 100`, `KEEP 4건`) / **`외부 봉인 Holdout 20건 50.0 → 100.0`** |
+| **실전 파일럿 등반 — `standard-web-docker` 라우팅 프로파일** ([`examples/rsi/pilot-web-profile/program.md`](./examples/rsi/pilot-web-profile/program.md), PR #5 `master` 병합) | `bwrap` 커널 샌드박스 + `patch-json` 무네트워크 + `subject`/`scorer` 2단계 분리 + 5차 이종 교차 감사 (`profiles/standard-web-docker.json`, `rsi-runner verify` `ok: true`) | **`Git 공개 Train 144건 52.78 → 100.0`** (원시 `52.7778 → 100`, `KEEP 4 / REVERT 0`) / **`로컬 봉인 Holdout 20건 50.0 → 100.0`** *(저장소 외부 비공개 봉인 세트 기준)* |
 | **Quickstart 스타터 등반 E2E** ([`examples/rsi/`](./examples/rsi/README.md)) | `bwrap` 커널 샌드박스 + `patch-json` 무네트워크 + `subject`/`scorer` 2단계 분리 ([`tests/rsi-docs-examples.test.mjs`](./tests/rsi-docs-examples.test.mjs) `docs-rsi-5` 자동 E2E 검증, `lock → run → verify(ok: true) → digest`) | **`Train 80.3 → 99.08`** / **`Holdout 77.28 → 98.90`** (`KEEP 1건`, 원시값 `99.076` / `98.896`) |
 
 ---
