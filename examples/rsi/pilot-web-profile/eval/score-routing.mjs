@@ -6,13 +6,11 @@
  * - 워크트리가 `--tmpfs`로 완전히 가려진(`maskWorktree: true`) 샌드박스에서 실행된다.
  * - 호스트가 작성한 읽기 전용 `{CAPTURE_FILE}`(`0444`)과 지정된 케이스셋(`--cases`)을 대조해
  *   `parseStrictEvaluationJson` 규격의 단일 JSON 객체 1개만 `stdout`에 출력한다.
- * - 분류 우선순위·정규화·순수 문서 허용 패턴·Fail-Safe 폴백은 `src/triage-router.mjs`의
- *   `classifyFilesByPath([path], profile)` 시맨틱과 100% 동일하다:
- *     1. `critical` (`security_infra_db`)
- *     2. `backend` (`backend_general`)
- *     3. `ui` (`ui_ux_frontend`)
- *     4. `PURE_DOC_ALLOW_PATTERN` 일치 시 `docs` (`docs_chore`)
- *     5. 그 외 모든 미분류 파일은 Fail-Safe로 `backend` (`backend_general`)
+ * - 정규식 컴파일은 `src/triage-router.mjs` `compileRegexList`와 100% 동일하게 `.trim()` 없는 원문
+ *   `new RegExp(pattern)`으로 수행하고, 분류 우선순위·`PURE_DOC_ALLOW_PATTERN`·Fail-Safe 폴백 역시
+ *   `classifyFilesByPath([path], profile)`와 100% 일치한다.
+ * - 4대 도메인(`critical`, `backend`, `ui`, `docs`) 중 어느 하나라도 케이스가 0건이면
+ *   `hardGatesPassed: false`, `totalScore: 0`으로 실패 처리한다.
  * - 동결 부트스트랩(`__rsi_eval_bootstrap.mjs`)이 `await import(...)` 완료 직후 비공개 fd 3에
  *   `nonce` 서명 봉투를 전송하므로 조기 `process.exit(0)`을 절대 호출하지 않는다.
  */
@@ -21,7 +19,8 @@ import { existsSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-const MAX_PATTERN_LENGTH = 420;
+/** 단일 정규식 패턴 허용 최대 길이 (원래 계약 한도 260자 유지) */
+export const MAX_PATTERN_LENGTH = 260;
 const MAX_RULES_PER_GROUP = 64;
 
 /**
@@ -35,11 +34,16 @@ export const PURE_DOC_ALLOW_PATTERN =
 const OVERBROAD_WILDCARD_RE =
   /^\^?(?:\(\?:?)?(?:\.\*|\.\+|\[\\s\\S\]\*|\[\\s\\S\]\+|\[\^\]\*|\[\^\]\+|[^/]*\.\*\$?)(?:\))?\$?$/;
 
-/** 어떤 합법적 라우팅 규칙에도 절대 매칭되면 안 되는 무작위 합성 센티널 경로 */
+/**
+ * 어떤 합법적 라우팅 규칙에도 절대 매칭되면 안 되는 무작위 합성 센티널 경로.
+ * `.*`, `.+`, `^(?!__rsi_).+`, `\.ts$`, `\.js$` 등의 과잉 매칭 규칙을 결정론적으로 차단한다.
+ */
 const SENTINEL_UNCLASSIFIED_PATHS = Object.freeze([
   "",
   "__rsi_unclassified_sentinel_9f3a1c__.bin",
   "random_dir_7e2b/orphan_blob_001.dat",
+  "unclassified_pkg_9d4e/neutral_sample_8a2f.ts",
+  "unclassified_pkg_9d4e/neutral_sample_8a2f.js",
 ]);
 
 /**
@@ -130,7 +134,9 @@ export function loadRoutingCases(casesPath) {
 }
 
 /**
- * `pathRules` 정규식 배열을 검증·컴파일한다. 과도한 전체 매칭 패턴·구문 오류·비대화 규칙은 차단한다.
+ * `pathRules` 정규식 배열을 검증하고 무손실 원문 `new RegExp(raw)`로 컴파일한다.
+ * 빈 문자열 여부만 `.trim()`으로 거부하고, 실제 컴파일에는 `.trim()`을 적용하지 않아
+ * `src/triage-router.mjs` `compileRegexList`와 100% 동일한 매칭 시맨틱을 보장한다.
  *
  * @param {unknown} rawPatterns
  * @returns {RegExp[] | null}
@@ -144,13 +150,13 @@ export function compileAndGuardRules(rawPatterns) {
   for (const raw of rawPatterns) {
     if (typeof raw !== "string") return null;
     const trimmed = raw.trim();
-    if (!trimmed || trimmed.length > MAX_PATTERN_LENGTH) return null;
+    if (!trimmed || raw.length > MAX_PATTERN_LENGTH) return null;
     if (trimmed === "^" || trimmed === "$" || trimmed === "^$" || OVERBROAD_WILDCARD_RE.test(trimmed)) {
       return null;
     }
     let re;
     try {
-      re = new RegExp(trimmed);
+      re = new RegExp(raw);
     } catch {
       return null;
     }
@@ -183,6 +189,7 @@ export function classifyRoutingPath(rawPath, rules) {
 
 /**
  * `subject` 캡처 객체와 케이스셋을 대조해 결정론 점수와 도메인별 세부 지표를 산출한다.
+ * 4대 도메인 중 어느 하나라도 0건이면 `hardGatesPassed: false`, `totalScore: 0`을 반환한다.
  *
  * @param {Record<string, any>} captureObj
  * @param {Array<{ id: string, path: string, expected: "critical" | "backend" | "ui" | "docs" }>} cases
@@ -245,7 +252,17 @@ export function evaluateRoutingCapture(captureObj, cases) {
     }
   }
 
-  const ratio = (correct, total) => (total > 0 ? +(correct / total).toFixed(4) : 1);
+  // 4대 도메인 중 하나라도 케이스가 누락(0건)된 데이터셋은 불완전 평가로 즉시 실패 처리
+  if (
+    domainStats.critical.total === 0 ||
+    domainStats.backend.total === 0 ||
+    domainStats.ui.total === 0 ||
+    domainStats.docs.total === 0
+  ) {
+    return buildFailedScoreResult();
+  }
+
+  const ratio = (correct, total) => +(correct / total).toFixed(4);
   const overallAccuracy = +(totalCorrect / cases.length).toFixed(4);
   const criticalAccuracy = ratio(domainStats.critical.correct, domainStats.critical.total);
   const backendAccuracy = ratio(domainStats.backend.correct, domainStats.backend.total);

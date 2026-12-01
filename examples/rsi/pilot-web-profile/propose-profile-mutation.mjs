@@ -1,14 +1,16 @@
 #!/usr/bin/env node
 /**
- * 시범 RSI `patch-json` 변이 제안기 (`propose-profile-mutation.mjs`).
+ * 시범 RSI `patch-json` 상태 기반 변이 제안기 (`propose-profile-mutation.mjs`).
  *
  * 설계 원칙:
  * - 워크트리 읽기 전용 + 무네트워크(`--unshare-net`) 환경에서 `stdin` JSON 페이로드를 받아
- *   `profiles/standard-web-docker.json`의 `pathRules`만 한 도메인씩 점진적으로 진화시킨다.
- * - 실제 `src/triage-router.mjs` `classifyFilesByPath` 시맨틱(`critical` → `backend` → `ui` → `PURE_DOC` → `backend` Fail-Safe)에서
- *   매 회차 엄격한 양수 점수 상승이 발생하도록 3단계 점진 가설을 적용하고 4회차에 `stop`을 반환한다.
- * - 모든 경로 규칙은 순수 문서(`.md`/`.mdx`/`.txt`/`.rst` 및 `README`/`CHANGELOG`/`CONTRIBUTING`/`LICENSE`/`NOTICE`/`AUTHORS`)를 제외하며,
- *   `bots`, `descriptions`, `criticalDomainKey`, `exclusiveLockKey` 등 타 필드는 절대 변경하지 않는다.
+ *   `profiles/standard-web-docker.json`의 현재 `pathRules` 상태를 검사한 뒤 미적용된 첫 단계(1→2→3)를 제안한다.
+ * - `iteration` 번호에 단순 의존하지 않으므로 1단계 적용본에 `iteration=1`로 재개해도 자동으로 2단계를 제안한다.
+ * - 교체 대상 기준 규칙이 누락된 경우 조용히 넘어가지 않고 명시적 예외를 던진다.
+ * - `(^|/)Dockerfile`, `(^|/)\.env`, `(^|/)\.secrets(/|$)` 및 파일 확장자가 명시된 규칙에는 문서 제외 조건을
+ *   절대 붙이지 않으며, 디렉터리 접두사 규칙의 `NOT_PURE_DOC`는 `prompts/` 외부 `.md`/`.mdx`/`.rst`와
+ *   6대 표준 문서 파일명(`README`/`CHANGELOG`/`CONTRIBUTING`/`LICENSE`/`NOTICE`/`AUTHORS`) 경계로만 엄격 한정한다.
+ * - 모든 단일 패턴은 260자 이내, 각 단계 diff는 `antiBloat` 원래 한도(25줄 / 2048B) 이내를 유지한다.
  */
 
 import { readFileSync, realpathSync } from "node:fs";
@@ -18,10 +20,13 @@ import { pathToFileURL } from "node:url";
 export const TARGET_PROFILE_PATH = "profiles/standard-web-docker.json";
 
 /**
- * 순수 문서 파일(`.md`/`.mdx`/`.txt`/`.rst` 및 표준 문서 파일명)을 경로 매칭에서 제외하는 선행 부정 전방탐색 접두사.
+ * 확장자 제한이 없는 디렉터리 접두사 규칙 전용 순수 문서 제외 선행 부정 전방탐색.
+ * - `prompts/` 하위 런타임 프롬프트(`.md`/`.mdx`)는 제외하지 않는다(`backend` 유지).
+ * - 제외 대상은 `prompts/` 외부 `.md`/`.mdx`/`.rst`와 6대 표준 문서 파일명(선택적 `.md`/`.mdx`/`.txt`/`.rst` 확장자)으로 한정한다.
+ * - `src/billing/license.ts`, `src/db/authors.ts`, `prisma/license.sql`, `server/requirements.txt`, `src/components/notice.tsx` 등은 절대 제외하지 않는다.
  */
-const NOT_DOC =
-  "^(?!.*\\.(?:[mM][dD][xX]?|[tT][xX][tT]|[rR][sS][tT])$)(?!(?:.*/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS|readme|changelog|contributing|license|notice|authors)(?:\\.[a-zA-Z0-9]+)?$)";
+const NOT_PURE_DOC =
+  "^(?!(?!.*(?:^|/)prompts/).*\\.(?:md|mdx|rst)$)(?!(?:.*/)?(?:README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing|LICENSE|license|NOTICE|notice|AUTHORS|authors)(?:\\.(?:md|mdx|txt|rst))?$)";
 
 /**
  * 배열에 중복 없이 신규 패턴을 추가한다.
@@ -42,101 +47,161 @@ function mergeUniquePatterns(list, additions) {
 }
 
 /**
- * 단계별 점진 변이 가설 목록 (1회 1도메인, 실제 triage-router 기준 매 회차 양수 상승).
+ * 기준 규칙(`oldRule`)을 `newRule`로 엄격 교체한다.
+ * 이미 `newRule`이 적용된 경우는 유지하되, 둘 다 없으면 조용히 무시하지 않고 즉시 예외를 발생시킨다.
+ *
+ * @param {string[]} list
+ * @param {string} oldRule
+ * @param {string} newRule
+ * @returns {string[]}
  */
-const MUTATION_STAGES = Object.freeze([
+function replaceRequiredRule(list, oldRule, newRule) {
+  if (list.includes(newRule)) {
+    return [...list];
+  }
+  const idx = list.indexOf(oldRule);
+  if (idx === -1) {
+    throw new Error(`교체 대상 기준 규칙을 찾을 수 없습니다: ${oldRule}`);
+  }
+  const out = [...list];
+  out[idx] = newRule;
+  return out;
+}
+
+const STAGE1_OLD_CRIT_DIR =
+  "^(src|server|app|api)/(auth|security|payment|billing|db|database|migrations)/";
+const STAGE1_NEW_CRIT_DIR =
+  "^(?!(?:.*/)?(?:README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing|LICENSE|license|NOTICE|notice|AUTHORS|authors)(?:\\.(?:md|mdx|txt|rst))?$)(?!.*\\.(?:md|mdx|rst)$)(?:src|server|app|api)/(?:auth|security|payment|billing|db|database|migrations)/";
+const STAGE1_OLD_PRISMA = "^prisma/";
+const STAGE1_NEW_PRISMA = `${NOT_PURE_DOC}prisma/`;
+const STAGE1_OLD_DRIZZLE = "^drizzle/";
+const STAGE1_NEW_DRIZZLE = `${NOT_PURE_DOC}drizzle/`;
+
+const STAGE1_CRITICAL_ADDITIONS = Object.freeze([
+  "(^|/)(?:docker-)?compose(?:\\.[^/]+)?\\.ya?ml$",
+  "(^|/)migrations/.*\\.sql$",
+  "(^|/)\\.sqlx/",
+  "\\.prisma$",
+  "\\.sql$",
+  "(^|/)build\\.rs$",
+  `${NOT_PURE_DOC}(?:.*/)?(?:prisma|drizzle)/`,
+  "^(?!(?:.*/)?(?:tests/(?:e2e|browser)|e2e|playwright)/)(?!(?:.*/)?components/.*\\.(?:[jt]sx|s?css|vue|svelte)$).*(?:^|/)(?:auth(?:-[a-z0-9]+)?|security|payments?|billing|rbac|permissions|session)/.*\\.(?:[cm]?[jt]sx?|rs|py|go|sql)$",
+  "^(?!(?:.*/)?(?:tests/(?:e2e|browser)|e2e|playwright)/).*(?:^|/)(?:db|database|migrations)/.*\\.(?:[cm]?[jt]sx?|rs|py|go|sql|json|ya?ml|toml)$",
+  "^(?!(?:.*/)?(?:tests/(?:e2e|browser)|e2e|playwright)/).*(?:^|/)(?:auth(?:[-.][a-z0-9]+)?|authentication|session|jwt|permissions|rbac)\\.(?:ts|js|mjs|cjs|rs|py|go)$",
+]);
+
+const STAGE1_DESIGN_AUDIT_ADDITIONS = Object.freeze([
+  "(^|/)(?:docker-)?compose(?:\\.[^/]+)?\\.ya?ml$",
+  "(^|/)migrations/.*\\.sql$",
+  "\\.prisma$",
+]);
+
+const STAGE2_OLD_BACKEND_DIR = "^(server|api|shared|lib|scripts)/";
+const STAGE2_NEW_BACKEND_DIR = `${NOT_PURE_DOC}(?:server|api|shared|lib|scripts)/`;
+const STAGE2_OLD_BACKEND_TEST = "^tests/(?!browser/|e2e/).*\\.(test|spec)\\.";
+const STAGE2_NEW_BACKEND_TEST =
+  "^(?!(?:.*/)?(?:tests/(?:browser|e2e)|browser|e2e|playwright)/)(?:(?:.*/)?(?:__tests__|tests)/.*\\.(?:ts|tsx|js|jsx|mjs|cjs)$|.*\\.(?:test|spec)\\.(?:ts|tsx|js|jsx|mjs|cjs)$)";
+
+const STAGE2_BACKEND_ADDITIONS = Object.freeze([
+  "(^|/)Cargo\\.(?:toml|lock)$",
+  "\\.rs$",
+  "(^|/)(?:CMakeLists|requirements(?:-[^/]+)?|allowlist|constraints)\\.txt$",
+  "^(?:(?:apps|packages|services)/[^/]+/)?(?:src/|app/|src/app/)?(?:server|api|actions|trpc|jobs|workers|grpc)/(?:prompts/.*\\.(?:md|mdx)$|.*\\.(?:[cm]?[jt]sx?|rs|py|go|sh|json|ya?ml)$)",
+  "^(?!(?:.*/)?(?:tests/(?:browser|e2e)|e2e|playwright)/).*(?:^|/)actions\\.(?:ts|js|mjs)$",
+  `${NOT_PURE_DOC}apps/(?:api|server|worker|workers|gateway|payments|billing)/`,
+]);
+
+const STAGE3_OLD_UI_DIR = "^(src/pages|src/components|src/app|app|pages|components)/";
+const STAGE3_NEW_UI_DIR =
+  "^(?:src/(?:pages|components|app)|app|pages|components)/.*\\.(?:tsx|jsx|ts|js|mjs|css|scss|sass|less|vue|svelte|html)$";
+const STAGE3_OLD_UI_E2E = "^(tests/browser|tests/e2e|e2e)/";
+const STAGE3_NEW_UI_E2E = `${NOT_PURE_DOC}(?:.*/)?(?:tests/(?:browser|e2e)|e2e|playwright)/`;
+
+const STAGE3_UI_ADDITIONS = Object.freeze([
+  "^(?!(?:apps|packages)/(?:api|server|worker|workers|gateway|payments|billing|auth(?:-[^/]+)?)/)(?:.*/)?(?:components|pages|layouts|styles|hooks|widgets)/.*\\.(?:tsx|jsx|ts|js|mjs|css|scss|sass|less|vue|svelte|html)$",
+  "^(?!(?:apps|packages)/(?:api|server|worker|workers|gateway|payments|billing|auth(?:-[^/]+)?)/).*\\.(?:tsx|jsx|css|scss|sass|less|vue|svelte)$",
+]);
+
+/**
+ * 단계별 상태 기반 점진 변이 가설 목록 (1단계 critical+designAudit → 2단계 backend → 3단계 ui).
+ */
+export const MUTATION_STAGES = Object.freeze([
   {
-    id: "stage1-critical-compose-sqlx-migrations-doc-guard",
+    id: "stage1-critical-design-audit",
     hypothesis:
-      "Compose v2(compose.ya?ml), 워크스페이스 migrations/·.sqlx/, Rust build.rs 및 모노레포 보안·DB(payment 단수 경계)를 critical에 보강하고 순수 문서 오탐 차단",
+      "Compose v2·SQL/Prisma·.sqlx·build.rs 및 모노레포 보안·인증·세션·권한·DB 규칙을 critical/designAudit에 보강(코드·비밀 문서 하향 및 E2E·UI 컴포넌트 오탐 방지)",
+    isApplied(profile) {
+      const crit = profile.pathRules?.critical || [];
+      const audit = profile.pathRules?.designAudit || [];
+      return (
+        crit.includes(STAGE1_NEW_CRIT_DIR) &&
+        crit.includes(STAGE1_NEW_PRISMA) &&
+        crit.includes(STAGE1_NEW_DRIZZLE) &&
+        STAGE1_CRITICAL_ADDITIONS.every((r) => crit.includes(r)) &&
+        STAGE1_DESIGN_AUDIT_ADDITIONS.every((r) => audit.includes(r))
+      );
+    },
     apply(profile) {
       const next = structuredClone(profile);
-      next.pathRules.critical = next.pathRules.critical.map((rule) => {
-        if (rule === "(^|/)Dockerfile") return `${NOT_DOC}.*(?:^|/)Dockerfile`;
-        if (rule === "(^|/)\\.env") return `${NOT_DOC}.*(?:^|/)\\.env`;
-        if (rule === "^(src|server|app|api)/(auth|security|payment|billing|db|database|migrations)/") {
-          return `${NOT_DOC}(?:src|server|app|api)/(?:auth|security|payment|billing|db|database|migrations)/`;
-        }
-        if (rule === "^prisma/") return `${NOT_DOC}prisma/`;
-        if (rule === "^drizzle/") return `${NOT_DOC}drizzle/`;
-        return rule;
-      });
-      next.pathRules.critical = mergeUniquePatterns(next.pathRules.critical, [
-        "(^|/)compose(?:[-.][^/]+)?\\.ya?ml$",
-        `${NOT_DOC}.*(?:^|/)\\.sqlx/`,
-        `${NOT_DOC}.*(?:^|/)(?:prisma|drizzle)/`,
-        "\\.prisma$",
-        "(^|/)build\\.rs$",
-        "(^|/)(?:\\.cargo/config\\.toml|rust-toolchain(?:\\.toml)?)$",
-        `${NOT_DOC}.*(?:^|/)(?:auth|security|crypto|payment|billing|db|database|migrations)/`,
-        `${NOT_DOC}.*(?:^|/)(?:auth|security|crypto|payment|billing)\\.(?:[cm]?[jt]sx?|rs|py|go|sql)$`,
-        "(^|/)middleware\\.(?:[cm]?[jt]s)$",
-      ]);
-      next.pathRules.designAudit = mergeUniquePatterns(next.pathRules.designAudit, [
-        "(^|/)compose(?:[-.][^/]+)?\\.ya?ml$",
-        "(^|/)migrations/.*\\.sql$",
-        "\\.prisma$",
-      ]);
+      let crit = replaceRequiredRule(next.pathRules.critical, STAGE1_OLD_CRIT_DIR, STAGE1_NEW_CRIT_DIR);
+      crit = replaceRequiredRule(crit, STAGE1_OLD_PRISMA, STAGE1_NEW_PRISMA);
+      crit = replaceRequiredRule(crit, STAGE1_OLD_DRIZZLE, STAGE1_NEW_DRIZZLE);
+      next.pathRules.critical = mergeUniquePatterns(crit, STAGE1_CRITICAL_ADDITIONS);
+      next.pathRules.designAudit = mergeUniquePatterns(
+        next.pathRules.designAudit,
+        STAGE1_DESIGN_AUDIT_ADDITIONS
+      );
       return next;
     },
   },
   {
-    id: "stage2-backend-boundary-and-doc-unittest-fix",
+    id: "stage2-backend-boundary-unittests",
     hypothesis:
-      "프론트엔드 내부 api/server·비브라우저 단위 테스트(.tsx 포함)·Rust Cargo/.rs를 backend에 보호 배치하고 기존 backend/ui 규칙에서 순수 문서 오탐 제거",
+      "모노레포 서버·API·actions·워커·Rust·비브라우저 단위 테스트(.tsx 포함) 및 prompts/·requirements.txt 보호 규칙을 backend에 보강하고 E2E·순수 문서 경계 분리",
+    isApplied(profile) {
+      const backend = profile.pathRules?.backend || [];
+      return (
+        backend.includes(STAGE2_NEW_BACKEND_DIR) &&
+        backend.includes(STAGE2_NEW_BACKEND_TEST) &&
+        STAGE2_BACKEND_ADDITIONS.every((r) => backend.includes(r))
+      );
+    },
     apply(profile) {
       const next = structuredClone(profile);
-      next.pathRules.backend = next.pathRules.backend.map((rule) => {
-        if (rule === "^(server|api|shared|lib|scripts)/") {
-          return `${NOT_DOC}(?:server|api|shared|lib|scripts)/`;
-        }
-        if (rule === "^tests/(?!browser/|e2e/).*\\.(test|spec)\\.") {
-          return `${NOT_DOC}tests/(?!browser/|e2e/).*\\.(?:test|spec)\\.`;
-        }
-        return rule;
-      });
-      next.pathRules.backend = mergeUniquePatterns(next.pathRules.backend, [
-        "^\\.github/actions/",
-        "(^|/)(?:pnpm-lock\\.ya?ml|pnpm-workspace\\.ya?ml|yarn\\.lock)$",
-        "(^|/)Cargo\\.(?:toml|lock)$",
-        "\\.rs$",
-        `${NOT_DOC}.*(?:^|/)(?:api|server)/`,
-        `${NOT_DOC}.*(?:^|/)(?:__tests__|tests?/(?!browser/|e2e/))`,
-        `${NOT_DOC}(?!(?:.*/)?(?:e2e|browser|playwright)(?:/|[._-])).*(?:\\.(?:test|spec)\\.[cm]?[jt]sx?)$`,
-      ]);
-      next.pathRules.ui = next.pathRules.ui.map((rule) => {
-        if (rule === "^(src/pages|src/components|src/app|app|pages|components)/") {
-          return `${NOT_DOC}(?:src/pages|src/components|src/app|app|pages|components)/`;
-        }
-        if (rule === "^(tests/browser|tests/e2e|e2e)/") {
-          return `${NOT_DOC}(?:tests/browser|tests/e2e|e2e)/`;
-        }
-        return rule;
-      });
+      let backend = replaceRequiredRule(
+        next.pathRules.backend,
+        STAGE2_OLD_BACKEND_DIR,
+        STAGE2_NEW_BACKEND_DIR
+      );
+      backend = replaceRequiredRule(backend, STAGE2_OLD_BACKEND_TEST, STAGE2_NEW_BACKEND_TEST);
+      next.pathRules.backend = mergeUniquePatterns(backend, STAGE2_BACKEND_ADDITIONS);
       return next;
     },
   },
   {
-    id: "stage3-ui-monorepo-frontend-whitelist",
+    id: "stage3-ui-strict-frontend-e2e",
     hypothesis:
-      "백엔드 전용 앱(apps/payments·apps/worker) 배제 하에 모노레포 프론트엔드 네임스페이스(web/client/frontend/apps/web|admin|portal/packages/ui) 및 컴포넌트·E2E 경로만 ui에 정밀 보강",
+      "ui 규칙을 E2E/브라우저 테스트·화면 전용 하위 폴더·비백엔드 UI 확장자로 엄격 한정해 모노레포 프론트엔드 미탐 해소 및 비-UI 코드 과잉 매칭 차단",
+    isApplied(profile) {
+      const ui = profile.pathRules?.ui || [];
+      return (
+        ui.includes(STAGE3_NEW_UI_DIR) &&
+        ui.includes(STAGE3_NEW_UI_E2E) &&
+        STAGE3_UI_ADDITIONS.every((r) => ui.includes(r))
+      );
+    },
     apply(profile) {
       const next = structuredClone(profile);
-      next.pathRules.ui = mergeUniquePatterns(next.pathRules.ui, [
-        `${NOT_DOC}(?:web|client|frontend|ui)/(?:src|public|components|pages|app|views|layouts|styles)/`,
-        `${NOT_DOC}apps/(?:web|client|frontend|ui|admin|portal|dashboard|mobile|storefront)/(?:src|public|components|pages|app|views|layouts|styles)/`,
-        `${NOT_DOC}packages/(?:ui|web|client|frontend|design-system|components|icons|theme|[^/]+-(?:ui|web|frontend))/(?:src|public|components|pages|app|views|layouts|styles)/`,
-        `${NOT_DOC}src/(?:pages|components|app|ui|views|layouts|hooks|styles)/`,
-        `${NOT_DOC}.*(?:^|/)(?:tests?/browser|tests?/e2e|e2e|playwright)/`,
-        `${NOT_DOC}.*\\.(?:tsx|jsx|vue|svelte|css|scss|sass|less)$`,
-      ]);
+      let ui = replaceRequiredRule(next.pathRules.ui, STAGE3_OLD_UI_DIR, STAGE3_NEW_UI_DIR);
+      ui = replaceRequiredRule(ui, STAGE3_OLD_UI_E2E, STAGE3_NEW_UI_E2E);
+      next.pathRules.ui = mergeUniquePatterns(ui, STAGE3_UI_ADDITIONS);
       return next;
     },
   },
 ]);
 
 /**
- * `patch-json` 입력 페이로드를 바탕으로 다음 단계 변이 패치 또는 중단 명세를 생성한다.
+ * 현재 `profiles/standard-web-docker.json` 상태를 검사해 미적용된 첫 단계 패치 또는 `stop`을 생성한다.
  *
  * @param {{
  *   iteration?: number,
@@ -144,7 +209,6 @@ const MUTATION_STAGES = Object.freeze([
  * }} payload
  */
 export function buildProfileMutationProposal(payload) {
-  const iteration = typeof payload?.iteration === "number" ? payload.iteration : 1;
   const files = Array.isArray(payload?.files) ? payload.files : [];
   const targetFile = files.find((f) => f && f.path === TARGET_PROFILE_PATH);
 
@@ -168,13 +232,13 @@ export function buildProfileMutationProposal(payload) {
     return { kind: "stop", hypothesis: null };
   }
 
-  const stageIndex = iteration - 1;
-  if (stageIndex < 0 || stageIndex >= MUTATION_STAGES.length) {
+  // iteration 번호 대신 현재 프로파일 규칙 상태를 검사해 아직 미적용된 첫 단계를 선택한다.
+  const pendingStage = MUTATION_STAGES.find((stage) => !stage.isApplied(currentProfile));
+  if (!pendingStage) {
     return { kind: "stop", hypothesis: null };
   }
 
-  const stage = MUTATION_STAGES[stageIndex];
-  const nextProfile = stage.apply(currentProfile);
+  const nextProfile = pendingStage.apply(currentProfile);
   const nextUtf8 = `${JSON.stringify(nextProfile, null, 2)}\n`;
 
   if (nextUtf8 === targetFile.utf8) {
@@ -183,7 +247,7 @@ export function buildProfileMutationProposal(payload) {
 
   return {
     kind: "patch",
-    hypothesis: stage.hypothesis,
+    hypothesis: pendingStage.hypothesis,
     edits: [
       {
         path: TARGET_PROFILE_PATH,

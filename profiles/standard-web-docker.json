@@ -23,59 +23,34 @@
   },
   "pathRules": {
     "critical": [
-      "^(?!.*\\.(?:[mM][dD][xX]?|[tT][xX][tT]|[rR][sS][tT])$)(?!(?:.*/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS|readme|changelog|contributing|license|notice|authors)(?:\\.[a-zA-Z0-9]+)?$).*(?:^|/)Dockerfile",
+      "(^|/)Dockerfile",
       "(^|/)docker-compose.*\\.ya?ml$",
-      "^(?!.*\\.(?:[mM][dD][xX]?|[tT][xX][tT]|[rR][sS][tT])$)(?!(?:.*/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS|readme|changelog|contributing|license|notice|authors)(?:\\.[a-zA-Z0-9]+)?$).*(?:^|/)\\.env",
+      "(^|/)\\.env",
       "(^|/)\\.secrets(/|$)",
-      "^(?!.*\\.(?:[mM][dD][xX]?|[tT][xX][tT]|[rR][sS][tT])$)(?!(?:.*/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS|readme|changelog|contributing|license|notice|authors)(?:\\.[a-zA-Z0-9]+)?$)(?:src|server|app|api)/(?:auth|security|payment|billing|db|database|migrations)/",
-      "^(?!.*\\.(?:[mM][dD][xX]?|[tT][xX][tT]|[rR][sS][tT])$)(?!(?:.*/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS|readme|changelog|contributing|license|notice|authors)(?:\\.[a-zA-Z0-9]+)?$)prisma/",
-      "^(?!.*\\.(?:[mM][dD][xX]?|[tT][xX][tT]|[rR][sS][tT])$)(?!(?:.*/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS|readme|changelog|contributing|license|notice|authors)(?:\\.[a-zA-Z0-9]+)?$)drizzle/",
+      "^(src|server|app|api)/(auth|security|payment|billing|db|database|migrations)/",
+      "^prisma/",
+      "^drizzle/",
       "(^|/)vite\\.config\\.",
-      "(^|/)next\\.config\\.",
-      "(^|/)compose(?:[-.][^/]+)?\\.ya?ml$",
-      "^(?!.*\\.(?:[mM][dD][xX]?|[tT][xX][tT]|[rR][sS][tT])$)(?!(?:.*/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS|readme|changelog|contributing|license|notice|authors)(?:\\.[a-zA-Z0-9]+)?$).*(?:^|/)\\.sqlx/",
-      "^(?!.*\\.(?:[mM][dD][xX]?|[tT][xX][tT]|[rR][sS][tT])$)(?!(?:.*/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS|readme|changelog|contributing|license|notice|authors)(?:\\.[a-zA-Z0-9]+)?$).*(?:^|/)(?:prisma|drizzle)/",
-      "\\.prisma$",
-      "(^|/)build\\.rs$",
-      "(^|/)(?:\\.cargo/config\\.toml|rust-toolchain(?:\\.toml)?)$",
-      "^(?!.*\\.(?:[mM][dD][xX]?|[tT][xX][tT]|[rR][sS][tT])$)(?!(?:.*/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS|readme|changelog|contributing|license|notice|authors)(?:\\.[a-zA-Z0-9]+)?$).*(?:^|/)(?:auth|security|crypto|payment|billing|db|database|migrations)/",
-      "^(?!.*\\.(?:[mM][dD][xX]?|[tT][xX][tT]|[rR][sS][tT])$)(?!(?:.*/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS|readme|changelog|contributing|license|notice|authors)(?:\\.[a-zA-Z0-9]+)?$).*(?:^|/)(?:auth|security|crypto|payment|billing)\\.(?:[cm]?[jt]sx?|rs|py|go|sql)$",
-      "(^|/)middleware\\.(?:[cm]?[jt]s)$"
+      "(^|/)next\\.config\\."
     ],
     "backend": [
       "^\\.github/workflows/",
       "(^|/)package(-lock)?\\.json$",
-      "^(?!.*\\.(?:[mM][dD][xX]?|[tT][xX][tT]|[rR][sS][tT])$)(?!(?:.*/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS|readme|changelog|contributing|license|notice|authors)(?:\\.[a-zA-Z0-9]+)?$)(?:server|api|shared|lib|scripts)/",
-      "^(?!.*\\.(?:[mM][dD][xX]?|[tT][xX][tT]|[rR][sS][tT])$)(?!(?:.*/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS|readme|changelog|contributing|license|notice|authors)(?:\\.[a-zA-Z0-9]+)?$)tests/(?!browser/|e2e/).*\\.(?:test|spec)\\.",
-      "(^|/)tsconfig.*\\.json$",
-      "^\\.github/actions/",
-      "(^|/)(?:pnpm-lock\\.ya?ml|pnpm-workspace\\.ya?ml|yarn\\.lock)$",
-      "(^|/)Cargo\\.(?:toml|lock)$",
-      "\\.rs$",
-      "^(?!.*\\.(?:[mM][dD][xX]?|[tT][xX][tT]|[rR][sS][tT])$)(?!(?:.*/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS|readme|changelog|contributing|license|notice|authors)(?:\\.[a-zA-Z0-9]+)?$).*(?:^|/)(?:api|server)/",
-      "^(?!.*\\.(?:[mM][dD][xX]?|[tT][xX][tT]|[rR][sS][tT])$)(?!(?:.*/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS|readme|changelog|contributing|license|notice|authors)(?:\\.[a-zA-Z0-9]+)?$).*(?:^|/)(?:__tests__|tests?/(?!browser/|e2e/))",
-      "^(?!.*\\.(?:[mM][dD][xX]?|[tT][xX][tT]|[rR][sS][tT])$)(?!(?:.*/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS|readme|changelog|contributing|license|notice|authors)(?:\\.[a-zA-Z0-9]+)?$)(?!(?:.*/)?(?:e2e|browser|playwright)(?:/|[._-])).*(?:\\.(?:test|spec)\\.[cm]?[jt]sx?)$"
+      "^(server|api|shared|lib|scripts)/",
+      "^tests/(?!browser/|e2e/).*\\.(test|spec)\\.",
+      "(^|/)tsconfig.*\\.json$"
     ],
     "ui": [
-      "^(?!.*\\.(?:[mM][dD][xX]?|[tT][xX][tT]|[rR][sS][tT])$)(?!(?:.*/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS|readme|changelog|contributing|license|notice|authors)(?:\\.[a-zA-Z0-9]+)?$)(?:src/pages|src/components|src/app|app|pages|components)/",
-      "^(?!.*\\.(?:[mM][dD][xX]?|[tT][xX][tT]|[rR][sS][tT])$)(?!(?:.*/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS|readme|changelog|contributing|license|notice|authors)(?:\\.[a-zA-Z0-9]+)?$)(?:tests/browser|tests/e2e|e2e)/",
+      "^(src/pages|src/components|src/app|app|pages|components)/",
+      "^(tests/browser|tests/e2e|e2e)/",
       "(^|/)index\\.html$",
-      "(^|/)playwright\\.config\\.",
-      "^(?!.*\\.(?:[mM][dD][xX]?|[tT][xX][tT]|[rR][sS][tT])$)(?!(?:.*/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS|readme|changelog|contributing|license|notice|authors)(?:\\.[a-zA-Z0-9]+)?$)(?:web|client|frontend|ui)/(?:src|public|components|pages|app|views|layouts|styles)/",
-      "^(?!.*\\.(?:[mM][dD][xX]?|[tT][xX][tT]|[rR][sS][tT])$)(?!(?:.*/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS|readme|changelog|contributing|license|notice|authors)(?:\\.[a-zA-Z0-9]+)?$)apps/(?:web|client|frontend|ui|admin|portal|dashboard|mobile|storefront)/(?:src|public|components|pages|app|views|layouts|styles)/",
-      "^(?!.*\\.(?:[mM][dD][xX]?|[tT][xX][tT]|[rR][sS][tT])$)(?!(?:.*/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS|readme|changelog|contributing|license|notice|authors)(?:\\.[a-zA-Z0-9]+)?$)packages/(?:ui|web|client|frontend|design-system|components|icons|theme|[^/]+-(?:ui|web|frontend))/(?:src|public|components|pages|app|views|layouts|styles)/",
-      "^(?!.*\\.(?:[mM][dD][xX]?|[tT][xX][tT]|[rR][sS][tT])$)(?!(?:.*/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS|readme|changelog|contributing|license|notice|authors)(?:\\.[a-zA-Z0-9]+)?$)src/(?:pages|components|app|ui|views|layouts|hooks|styles)/",
-      "^(?!.*\\.(?:[mM][dD][xX]?|[tT][xX][tT]|[rR][sS][tT])$)(?!(?:.*/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS|readme|changelog|contributing|license|notice|authors)(?:\\.[a-zA-Z0-9]+)?$).*(?:^|/)(?:tests?/browser|tests?/e2e|e2e|playwright)/",
-      "^(?!.*\\.(?:[mM][dD][xX]?|[tT][xX][tT]|[rR][sS][tT])$)(?!(?:.*/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS|readme|changelog|contributing|license|notice|authors)(?:\\.[a-zA-Z0-9]+)?$).*\\.(?:tsx|jsx|vue|svelte|css|scss|sass|less)$"
+      "(^|/)playwright\\.config\\."
     ],
     "designAudit": [
       "^prisma/schema\\.prisma$",
       "^(src|server)/(db|database)/schema",
       "(^|/)docker-compose.*\\.ya?ml$",
-      "^docs/(plans|adr|architecture)/",
-      "(^|/)compose(?:[-.][^/]+)?\\.ya?ml$",
-      "(^|/)migrations/.*\\.sql$",
-      "\\.prisma$"
+      "^docs/(plans|adr|architecture)/"
     ]
   }
 }
