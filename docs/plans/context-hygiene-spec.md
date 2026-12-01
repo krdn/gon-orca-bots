@@ -46,8 +46,9 @@ context-hygiene mark-notified --report <report.json> --notified <notified.json>
 
 - `--as-of`는 타임존 오프셋(`Z` 또는 `±HH:MM`)을 포함한 유효한 ISO-8601 시각이 필수이며 누락·형식 오류 시 종료 코드 `2`로 종료한다(`gate`는 precheck Fail-Open 규약에 따라 `0`).
 - `--since-days`는 `1~3650`, `--max`는 `1~10000` 사이의 순수 10진 양의 정수(`/^[1-9]\d*$/`)만 허용한다.
-- `scan --out <file>` 지정 시 전체 JSON/MD는 `<file>`에만 기록하고, stdout에는 `units`를 제외한 축약 요약(`schema`, `ok`, `complete`, `scanId`, `outPath`, `counts`, `unavailableSources`)만 출력한다.
-- 정책 기준선은 코드 내 `DEFAULT_POLICY`에 두고 `--policy <json>`으로 기준선(`policyVersion`·`q4Baseline.devRoles` 필수)을 재정의할 수 있다(`profiles/*.json`에 혼입하지 않음). 생략된 선택 섹션(`limits`·`claudeMem`·`proposalTemplates` 등)은 `DEFAULT_POLICY` 기본값을 상속하며, `limits` 전 항목은 양의 안전 정수 및 절대 상한(`gateMaxFileBytes <= 1048576`, `gateMaxTotalBytes <= 10485760`, `gateMaxDurationMs <= 5000`, `claudeMemSampleIdLimit <= 20`, `maxUnitChars <= 262144` 등)을 강제한다. `propose`도 `--policy <json>`을 받아 보고서의 `policySha256`과 일치할 때만 교체안을 생성한다.
+- `scan --out <file>` 지정 시 전체 JSON/MD는 `<file>`에만 기록하고, stdout에는 `units`를 제외한 축약 요약(`schema`, `ok`, `complete`, `scanId`, `outPath`, `counts`, `unavailableSources`)만 출력한다(`outPath`도 홈 상대 경로 `~/.local/state/...`로 표시).
+- `--items-json <file>`은 `orca bot item list --json` 원시 외피(`{ id, ok, result: { items: [...] } }`), 병합 외피(`{ items: [...] }`), 정규화 배열(`[...]`) 3종을 모두 지원한다. 페이지가 여러 장이면 호출자가 각 페이지의 `result.items`를 단일 배열로 병합해 `{ "items": [...] }` 또는 `[...]` 형태로 전달한다(예: `node -e 'const fs=require("node:fs"); const pages=process.argv.slice(1).map(p=>JSON.parse(fs.readFileSync(p,"utf8"))); const items=pages.flatMap(d=>Array.isArray(d)?d:(d?.result?.items||d?.items||[])); process.stdout.write(JSON.stringify({items}));' page1.json page2.json > merged-items.json`).
+- 정책 기준선은 코드 내 `DEFAULT_POLICY`에 두고 `--policy <json>`으로 기준선(`policyVersion`·`q4Baseline.devRoles` 필수)을 재정의할 수 있다(`profiles/*.json`에 혼입하지 않음). 생략된 선택 섹션(`limits`·`claudeMem`·`proposalTemplates` 등)은 `DEFAULT_POLICY` 기본값을 상속하며, `limits` 전 항목은 자체 속성(`Object.hasOwn`)·양의 안전 정수 및 절대 상한(`gateMaxFileBytes <= 1048576`, `gateMaxTotalBytes <= 10485760`, `gateMaxDurationMs <= 5000`, `claudeMemSampleIdLimit <= 20`, `maxUnitChars <= 262144` 등)을 강제한다. `propose`도 `--policy <json>`을 받아 보고서에 유효한 64자리 `policySha256`이 존재하고 현재 정책과 일치할 때만 교체안을 생성한다.
 - `apply`, `delete`, `forget` 등 변경·삭제 계열 미등록 서브커맨드는 종료 코드 `2`로 즉시 거부하며, `stderr`에는 절대 경로·미등록 인자 원문을 출력하지 않는다.
 - 공개 ESM Export: `DEFAULT_POLICY`, `REPORT_SCHEMA`, `PROPOSAL_SCHEMA`, `LABEL_SCHEMA`, `GATE_SCHEMA`, `NOTIFIED_SCHEMA`, `collectSources`, `scanDocuments`, `scanClaudeMem`, `buildReport`, `buildProposals`, `exportLabelingQueue`, `evaluateGate`, `markNotified`, `main`.
 
@@ -55,8 +56,8 @@ context-hygiene mark-notified --report <report.json> --notified <notified.json>
 
 | 종료 코드 | `scan` | `propose` · `export-labeling-queue` · `mark-notified` | `gate` (Orca precheck 규약) |
 | :---: | --- | --- | --- |
-| **`0`** | 문제 없음 또는 `info`만 존재 (`ok: true`) | 정상 완료 | **에이전트 실행** (새 `critical` 있음, 또는 오류·불완전·한도 초과 시 Fail-Open) |
-| **`1`** | `warning` 또는 `high` 존재 (`critical` 없음) | 미사용 | **에이전트 건너뜀** (`ok: true, complete: true` 및 새 `critical` 0건 확정) |
+| **`0`** | 문제 없음 또는 `info`만 존재 (`ok: true`) | 정상 완료 | **에이전트 실행** (새 `critical` 있음, 기존 알림 지문 해소로 `prune` 필요(`RESOLVED_NOTIFIED_NEEDS_PRUNE`), 또는 오류·불완전·한도 초과 시 Fail-Open) |
+| **`1`** | `warning` 또는 `high` 존재 (`critical` 없음) | 미사용 | **에이전트 건너뜀** (`ok: true, complete: true` 및 새 `critical` 0건·해소 지문 0건 확정) |
 | **`2`** | 인자·설정 오류 또는 필수 소스 실패 (`critical` 없음) | 인자·입력·경로 감옥·쓰기 오류 | 미사용 |
 | **`3`** | `critical` 존재 (**필수 소스 실패와 겹쳐도 `3` 우선**, `ok: false, complete: false` 명시) | 미사용 | 미사용 |
 
@@ -104,13 +105,14 @@ context-hygiene mark-notified --report <report.json> --notified <notified.json>
 | **`CH006`** | `MEMORY.md`·`SKILL.md`·절차 노트가 `gon-stock03` 개발까지 전용 봇("방안 B", "금융 6봇" 분리)으로 규정 | `suspected_superseded`/`warning` (`P3`) |
 | **`CH007`** | 전용 개발 봇(`gon-stock03-{orchestrator,core,ui,reviewer}`) SOUL이 개발·PR·리뷰를 소유하거나 `gon-stock03-ops` SOUL이 예전 총괄로 에스컬레이션 | `owner_decision_needed`/`warning` (`proposalKey: null`) |
 | **`CH008`** | 현재 패널을 `Argon 4 × Astra 6.2`로 단정하고 과거·초기·당시·이전 표시가 없음 | 활성 봇 문서 `confirmed_conflict`/`warning` (`P4`); 전역·네이티브·저널은 `info_advisory`/`info` |
-| **`CH009`** | `--items-json`의 열린 Item(`needs-you`·`waiting`·종료 상태 제외)이 `--as-of` 기준 `--since-days`(기본 14일) 초과 정체 | `info_advisory`/`info` (`proposalKey: null`, 스키마 불일치 시 `unavailable`) |
+| **`CH009`** | `--items-json`의 열린 Item(`needs-you`·`waiting`·종료 상태 제외)이 `--as-of` 기준 `--since-days`(기본 14일) 초과 정체 (`{ id, ok, result: { items } }`·`{ items }`·`[...]` 3종 외피 및 `id ?? number ?? uid` 지원, 숫자 `number` 문자열화 후 `^[A-Za-z0-9_-]{1,64}$` 검증) | `info_advisory`/`info` (`proposalKey: null`, 스키마 불일치 시 원문 미노출 + `UNEXPECTED_ITEMS_SCHEMA`) |
 
-- `.mjs` 파일은 실행·import 없이 주석 제거 + 중괄호 매칭 정적 파서로만 검사한다. 예상 상수·함수 구조가 누락되면 통과 처리하지 않고 `status: "unavailable"`(`STATIC_STRUCTURE_NOT_FOUND`) 및 `complete: false`로 기록한다.
+- `.mjs` 파일은 실행·import 없이 주석 제거 + 중괄호 매칭 정적 파서로만 검사한다. 예상 상수·함수 구조가 누락되거나 선언·단순 대입·반환 외 속성 변경(`reviewWorker.agent = ...`, `??=`, `Object.assign`)이 발견되면 통과 처리하지 않고 `status: "unavailable"`(`STATIC_STRUCTURE_NOT_FOUND`/`STATIC_UNRESOLVED_VALUE`) 및 `complete: false`로 기록한다.
 
 ### 3-3. `claude-mem` 규칙 (`CM001`~`CM003`, 모두 `info_advisory`)
 
 - 동적 `await import("node:sqlite")` → SQLite 파일 헤더(바이트 18/19) WAL 여부 사전 확인(정상 종료 WAL DB에 `-wal`/`-shm` 사이드카가 없으면 감옥 밖 사이드카 생성을 막기 위해 열지 않고 `status: "unavailable", reason: "INACTIVE_WAL_SIDECAR_ABSENT"` 우회) → `new DatabaseSync(dbPath, { readOnly: true, timeout: 2000 })` → `PRAGMA query_only = 1` → `PRAGMA table_info(observations)` 필수 6열(`id`, `project`, `type`, `title`, `narrative`, `created_at_epoch`) 확인 → 최신순 `ORDER BY id DESC LIMIT <limit+1>` 허용 `SELECT`만 실행한다(행 수 초과 시 `truncated: true` 표시).
+- **활성 WAL·비정상 종료 DB 사본의 `-shm` 부작용 주의**: 활성 WAL 상태이거나 비정상 종료된 DB 사본에 이미 `-wal`/`-shm` 사이드카가 존재할 때 `readOnly: true`로 열면 SQLite가 기존 `-shm` 인덱스 파일의 내용을 갱신할 수 있다(주 DB 파일 및 `-wal` 해시는 불변이며 신규 파일은 생성하지 않는다).
 - Node 20 미지원·잠금(`DB_LOCKED`)·열 누락·비활성 WAL 사이드카 부재 시 `status: "unavailable"`만 기록하고 종료 코드를 바꾸지 않으며, `sqlite3`·Python·DB 복사로 우회하지 않는다. 결과는 건수와 최대 20개 ID만 포함한다.
 - **`CM001`**: 최근 `--since-days`일 `observations.narrative` 끝이 닫히지 않은 태그 조각(`/<\/[a-z]{1,12}$/i`, `</div>` 등 완성 태그 제외).
 - **`CM002`**: `observations.type`에 `<` 또는 `>` 포함.
@@ -209,35 +211,49 @@ if [ "$SCAN_RC" -eq 1 ] || [ "$SCAN_RC" -eq 3 ]; then
     --out-dir "$STATE/proposals" \
     --compact
 fi
+
+# complete: true 스캔 후 기존 notified.json의 해소 지문이 있으면 함께 정리
+if [ -f "$STATE/notified.json" ]; then
+  node "$HOME/.local/opt/gon-orca-bots/context-hygiene.mjs" mark-notified \
+    --report "$REPORT" \
+    --notified "$STATE/notified.json" \
+    --prune \
+    --compact
+fi
 ```
 
 - `scan --out "$REPORT"`는 전체 보고서를 `$REPORT`에만 기록하고 stdout에는 `units` 없는 축약 요약(`schema`, `ok`, `complete`, `scanId`, `outPath`, `counts`, `unavailableSources`)만 출력해 에이전트 컨텍스트 비대화를 방지한다.
 - `scan`과 `propose`는 `&&`로 묶지 않고 별도 실행한다(`scan`이 문제 발견 시 종료 코드 `1`·`3`을 반환하므로 `&&`는 `propose`를 건너뜀).
-- 종료 코드 `0`이면 ⑥단계 보고를 생략하되 `sources`에 `unavailable`이 있으면 1줄로 알린다. 종료 코드 `2`는 검사 실패로 보고하며 `complete: false`이면 불완전 스캔임을 명시한다.
+- 종료 코드 `0`이면 ⑥단계 보고를 생략하되 `sources`에 `unavailable`이 있으면 1줄로 알린다. 종료 코드 `2`는 검사 실패로 보고하며 `complete: false`이면 불완전 스캔임을 명시한다. `complete: true` 스캔 완료 시 기존 `notified.json`이 있으면 `mark-notified --prune`으로 해소 지문을 정리한다(`complete: false`에서는 `mark-notified` 자체가 prune을 수행하지 않음).
 - 교체안이나 소유자 판단 항목이 있으면 단일 Item(`[context-hygiene] 주간 교체안 승인`)을 재사용해 `Needs you`로 전환한다(`info` 단독은 승인 Item 미생성).
 
 ### 6-2. 일일 `critical` 즉시 알림 자동화 (소유자 승인 후 신설)
 
-- **대상 봇 / 스케줄 / 타임아웃**: `orca-optimizer` · 매일 `08:05 KST` · 결과: 봇 Chat · precheck 제한 시간 `30초`.
-- **precheck 래퍼 명령** (`gate` 자체는 `claude-mem` 미접속, 파일당 1MB·전체 10MB·5초 한도; **종료 코드 `1`과 유효한 `shouldRun: false` JSON이 함께 있을 때만 건너뛰어** 모듈 누락 크래시 `exit 1`과 구분):
+- **대상 봇 / 스케줄 / 타임아웃**: `orca-optimizer` · 매일 `08:05 KST` · 결과: 봇 Chat · precheck 제한 시간 `30초` (내부 `timeout 20` 적용).
+- **precheck 래퍼 명령** (`gate` 자체는 `claude-mem` 미접속, `notified.json` 포함 공용 파일당 1MB·전체 10MB·5초 한도; **`timeout 20`의 시간 초과(`124`)는 `0`(Fail-Open 실행)으로 처리**하고 **종료 코드 `1`과 유효한 `shouldRun: false` JSON이 함께 있을 때만 건너뛰어** 모듈 누락 크래시 `exit 1`과 구분):
 
 ```bash
 AS_OF="$(date -Iseconds)"
 set +e
-GATE_OUT="$(node "$HOME/.local/opt/gon-orca-bots/context-hygiene.mjs" gate --as-of "$AS_OF" --compact 2>/dev/null)"
+GATE_OUT="$(timeout 20 node "$HOME/.local/opt/gon-orca-bots/context-hygiene.mjs" gate --as-of "$AS_OF" --compact 2>/dev/null)"
 GATE_RC=$?
 set -e
+if [ "$GATE_RC" -eq 124 ]; then
+  exit 0
+fi
 if [ "$GATE_RC" -eq 1 ] && node -e 'const d = JSON.parse(process.argv[1]); process.exit(d && d.schema === "context-hygiene-gate/1" && d.shouldRun === false ? 0 : 1);' "$GATE_OUT" 2>/dev/null; then
   exit 1
 fi
 exit 0
 ```
 
-- **실행 순서 불변식 (`scan` 재확인 → Item → `mark-notified`)**:
-  1. `gate`가 종료 코드 `0`으로 에이전트를 기동하면, 에이전트는 `scan`을 다시 실행해 실제 신규 `critical`인지 오류(Fail-Open)인지 판별한다.
-  2. 오류 때문이면 검사 실패로 보고하고, 신규 `critical`이면 Item에 기존 기록된 `fingerprint` 중복을 먼저 확인한 뒤 별도 `critical` Item을 `Needs you`로 갱신한다.
-  3. **Item 기록이 성공한 뒤에만** `mark-notified`를 호출해 알림 완료를 저장한다(순서가 뒤바뀌면 알림 실패 시 `critical`이 영구 은폐됨).
-  4. `mark-notified`는 보고서에 실재하는 `critical` `fingerprint`만 수락하며, `complete: true` 전체 스캔에서 해소된 항목만 prune해 재발 시 다시 알린다(`complete: false`에서는 prune 금지).
+- **실행 순서 불변식 (`scan` 재확인 → 분기(`prune` 전용 / 신규 `critical` Item) → `mark-notified`)**:
+  1. `gate`가 종료 코드 `0`으로 에이전트를 기동하면, 에이전트는 `scan`을 다시 실행해 실제 신규 `critical`인지, 기존 알림 지문 해소(`RESOLVED_NOTIFIED_NEEDS_PRUNE`)인지, 오류(Fail-Open)인지 판별한다.
+  2. 오류 때문이면 검사 실패로 보고한다.
+  3. **해소 지문 정리 전용 경로 (`RESOLVED_NOTIFIED_NEEDS_PRUNE`)**: 재실행한 `scan`이 `complete: true`이고 신규 `critical`이 없으며 기존 `notified.json` 지문이 해소된 경우, `mark-notified --report "$REPORT" --notified "$STATE/notified.json" --prune`만 실행해 해소 지문을 정리하고 **소유자 알림 없이 종료**한다(이후 동일 `critical` 재발 시 다시 `gate` `exit 0`으로 즉시 알림).
+  4. 신규 `critical`이 있으면 Item에 기존 기록된 `fingerprint` 중복을 먼저 확인한 뒤 별도 `critical` Item을 `Needs you`로 갱신한다.
+  5. **Item 기록이 성공한 뒤에만** `mark-notified`를 호출해 알림 완료를 저장한다(순서가 뒤바뀌면 알림 실패 시 `critical`이 영구 은폐됨).
+  6. `mark-notified`는 보고서에 실재하는 `critical` `fingerprint`만 수락하며, `complete: true` 전체 스캔에서 해소된 항목만 prune해 재발 시 다시 알린다(`complete: false`에서는 prune 금지).
 
 ---
 
