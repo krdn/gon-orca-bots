@@ -555,7 +555,7 @@ node ./src/rsi-reflect.mjs check-budget \
 
 ---
 
-## 13. 전체 테스트 검증 (96종) 및 관련 문서
+## 13. 전체 테스트 검증 (97종) 및 관련 문서
 
 ```bash
 npm test

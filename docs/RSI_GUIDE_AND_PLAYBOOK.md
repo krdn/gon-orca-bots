@@ -35,7 +35,7 @@
 | **진화 대상** | 신경망 모델 가중치(Weights) 자체 | 타깃 소스 코드, 라우팅 프로파일, 튜닝 파라미터, `SKILL.md`·검증 하네스 |
 | **모델 가중치** | 가변 (재학습·파인튜닝 필요) | **불변 (Frozen Weights)** — Antigravity `Gemini 4` / `Claude 5.5` 등 현역 모델 호출 |
 | **안전 경계** | 학습 분포 이탈 제어 난이도 극상 | **커널 `bwrap` + Scope Fence + 3면 SHA-256 잠금 + Hard Gate 코드 진리표** |
-| **가역성 (Rollback)** | 체크포인트 복구 비용 큼 | **Git Ratchet**: 실패 시 1초 이내 `safeSha` 원상 복구, 성공 시 불변 커밋 승격 |
+| **가역성 (Rollback)** | 체크포인트 복구 비용 큼 | **Git Ratchet**: 실패 시 즉시 원자적 복구(`safeSha`), 성공 시 불변 커밋 승격 |
 | **과적합·해킹 방어** | 보상 모델 해킹 탐지 곤란 | `subject`/`scorer` 2단계 분리 + 외부 비공개 Holdout + 결정론 이득 필수화 |
 | **인간 감독 (HOTL)** | 블랙박스 가중치 변화 해석 불가 | **Git diff + `rsi-ledger/2` + STE-KO 3줄 성적표 + 소유자 PR 승인 게이트** |
 
@@ -134,7 +134,7 @@ flowchart TD
 | 적발된 공격 시나리오 (PoC 근거) | 코드 수준 방어 메커니즘 | 핵심 구현 · 상수 · 오류 코드 |
 | --- | --- | --- |
 | **제안기 히스토리 경유 Holdout 누수**: `history`의 `details` 문구나 `holdoutDelta` 수치가 다음 iteration 제안기에 전달되면 Holdout이 사실상 Train으로 전락 | `redactHistoryForProposer`가 **허용 6필드 화이트리스트**(`iteration`, `hypothesis`, `changedFiles`, `action`, `reasonCode`, `trainDelta`)만 재구성하고 `details`·Holdout 수치 100% 제거, Holdout 기각 3종 사유코드는 `REJECTED_GENERALIZATION`으로 뭉갬 | `redactHistoryForProposer` ([`src/rsi-guard.mjs`](../src/rsi-guard.mjs)) |
-| **래칫 드리프트 (Holdout 누적 하락)**: `holdoutTolerance > 0`일 때 매 KEEP마다 소폭 하락을 반복해 누적 품질이 크게 저하 | 최초 기준선 `initialHoldoutScore` 대비 누적 하락 한도 `budget.cumulativeHoldoutTolerance` 강제 + 런당 Holdout 질의 총량 상한 `budget.maxHoldoutQueries` | `decideKeepOrRevert` → `CUMULATIVE_HOLDOUT_REGRESSION` ([`src/rsi-climber.mjs`](../src/rsi-climber.mjs)) |
+| **래칫 드리프트 (Holdout 누적 하락)**: `holdoutTolerance > 0`일 때 매 KEEP마다 소폭 하락을 반복해 누적 품질이 크게 저하 | 최초 기준선 `initialHoldoutScore` 대비 누적 하락 한도 `budget.cumulativeHoldoutTolerance` 강제 + 런당 후보(candidate) Holdout 평가 횟수 상한 `budget.maxHoldoutQueries` (초기 기준선 1회 별도) | `decideKeepOrRevert` → `CUMULATIVE_HOLDOUT_REGRESSION` ([`src/rsi-climber.mjs`](../src/rsi-climber.mjs)) |
 | **`.gitignore` 경로 백도어·기존 ignored 변조 및 대용량 파일 손실**: `node_modules/`·`coverage/` 등에 쓰기 → `git status`에 안 보이고 `git clean -fd` 후에도 잔류; 또는 32 MiB 초과 기존 ignored 파일이 변조됐는데 무조건 삭제하면 복구 불능 | ① 시작 시 `snapshotIgnoredTree(includeBackup: true)`로 정규 파일(최대 `MAX_IGNORED_BACKUP_TOTAL_BYTES = 32 MiB` 백업)·심볼릭 링크 타깃(`readlinkSync` SHA-256)·중첩 디렉터리 재귀 해시 기록 ② 신규/변조 감지 시 `IGNORED_PATH_WRITE` 기각 및 백업 복원(`chmodSync` 원본 퍼미션 복구 포함) ③ **백업이 없는 32 MiB 초과 파일이나 중첩 디렉터리 변조 시 `canRestoreIgnoredDiff`가 선삭제를 막고 현 상태를 보존한 채 즉시 격리 중단** | `snapshotIgnoredTree` · `canRestoreIgnoredDiff` · `restoreIgnoredTree` → `IGNORED_PATH_WRITE` / **`IGNORED_TREE_CORRUPTED`** (종료 코드 **`3`**, [`src/rsi-guard.mjs`](../src/rsi-guard.mjs)) |
 
 ---
@@ -201,7 +201,7 @@ node ~/.local/opt/gon-orca-bots/rsi-guard.mjs check-worktree \
 | `budget.maxWallTimeMs` | 선택 | `integer` | `900000` (15분) | `[100, 14400000]` (최대 4시간) |
 | `budget.maxConsecutiveReverts` | 선택 | `integer` | `3` | `[1, 50]` 연속 미개선 시 `STOPPED_PATIENCE_EXHAUSTED` 조기 종료 |
 | `budget.maxConsecutiveErrors` | 선택 | `integer` | `2` | `[1, 10]` 연속 예외 시 `STOPPED_ERROR_BUDGET` 종료(종료 코드 `1`) |
-| `budget.maxHoldoutQueries` | 선택 | `integer` | `maxIterations` | `[1, 50]` 런당 Holdout 평가 최대 횟수 |
+| `budget.maxHoldoutQueries` | 선택 | `integer` | `maxIterations` | `[1, 50]` 런당 **후보(candidate)** Holdout 평가 횟수 상한 (초기 기준선 baseline 평가 1회는 별도) |
 | `budget.minImprovement` | 선택 | `number` | `0.1` | `[0.05, 100]` 유한 실수 (KEEP 최소 Train 상승폭) |
 | `budget.holdoutTolerance` | 선택 | `number` | `0` | `[0, 10]` 직전 KEEP 대비 단일 회차 Holdout 하락 허용폭 |
 | `budget.cumulativeHoldoutTolerance` | 선택 | `number` | `holdoutTolerance` | `[0, 10]` **최초 기준선** 대비 누적 Holdout 하락 허용폭 |
@@ -213,20 +213,20 @@ node ~/.local/opt/gon-orca-bots/rsi-guard.mjs check-worktree \
 | `mutation.network` | 선택 | `string` | `agent-cli`: `"shared"`<br>그 외: `"none"` | `"none"` \| `"shared"` (`patch-json`·`command`에 `"shared"` 지정 시 `FORBIDDEN_MUTATION_NETWORK`) |
 | `mutation.passEnv` | 선택 | `string[]` | `[]` | 호스트에서 전달할 추가 환경변수 이름 목록 (`FORBIDDEN_MUTATION_ENV_RE` 일치 키 지정 시 `FORBIDDEN_PASS_ENV`) |
 | `evaluation.train` | 필수 | `object` | 없음 | **`{ subject, scorer, timeoutMs?, parser? }`** (`argv` 단독 지정 시 `SINGLE_COMMAND_EVAL_FORBIDDEN`!) |
-| `evaluation.holdout` | 선택 | `object \| null` | `null` | `train`과 동일한 2단계 `{ subject, scorer, timeoutMs?, parser? }` 구조 (권장: 반드시 구성) |
+| `evaluation.holdout` | 선택 | `object \| null` | `null` | `train`과 동일한 2단계 `{ subject, scorer, timeoutMs?, parser? }` 구조 (명시적 `null` 허용, 권장: 반드시 구성) |
 | `evaluation.<split>.subject` | 필수 | `object` | 없음 | `{ argv: string[], timeoutMs?: 100..600000 }` — `{EVAL_DIR}/<path>` 필수, `{HOLDOUT_DIR}`·`{CAPTURE_FILE}` 금지(`FORBIDDEN_SUBJECT_PLACEHOLDER`) |
 | `evaluation.<split>.scorer` | 필수 | `object` | 없음 | `{ argv: string[], timeoutMs?: 100..600000 }` — `{EVAL_DIR}/<path>` 필수, `{CAPTURE_FILE}`·`{HOLDOUT_DIR}`·`{OUT_DIR}` 사용 가능 |
 | `evaluation.<split>.timeoutMs` | 선택 | `integer` | `120000` | `[100, 600000]` `subject`/`scorer` 개별 미지정 시 기본 타임아웃 |
 | `evaluation.<split>.parser` | 선택 | `string` | `"json-stdout"` | 현재 `"json-stdout"`만 지원 |
-| `evaluation.metricIds` | 선택 | `string[] \| null` | `null` | 기대 `metricVector` 키 목록 고정 (`null`이면 기준선 Train 결과 키 집합으로 자동 고정, 빈 집합 포함) |
+| `evaluation.metricIds` | 선택 | `string[]` | 생략 시 자동 고정 | 기대 `metricVector` 키 목록 고정 — **키 생략 시 기준선 Train 결과 키 집합으로 자동 고정 (명시적 `null`·`[]` 불가: `INVALID_EVAL_SPEC`)** |
 | `evaluation.requireDeterministicGain` | 선택 | `boolean` | `true` | `true`일 때 결정론 점수 누락·비상승 시 무조건 REVERT |
 | `evaluation.noiseRuns` | 선택 | `integer` | `1` | `[1, 11]` Train 평가 반복 횟수 (전수 샘플 계약 검증 후 중앙값 `median` 채택) |
-| `frozen.repoPaths` | 선택 | `string[]` | `[]` | 신뢰 커밋에서 동결할 저장소 상대 경로 배열 (**평가 `argv`가 참조한 모든 `{EVAL_DIR}/<path>`는 반드시 포함**, 상대 `import` 폐포는 자동 확장) |
+| `frozen.repoPaths` | 선택 | `string[]` | `[]` | 신뢰 커밋에서 동결할 저장소 상대 경로 배열 (**평가 `argv`가 참조한 모든 `{EVAL_DIR}/<path>`는 반드시 포함**, 상대 `import` 폐포는 자동 확장, 일반 파일 `0444`·실행 파일 `100755`는 `0555` 스냅샷) |
 | `frozen.externalPaths` | 선택 | `string[]` | `[]` | 워크트리 외부의 고정 데이터 절대 경로 배열 (`<runDir>/holdout-snap/`으로 `0444` 복사, 워크트리 중첩 시 `EXTERNAL_PATH_OVERLAPS_WORKTREE`) |
-| `antiBloat.maxNetAddedLines` | 선택 | `integer \| null` | `null` | `[0, 10000]` 단일 iteration 허용 최대 순증 줄 수 (초과 시 `ANTI_BLOAT_EXCEEDED`) |
-| `antiBloat.maxNetAddedBytes` | 선택 | `integer \| null` | `null` | `[0, 1048576]` 단일 iteration 허용 최대 순증 바이트 |
-| `lineage.lineageId` | 선택 | `string \| null` | `null` | 계통 ID (`null`이면 `lin-<sha256(project:programSha256)[:12]>` 자동 산출) |
-| `lineage.parentNodeId` | 선택 | `string \| null` | `null` | 이전 Stepping Stone에서 분기할 때 부모 `nodeId` 지정 |
+| `antiBloat.maxNetAddedLines` | 선택 | `integer` | 생략 시 미적용 | `[0, 10000]` 단일 iteration 허용 최대 순증 줄 수 — **키 생략 시 미적용 (명시적 `null` 불가: `BUDGET_OUT_OF_RANGE`)**, 초과 시 `ANTI_BLOAT_EXCEEDED` |
+| `antiBloat.maxNetAddedBytes` | 선택 | `integer` | 생략 시 미적용 | `[0, 1048576]` 단일 iteration 허용 최대 순증 바이트 — **키 생략 시 미적용 (명시적 `null` 불가: `BUDGET_OUT_OF_RANGE`)** |
+| `lineage.lineageId` | 선택 | `string \| null` | `null` | 계통 ID (명시적 `null` 허용 — `null`/생략 시 `lin-<sha256(project:programSha256)[:12]>` 자동 산출) |
+| `lineage.parentNodeId` | 선택 | `string \| null` | `null` | 이전 Stepping Stone에서 분기할 때 부모 `nodeId` 지정 (명시적 `null` 허용) |
 
 #### 3) 자주 발생하는 계약·잠금 검증 오류 코드와 즉시 해결법
 
@@ -234,7 +234,7 @@ node ~/.local/opt/gon-orca-bots/rsi-guard.mjs check-worktree \
 | --- | --- | --- |
 | `SINGLE_COMMAND_EVAL_FORBIDDEN` | `evaluation.train`/`holdout`에 단일 `argv`를 적었거나 `subject`/`scorer` 중 하나를 누락 | `argv`를 제거하고 `subject: { argv: [...] }`와 `scorer: { argv: [...] }` 2단계로 분리 |
 | `UNFROZEN_WORKTREE_EVALUATOR` | 평가기 `argv[0]`에 `npm`/`npx`/`cargo` 등 비허용 실행기를 썼거나, 엔트리/후속 인자에 `{EVAL_DIR}/` 밖의 파일 경로·스크립트 확장자를 전달 | 순수 인터프리터(`node`, `python3`, `bash`, `sh`) + `{EVAL_DIR}/<repoRelPath>`만 사용하고, 후속 인자에는 플레이스홀더나 순수 플래그/문자열 값만 전달 |
-| `FORBIDDEN_EVAL_INTERPRETER_FLAG` | 평가기 `argv`에 `-e`, `--eval`, `--import`, `--require`, `-r`, `--loader`, `--inspect`, `--env-file` 등 허용 목록 밖 인터프리터 플래그 사용 | 허용 플래그(`node`: `--no-warnings`, `--input-type=module` 등 / `python3`: `-u`, `-B`, `-I`, `-S`, `-E` / `bash`: `-e`, `-u`, `-x`)만 사용 |
+| `FORBIDDEN_EVAL_INTERPRETER_FLAG` | 평가기 `argv`에 `-e`, `--eval`, `--import`, `--require`, `-r`, `--loader`, `--inspect`, `--env-file` 등 허용 목록 밖 인터프리터 플래그 사용 | 실제 허용·동작 플래그(`node`: `--no-warnings`, `--enable-source-maps`, `--expose-gc` / `python3`: `-u`, `-B`, `-I`, `-S`, `-E` / `bash`·`sh`: `-u`, `-x`)만 사용 (`bash -e` 포함 `-e` 계열은 `FORBIDDEN_EVAL_INTERPRETER_FLAG`로 차단됨) |
 | `FORBIDDEN_SUBJECT_PLACEHOLDER` | `subject.argv`에 `{HOLDOUT_DIR}` 또는 `{CAPTURE_FILE}`을 지정 | `{HOLDOUT_DIR}`와 `{CAPTURE_FILE}`은 `scorer.argv`에서만 사용 |
 | `EVALUATOR_NOT_IN_FROZEN_PATHS` | `subject`/`scorer`에서 `{EVAL_DIR}/eval/foo.mjs`를 썼으나 `frozen.repoPaths`에 누락 | 참조한 모든 동결 스크립트 상대 경로를 `frozen.repoPaths`에 명시 |
 | `DUPLICATE_JSON_CONTRACT` / `AMBIGUOUS_JSON_FENCE` / `FRONTMATTER_NOT_ALLOWED` | `program.md`에 YAML `---`가 있거나 JSON 코드펜스가 2개 이상 또는 `~~~json`·추가 info 문자열 사용 | 파일 최상단 frontmatter 제거, 정확히 1개의 ```` ```json ```` 펜스만 유지 (설명 예시 블록은 `text`나 `bash` 사용) |
@@ -302,29 +302,30 @@ node ~/.local/opt/gon-orca-bots/rsi-guard.mjs check-worktree \
 | **`agent-cli`** | 쓰기 가능 (워크트리만) | `"shared"` 기본 (또는 `"none"`) | `0444` `{PROMPT_FILE}` (`<runDir>/prompts/iter-NNN.md`) | `stdout` 마지막 `RSI_HYPOTHESIS: ...` (중단: `RSI_NO_MORE_HYPOTHESES`) | Antigravity / 외부 에이전트 CLI를 활용한 코드·규칙 자율 생성 |
 
 #### 1) `patch-json` 입출력 프로토콜 (`createPatchJsonAdapter`)
-- **`stdin` 입력 JSON**:
+- **`stdin` 입력 JSON** (예: 2회차 진입 시 직전 1회차 이력이 포함된 상태; 1회차는 `history: []`):
   ```json
   {
     "v": 1,
-    "iteration": 1,
-    "baselineTrainScore": 72.5,
-    "lowestComponents": [{ "id": "case_accuracy", "normalizedScore": 0.7, "weight": 0.7 }],
-    "history": [{ "iteration": 1, "hypothesis": "...", "changedFiles": ["..."], "action": "REVERT", "reasonCode": "INSUFFICIENT_IMPROVEMENT", "trainDelta": 0.02 }],
+    "iteration": 2,
+    "baselineTrainScore": 80.3,
+    "lowestComponents": [{ "id": "case_accuracy", "normalizedScore": 0.8, "weight": 0.7 }],
+    "history": [{ "iteration": 1, "hypothesis": "...", "changedFiles": ["tuning/weights.json"], "action": "REVERT", "reasonCode": "INSUFFICIENT_IMPROVEMENT", "trainDelta": 0.02 }],
     "instructions": "<program.md 마크다운 지시문>",
     "files": [{ "path": "tuning/weights.json", "sha256": "<64-hex>", "utf8": "<현재 파일 전문>" }]
   }
   ```
-  *(허용 범위 내 `<= 256 KiB` 정규 파일만 `files`에 포함)*
+  *(허용 범위 내 파일별 `<= 256 KiB` 정규 파일만 `files`에 포함되며, 제안기 `stdin` 페이로드 **전체 합계도 `DEFAULT_MAX_STDIN_BYTES = 256 KiB` 상한** 적용 — 초과 시 `STDIN_TOO_LARGE`)*
 - **`stdout` 반환 JSON**:
   ```json
   {
-    "hypothesis": "keywordWeight를 0.65로 상향해 핵심 키워드 재현율 개선",
+    "kind": "patch",
+    "hypothesis": "signalWeight를 0.85로 보정해 분류 정확도 및 보정 품질 개선",
     "edits": [
       { "path": "tuning/weights.json", "beforeSha256": "<64-hex>", "utf8": "<변경 후 파일 전문>" }
     ]
   }
   ```
-  *(더 시도할 가설이 없으면 `{ "kind": "stop" }` 또는 `{ "hypothesis": null }` 반환)*
+  *(더 시도할 가설이 없으면 `{ "kind": "stop", "hypothesis": null }` 또는 `{ "hypothesis": null }` 반환; 실행 가능 예제는 [`examples/rsi/propose-weights-patch.mjs`](../examples/rsi/propose-weights-patch.mjs) 참조)*
 
 #### 2) `command` 입출력 프로토콜 (`createCommandAdapter`)
 - **`stdin` 입력 JSON**: `{ v: 1, iteration, baselineTrainScore, lowestComponents, history, instructions, allowedPatterns }`.
@@ -455,11 +456,18 @@ node ~/.local/opt/gon-orca-bots/rsi-runner.mjs digest \
 
 ### Step 5. `rsi-reflect` 2개 명령어를 활용한 주간 반성 진화 및 문서 압축 점검
 
-[`src/rsi-reflect.mjs`](../src/rsi-reflect.mjs)는 LLM **0-토큰 · 네트워크 0회 · 시계/난수 비의존**으로 동작합니다. 동일한 오프라인 입력과 동일한 `--as-of`(명시적 타임존 `Z` 또는 `±HH:MM` 필수 — 누락 시 `AS_OF_TIMEZONE_REQUIRED`)를 넣으면 입력 행 순서가 뒤섞여도 바이트 단위로 100% 동일한 결과를 출력합니다.
+[`src/rsi-reflect.mjs`](../src/rsi-reflect.mjs)는 LLM **0-토큰 · 네트워크 0회 · 시계/난수 비의존**으로 동작합니다. 동일한 오프라인 입력과 동일한 `--as-of`(명시적 타임존 `Z` 또는 `±HH:MM` 필수 — 누락 시 CLI는 `code: "REFLECT_ERROR"`, 종료 코드 `1`을 반환하며 내부 `rankClusters` 예외 코드 원인은 `AS_OF_TIMEZONE_REQUIRED`)를 넣으면 입력 행 순서가 뒤섞여도 바이트 단위로 100% 동일한 결과를 출력합니다.
 
 #### 1) 주간 실패 부검 및 격리 Holdout 후보 대기열 추출 (`summarize`)
 
 ```bash
+# 0) 최초 1회: 소유자 전용 외부 분할 솔트(split.salt) 생성 (에이전트 비가시 경로에 보관)
+mkdir -p -m 700 ~/.local/state/gon-orca-bots/sealed
+node -e 'console.log(require("node:crypto").randomBytes(16).toString("hex"))' \
+  > ~/.local/state/gon-orca-bots/sealed/split.salt
+chmod 400 ~/.local/state/gon-orca-bots/sealed/split.salt
+
+# 1) 다중 원장·스냅샷 0-토큰 군집화 및 격리 Holdout 후보 대기열 출력
 node ~/.local/opt/gon-orca-bots/rsi-reflect.mjs summarize \
   --as-of 2026-12-01T09:00:00+09:00 \
   --project krdn/gon-orca-bots \
@@ -489,12 +497,15 @@ node ~/.local/opt/gon-orca-bots/rsi-reflect.mjs summarize \
 `SKILL.md`나 `MEMORY.md`를 수정하는 모든 하네스 개선 패치는 커밋·PR 전에 `check-budget`을 통과해야 합니다(종료 코드: `0` 통과, `1` 게이트 차단, `2` 인자 오류).
 
 ```bash
+# 1) 비교 기준 원본을 임시 파일로 추출한 뒤 변경본과 대조 (순증 없을 때는 --score-gain 생략 가능)
+git show master:templates/gon-orca-bots.SKILL.md > /tmp/before-skill.md
 node ~/.local/opt/gon-orca-bots/rsi-reflect.mjs check-budget \
   --path templates/gon-orca-bots.SKILL.md \
-  --before-file /tmp/skill-before.md \
+  --before-file /tmp/before-skill.md \
   --after-file templates/gon-orca-bots.SKILL.md \
   --score-gain 2.0 \
   --compact
+rm -f /tmp/before-skill.md
 ```
 
 | 대상 파일 유형 | `maxBytes` (UTF-8) | `maxLines` | `maxNetBytes` | `maxNetLines` | 공통 불변 규칙 (`common`) |
@@ -539,7 +550,8 @@ node ~/.local/opt/gon-orca-bots/rsi-reflect.mjs check-budget \
 
 - **`krdn/gon-stock03` 금융 도메인 실거래 보호 경계**:
   - `bot:orca-optimizer`는 `krdn/gon-stock03`에 대해 **읽기 전용 토큰·위생 감사**만 수행하며, 금융 전략 코드·파라미터 RSI 등반 권한은 기존대로 `bot:gon-stock03-orchestrator`와 `bot:gon-stock03-analyst`에 귀속됩니다.
-  - `profiles/gon-stock03-rsi.json`에 따라 KIS 실거래·주문·원장 핵심 경로(`server/kis.ts`, `paper.ts`, `store.ts`, `realtime.ts`, `http.ts`, `shared/morning.ts`, `server/morning-replay.ts`)와 `KIS_*`/`DATABASE_URL` 접근은 영구 금지됩니다.
+  - 민감 환경변수(`KIS_*`, `DATABASE_URL`, `INFISICAL_*`, `*_TOKEN` 등) 차단은 [`src/rsi-exec.mjs`](../src/rsi-exec.mjs)의 환경변수 정화(`buildMutationEnv` · `buildSafeExecEnv` · `FORBIDDEN_MUTATION_ENV_RE`)가 모든 프로젝트에 자동 강제합니다.
+  - 반면 금융 전용 금지 파일 경로(`server/kis.ts`, `paper.ts`, `store.ts`, `realtime.ts`, `http.ts`, `shared/morning.ts`, `server/morning-replay.ts` 등)는 `rsi-runner`가 [`profiles/gon-stock03-rsi.json`](../profiles/gon-stock03-rsi.json)을 자동 병합하지 않으므로, 해당 프로젝트의 `program.md` 내 **`scope.extraForbiddenPatterns`에 반드시 명시**해 강제해야 합니다.
 - **`ARBITER_RUNTIME_MODULES` (8종) 단독 복사 불변식**:
   - [`scripts/install.mjs`](../scripts/install.mjs)는 `~/.local/opt/decision-arbiter/`에 코어 8종(`decision-gate.mjs`, `arbiter-eval.mjs`, `taste-ledger.mjs`, `eval-harness.mjs`, `universal-eval.mjs`, `project-registry.mjs`, `rsi-climber.mjs`, `token-audit.mjs`)만 복사합니다.
   - 따라서 [`src/rsi-climber.mjs`](../src/rsi-climber.mjs)는 기존 `./eval-harness.mjs` 외에 **신규 상대 `import`(`rsi-guard.mjs` 등)를 절대 추가하지 않으며**, 런타임 확장은 `runHillClimbLoop`의 의존성 주입(`guard`, `onRecord`, `redactHistory`, `sanitizeHypothesis`)으로만 결합합니다. 이 불변식은 [`tests/install-bootstrap.test.mjs`](../tests/install-bootstrap.test.mjs)의 `computeImportClosure` 테스트로 영구 강제됩니다.
@@ -552,5 +564,5 @@ node ~/.local/opt/gon-orca-bots/rsi-reflect.mjs check-budget \
 | **Q2. `rsi-runner`가 개선에 성공하면 자동으로 `git push`하거나 PR을 여나요?** | **아니요.** 러너는 오직 로컬 링크 자식 워크트리에 CAS 커밋과 원장(`ledger.jsonl`)만 기록합니다. 푸시와 초안(Draft) PR 생성은 `orca-optimizer` 봇이 사후 `verify` 통과 확인 후 별도 단계로 수행합니다. |
 | **Q3. `program.md`에서 `evaluation.train.argv` 단일 명령을 왜 못 쓰나요?** | 후보 코드와 채점기가 같은 프로세스를 공유하면 `/proc/self/environ` nonce 탈취, 프로토타입 오염, `os._exit(0)` 조기 종료로 `100점`을 위조할 수 있음이 3차 적대적 감사에서 실증됐습니다. 반드시 `subject`(무Git·무Holdout)와 `scorer`(무워크트리·fd 3 nonce) 2단계로 분리해야 합니다. |
 | **Q4. `noiseRuns`를 3 이상으로 주면 점수가 어떻게 계산되나요?** | Train `subject`→`scorer` 2단계 평가를 `noiseRuns`회 반복하고, **모든 샘플이 `valid && hardGatesPassed`와 고정된 `metricVector` 키 집합을 만족할 때만** `totalScore`와 `deterministicScore`의 중앙값(`median`)을 채택합니다. 단 1회라도 실패하거나 키가 달라지면 즉시 기각됩니다. |
-| **Q5. `rsi-reflect summarize`가 `AS_OF_TIMEZONE_REQUIRED` 오류를 냅니다.** | 호스트 `TZ` 환경변수에 따라 반감기 점수가 흔들리는 비결정론을 막기 위해 `--as-of`에는 반드시 명시적 오프셋(`+09:00` 또는 `Z`, 예: `2026-12-01T09:00:00+09:00`)을 붙여야 합니다. |
+| **Q5. `rsi-reflect summarize`가 타임존 누락 오류(`REFLECT_ERROR`, 종료 코드 `1`)를 냅니다.** | 내부 `rankClusters`가 `TZ` 환경변수 의존 비결정론을 막기 위해 `AS_OF_TIMEZONE_REQUIRED` 예외를 던지며, CLI는 이를 `code: "REFLECT_ERROR"`(종료 코드 `1`)로 출력합니다. `--as-of`에 명시적 오프셋(`+09:00` 또는 `Z`, 예: `2026-12-01T09:00:00+09:00`)을 붙이세요. |
 | **Q6. `evaluateCompressionGate`가 `SKILL.md` 패치를 `SATURATION_1_IN_1_OUT_REQUIRED`로 막았습니다.** | 현재 파일이 `12288` 바이트의 80%(`9830.4`B) 이상 포화 상태여서 순증(`netBytes > 0`)이 차단된 것입니다. 새 규칙을 추가하려면 동등 이상의 중복·노후 문구를 먼저 압축/삭제해 `netBytes <= 0`을 맞추세요. |

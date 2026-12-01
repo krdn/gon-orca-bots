@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { execFileSync, spawnSync } from "node:child_process";
+import { copyFileSync, existsSync, readFileSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { detectSandbox } from "../src/rsi-exec.mjs";
 import { parseProgramMarkdown, validateProgramContract } from "../src/rsi-program.mjs";
 import { DEFAULT_COMPRESSION_BUDGETS, evaluateCompressionGate } from "../src/rsi-reflect.mjs";
 import { parseStrictEvaluationJson } from "../src/rsi-runner.mjs";
@@ -88,13 +89,15 @@ test("docs-rsi-1. examples/rsi/program.example.md가 parseProgramMarkdown 및 va
   }
 });
 
-test("docs-rsi-2. examples/rsi/eval/run-subject.mjs와 score-subject.mjs의 문법 및 Train·Holdout 결정론 점수 산출이 정상 동작한다", async () => {
+test("docs-rsi-2. examples/rsi/eval/run-subject.mjs · score-subject.mjs · propose-weights-patch.mjs 문법 및 결정론 점수 산출이 정상 동작한다", async () => {
   const subjectScript = path.join(REPO_ROOT, "examples/rsi/eval/run-subject.mjs");
   const scorerScript = path.join(REPO_ROOT, "examples/rsi/eval/score-subject.mjs");
+  const proposerScript = path.join(REPO_ROOT, "examples/rsi/propose-weights-patch.mjs");
 
   // 1) Node.js 문법 검사(--check)
   execFileSync(process.execPath, ["--check", subjectScript], { encoding: "utf8" });
   execFileSync(process.execPath, ["--check", scorerScript], { encoding: "utf8" });
+  execFileSync(process.execPath, ["--check", proposerScript], { encoding: "utf8" });
 
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), "gon-rsi-example-test-"));
   try {
@@ -237,7 +240,14 @@ test("docs-rsi-3. templates/gon-orca-bots.SKILL.md가 압축 게이트 예산(<=
   });
   assert.equal(gate.pass, true, `압축 게이트 실패: ${JSON.stringify(gate)}`);
 
-  for (const requiredToken of ["rsi-runner", "rsi-reflect", "RSI_GUIDE_AND_PLAYBOOK.md", "17종"]) {
+  for (const requiredToken of [
+    "rsi-runner",
+    "rsi-reflect",
+    "--split-salt-file",
+    "--out-holdout-queue",
+    "RSI_GUIDE_AND_PLAYBOOK.md",
+    "17종",
+  ]) {
     assert.equal(
       skillText.includes(requiredToken),
       true,
@@ -281,5 +291,171 @@ test("docs-rsi-4. docs/RSI_GUIDE_AND_PLAYBOOK.md · README.md · examples/rsi/RE
         `깨진 내부 상대 링크(${path.relative(REPO_ROOT, docPath)}): '${rawTarget}' -> ${resolved}`
       );
     }
+  }
+});
+
+test("docs-rsi-5. examples/rsi Quickstart 배치 그대로 실제 rsi-runner.mjs lock · run · verify · digest E2E가 KEEP >= 1 및 점수 상승으로 통과한다", async () => {
+  const runnerCli = path.join(REPO_ROOT, "src/rsi-runner.mjs");
+  const sandboxAvail = detectSandbox().available;
+  const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "gon-rsi-quickstart-e2e-"));
+
+  try {
+    const originRepo = path.join(tmpRoot, "origin-repo");
+    const linkedWt = path.join(tmpRoot, "linked-wt");
+    const holdoutDir = path.join(tmpRoot, "sealed-holdout");
+    const stateDir = path.join(tmpRoot, "rsi-state");
+    const lockRunDir = path.join(stateDir, "lock-check-run");
+
+    await mkdir(originRepo, { recursive: true });
+    await mkdir(holdoutDir, { recursive: true });
+    await mkdir(stateDir, { recursive: true });
+
+    // 1) 임시 Git 저장소 초기화 및 링크 자식 워크트리(rsi/example-tune) 생성
+    execFileSync("git", ["init", "-b", "main"], { cwd: originRepo });
+    execFileSync("git", ["config", "user.email", "rsi-e2e@localhost"], { cwd: originRepo });
+    execFileSync("git", ["config", "user.name", "RSI E2E"], { cwd: originRepo });
+    await writeFile(path.join(originRepo, "README.md"), "# Example Target Repo\n", "utf8");
+    execFileSync("git", ["add", "README.md"], { cwd: originRepo });
+    execFileSync("git", ["commit", "-m", "chore: initial commit"], { cwd: originRepo });
+
+    execFileSync("git", ["worktree", "add", "-b", "rsi/example-tune", linkedWt, "main"], {
+      cwd: originRepo,
+    });
+
+    // 2) examples/rsi/README.md Quickstart 안내 그대로 원본 예제 파일 4종 + 초기 tuning/weights.json 배치·커밋
+    await mkdir(path.join(linkedWt, "examples/rsi/eval"), { recursive: true });
+    await mkdir(path.join(linkedWt, "tuning"), { recursive: true });
+    copyFileSync(
+      path.join(REPO_ROOT, "examples/rsi/program.example.md"),
+      path.join(linkedWt, "examples/rsi/program.example.md")
+    );
+    copyFileSync(
+      path.join(REPO_ROOT, "examples/rsi/propose-weights-patch.mjs"),
+      path.join(linkedWt, "examples/rsi/propose-weights-patch.mjs")
+    );
+    copyFileSync(
+      path.join(REPO_ROOT, "examples/rsi/eval/run-subject.mjs"),
+      path.join(linkedWt, "examples/rsi/eval/run-subject.mjs")
+    );
+    copyFileSync(
+      path.join(REPO_ROOT, "examples/rsi/eval/score-subject.mjs"),
+      path.join(linkedWt, "examples/rsi/eval/score-subject.mjs")
+    );
+    await writeFile(
+      path.join(linkedWt, "tuning/weights.json"),
+      `${JSON.stringify({ signalWeight: 0.5, penaltyWeight: 0.1, threshold: 0.55 }, null, 2)}\n`,
+      "utf8"
+    );
+    execFileSync("git", ["add", "examples/rsi", "tuning/weights.json"], { cwd: linkedWt });
+    execFileSync("git", ["commit", "-m", "chore(rsi): add quickstart example bundle"], {
+      cwd: linkedWt,
+    });
+
+    // 3) 외부 Holdout 정답셋 배치 (Git·워크트리 외부)
+    const holdoutLabelsPath = path.join(holdoutDir, "holdout-labels.json");
+    await writeFile(
+      holdoutLabelsPath,
+      `${JSON.stringify(
+        {
+          h1: { label: "positive", expectedProb: 0.9 },
+          h2: { label: "negative", expectedProb: 0.15 },
+          h3: { label: "positive", expectedProb: 0.8 },
+          h4: { label: "negative", expectedProb: 0.2 },
+        },
+        null,
+        2
+      )}\n`,
+      "utf8"
+    );
+    await chmod(holdoutLabelsPath, 0o400);
+
+    // 4) rsi-runner.mjs lock 사전 계약 잠금 검증
+    const lockProc = spawnSync(
+      process.execPath,
+      [
+        runnerCli,
+        "lock",
+        "--worktree",
+        linkedWt,
+        "--program-ref",
+        "HEAD:examples/rsi/program.example.md",
+        "--run-dir",
+        lockRunDir,
+        "--compact",
+      ],
+      { encoding: "utf8", timeout: 30000 }
+    );
+    assert.equal(lockProc.status, 0, `rsi-runner lock 실패: ${lockProc.stdout}\n${lockProc.stderr}`);
+    const lockOut = JSON.parse(lockProc.stdout.trim());
+    assert.equal(lockOut.ok, true);
+    assert.equal(lockOut.project, "krdn/example-service");
+
+    // 5) 실제 rsi-runner.mjs run 실행 (bwrap 가용 시 커널 샌드박스 강제)
+    const runArgs = [
+      runnerCli,
+      "run",
+      "--worktree",
+      linkedWt,
+      "--program-ref",
+      "HEAD:examples/rsi/program.example.md",
+      "--state-dir",
+      stateDir,
+      "--holdout-dir",
+      holdoutDir,
+      "--compact",
+      ...(sandboxAvail ? [] : ["--allow-unsandboxed"]),
+    ];
+    const runProc = spawnSync(process.execPath, runArgs, {
+      encoding: "utf8",
+      timeout: 60000,
+    });
+    assert.equal(runProc.status, 0, `rsi-runner run 실패: ${runProc.stdout}\n${runProc.stderr}`);
+
+    const runOut = JSON.parse(runProc.stdout.trim());
+    assert.equal(runOut.ok, true);
+    assert.equal(runOut.exitCode, 0);
+    assert.ok(runOut.keptCount >= 1, `최소 1회 KEEP 기대(실제=${runOut.keptCount})`);
+    assert.equal(runOut.errorCount, 0);
+    assert.ok(
+      runOut.finalScore > runOut.initialScore,
+      `점수 상승 기대(initial=${runOut.initialScore}, final=${runOut.finalScore})`
+    );
+    assert.ok(runOut.totalImprovement > 0, `totalImprovement > 0 기대(실제=${runOut.totalImprovement})`);
+    assert.equal(runOut.stopReason, "NO_MORE_HYPOTHESES");
+    if (sandboxAvail) {
+      assert.equal(existsSync(path.join(runOut.runDir, "program.lock.json")), true);
+    }
+
+    // 최종 워크트리 tuning/weights.json이 개선 파라미터로 커밋되었는지 확인
+    const finalWeights = JSON.parse(readFileSync(path.join(linkedWt, "tuning/weights.json"), "utf8"));
+    assert.deepEqual(finalWeights, { signalWeight: 0.85, penaltyWeight: 0.25, threshold: 0.5 });
+
+    // 6) rsi-runner.mjs verify 사후 무결성 검증 통과 단언
+    const verifyProc = spawnSync(
+      process.execPath,
+      [runnerCli, "verify", "--run-dir", runOut.runDir, "--worktree", linkedWt, "--compact"],
+      { encoding: "utf8", timeout: 30000 }
+    );
+    assert.equal(
+      verifyProc.status,
+      0,
+      `rsi-runner verify 실패: ${verifyProc.stdout}\n${verifyProc.stderr}`
+    );
+    const verifyOut = JSON.parse(verifyProc.stdout.trim());
+    assert.equal(verifyOut.ok, true);
+    assert.deepEqual(verifyOut.issues, []);
+
+    // 7) rsi-runner.mjs digest 3줄 성적표 생성 검증
+    const digestProc = spawnSync(
+      process.execPath,
+      [runnerCli, "digest", "--run-dir", runOut.runDir, "--compact"],
+      { encoding: "utf8", timeout: 30000 }
+    );
+    assert.equal(digestProc.status, 0, `rsi-runner digest 실패: ${digestProc.stderr}`);
+    const digestOut = JSON.parse(digestProc.stdout.trim());
+    assert.equal(digestOut.runId, runOut.runId);
+    assert.match(digestOut.digest, /점수 \+/);
+  } finally {
+    await rm(tmpRoot, { recursive: true, force: true });
   }
 });

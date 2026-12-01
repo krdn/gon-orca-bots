@@ -45,27 +45,27 @@ node ~/.local/opt/decision-arbiter/taste-ledger.mjs export-jev --ledger ~/.orca/
 ```
 
 ### ④ 커널 샌드박스 무인 RSI 러너 (`rsi-runner.mjs` · `rsi-program.mjs` · `rsi-exec.mjs` · `rsi-guard.mjs` · `rsi-climber.mjs`)
-상세 위협 모델·스키마·복구 매뉴얼은 `docs/RSI_GUIDE_AND_PLAYBOOK.md`, 스타터 템플릿은 `examples/rsi/`를 참조한다.
-- **필수 불변식**: 링크 자식 워크트리(`rsi/` 브랜치), `bwrap` 샌드박스, `program.md`(`rsi-program/1`) Git blob 3면 잠금, **2단계 `subject`(무Git·무Holdout) + `scorer`(무워크트리·fd 3 `nonce`) 분리 강제**(단일 `argv` 금지), `requireDeterministicGain: true`, 종료 코드 `0`(정상)/`1`(전회차 예외)/`2`(계약·격리)/`3`(보안 가드 격리 중단)/`4`(샌드박스 불가·복구 보류).
+상세 매뉴얼은 `docs/RSI_GUIDE_AND_PLAYBOOK.md`, 스타터 예제는 `examples/rsi/` 참조.
+- **불변식**: 링크 워크트리(`rsi/`), `bwrap`, `program.md` Git blob 3면 잠금, **2단계 `subject`(무Git·무Holdout)+`scorer`(무워크트리·fd 3 `nonce`)**(단일 `argv` 금지), `requireDeterministicGain`, 종료 `0`/`1`(전회차 예외)/`2`(계약·격리)/`3`(보안 격리)/`4`(샌드박스 불가·복구 보류).
 
 ```bash
 node ~/.local/opt/gon-orca-bots/rsi-runner.mjs lock --worktree <링크워크트리> --program-ref HEAD:examples/rsi/program.example.md --compact
-node ~/.local/opt/gon-orca-bots/rsi-runner.mjs run --worktree <링크워크트리> --program-ref HEAD:examples/rsi/program.example.md --holdout-dir <외부Holdout경로> --dry-run --compact
+node ~/.local/opt/gon-orca-bots/rsi-runner.mjs run --worktree <링크워크트리> --program-ref HEAD:examples/rsi/program.example.md --holdout-dir <외부Holdout> --dry-run --compact
 node ~/.local/opt/gon-orca-bots/rsi-runner.mjs verify --run-dir ~/.local/state/gon-orca-bots/rsi/<runId> --worktree <링크워크트리> --compact
 node ~/.local/opt/gon-orca-bots/rsi-runner.mjs recover --run-dir ~/.local/state/gon-orca-bots/rsi/<runId> --worktree <링크워크트리> --compact
 node ~/.local/opt/gon-orca-bots/rsi-runner.mjs digest --run-dir ~/.local/state/gon-orca-bots/rsi/<runId>
 ```
 
 ### ⑤ 0-토큰 실패 부검 반성 및 RRSI 압축 게이트 (`rsi-reflect.mjs`)
-LLM 0토큰·네트워크 0회로 다중 원장 실패를 Union-Find 군집화하고 격리 Holdout 후보(`holdout-candidates.jsonl`, 소유자 승인 전 봉인 금지)를 추출한다. `check-budget`은 `SOUL.md` 영구 제외(`SOUL_MD_HARD_GATE`), `SKILL.md` `12288B/250줄`·`MEMORY.md` `3000B/40줄`, 80% 포화 시 1-in-1-out, 5-gram 중복 `> 0.5`를 차단한다.
+0-토큰 Union-Find 군집화 및 격리 Holdout 대기열(`holdout-candidates.jsonl`, 승인 전 봉인 금지)을 생성한다. `check-budget`은 `SOUL.md` 영구 차단, `SKILL.md` `12288B/250줄`·`MEMORY.md` `3000B/40줄`·80% 포화 1-in-1-out·5-gram 중복 `> 0.5`를 검사한다.
 
 ```bash
-node ~/.local/opt/gon-orca-bots/rsi-reflect.mjs summarize --as-of 2026-12-01T09:00:00+09:00 --project krdn/gon-orca-bots --decisions-dir ~/.orca/bots/decision-arbiter/memory/decisions --taste-ledger ~/.orca/bots/decision-arbiter/memory/taste-ledger.jsonl --rsi-dir ~/.local/state/gon-orca-bots/rsi --compact
-node ~/.local/opt/gon-orca-bots/rsi-reflect.mjs check-budget --path templates/gon-orca-bots.SKILL.md --before-file /tmp/before.md --after-file templates/gon-orca-bots.SKILL.md --score-gain 2.0 --compact
+node ~/.local/opt/gon-orca-bots/rsi-reflect.mjs summarize --as-of 2026-12-01T09:00:00+09:00 --project krdn/gon-orca-bots --decisions-dir ~/.orca/bots/decision-arbiter/memory/decisions --taste-ledger ~/.orca/bots/decision-arbiter/memory/taste-ledger.jsonl --rsi-dir ~/.local/state/gon-orca-bots/rsi --split-salt-file ~/.local/state/gon-orca-bots/sealed/split.salt --out-holdout-queue ~/.local/state/gon-orca-bots/reflect/holdout-candidates.jsonl --compact
+git show master:templates/gon-orca-bots.SKILL.md > /tmp/before-skill.md && node ~/.local/opt/gon-orca-bots/rsi-reflect.mjs check-budget --path SKILL.md --before-file /tmp/before-skill.md --after-file templates/gon-orca-bots.SKILL.md --compact
 ```
 
 ### ⑥ 0-토큰 감사·사전 검사·장후 동기화 및 부트스트랩 검증 (`token-audit.mjs` · `automation-precheck.mjs` · `post-close-sync.mjs`)
-코드·템플릿 수정 후 96종 전체 테스트를 검증하며, 로컬 런타임 반영(`install:system`)·`SOUL.md` 덮어쓰기(`install:souls`)는 소유자 승인 후 수동 실행한다.
+수정 후 97종 테스트를 검증하며, 로컬 런타임 반영(`install:system`)·`SOUL.md` 덮어쓰기(`install:souls`)는 소유자 승인 후 수동 실행한다.
 
 ```bash
 node ~/.local/opt/gon-orca-bots/token-audit.mjs --days 7 --compact

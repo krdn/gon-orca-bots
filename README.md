@@ -93,7 +93,7 @@ gon-orca-bots/
 │   └── install.mjs                        # [v2.1.2] 다중 계정($HOME) 멱등 부트스트랩 설치·SOUL 주입·doctor 진단기
 ├── docs/                                  # 설치 설명서·설계서·RSI 종합 가이드·CLI/API 레퍼런스·온보딩·모델 가이드 (7종)
 ├── examples/
-│   └── rsi/                               # 복사 즉시 실행 RSI 스타터 세트 (program.example.md · run-subject · score-subject)
+│   └── rsi/                               # 복사 즉시 실행 RSI 스타터 세트 (program.example.md · propose-weights-patch · eval/*)
 ├── profiles/                              # gon-stock03 / gon-stock03-rsi / standard-web-docker / minimal-3bot
 ├── src/                                   # 17종 코어·멀티프로젝트·RSI·도메인 실행 모듈 (os.homedir & realpathSync 호환)
 │   ├── project-registry.mjs               # [v2.1] 군단 이원화(GENERIC vs GON_STOCK03) & 무실행 다중 언어 스택 스캐너
@@ -124,7 +124,7 @@ gon-orca-bots/
 │   ├── multi-bot-factory.SKILL.md         # 다중 봇 팩토리 설계·온보딩 스킬
 │   ├── pr-review-checklist.SKILL.md       # 범용 TS/Rust/SQL/Docker PR 감사 체크리스트 스킬
 │   └── bug-reproduction.SKILL.md          # 최소 재현 테스트 선행 디버깅 스킬
-└── tests/                                 # 전체 단위·통합·적대적 보안·문서/예제 정합성 테스트 스위트 (13파일 · 총 96종)
+└── tests/                                 # 전체 단위·통합·적대적 보안·문서/예제 정합성 테스트 스위트 (13파일 · 총 97종)
     ├── install-bootstrap.test.mjs         # [v2.1.2] 임시 HOME 2회 멱등 설치·bot.json 매핑·ARBITER 폐포 검증 (4종)
     ├── v2-multi-project.test.mjs          # [v2.1] 4종 표기·슬러그 보안·복합 스택·군단 이원화·Compose 15종 검증 (9종)
     ├── triage-router.test.mjs             # 라우터·프로파일·미분류 Fail-Safe·Gemini↔Claude 분기 테스트 (17종)
@@ -133,7 +133,7 @@ gon-orca-bots/
     ├── rsi-adversarial.test.mjs           # 적대적 Git 커밋 우회·TOCTOU·ignored 오염·제어면 변조 격리 검증 (12종)
     ├── rsi-runner.test.mjs                # 2단계 평가 강제·fd 3 nonce·bwrap 무Git 격리·CAS·recover 전수 검증 (9종)
     ├── rsi-reflect.test.mjs               # 0-토큰 결정론 군집·Holdout 대기열·RRSI 압축 게이트 검증 (4종)
-    ├── rsi-docs-examples.test.mjs         # 스타터 예제 계약/평가 실행·SKILL.md 압축 예산·문서 링크 정합성 검증 (4종)
+    ├── rsi-docs-examples.test.mjs         # 스타터 예제 계약/평가·실제 rsi-runner E2E·SKILL 압축·링크 정합성 검증 (5종)
     ├── automation-precheck.test.mjs       # KRX 휴장일 & 주간 드리프트 Fail-Open 사전 검사 테스트 (4종)
     ├── gon-stock03-eval.test.mjs          # gon-stock03 브리핑·리플레이·RSI 통합 테스트 (3종)
     ├── post-close-sync.test.mjs           # 장후 결정론 동기화 상태·에스컬레이션 테스트 (3종)
@@ -149,7 +149,7 @@ gon-orca-bots/
 npm --prefix ~/orca/projects/gon-orca-bots run install:system
 npm --prefix ~/orca/projects/gon-orca-bots run doctor
 
-# 1. 전체 96종 테스트 스위트 실행 (외부 패키지 설치 불필요)
+# 1. 전체 97종 테스트 스위트 실행 (외부 패키지 설치 불필요)
 npm --prefix ~/orca/projects/gon-orca-bots test
 
 # 2. 중립 배포 경로(~/.local/opt/gon-orca-bots)로 임의 프로젝트 무실행 스택 스캔

@@ -79,5 +79,5 @@ description: 프로젝트별 역할 분담형 다중 봇(총괄·리뷰·CI/버�
 - **인라인 시각 카드(`::orca-visual`) 기본 제공**:
   - `ORCA_CHAT_SCRATCH_DIR` 환경변수가 설정된 Orca 채팅에서 다중 봇 토폴로지 설계안, `token-audit.mjs` 토큰·위생 감사, `gon-stock03-eval.mjs` 스칼라 채점 리포트를 보고할 때는 `/opt/Orca/resources/native-chat-visuals/skills/orca-chat-visuals/SKILL.md` 규격에 따라 `$ORCA_CHAT_SCRATCH_DIR/<name>.html`을 생성하고 본문에 `::orca-visual{file="<name>.html" title="<제목>"}`을 함께 출력한다.
   - 모든 색상은 Orca 라이브 테마 토큰(`var(--background,#fff)`, `var(--foreground,#171717)`, `var(--card,#f8fafc)`, `var(--border,#e2e8f0)`, `var(--chart-1)`-`var(--chart-5)`)과 폴백 값을 쌍으로 작성한다.
-- **`gon-orca-bots` 12종 모듈 연동**:
+- **`gon-orca-bots` 17종 모듈 연동**:
   - 봇 생성 후 운영·감사·트리아지·의사결정 게이트·RSI 등반 요청은 공용 스킬 `gon-orca-bots`(`~/.agents/skills/gon-orca-bots/SKILL.md`)의 표준 CLI로 실행한다.
