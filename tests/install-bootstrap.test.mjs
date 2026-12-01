@@ -1,23 +1,28 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
+  ARBITER_RUNTIME_MODULES,
   DEFAULT_REPO_ROOT,
   discoverOrcaBots,
   installSystem,
   renderTemplateForHome,
   runDoctor,
 } from "../scripts/install.mjs";
+import { computeImportClosure } from "../src/rsi-guard.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, "..");
+const EXPECTED_SRC_MODULE_COUNT = readdirSync(path.join(DEFAULT_REPO_ROOT, "src")).filter((f) =>
+  f.endsWith(".mjs")
+).length;
 
 test("install-1. 타 계정 임시 HOME에 2회 연속 멱등 설치 시 미치환 경로 0건·bot.json 이름 매핑·원장 보존을 보장한다", async () => {
   const tmpBase = await mkdtemp(path.join(os.tmpdir(), "gon-orca-install-"));
@@ -53,7 +58,7 @@ test("install-1. 타 계정 임시 HOME에 2회 연속 멱등 설치 시 미치�
     // 1차 설치 (--apply-souls 포함)
     const first = installSystem({ homeDir: fakeHome, repoRoot: DEFAULT_REPO_ROOT, applySouls: true });
     assert.equal(first.ok, true);
-    assert.equal(first.deployedModulesCount, 12);
+    assert.equal(first.deployedModulesCount, EXPECTED_SRC_MODULE_COUNT);
     assert.equal(first.configuredBots.length, 4);
     assert.deepEqual(first.missingBots.sort(), ["dev-orchestrator", "dev-ui", "orca-optimizer"]);
 
@@ -87,7 +92,7 @@ test("install-1. 타 계정 임시 HOME에 2회 연속 멱등 설치 시 미치�
     const doc = runDoctor({ homeDir: fakeHome, repoRoot: DEFAULT_REPO_ROOT });
     assert.equal(doc.ok, true, `doctor 실패: ${JSON.stringify(doc.issues)}`);
     assert.equal(doc.symlinkOk, true);
-    assert.equal(doc.deployedModulesCount, 12);
+    assert.equal(doc.deployedModulesCount, EXPECTED_SRC_MODULE_COUNT);
     assert.equal(discoverOrcaBots(fakeHome).get("dev-core")?.dirName, "bot-7");
   } finally {
     await rm(tmpBase, { recursive: true, force: true });
@@ -170,6 +175,38 @@ test("install-3. 격리된 타 계정 HOME 환경변수 하위 프로세스에�
     assert.equal(devJson.decision.targetBot, "bot:dev-core");
     assert.equal(devJson.decision.reviewBot, "bot:dev-reviewer");
     assert.equal(devJson.decision.singleKisSessionLock, false);
+  } finally {
+    await rm(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test("install-4. ARBITER_RUNTIME_MODULES 각 모듈의 상대 import 폐포는 ARBITER_RUNTIME_MODULES 내부에 완전히 닫혀 있으며 단독 배포 디렉터리에서 정상 로드된다", async () => {
+  const srcDir = path.join(REPO_ROOT, "src");
+  const allowedSet = new Set(ARBITER_RUNTIME_MODULES);
+
+  for (const modName of ARBITER_RUNTIME_MODULES) {
+    const closureRel = computeImportClosure([path.join(srcDir, modName)], {
+      relativeTo: srcDir,
+    });
+    for (const depRel of closureRel) {
+      assert.equal(
+        allowedSet.has(depRel),
+        true,
+        `ARBITER_RUNTIME_MODULES('${modName}')가 미포함 모듈('${depRel}')을 상대 import하여 위원회 단독 런타임이 파손됩니다.`
+      );
+    }
+  }
+
+  // 임시 HOME의 decision-arbiter 단독 디렉터리에서 실제 동적 import 성공 여부 확인
+  const tmpHome = await mkdtemp(path.join(os.tmpdir(), "gon-orca-arbiter-closure-"));
+  try {
+    installSystem({ homeDir: tmpHome, repoRoot: DEFAULT_REPO_ROOT });
+    const arbiterDir = path.join(tmpHome, ".local/opt/decision-arbiter");
+    for (const modName of ARBITER_RUNTIME_MODULES) {
+      const modUrl = pathToFileURL(path.join(arbiterDir, modName)).href;
+      const loaded = await import(modUrl);
+      assert.equal(typeof loaded, "object");
+    }
   } finally {
     await rm(tmpHome, { recursive: true, force: true });
   }

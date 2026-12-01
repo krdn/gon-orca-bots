@@ -15,6 +15,8 @@
     "eval-harness": "./src/eval-harness.mjs",
     "universal-eval": "./src/universal-eval.mjs",
     "rsi-climber": "./src/rsi-climber.mjs",
+    "rsi-runner": "./src/rsi-runner.mjs",
+    "rsi-reflect": "./src/rsi-reflect.mjs",
     "gon-stock03-eval": "./src/gon-stock03-eval.mjs",
     "token-audit": "./src/token-audit.mjs",
     "post-close-sync": "./src/post-close-sync.mjs"

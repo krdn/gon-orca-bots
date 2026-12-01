@@ -199,11 +199,11 @@ sequenceDiagram
     C-->>C: 7. formatAttentionDigest()로 인간 보고용 3줄 성적표 생성
 ```
 
-### 4중 방어 요약
-1. **물리적 브랜치·체크아웃 잠금 (`v1.3.1` 보강)**: `main` / `master` 브랜치뿐 아니라 detached `HEAD` 상태 및 `/llm-projects/` 메인 운영 체크아웃 경로에서는 `createGitWorkspaceAdapter`가 실행 자체를 거부합니다.
-2. **Scope Fence (`verifyScopeFence`)**: 화이트리스트(`allowedPatterns`) 밖 파일이나 금지 목록(`tests/`, `.env`, `eval-harness.mjs`, `STATE.md` 등) 수정 시 평가조차 돌리지 않고 즉시 롤백합니다.
-3. **Frozen Eval Hash (`verifyFrozenManifest`)**: 에이전트가 점수를 올리기 위해 테스트나 정답지 JSON을 건드리면 `SHA-256` 불일치로 0점 실격 및 원상복구됩니다.
-4. **Train / Holdout 이원 검증**: 학습 데이터셋에만 맞춘 과적합(Overfitting) 규칙은 미사용 Holdout 검증 단계에서 `HOLDOUT_REGRESSION`으로 걸러집니다.
+### 다중 방어 및 주간 반성 진화 요약
+1. **물리적 링크 워크트리 & `bwrap` 커널 샌드박스 (`rsi-runner.mjs` · `rsi-exec.mjs`)**: 링크된 자식 워크트리(`git-dir !== git-common-dir`) 및 `rsi/` 브랜치 접두사를 강제하고, `--ro-bind / /` 아래 워크트리만 쓰기 바인드하며 `.git`·자격증명(`~/.config/gh`, `~/.ssh`, D-Bus)·런/Holdout 디렉터리를 마스킹합니다.
+2. **Git 하드닝 & TOCTOU 무결성 (`rsi-guard.mjs` · `rsi-climber.mjs`)**: `hooksPath=/dev/null`, `fsmonitor=false`, `quotePath=false`, `--no-renames -z` 기반으로 `HEAD !== safeSha` 커밋 우회(`HEAD_MOVED_BY_MUTATOR`), `.gitignore` 오염(`IGNORED_PATH_WRITE`), 제어면 변조(`GIT_CONTROL_TAMPERED`), 평가 후 변경집합 드리프트(`CHANGESET_DRIFT_AFTER_EVAL`)를 차단합니다.
+3. **신뢰 SHA 3면 프로그램 잠금 & 계통 원장 v2 (`rsi-program.mjs`)**: 신뢰 `baseSha`의 Git blob에서 `program.md`·평가기·고정 데이터를 `0444`로 스냅샷해 평가 전후 3면 해시를 검증하며, `PREPARE` → `update-ref` → `iteration` `fsync` 저널링과 Revert 패치(`patches/<nodeId>.patch`) 보존으로 DGM형 Stepping Stone(`NEAR_MISS`, `PARETO_NONDOMINATED`, `PATIENCE_PIVOT`) 복구를 지원합니다.
+4. **Train / Holdout 비식별 분리 & 무토큰 반성 루프 (`rsi-reflect.mjs`)**: 제안기 히스토리에서 Holdout 신호를 제거하고 최초 기준선 대비 누적 하락을 차단하며, 다중 원장 실패를 0-토큰 사전순 Union-Find로 군집화해 격리 Holdout 대기열과 RRSI형 압축 게이트(`SOUL_MD_HARD_GATE`, 80% 포화 1-in-1-out, 5-gram 중복 차단)로 연결합니다.
 
 ---
 
