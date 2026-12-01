@@ -57,10 +57,12 @@
       "^(?!(?!.*(?:^|/)prompts/).*\\.(?:md|mdx|rst)$)(?!(?:.*/)?(?:README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing|LICENSE|license|NOTICE|notice|AUTHORS|authors)(?:\\.(?:md|mdx|txt|rst))?$)apps/(?:api|server|worker|workers|gateway|payments|billing)/"
     ],
     "ui": [
-      "^(src/pages|src/components|src/app|app|pages|components)/",
-      "^(tests/browser|tests/e2e|e2e)/",
+      "^(?:src/(?:pages|components|app)|app|pages|components)/.*\\.(?:tsx|jsx|ts|js|mjs|css|scss|sass|less|vue|svelte|html)$",
+      "^(?!(?!.*(?:^|/)prompts/).*\\.(?:md|mdx|rst)$)(?!(?:.*/)?(?:README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing|LICENSE|license|NOTICE|notice|AUTHORS|authors)(?:\\.(?:md|mdx|txt|rst))?$)(?:.*/)?(?:tests/(?:browser|e2e)|e2e|playwright)/",
       "(^|/)index\\.html$",
-      "(^|/)playwright\\.config\\."
+      "(^|/)playwright\\.config\\.",
+      "^(?!(?:apps|packages)/(?:api|server|worker|workers|gateway|payments|billing|auth(?:-[^/]+)?)/)(?:.*/)?(?:components|pages|layouts|styles|hooks|widgets)/.*\\.(?:tsx|jsx|ts|js|mjs|css|scss|sass|less|vue|svelte|html)$",
+      "^(?!(?:apps|packages)/(?:api|server|worker|workers|gateway|payments|billing|auth(?:-[^/]+)?)/).*\\.(?:tsx|jsx|css|scss|sass|less|vue|svelte)$"
     ],
     "designAudit": [
       "^prisma/schema\\.prisma$",
