@@ -9,7 +9,7 @@ Orca 다중 에이전트 환경을 위한 **멀티프로젝트 자율 오케스�
 
 | # | 핵심 기둥 | 핵심 기능 및 안전 불변식 | 주요 모듈 |
 | :-: | --- | --- | --- |
-| **1** | **Zero-Config 다중 언어 스택 스캐너 & 오프라인 검증 격리** | 코드 실행 없이(`Zero-Exec`, 심볼릭 링크 거부, `--base-ref` `git show` 위변조 방어) `Cargo.toml`·`package.json`·`docker-compose.yml`을 정적 분석해 스택·경로 규칙·`verifyCommands`를 추출합니다. `buildSafeExecEnv`(`SQLX_OFFLINE=true`, `DATABASE_URL`·토큰 제거)로 `192.168.0.5` 운영 DB 접촉을 원천 차단합니다. | [`project-registry.mjs`](./src/project-registry.mjs) |
+| **1** | **Zero-Config 다중 언어 스택 스캐너 & 오프라인 검증 격리** | 코드 실행 없이(`Zero-Exec`, 심볼릭 링크 거부, `--base-ref` `git show` 위변조 방어) `Cargo.toml`·`package.json`·`docker-compose.yml`을 정적 분석해 스택·경로 규칙·`verifyCommands`를 추출합니다. `buildSafeExecEnv`(`SQLX_OFFLINE=true` 및 `DATABASE_URL`·토큰 제거)로 오프라인 검증 모드를 강제하고 `192.168.0.5` 운영 DB 접속 정보·자격증명 환경변수 주입을 차단합니다 *(커널 네트워크 차단은 `rsi-exec.mjs`의 `bwrap --unshare-net` 영역)*. | [`project-registry.mjs`](./src/project-registry.mjs) |
 | **2** | **동적 트리아지 라우팅 & 프로파일 기반 유연한 군단 배정** | `canonicalRepoKey`(`owner/repo`) 정규화·충돌 검증, PR 변경 파일 경로 결정론 단락(`0ms`·`0토큰`), rename 전후 경로 검사 및 미분류 파일 Fail-Safe 격상을 수행합니다. 프로파일 설정에 따라 범용 `dev-*` 군단 또는 전용 도메인 군단으로 유연하게 매핑합니다. | [`triage-router.mjs`](./src/triage-router.mjs) · [`project-registry.mjs`](./src/project-registry.mjs) |
 | **3** | **범용 TS/Rust/Docker 스칼라 평가기 & Compose 15종 정적 검증** | 빈 증거·테스트 개수 감소·신규 억제 주석(`@ts-ignore`, `eslint-disable`, `#[allow]`, `.skip`, `#[ignore]`)을 즉시 `0점` 실격 처리합니다. Docker Compose 15종 정적 매트릭스(`127.0.0.1`/`::1` 루프백 강제, `network_mode: host`·미해석 `${}` Fail-Closed, DB `./data`·`./volumes` 바인드 검증)로 `0~100` 연속 스칼라 점수를 산출합니다. | [`universal-eval.mjs`](./src/universal-eval.mjs) · [`eval-harness.mjs`](./src/eval-harness.mjs) · [`gon-stock03-eval.mjs`](./src/gon-stock03-eval.mjs) |
 | **4** | **네임스페이스 의사결정 위원회 & 2단계 계층형 Taste 원장** | `canonicalRepoKey` 단위 `decision-gate` `Track A` 멱등 캐시(`--ledger`)와 `case_id` 사건 결속으로 2인 블라인드 합의(`Gemini 4` × `Claude 5.5`)를 집행합니다. 기록 순서와 무관하게 `global → <project>` 2단계 Taste 루브릭을 병합(`locked` 불변 보호, `disabled` 툼스톤, `[0.1, 3.0]` 클램프)합니다. | [`decision-gate.mjs`](./src/decision-gate.mjs) · [`arbiter-eval.mjs`](./src/arbiter-eval.mjs) · [`taste-ledger.mjs`](./src/taste-ledger.mjs) |
@@ -102,7 +102,7 @@ flowchart LR
 
 ### 3계층 RSI 운영 루프
 
-1. **Layer 1 — Inner Loop ([`rsi-runner.mjs`](./src/rsi-runner.mjs) 무인 등반)**: 링크 자식 워크트리(`rsi/*` 브랜치)에서 `bwrap` 커널 격리 변이 어댑터(`patch-json` / `command` / `agent-cli`)를 실행하고, 2단계 분리 평가(`Train` → 미사용 `Holdout`)와 결정론 이득 검증을 모두 통과한 변경만 단일 CAS 커밋으로 승격합니다(미달 시 `safeSha` 원복 + 패치 아카이브 보존).
+1. **Layer 1 — Inner Loop ([`rsi-runner.mjs`](./src/rsi-runner.mjs) 무인 등반)**: 링크 자식 워크트리(`rsi/*` 브랜치)에서 `bwrap` 커널 격리 변이 어댑터(`patch-json` / `command` / `agent-cli`)를 실행하고, 2단계 분리 평가(`Train` 및 계약 내 `holdout` 구성 시 미사용 Holdout 비회귀)와 결정론 이득(`requireDeterministicGain: true` 기본값 강제) 검증을 통과한 변경만 단일 CAS 커밋으로 승격합니다(미달 시 `safeSha` 원복 + 패치 아카이브 보존).
 2. **Layer 2 — Middle Loop ([`rsi-reflect.mjs`](./src/rsi-reflect.mjs) 주간 실패 부검·Holdout 대기열·압축 게이트)**: `decision-arbiter` 원장(PR 식별 5변종)·`taste-ledger.jsonl`·`rsi` 원장(보안 가드 위반 9종은 `securityClusters`로 분리)·GitHub 리뷰/CI 스냅샷을 0-토큰 결정론 군집화해 격리 대기열(`holdout-candidates.jsonl`, 소유자 승인 전 봉인 승격 금지)과 `check-budget` RRSI 압축 게이트로 연결합니다.
 3. **Layer 3 — Outer Loop (`rsi-ledger/2` DGM 계통수·패치 아카이브)**: `run_end.branchSuggestions`와 `patches/<nodeId>.patch`를 토대로 유망 Stepping Stone에서 새 자식 워크트리를 분기해 후속 등반을 이어가며, `verify` 통과 및 실증 개선이 입증된 최종 결과만 `orca-optimizer`가 Draft PR로 제안하고 `dev-reviewer`가 이종 가문 감사합니다.
 
@@ -117,8 +117,7 @@ flowchart LR
 
 | 실증 케이스 | 실행 조건 및 격리 검증 | 실측 점수 개선 결과 |
 | --- | --- | --- |
-| **Quickstart 스타터 등반 E2E** ([`examples/rsi/`](./examples/rsi/README.md)) | `bwrap` 커널 샌드박스 + `patch-json` 무네트워크 + `subject`/`scorer` 2단계 분리 (`tests/rsi-docs-examples.test.mjs` 자동 E2E 검증, `verify ok: true`) | **`Train 80.3 → 99.1`** / **`Holdout 77.3 → 98.9`** (`KEEP 1건`) |
-| **`standard-web-docker` 다중스택 프로파일 시범 등반** ([`profiles/standard-web-docker.json`](./profiles/standard-web-docker.json)) | `bwrap` 커널 샌드박스 + 외부 봉인 Holdout 원문 미열람 상태에서 Compose v2·Rust/Cargo/SQLx·모노레포 UI 경로 규칙 3단계 자율 보강 (`verify ok: true`, `97/97` 회귀 통과) | **`Train 43.75 → 100`** / **`외부 봉인 Holdout 25.0 → 100`** (`KEEP 3건`) |
+| **Quickstart 스타터 등반 E2E** ([`examples/rsi/`](./examples/rsi/README.md)) | `bwrap` 커널 샌드박스 + `patch-json` 무네트워크 + `subject`/`scorer` 2단계 분리 ([`tests/rsi-docs-examples.test.mjs`](./tests/rsi-docs-examples.test.mjs) `docs-rsi-5` 자동 E2E 검증, `lock → run → verify(ok: true) → digest`) | **`Train 80.3 → 99.08`** / **`Holdout 77.28 → 98.90`** (`KEEP 1건`, 원시값 `99.076` / `98.896`) |
 
 ---
 
@@ -324,9 +323,9 @@ GitHub 이벤트 자동화는 `in=workspace`(계정 전체 기동) 대신 **명�
 | **PR 오픈 감지** | `github.pr_opened` *(저장소 ID 허용목록)* | `dev-reviewer` | 유일한 최초 PR 감사 트리거. `Hydrogen (High)` 초동 분류 후 작성 가문 반대 모델(`Claude Sonnet/Opus 5.5` ↔ `Gemini 4 Carbon/Neon`)로 읽기 전용 교차 감사(원격 CI 미구축 저장소는 격리 오프라인 검증 1회 수행) |
 | **CI 실패 감시** | `github.ci_failed` *(저장소 ID 허용목록)* | `dev-core` | `Hydrogen (Medium)` 초동 분류로 `watch-pr` 중복 개입 및 일시 인프라 장애 수정 위임을 차단하고 제품 코드 결함만 격리 자식 워크트리로 분기 |
 | **보안 경보 감시** | `github.security_alert` *(저장소 ID 허용목록)* | `dev-reviewer` | Dependabot · Code Scanning · Secret Scanning 경보 심각도와 영향 범위를 분석해 `dev-orchestrator`에 1회 보고(기존 Item 중복 시 `NO_REPLY`) |
-| **멀티프로젝트 주간 토큰·원장·Compose·RSI 반성 감사** | 매주 월요일 `07:45` | `orca-optimizer` | 최근 7일 활동·위생 경보가 0건이면 Node.js `--precheck`에서 0-토큰 스킵(`exit 1`). 활동·경보 시 `token-audit` · `MEMORY.md` 3KB · 결정 원장 중복 · Compose 정적 드리프트 · `rsi-reflect` 주간 실패 부검을 일괄 점검해 이상 시에만 보고 |
+| **멀티프로젝트 주간 토큰·원장·Compose·RSI 반성 감사** | 매주 월요일 `07:45` | `orca-optimizer` | 자동화 카드의 `token-audit` 기반 `--precheck`가 최근 7일 활성 세션·RSI 이력·위생 경고를 사전 검사해 모두 0건이면 0-토큰 스킵(`exit 1`). 활동·경고 시 `token-audit` · `MEMORY.md` 3KB · 결정 원장 중복 · Compose 정적 드리프트 · `rsi-reflect` 주간 실패 부검을 일괄 점검해 이상 시에만 보고 |
 
-*(금융 도메인 전용 평일 장전·장후 스케줄 5종과 `automation-precheck.mjs --mode krx-trading-day` 휴장일 스킵 구성은 [`docs/GON_STOCK03_GUIDE.md`](./docs/GON_STOCK03_GUIDE.md)를 참조하세요.)*
+*(참고: [`src/automation-precheck.mjs`](./src/automation-precheck.mjs) 모듈은 주간 코드·`.project-map` 무변경 드리프트(`--mode weekly-ops-drift`)와 KRX 거래일(`--mode krx-trading-day`) 사전 검사를 담당하며, 금융 도메인 전용 평일 장전·장후 스케줄 5종 구성은 [`docs/GON_STOCK03_GUIDE.md`](./docs/GON_STOCK03_GUIDE.md)를 참조하세요.)*
 
 ### 소유자 사전 승인 필수 Hard Gate 원칙
 
