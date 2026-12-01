@@ -102,7 +102,7 @@ flowchart LR
 
 ### 3계층 RSI 운영 루프
 
-1. **Layer 1 — Inner Loop ([`rsi-runner.mjs`](./src/rsi-runner.mjs) 무인 등반)**: 링크 자식 워크트리(`rsi/*` 브랜치)에서 `bwrap` 커널 격리 변이 어댑터(`patch-json` / `command` / `agent-cli`)를 실행하고, 2단계 분리 평가(`Train` 및 계약 내 `holdout` 구성 시 미사용 Holdout 비회귀)와 결정론 이득(`requireDeterministicGain: true` 기본값 강제) 검증을 통과한 변경만 단일 CAS 커밋으로 승격합니다(미달 시 `safeSha` 원복 + 패치 아카이브 보존).
+1. **Layer 1 — Inner Loop ([`rsi-runner.mjs`](./src/rsi-runner.mjs) 무인 등반)**: 링크 자식 워크트리(`rsi/*` 브랜치)에서 `bwrap` 커널 격리 변이 어댑터(`patch-json` / `command` / `agent-cli`)를 실행하고, 2단계 분리 평가(`Train` 개선 및 계약 내 `evaluation.holdout` 구성 시 회차·누적 하락폭이 `budget.holdoutTolerance`·`budget.cumulativeHoldoutTolerance` 이내 — 기본값 모두 `0`이므로 기본 설정 시 비회귀 강제, 양수 설정 시 해당 허용치 이내 하락 허용)와 결정론적 점수 이득(`evaluation.requireDeterministicGain: true` 기본값 · 계약에서 `false` 해제 가능, `> 0` 순증 필수) 조건을 모두 충족한 변경만 `KEEP`(단일 CAS 커밋 승격)합니다. 하나라도 위반하면 즉시 `git reset --hard`로 `safeSha`에 원복(`REVERT`)하며 기각 패치는 아카이브에 보존합니다.
 2. **Layer 2 — Middle Loop ([`rsi-reflect.mjs`](./src/rsi-reflect.mjs) 주간 실패 부검·Holdout 대기열·압축 게이트)**: `decision-arbiter` 원장(PR 식별 5변종)·`taste-ledger.jsonl`·`rsi` 원장(보안 가드 위반 9종은 `securityClusters`로 분리)·GitHub 리뷰/CI 스냅샷을 0-토큰 결정론 군집화해 격리 대기열(`holdout-candidates.jsonl`, 소유자 승인 전 봉인 승격 금지)과 `check-budget` RRSI 압축 게이트로 연결합니다.
 3. **Layer 3 — Outer Loop (`rsi-ledger/2` DGM 계통수·패치 아카이브)**: `run_end.branchSuggestions`와 `patches/<nodeId>.patch`를 토대로 유망 Stepping Stone에서 새 자식 워크트리를 분기해 후속 등반을 이어가며, `verify` 통과 및 실증 개선이 입증된 최종 결과만 `orca-optimizer`가 Draft PR로 제안하고 `dev-reviewer`가 이종 가문 감사합니다.
 
@@ -323,7 +323,7 @@ GitHub 이벤트 자동화는 `in=workspace`(계정 전체 기동) 대신 **명�
 | **PR 오픈 감지** | `github.pr_opened` *(저장소 ID 허용목록)* | `dev-reviewer` | 유일한 최초 PR 감사 트리거. `Hydrogen (High)` 초동 분류 후 작성 가문 반대 모델(`Claude Sonnet/Opus 5.5` ↔ `Gemini 4 Carbon/Neon`)로 읽기 전용 교차 감사(원격 CI 미구축 저장소는 격리 오프라인 검증 1회 수행) |
 | **CI 실패 감시** | `github.ci_failed` *(저장소 ID 허용목록)* | `dev-core` | `Hydrogen (Medium)` 초동 분류로 `watch-pr` 중복 개입 및 일시 인프라 장애 수정 위임을 차단하고 제품 코드 결함만 격리 자식 워크트리로 분기 |
 | **보안 경보 감시** | `github.security_alert` *(저장소 ID 허용목록)* | `dev-reviewer` | Dependabot · Code Scanning · Secret Scanning 경보 심각도와 영향 범위를 분석해 `dev-orchestrator`에 1회 보고(기존 Item 중복 시 `NO_REPLY`) |
-| **멀티프로젝트 주간 토큰·원장·Compose·RSI 반성 감사** | 매주 월요일 `07:45` | `orca-optimizer` | 자동화 카드의 `token-audit` 기반 `--precheck`가 최근 7일 활성 세션·RSI 이력·위생 경고를 사전 검사해 모두 0건이면 0-토큰 스킵(`exit 1`). 활동·경고 시 `token-audit` · `MEMORY.md` 3KB · 결정 원장 중복 · Compose 정적 드리프트 · `rsi-reflect` 주간 실패 부검을 일괄 점검해 이상 시에만 보고 |
+| **멀티프로젝트 주간 토큰·원장·Compose·RSI 반성 감사** | 매주 월요일 `07:45` | `orca-optimizer` | 자동화 카드의 `token-audit` 기반 `--precheck`가 **최근 7일 활성 세션(`days: 7`)**, **경과일 무관 RSI 이력 디렉터리(`~/.local/state/gon-orca-bots/rsi`) 내 항목 존재 여부**, **위생 경고**를 사전 검사해 모두 없을 때 0-토큰 스킵(`exit 1`). 하나라도 존재하면 `token-audit` · `MEMORY.md` 3KB · 결정 원장 중복 · Compose 정적 드리프트 · `rsi-reflect` 주간 실패 부검을 일괄 점검해 이상 시에만 보고 |
 
 *(참고: [`src/automation-precheck.mjs`](./src/automation-precheck.mjs) 모듈은 주간 코드·`.project-map` 무변경 드리프트(`--mode weekly-ops-drift`)와 KRX 거래일(`--mode krx-trading-day`) 사전 검사를 담당하며, 금융 도메인 전용 평일 장전·장후 스케줄 5종 구성은 [`docs/GON_STOCK03_GUIDE.md`](./docs/GON_STOCK03_GUIDE.md)를 참조하세요.)*
 
