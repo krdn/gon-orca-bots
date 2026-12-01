@@ -567,26 +567,30 @@ STATE="$HOME/.local/state/gon-orca-bots/context-hygiene"
 AS_OF="$(date -Iseconds)"
 REPORT="$STATE/reports/scan-$(date +%Y%m%dT%H%M%S%z).json"
 
-# 1) 전체 스캔 (종료 코드: 0=정상/info, 1=warning/high, 2=오류/필수소스실패, 3=critical)
+# 1) 전체 스캔 (종료 코드: 0=정상/info, 1=warning/high, 2=오류/필수소스실패, 3=critical; --out 지정 시 stdout은 축약 요약)
 node ./src/context-hygiene.mjs scan --as-of "$AS_OF" --out "$REPORT" --compact
 
-# 2) 로컬 교체안 번들 생성 (originals/ · proposal.json · REVIEW.md, 원본 불변)
+# 2) 로컬 교체안 번들 생성 (originals/ · proposal.json · REVIEW.md, 원본 불변; 사용자 정책 사용 시 --policy 동일 지정)
 node ./src/context-hygiene.mjs propose --report "$REPORT" --out-dir "$STATE/proposals" --compact
 
-# 3) 라벨링 큐 JSONL 내보내기 (전역·네이티브·claude-mem 차단, 시크릿 레닥션)
+# 3) 라벨링 큐 JSONL 내보내기 (경로 독립 레이어 검증·전역/네이티브/claude-mem 차단·고위험 비밀 제외·시크릿 레닥션)
 node ./src/context-hygiene.mjs export-labeling-queue --report "$REPORT" --out "$STATE/queues/q.jsonl" --max 200 --compact
 
 # 4) 일일 Orca precheck 게이트 (0=새 critical/오류로 실행, 1=새 critical 없음 건너뜀)
 node ./src/context-hygiene.mjs gate --as-of "$AS_OF" --compact
+
+# 5) 알림 완료 기록 및 해소 항목 정리 (파일명 notified.json 고정, context-hygiene-notified/1)
+node ./src/context-hygiene.mjs mark-notified --report "$REPORT" --notified "$STATE/notified.json" --fingerprint "<critical-sha256>" --compact
+node ./src/context-hygiene.mjs mark-notified --report "$REPORT" --notified "$STATE/notified.json" --prune --compact
 ```
 
 ### 13.2 주요 Export
-- `DEFAULT_POLICY`, `collectSources`, `scanDocuments`, `scanClaudeMem`, `buildReport`, `buildProposals`, `exportLabelingQueue`, `evaluateGate`, `markNotified`, `main`.
+- `DEFAULT_POLICY`, `REPORT_SCHEMA`, `PROPOSAL_SCHEMA`, `LABEL_SCHEMA`, `GATE_SCHEMA`, `NOTIFIED_SCHEMA`, `collectSources`, `scanDocuments`, `scanClaudeMem`, `buildReport`, `buildProposals`, `exportLabelingQueue`, `evaluateGate`, `markNotified`, `main`.
 - 상세 규칙·가드·경로 감옥·2단계 조건부 RSI 계약은 **[`docs/plans/context-hygiene-spec.md`](./plans/context-hygiene-spec.md)** 및 **[`docs/intent/context-hygiene.md`](./intent/context-hygiene.md)**를 참조하세요.
 
 ---
 
-## 14. 전체 테스트 검증 (119종) 및 관련 문서
+## 14. 전체 테스트 검증 (125종) 및 관련 문서
 
 ```bash
 npm test

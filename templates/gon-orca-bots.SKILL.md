@@ -1,6 +1,6 @@
 ---
 name: gon-orca-bots
-description: krdn/gon-orca-bots v2.1.2 18종 실행 모듈(스택 레지스트리, 트리아지 라우팅, 의사결정 게이트, Taste 원장, 범용·금융 스칼라 평가, bwrap RSI 러너, 실패 반성·압축 게이트, 컨텍스트 정화·모순 감사, 토큰·위생 점검)과 install.mjs를 실행·점검할 때 사용한다. "멀티프로젝트 라우팅", "스택 스캔", "Docker 포트 점검", "범용 평가기", "토큰 감사", "컨텍스트 정화", "context-hygiene", "트리아지 라우터", "의사결정 게이트", "Taste Ledger", "rsi-runner", "rsi-reflect", "압축 게이트", "orca-optimizer", "gon-orca-bots" 요청 시 사용.
+description: krdn/gon-orca-bots v2.1.2 18종 실행 모듈(스택 레지스트리, 트리아지 라우팅, 의사결정 게이트, Taste 원장, 범용·금융 스칼라 평가, bwrap RSI 러너, 실패 반성·압축 게이트, 컨텍스트 정화·모순 감사, 토큰·위생 점검)과 install.mjs를 실행·점검할 때 사용한다. "멀티프로젝트 라우팅", "스택 스캔", "Docker 포트 점검", "범용 평가기", "토큰 감사", "위생 점검", "컨텍스트 정화", "context-hygiene", "트리아지 라우터", "의사결정 게이트", "취향 원장", "Taste Ledger", "RSI 등반", "rsi-runner", "rsi-reflect", "압축 게이트", "힐클라이밍", "장전 브리핑 채점", "orca-optimizer", "gon-orca-bots" 요청 시 사용.
 ---
 
 # gon-orca-bots v2.1.2 멀티프로젝트·RSI 통합 운영 스킬

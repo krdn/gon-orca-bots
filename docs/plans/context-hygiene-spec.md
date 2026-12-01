@@ -12,7 +12,7 @@
 
 | 계층군 | 대상 경로 (홈/저장소 기준) | 필수 여부 | 적용 규칙 | 최대 심각도 · 교체안 |
 | --- | --- | --- | --- | --- |
-| **① 봇 문서 · 라우팅 · 템플릿 (`docs`)** | `~/.orca/bots/*/{SOUL,MEMORY}.md`, `~/.orca/bots/*/skills/*/SKILL.md`, `~/.orca/bots/*/memory/*.md`, `~/.agents/skills/gon-orca-bots/SKILL.md`, `<repo>/profiles/gon-stock03.json`, `~/.local/opt/gon-stock03-bot/profiles/gon-stock03.json`, `<repo>/src/{triage-router,project-registry}.mjs`, `<repo>/templates/*.SOUL.md` | 봇 폴더·`SOUL`/`MEMORY`·전역 스킬·저장소 프로필·핵심 템플릿 5종 필수 | `CH001`~`CH008` | `critical` · 정책 템플릿 등록 건만 교체안 초안 |
+| **① 봇 문서 · 라우팅 · 템플릿 (`docs`)** | `~/.orca/bots/*/{SOUL,MEMORY}.md`, `~/.orca/bots/*/skills/*/SKILL.md`, `~/.orca/bots/*/memory/*.md`, `~/.agents/skills/gon-orca-bots/SKILL.md`, `<repo>/profiles/gon-stock03.json`, `~/.local/opt/gon-stock03-bot/profiles/gon-stock03.json`, `<repo>/src/{triage-router,project-registry}.mjs`, `<repo>/templates/*.SOUL.md` (`decision-arbiter.SOUL.md` 포함) | 봇 폴더·`SOUL`/`MEMORY`·전역 스킬·저장소 프로필·핵심 템플릿 5종 필수 (추가 `*.SOUL.md`·`skills/`·`memory/`·정적 `.mjs` 오류·누락·미해석 시 `complete: false`) | `CH001`~`CH008` | `critical` · 정책 템플릿 등록 건만 교체안 초안 |
 | **② 전역 지침 · 네이티브 메모리 · 저널 (`native`, `journal`)** | `~/.claude/CLAUDE.md`, `~/.claude/rules/*.md`, `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`, `~/.claude/projects/*/memory/*.md`, `~/.codex/memories/{MEMORY,memory_summary}.md`, `~/.orca/bots/*/memory/journal/*.md` | 선택 (`required: false`) | `CH001`, `CH008`만 적용 | **최대 `info` (`info_advisory`)**, `proposalKey: null` 고정 |
 | **③ `claude-mem` SQLite (`claude-mem`)** | `~/.claude-mem/claude-mem.db` (`--claude-mem-db` 재정의 가능) | 선택 (`required: false`) | `CM001`~`CM003` (`observations`, `session_summaries`만) | **최대 `info` (`info_advisory`)**, `proposalKey: null` 고정 |
 | **④ 열린 Item (`item`)** | 호출자가 전 페이지를 병합해 전달한 `--items-json <file>` | 선택 (`required: false`) | `CH009` | **최대 `info` (`info_advisory`)**, `proposalKey: null` 고정 |
@@ -32,22 +32,24 @@ context-hygiene scan --as-of <ISO8601+TZ> [--home <dir>] [--repo-root <dir>] [--
                      [--layers docs,native,claude-mem] [--claude-mem-db <file>] [--items-json <file>]
                      [--since-days 14] [--format json|md] [--out <file>] [--compact]
 
-context-hygiene propose --report <report.json> --out-dir <dir> [--home <dir>] [--repo-root <dir>] [--compact]
+context-hygiene propose --report <report.json> --out-dir <dir> [--policy <json>] [--home <dir>] [--repo-root <dir>] [--compact]
 
 context-hygiene export-labeling-queue --report <report.json> --out <jsonl> [--home <dir>] [--repo-root <dir>]
                                       [--max 200] [--compact]
 
 context-hygiene gate --as-of <ISO8601+TZ> [--home <dir>] [--repo-root <dir>] [--policy <json>]
-                     [--notified <json>] [--compact]
+                     [--notified <notified.json>] [--compact]
 
-context-hygiene mark-notified --report <report.json> --notified <json> --fingerprint <sha256>...
-                              [--home <dir>] [--compact]
+context-hygiene mark-notified --report <report.json> --notified <notified.json>
+                              (--fingerprint <sha256>... | --prune) [--home <dir>] [--compact]
 ```
 
 - `--as-of`는 타임존 오프셋(`Z` 또는 `±HH:MM`)을 포함한 유효한 ISO-8601 시각이 필수이며 누락·형식 오류 시 종료 코드 `2`로 종료한다(`gate`는 precheck Fail-Open 규약에 따라 `0`).
-- 정책 기준선은 코드 내 `DEFAULT_POLICY`에 두고 `--policy <json>`으로 전체 교체할 수 있다(`profiles/*.json`에 혼입하지 않음).
-- `apply`, `delete`, `forget` 등 변경·삭제 계열 미등록 서브커맨드는 종료 코드 `2`로 즉시 거부한다.
-- 공개 ESM Export: `DEFAULT_POLICY`, `collectSources`, `scanDocuments`, `scanClaudeMem`, `buildReport`, `buildProposals`, `exportLabelingQueue`, `evaluateGate`, `markNotified`, `main`.
+- `--since-days`는 `1~3650`, `--max`는 `1~10000` 사이의 순수 10진 양의 정수(`/^[1-9]\d*$/`)만 허용한다.
+- `scan --out <file>` 지정 시 전체 JSON/MD는 `<file>`에만 기록하고, stdout에는 `units`를 제외한 축약 요약(`schema`, `ok`, `complete`, `scanId`, `outPath`, `counts`, `unavailableSources`)만 출력한다.
+- 정책 기준선은 코드 내 `DEFAULT_POLICY`에 두고 `--policy <json>`으로 기준선(`policyVersion`·`q4Baseline.devRoles` 필수)을 재정의할 수 있다(`profiles/*.json`에 혼입하지 않음). 생략된 선택 섹션(`limits`·`claudeMem`·`proposalTemplates` 등)은 `DEFAULT_POLICY` 기본값을 상속하며, `limits` 전 항목은 양의 안전 정수 및 절대 상한(`gateMaxFileBytes <= 1048576`, `gateMaxTotalBytes <= 10485760`, `gateMaxDurationMs <= 5000`, `claudeMemSampleIdLimit <= 20`, `maxUnitChars <= 262144` 등)을 강제한다. `propose`도 `--policy <json>`을 받아 보고서의 `policySha256`과 일치할 때만 교체안을 생성한다.
+- `apply`, `delete`, `forget` 등 변경·삭제 계열 미등록 서브커맨드는 종료 코드 `2`로 즉시 거부하며, `stderr`에는 절대 경로·미등록 인자 원문을 출력하지 않는다.
+- 공개 ESM Export: `DEFAULT_POLICY`, `REPORT_SCHEMA`, `PROPOSAL_SCHEMA`, `LABEL_SCHEMA`, `GATE_SCHEMA`, `NOTIFIED_SCHEMA`, `collectSources`, `scanDocuments`, `scanClaudeMem`, `buildReport`, `buildProposals`, `exportLabelingQueue`, `evaluateGate`, `markNotified`, `main`.
 
 ### 2-2. 종료 코드 규약
 
@@ -58,17 +60,20 @@ context-hygiene mark-notified --report <report.json> --notified <json> --fingerp
 | **`2`** | 인자·설정 오류 또는 필수 소스 실패 (`critical` 없음) | 인자·입력·경로 감옥·쓰기 오류 | 미사용 |
 | **`3`** | `critical` 존재 (**필수 소스 실패와 겹쳐도 `3` 우선**, `ok: false, complete: false` 명시) | 미사용 | 미사용 |
 
-### 2-3. JSON 스키마 3종
+### 2-3. JSON 스키마 4종
 
 1. **`context-hygiene-report/1` (`scan`)**:
-   - 최상위 필드: `schema`, `ok`, `complete`, `asOf`, `scanId`, `policyVersion`, `sources`, `counts`, `findings`, `units`.
+   - 최상위 필드: `schema`, `ok`, `complete`, `asOf`, `scanId`, `policyVersion`, `policySha256`, `sources`, `counts`, `findings`, `units`.
    - `fingerprint` = `sha256(ruleId + "\0" + 홈 상대 경로 + "\0" + NFC·공백 정규화 단위 텍스트)`. 줄 번호를 포함하지 않아 줄 이동에도 불변이며, 같은 파일·규칙 내 동일 텍스트 중복 등장 시 `\0#<순번>`을 덧붙여 구분한다.
-   - `scanId` = `sha256(asOf, policyVersion, 정렬된 파일 해시 목록, claude-mem 요약)`.
+   - `scanId` = `sha256(asOf, policyVersion, policySha256, 정렬된 파일 해시 목록, claude-mem 요약)`.
    - 정렬은 `localeCompare`를 금지하고 고정 코드포인트 비교로 심각도(`critical > high > warning > info`) → 경로 → 줄 → `ruleId` → `fingerprint` 순을 강제한다. `--format md`도 안전 이스케이프와 바이트 동일성을 보장한다.
 2. **`context-hygiene-proposal/1` (`propose`)**:
-   - `<out-dir>/<scanId>/originals/<fileSha256>`(원본 바이트 사본), `proposal.json`(`approvalStatus: "pending"`, 봇 이름, 경로, 원본 파일·줄 해시, 원문, 정책 기반 교체문 또는 `null`, 근거 키), `REVIEW.md`(안전 코드 펜스 및 수동 적용·복구 절차)만 생성한다. 원본 파일은 불변이다.
+   - `<out-dir>/<scanId>/originals/<fileSha256>`(원본 바이트 사본; 기존 백업 존재 시 정규 파일 여부·SHA-256 재검증), `proposal.json`(`approvalStatus: "pending"`, `policyVersion`, `policySha256`, 봇 이름, 경로, 원본 파일·줄 해시, 원문, 대상 봇·레이어·원문 조건이 일치하는 정책 기반 교체문 또는 `null`, 근거 키), `REVIEW.md`(안전 코드 펜스 및 수동 적용·복구 절차)만 생성한다. 원본 파일은 불변이다.
 3. **`context-hygiene-label/1` (`export-labeling-queue`)**:
-   - `label: null`, `labelSource: null`, `labeledAt: null`, `incidentId: "unassigned"` 고정. finding 단위와 finding 없는 정상 단위(`candidate: null`, `units`에서 fingerprint 순 결정론 샘플링, `--max` 상한)를 함께 내보낸다. 원본 파일·줄 해시를 재검증해 불일치 행을 제외하고 제외 건수를 요약에 기록한다.
+   - `label: null`, `labelSource: null`, `labeledAt: null`, `incidentId: "unassigned"` 고정. finding 단위와 finding 없는 정상 단위(`candidate: null`, `units`에서 fingerprint 순 결정론 샘플링, `--max` 상한)를 함께 내보낸다. 파일을 열기 전에 정규화한 실제 경로에서 허용 레이어를 독립 재산정해 보고서 `layer`와 대조하고, 원본 파일·줄 해시 불일치 행 및 `PRIVATE KEY` 등 고위험 비밀 의심 행(`excludedSecretRowCount`)은 제외한다.
+4. **`context-hygiene-notified/1` (`mark-notified`)**:
+   - 최상위 필드: `schema` (`"context-hygiene-notified/1"`), `updatedAt`, `lastScanId`, `entries` (`{ [sha256]: { notifiedAt, scanId } }`).
+   - 파일명은 `notified.json`으로 고정되며, 원시 `--notified` 입력에 `..`가 있거나 기존 파일의 `schema`가 불일치하면 거부한다. `--prune`은 추가할 지문 없이 `complete: true` 보고서에서 해소된 기존 항목만 정리할 때 사용한다.
 
 ### 2-4. 경로 감옥 및 프라이버시 경계
 
@@ -105,8 +110,8 @@ context-hygiene mark-notified --report <report.json> --notified <json> --fingerp
 
 ### 3-3. `claude-mem` 규칙 (`CM001`~`CM003`, 모두 `info_advisory`)
 
-- 동적 `await import("node:sqlite")` → `new DatabaseSync(dbPath, { readOnly: true, timeout: 2000 })` → `PRAGMA query_only = 1` → `PRAGMA table_info(observations)` 필수 6열(`id`, `project`, `type`, `title`, `narrative`, `created_at_epoch`) 확인 → 허용 `SELECT` + `LIMIT` 예산만 실행한다.
-- Node 20 미지원·잠금(`DB_LOCKED`)·열 누락 시 `status: "unavailable"`만 기록하고 종료 코드를 바꾸지 않으며, `sqlite3`·Python·DB 복사로 우회하지 않는다. 결과는 건수와 최대 20개 ID만 포함한다.
+- 동적 `await import("node:sqlite")` → SQLite 파일 헤더(바이트 18/19) WAL 여부 사전 확인(정상 종료 WAL DB에 `-wal`/`-shm` 사이드카가 없으면 감옥 밖 사이드카 생성을 막기 위해 열지 않고 `status: "unavailable", reason: "INACTIVE_WAL_SIDECAR_ABSENT"` 우회) → `new DatabaseSync(dbPath, { readOnly: true, timeout: 2000 })` → `PRAGMA query_only = 1` → `PRAGMA table_info(observations)` 필수 6열(`id`, `project`, `type`, `title`, `narrative`, `created_at_epoch`) 확인 → 최신순 `ORDER BY id DESC LIMIT <limit+1>` 허용 `SELECT`만 실행한다(행 수 초과 시 `truncated: true` 표시).
+- Node 20 미지원·잠금(`DB_LOCKED`)·열 누락·비활성 WAL 사이드카 부재 시 `status: "unavailable"`만 기록하고 종료 코드를 바꾸지 않으며, `sqlite3`·Python·DB 복사로 우회하지 않는다. 결과는 건수와 최대 20개 ID만 포함한다.
 - **`CM001`**: 최근 `--since-days`일 `observations.narrative` 끝이 닫히지 않은 태그 조각(`/<\/[a-z]{1,12}$/i`, `</div>` 등 완성 태그 제외).
 - **`CM002`**: `observations.type`에 `<` 또는 `>` 포함.
 - **`CM003`**: 한 프로젝트 키에서 최근 관찰/요약에 알려진 저장소(`DEFAULT_POLICY.claudeMem.knownRepos`)가 2개 이상 등장(근사치 경보).
@@ -206,6 +211,7 @@ if [ "$SCAN_RC" -eq 1 ] || [ "$SCAN_RC" -eq 3 ]; then
 fi
 ```
 
+- `scan --out "$REPORT"`는 전체 보고서를 `$REPORT`에만 기록하고 stdout에는 `units` 없는 축약 요약(`schema`, `ok`, `complete`, `scanId`, `outPath`, `counts`, `unavailableSources`)만 출력해 에이전트 컨텍스트 비대화를 방지한다.
 - `scan`과 `propose`는 `&&`로 묶지 않고 별도 실행한다(`scan`이 문제 발견 시 종료 코드 `1`·`3`을 반환하므로 `&&`는 `propose`를 건너뜀).
 - 종료 코드 `0`이면 ⑥단계 보고를 생략하되 `sources`에 `unavailable`이 있으면 1줄로 알린다. 종료 코드 `2`는 검사 실패로 보고하며 `complete: false`이면 불완전 스캔임을 명시한다.
 - 교체안이나 소유자 판단 항목이 있으면 단일 Item(`[context-hygiene] 주간 교체안 승인`)을 재사용해 `Needs you`로 전환한다(`info` 단독은 승인 Item 미생성).
@@ -213,13 +219,18 @@ fi
 ### 6-2. 일일 `critical` 즉시 알림 자동화 (소유자 승인 후 신설)
 
 - **대상 봇 / 스케줄 / 타임아웃**: `orca-optimizer` · 매일 `08:05 KST` · 결과: 봇 Chat · precheck 제한 시간 `30초`.
-- **precheck 명령** (`gate` 자체는 `claude-mem` 미접속, 파일당 1MB·전체 10MB·5초 한도):
+- **precheck 래퍼 명령** (`gate` 자체는 `claude-mem` 미접속, 파일당 1MB·전체 10MB·5초 한도; **종료 코드 `1`과 유효한 `shouldRun: false` JSON이 함께 있을 때만 건너뛰어** 모듈 누락 크래시 `exit 1`과 구분):
 
 ```bash
 AS_OF="$(date -Iseconds)"
-node "$HOME/.local/opt/gon-orca-bots/context-hygiene.mjs" gate \
-  --as-of "$AS_OF" \
-  --compact
+set +e
+GATE_OUT="$(node "$HOME/.local/opt/gon-orca-bots/context-hygiene.mjs" gate --as-of "$AS_OF" --compact 2>/dev/null)"
+GATE_RC=$?
+set -e
+if [ "$GATE_RC" -eq 1 ] && node -e 'const d = JSON.parse(process.argv[1]); process.exit(d && d.schema === "context-hygiene-gate/1" && d.shouldRun === false ? 0 : 1);' "$GATE_OUT" 2>/dev/null; then
+  exit 1
+fi
+exit 0
 ```
 
 - **실행 순서 불변식 (`scan` 재확인 → Item → `mark-notified`)**:
