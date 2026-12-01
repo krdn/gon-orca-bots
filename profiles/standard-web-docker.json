@@ -27,7 +27,7 @@
       "(^|/)docker-compose.*\\.ya?ml$",
       "(^|/)\\.env",
       "(^|/)\\.secrets(/|$)",
-      "^(src|server|app|api)/(auth|security|payment|billing|db|database|migrations)/",
+      "^(?!(?!(?:.*/)?[Pp]rompts/).*\\.(?:mdx?|rst|MDX?|RST)$)(?!(?:.*/)?(?:README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing|LICENSE|license|NOTICE|notice|AUTHORS|authors)(?:\\.txt|\\.TXT)?$)(?:src|server|app|api)/(?:auth|security|payment|billing)/",
       "^(?!(?!(?:.*/)?[Pp]rompts/).*\\.(?:mdx?|rst|MDX?|RST)$)(?!(?:.*/)?(?:README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing|LICENSE|license|NOTICE|notice|AUTHORS|authors)(?:\\.txt|\\.TXT)?$)prisma/",
       "^(?!(?!(?:.*/)?[Pp]rompts/).*\\.(?:mdx?|rst|MDX?|RST)$)(?!(?:.*/)?(?:README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing|LICENSE|license|NOTICE|notice|AUTHORS|authors)(?:\\.txt|\\.TXT)?$)drizzle/",
       "(^|/)vite\\.config\\.",
@@ -39,7 +39,12 @@
       "\\.sql$",
       "(^|/)build\\.rs$",
       "^(?!(?!(?:.*/)?[Pp]rompts/).*\\.(?:mdx?|rst|MDX?|RST)$)(?!(?:.*/)?(?:README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing|LICENSE|license|NOTICE|notice|AUTHORS|authors)(?:\\.txt|\\.TXT)?$)(?:.*/)?(?:prisma|drizzle)/",
-      "^(?!(?:(?:.*/)?(?:tests/(?:browser|e2e)|__e2e__)|e2e)/)(?!.*\\.(?:e2e|pw)\\.[cm]?[jt]sx?$).*(?:^|/)(?:db|database|migrations)/.*\\.(?:[cm]?[jt]sx?|rs|py|go|json|ya?ml|toml)$"
+      "^(?!(?:(?:.*/)?(?:tests/(?:browser|e2e)|__e2e__)|e2e)/)(?!.*\\.(?:e2e|pw)\\.[cm]?[jt]sx?$).*(?:^|/)(?:db|database|migrations)/.*\\.(?:[cm]?[jt]sx?|rs|py|go|json|ya?ml|toml)$",
+      "^(?!(?!(?:.*/)?[Pp]rompts/).*\\.(?:mdx?|rst|MDX?|RST)$)(?!(?:.*/)?(?:README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing|LICENSE|license|NOTICE|notice|AUTHORS|authors)(?:\\.txt|\\.TXT)?$)(?:src|server|app|api)/(?:db|database|migrations)/",
+      "^(?!(?:(?:.*/)?(?:tests/(?:browser|e2e)|__e2e__)|e2e)/)(?!(?:.*/)?components/.*\\.(?:[jt]sx|s?css|vue|svelte|astro)$)(?!.*\\.(?:e2e|pw)\\.[cm]?[jt]sx?$)(?:.*/)?(?:auth(?:-[a-z0-9]+)?|security|rbac|permissions|session)/.*\\.(?:[cm]?[jt]sx?|rs|py|go)$",
+      "^(?!(?:(?:.*/)?(?:tests/(?:browser|e2e)|__e2e__)|e2e)/)(?!(?:.*/)?components/.*\\.(?:[jt]sx|s?css|vue|svelte|astro)$)(?!.*\\.(?:e2e|pw)\\.[cm]?[jt]sx?$)(?:.*/)?(?:payments?|billing)/.*\\.(?:[cm]?[jt]sx?|rs|py|go)$",
+      "^(?:.*/)?(?:auth(?:-[a-z0-9]+)?|security|payments?|billing|rbac|permissions|session|db|database)/.*(?:^|/)[Pp]rompts/.*\\.(?:mdx?|txt|MDX?|TXT)$",
+      "^(?!(?:(?:.*/)?(?:tests/(?:browser|e2e)|__e2e__)|e2e)/)(?!.*\\.(?:e2e|pw)\\.[cm]?[jt]sx?$)(?!(?:.*/)?components/).*(?:^|/)(?:auth(?:[-.][a-z0-9]+)?|authentication|session|jwt|permissions|rbac)\\.(?:[cm]?[jt]sx?|rs|py|go)$"
     ],
     "backend": [
       "^\\.github/workflows/",
