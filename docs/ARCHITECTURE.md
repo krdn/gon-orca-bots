@@ -17,7 +17,7 @@
 
 ## 2. 전체 시스템 계층 및 상호작용 구조 (v2.1 · 13봇 물리 분리 체제)
 
-시스템은 **① 전 프로젝트 공용 3봇(`생성봇 · decision-arbiter · orca-optimizer`)**, **② 비금융 전 프로젝트 범용 4봇(`dev-orchestrator · dev-core · dev-ui · dev-reviewer`, `ops: null → dev-core` 폴백)**, **③ 금융 전용 6봇(`gon-stock03-*`, `krdn/gon-stock03` 단독 고정)**, 그리고 **④ Zero-Config 스택 레지스트리 및 12종 결정론 코어 엔진(`~/.local/opt/gon-orca-bots`)**으로 물리 분리되며, 13개 모든 봇과 워커는 **순수 `Antigravity` 단일 런타임** 위에서 동작합니다.
+시스템은 **① 전 프로젝트 공용 3봇(`생성봇 · decision-arbiter · orca-optimizer`)**, **② 비금융 전 프로젝트 범용 4봇(`dev-orchestrator · dev-core · dev-ui · dev-reviewer`, `ops: null → dev-core` 폴백)**, **③ 금융 전용 6봇(`gon-stock03-*`, `krdn/gon-stock03` 단독 고정)**, 그리고 **④ Zero-Config 스택 레지스트리 및 17종 결정론 코어·RSI 엔진(`~/.local/opt/gon-orca-bots`)**으로 물리 분리되며, 13개 모든 봇과 워커는 **순수 `Antigravity` 단일 런타임** 위에서 동작합니다.
 
 > **[v2.1 멀티프로젝트 4대 안전 불변식 (Opus 5.5 × Astra 6.2 1·2차 교차 검증 반영)]**
 > 1. **물리적 군단 이원화 & 무실행(`Zero-Exec`) 오프라인 검증(`SQLX_OFFLINE=true`)**: 오직 `canonicalRepoKey === "krdn/gon-stock03"`만 금융 6봇과 `/tmp/gon-stock03-kis.lock`을 쓰며, 그 외 모든 프로젝트는 `dev-*` 범용 4봇으로 배정됩니다. `project-registry.mjs`는 심볼릭 링크를 거부하고 `--base-ref`(`git show`)로 커밋된 매니페스트만 읽으며, `buildSafeExecEnv`로 `DATABASE_URL`·토큰을 제거해 `192.168.0.5` 운영 DB 접촉을 차단합니다.
@@ -44,13 +44,13 @@ flowchart TB
         StockOnly["gon-stock03-ops & analyst\n(금융 도메인 전용 장전·장후 점검·브리핑·리플레이)"]
     end
 
-    subgraph Engine["⚙️ 계층 3: 결정론적 코어 스크립트 엔진 (src/ · 12종 · ~/.local/opt/gon-orca-bots)"]
+    subgraph Engine["⚙️ 계층 3: 결정론적 코어·RSI 스크립트 엔진 (src/ · 17종 · ~/.local/opt/gon-orca-bots)"]
         REG["project-registry.mjs\n(Zero-Exec 다중 언어 스캐너 · SQLX_OFFLINE)"]
         TR["triage-router.mjs\n(동적 프로젝트 해석 · 군단 이원화)"]
         PRE["automation-precheck.mjs & post-close-sync.mjs\n(Fail-Open 스킵 · 장후 결정론 동기화)"]
         AUD["token-audit.mjs\n(13봇 위생 · 원장 중복 감사)"]
         EH["eval-harness.mjs & universal-eval.mjs\n(0~100 스칼라 채점 + Compose 15종 정적 검증)"]
-        RSI["rsi-climber.mjs\n(Keep-or-Revert 등반 러너)"]
+        RSI["rsi-runner.mjs · rsi-program/exec/guard/climber · rsi-reflect.mjs\n(bwrap 샌드박스 무인 등반 · 2단계 평가 · 0-토큰 반성)"]
     end
 
     Owner <-->|"Needs you 원클릭 승인 / 3줄 다이제스트"| Orch
@@ -165,45 +165,50 @@ $$\text{TotalScore} = \mathbb{I}_{\text{frozen}} \cdot \mathbb{I}_{\text{hardGat
 
 ---
 
-## 6. RSI Hill Climbing (`rsi-climber.mjs`) & Goodhart's Law 4중 방어
+## 6. 무인 RSI 런타임 (`rsi-runner.mjs` · `rsi-climber.mjs` · `rsi-reflect.mjs`) & 다중 적대적 방어
+
+> [!TIP]
+> **글로벌 프론티어 5대 패턴 매핑, 적대적 교차 감사(Security Postmortem) 위협 모델, `program.md` 전체 스키마 및 단계별 실행 매뉴얼**은 **[`docs/RSI_GUIDE_AND_PLAYBOOK.md`](./RSI_GUIDE_AND_PLAYBOOK.md)**를, 복사 즉시 실행 가능한 스타터 세트는 **[`examples/rsi/`](../examples/rsi/README.md)**를 참조하세요.
 
 ```mermaid
 sequenceDiagram
-    participant C as rsi-climber.mjs
-    participant G as Git Child Worktree
-    participant F as Scope & SHA-256 Guard
-    participant E as eval-harness.mjs (Train / Holdout)
+    participant C as rsi-runner.mjs + rsi-climber.mjs
+    participant G as Linked Child Worktree (rsi/*)
+    participant F as rsi-guard.mjs & 3면 잠금
+    participant E as 2단계 분리 평가 (subject → scorer)
 
-    C->>G: 1. 브랜치 안전 확인 (main/master 실행 즉시 차단)
-    C->>E: 2. 초기 기준선 측정 (S_train0, S_holdout0) 및 SHA-256 매니페스트 고정
+    C->>G: 1. 링크 워크트리·rsi/ 브랜치 확인 및 커널 flock 배타 잠금
+    C->>E: 2. 신뢰 SHA blob 0444 스냅샷 + 기준선 측정 (Train / Holdout)
     loop 예산 범위 내 반복 (maxIterations / maxWallTimeMs / maxConsecutiveReverts)
-        C->>G: 3. 최약점(lowestComponents) 기반 단일 가설 변경 적용
-        C->>F: 4. 보호 파일 SHA-256 대조 & 허용 경로(Scope Fence) 검사
-        alt 해시 변조 또는 금지 경로 접촉
-            F-->>C: 위반 감지 (TAMPERED_FROZEN_FILES / OUT_OF_SCOPE_EDIT)
-            C->>G: git reset --hard <safeSha> && git clean -fd (즉시 Revert)
+        C->>G: 3. bwrap 샌드박스 변이 어댑터 실행 (비식별 6필드 history 전달)
+        C->>F: 4. 제어면·ignored·safeSha 변경집합·3면 잠금·Scope Fence 검사
+        alt 치명 제어면 변조 (GIT_CONTROL_TAMPERED 등)
+            F-->>C: 비복구 격리 즉시 중단 (exitCode 3, revertTo 생략)
+        else 일반 위반 (OUT_OF_SCOPE_EDIT / HEAD_MOVED_BY_MUTATOR 등)
+            F-->>C: 위반 기각 + patches/<nodeId>.patch 보존
+            C->>G: reset --hard <safeSha> + clean -ffd + ignored 백업 복원
         else 가드레일 통과
-            C->>E: 5. Train 점수 측정 (S_train)
-            alt Hard Gate 실패 또는 S_train < S_train_best + minImprovement
-                C->>G: git reset --hard <safeSha> && git clean -fd (Revert)
+            C->>E: 5. Stage 1 subject(무Git·무Holdout) → Stage 2 scorer(무워크트리·fd 3 nonce)
+            alt Hard Gate 실패, 결정론 미상승, 또는 Train 개선폭 미달
+                C->>G: REVERT (Stepping Stone 후보 패치 보존)
             else Train 유의미 개선 달성
-                C->>E: 6. 미사용 Holdout 점수 측정 (S_holdout)
-                alt S_holdout < S_holdout_best - tolerance (과적합 감지!)
-                    C->>G: git reset --hard <safeSha> && git clean -fd (HOLDOUT_REGRESSION Revert)
-                else Train 개선 & Holdout 무퇴보 검증 완료
-                    C->>G: git add -A && git commit (KEEP · 새 safeSha 승격!)
+                C->>E: 6. 미사용 Holdout 2단계 평가 (단일 + 누적 하락 검증)
+                alt Holdout 회귀 (과적합 감지!)
+                    C->>G: HOLDOUT_REGRESSION Revert
+                else 모든 검증 통과
+                    C->>G: PREPARE WAL fsync → 임시 인덱스 write-tree → 단일 CAS update-ref (KEEP)
                 end
             end
         end
     end
-    C-->>C: 7. formatAttentionDigest()로 인간 보고용 3줄 성적표 생성
+    C-->>C: 7. rsi-ledger/2 run_end 기록 및 formatAttentionDigest() 3줄 성적표 생성
 ```
 
 ### 다중 방어 및 주간 반성 진화 요약
-1. **물리적 링크 워크트리 & `bwrap` 커널 샌드박스 (`rsi-runner.mjs` · `rsi-exec.mjs`)**: 링크된 자식 워크트리(`git-dir !== git-common-dir`) 및 `rsi/` 브랜치 접두사를 강제하고, `--ro-bind / /` 아래 워크트리만 쓰기 바인드하며 `.git`·자격증명(`~/.config/gh`, `~/.ssh`, D-Bus)·런/Holdout 디렉터리를 마스킹합니다.
-2. **Git 하드닝 & TOCTOU 무결성 (`rsi-guard.mjs` · `rsi-climber.mjs`)**: `hooksPath=/dev/null`, `fsmonitor=false`, `quotePath=false`, `--no-renames -z` 기반으로 `HEAD !== safeSha` 커밋 우회(`HEAD_MOVED_BY_MUTATOR`), `.gitignore` 오염(`IGNORED_PATH_WRITE`), 제어면 변조(`GIT_CONTROL_TAMPERED`), 평가 후 변경집합 드리프트(`CHANGESET_DRIFT_AFTER_EVAL`)를 차단합니다.
-3. **신뢰 SHA 3면 프로그램 잠금 & 계통 원장 v2 (`rsi-program.mjs`)**: 신뢰 `baseSha`의 Git blob에서 `program.md`·평가기·고정 데이터를 `0444`로 스냅샷해 평가 전후 3면 해시를 검증하며, `PREPARE` → `update-ref` → `iteration` `fsync` 저널링과 Revert 패치(`patches/<nodeId>.patch`) 보존으로 DGM형 Stepping Stone(`NEAR_MISS`, `PARETO_NONDOMINATED`, `PATIENCE_PIVOT`) 복구를 지원합니다.
-4. **Train / Holdout 비식별 분리 & 무토큰 반성 루프 (`rsi-reflect.mjs`)**: 제안기 히스토리에서 Holdout 신호를 제거하고 최초 기준선 대비 누적 하락을 차단하며, 다중 원장 실패를 0-토큰 사전순 Union-Find로 군집화해 격리 Holdout 대기열과 RRSI형 압축 게이트(`SOUL_MD_HARD_GATE`, 80% 포화 1-in-1-out, 5-gram 중복 차단)로 연결합니다.
+1. **물리적 링크 워크트리 & `bwrap` 커널 샌드박스 (`rsi-runner.mjs` · `rsi-exec.mjs`)**: 링크된 자식 워크트리(`git-dir !== git-common-dir`) 및 `rsi/` 브랜치 접두사를 강제하고, 전역 Default-Deny `--tmpfs`(`$HOME` 합집합·`/tmp`·`/run`·`/var/run`·`/mnt/data/tmp`·호스트 `TMPDIR`) 위에 최소 Allowlist와 최후미 비밀 `hidePaths` 봉인 순서를 적용합니다.
+2. **Git 하드닝 & TOCTOU 무결성 (`rsi-guard.mjs` · `rsi-climber.mjs`)**: `hooksPath=/dev/null`, `fsmonitor=false`, `quotePath=false`, `--no-renames -z` 기반으로 `HEAD !== safeSha` 커밋 우회(`HEAD_MOVED_BY_MUTATOR`), `.gitignore` 오염(`IGNORED_PATH_WRITE` · 미백업 변조 시 `IGNORED_TREE_CORRUPTED`), 제어면 변조(`GIT_CONTROL_TAMPERED`), 평가 후 변경집합 드리프트(`CHANGESET_DRIFT_AFTER_EVAL`)를 차단합니다.
+3. **신뢰 SHA 3면 프로그램 잠금 · 2단계 평가 강제 · 계통 원장 v2 (`rsi-program.mjs`)**: 단일 `argv` 평가를 영구 금지(`SINGLE_COMMAND_EVAL_FORBIDDEN`)하고 `subject`(무Git·참조 파일 단위 바인드)와 `scorer`(워크트리 `--tmpfs` 비가시·fd 3 `nonce` 봉투)를 물리 분리합니다. 신뢰 `baseSha`의 Git blob `0444` 스냅샷 3면 해시를 검증하며, `PREPARE` → 단일 CAS `update-ref` → `iteration` `fsync` 저널링과 Revert 패치(`patches/<nodeId>.patch`) 보존으로 DGM형 Stepping Stone(`PARETO_NONDOMINATED`, `NEAR_MISS`, `PATIENCE_PIVOT`) 복구를 지원합니다.
+4. **Train / Holdout 비식별 분리 & 무토큰 반성 루프 (`rsi-reflect.mjs`)**: 제안기 히스토리를 허용 6필드 화이트리스트로 제한하고 최초 기준선 대비 누적 Holdout 하락을 차단하며, 다중 원장 실패를 0-토큰 사전순 Union-Find로 군집화해 격리 Holdout 대기열(`holdout-candidates.jsonl`)과 RRSI형 압축 게이트(`SOUL_MD_HARD_GATE`, 80% 포화 1-in-1-out, 5-gram 중복 차단)로 연결합니다.
 
 ---
 

@@ -1,6 +1,6 @@
 # CLI 및 프로그래밍 API 상세 레퍼런스 (`CLI_AND_API_REFERENCE.md`)
 
-`gon-orca-bots` (`v2.1.1`, 중립 배포 경로 `~/.local/opt/gon-orca-bots`)의 `src/` 디렉터리에 포함된 **12개 실행 모듈**은 모두 **독립 실행 가능한 CLI 도구(`bin`, 심볼릭 링크 `realpathSync` 호환)**이자 **다른 스크립트에서 `import`하여 사용할 수 있는 표준 Node.js ESM 모듈**입니다.
+`gon-orca-bots` (`v2.1.2`, 중립 배포 경로 `~/.local/opt/gon-orca-bots`)의 `src/` 디렉터리에 포함된 **17개 실행 모듈**은 모두 **독립 실행 가능한 CLI 도구(`package.json` `bin` 15종 + 보조 CLI/코어 라이브러리 3종 `rsi-guard`·`rsi-exec`·`rsi-program`, 심볼릭 링크 `realpathSync` 호환)**이자 **다른 스크립트에서 `import`하여 사용할 수 있는 표준 Node.js ESM 모듈**입니다.
 
 - 요구 런타임: **Node.js `>= 20.0.0`** (외부 npm 패키지 의존성 **0개** — 순수 Node 내장 모듈만 사용)
 - 선택 런타임: TypeSafe Jev CLI (`~/.local/bin/jev`, 미설치 환경에서도 `project-registry`, PR 경로 결정론 분기, `universal-eval`, `advisoryOnly` 게이트·원장 캐시, `token-audit`, `post-close-sync`는 단독 동작)
@@ -492,39 +492,40 @@ node ./src/post-close-sync.mjs --base-url http://127.0.0.1:4304 --limit 30
 
 ## 11. `rsi-runner.mjs` — 샌드박스 무인 RSI 드라이버 & 계통 원장 v2
 
-`rsi-guard.mjs`(Git 하드닝·변경집합 TOCTOU 방어), `rsi-exec.mjs`(`bwrap` 커널 샌드박스·프로세스 그룹 종료·3종 변이 어댑터), `rsi-program.mjs`(`rsi-program/1` 계약 잠금·계통 원장 v2)를 결합해 격리 링크 워크트리(`rsi/` 브랜치)에서 무인 자율 등반을 수행합니다. 원격 푸시·PR 생성·시스템 설치는 절대 수행하지 않습니다.
+`rsi-guard.mjs`(Git 하드닝·변경집합 TOCTOU 방어), `rsi-exec.mjs`(`bwrap` 커널 샌드박스·프로세스 그룹 종료·3종 변이 어댑터), `rsi-program.mjs`(`rsi-program/1` 계약 잠금·2단계 평가 강제·계통 원장 v2)를 결합해 격리 링크 워크트리(`rsi/` 브랜치)에서 무인 자율 등반을 수행합니다. **단일 `argv` 평가는 영구 금지(`SINGLE_COMMAND_EVAL_FORBIDDEN`)되며 반드시 `subject`+`scorer` 2단계 분리 형식**만 허용합니다. 원격 푸시·PR 생성·시스템 설치는 절대 수행하지 않습니다. 상세 스키마·위협 모델·복구 절차는 **[`docs/RSI_GUIDE_AND_PLAYBOOK.md`](./RSI_GUIDE_AND_PLAYBOOK.md)**, 복사 즉시 실행 스타터 예제는 **[`examples/rsi/`](../examples/rsi/README.md)**를 참조하세요.
 
 ### 11.1 CLI 서브커맨드
 
 ```bash
 # 1) 신뢰 기준 SHA의 Git blob에서 계약·평가기·고정 데이터를 0444 스냅샷으로 고정(사전 계획 확인)
-node ./src/rsi-runner.mjs lock --worktree /path/to/linked-wt --program-ref HEAD:programs/tune.md --compact
+node ./src/rsi-runner.mjs lock --worktree /path/to/linked-wt --program-ref HEAD:examples/rsi/program.example.md [--run-dir <abs>] [--compact]
 
 # 2) 커널 샌드박스(bwrap) 강제 아래 무인 Keep-or-Revert 등반 실행 (미가용 시 종료 코드 4)
-node ./src/rsi-runner.mjs run --worktree /path/to/linked-wt --program-ref HEAD:programs/tune.md --compact
+node ./src/rsi-runner.mjs run --worktree /path/to/linked-wt --program-ref HEAD:examples/rsi/program.example.md \
+  [--holdout-dir <abs>] [--max-iterations <N>] [--dry-run] [--compact]
 
-# 3) 런 디렉터리 잠금·스냅샷·패치·원장 v2 무결성 사후 재검증
-node ./src/rsi-runner.mjs verify --run-dir ~/.local/state/gon-orca-bots/rsi/<runId> --worktree /path/to/linked-wt
+# 3) 런 디렉터리 잠금·스냅샷·패치·원장 v2 무결성 사후 재검증 (lock 직후 원장 부재 검증 시 --allow-missing-ledger)
+node ./src/rsi-runner.mjs verify --run-dir ~/.local/state/gon-orca-bots/rsi/<runId> [--worktree /path/to/linked-wt] [--allow-missing-ledger] [--compact]
 
-# 4) 중단된 런의 PREPARE / iteration / run_end 저널 대비 마지막 확정 SHA 판별
-node ./src/rsi-runner.mjs recover --run-dir ~/.local/state/gon-orca-bots/rsi/<runId> --worktree /path/to/linked-wt
+# 4) 중단된 런의 PREPARE / iteration / run_end 저널 대비 마지막 확정 SHA 판별 (읽기 전용)
+node ./src/rsi-runner.mjs recover --run-dir ~/.local/state/gon-orca-bots/rsi/<runId> [--worktree /path/to/linked-wt] [--compact]
 
 # 5) 원장 v2로부터 인간 보고용 STE-KO 3줄 성적표 재생성
-node ./src/rsi-runner.mjs digest --run-dir ~/.local/state/gon-orca-bots/rsi/<runId>
+node ./src/rsi-runner.mjs digest --run-dir ~/.local/state/gon-orca-bots/rsi/<runId> [--label <이름>] [--compact]
 ```
 
 ### 11.2 종료 코드 및 핵심 Export
-- **종료 코드**: `0` 정상 종료(개선 0건 포함), `2` 계약·격리 전제 오류, `3` 보안 가드 위반 중단(`GIT_CONTROL_TAMPERED` 등), `4` 샌드박스 미가용(`--allow-unsandboxed` 미지정) 또는 복구 격리 보류(`quarantined`), `1` 기타 예외.
+- **종료 코드**: `0` 정상 종료(개선 0건·`--dry-run` 포함), `1` 전 회차 예외(`STOPPED_ERROR_BUDGET` 등) 또는 미처리 예외, `2` 계약·격리 전제·잠금·`verify` 실패, `3` 치명적 보안 가드 위반 비복구 격리 중단(`GIT_CONTROL_TAMPERED` · `SENTINEL_TAMPERED` · `EVALUATOR_RUNTIME_TAMPERED` · `IGNORED_TREE_CORRUPTED` · `WORKSPACE_RECOVERY_FAILED` · `LINGERING_MUTATION_PROCESS`), `4` 샌드박스 미가용(`--allow-unsandboxed` 미지정) 또는 복구 격리 보류(`quarantined`).
 - **주요 Export**:
-  - `rsi-guard.mjs`: `RSI_HARD_FORBIDDEN`, `computeImportClosure`, `normalizeRepoPath`, `createHardenedGit`, `collectChangeSet`, `snapshotIgnoredTree`, `snapshotGitControlFiles`, `sanitizeSubject`, `redactHistoryForProposer`, `createGuardedGitWorkspace`.
+  - `rsi-guard.mjs`: `RSI_HARD_FORBIDDEN`, `computeImportClosure`, `normalizeRepoPath`, `createHardenedGit`, `collectChangeSet`, `snapshotIgnoredTree`, `canRestoreIgnoredDiff`, `restoreIgnoredTree`, `snapshotGitControlFiles`, `sanitizeSubject`, `redactHistoryForProposer`, `createGuardedGitWorkspace`.
   - `rsi-exec.mjs`: `runBoundedProcess`, `detectSandbox`, `buildBwrapArgs`, `buildMutationEnv`, `createPatchJsonAdapter`, `createCommandAdapter`, `createAgentCliAdapter`.
-  - `rsi-program.mjs`: `parseProgramMarkdown`, `validateProgramContract`, `createProgramLock`, `verifyProgramLock`, `readRsiLedger`, `analyzeLedgerRecovery`.
+  - `rsi-program.mjs`: `parseProgramMarkdown`, `validateProgramContract`, `createProgramLock`, `verifyProgramLock`, `readRsiLedger`, `validateLedgerTransitions`, `analyzeLedgerRecovery`.
 
 ---
 
 ## 12. `rsi-reflect.mjs` — 0-토큰 실패 부검 클러스터링 · 격리 Holdout 대기열 · 압축 게이트
 
-LLM 호출 `0토큰`·네트워크 호출 `0회`로 `decision-arbiter` 원장(PR 식별 5변종 흡수), `taste-ledger.jsonl`(`aligned === false`), `rsi` 원장 v1/v2(보안 가드 위반 분리), GitHub 리뷰/CI 스냅샷을 정규화해 사전순 고정 Union-Find(Jaccard `>= 0.6`, `minSupport`, `minDistinctRefs`) 군집화·반감기 랭킹·격리 Holdout 후보 도출 및 프롬프트 비대화 차단(`evaluateCompressionGate`)을 수행합니다.
+LLM 호출 `0토큰`·네트워크 호출 `0회`로 `decision-arbiter` 원장(PR 식별 5변종 흡수), `taste-ledger.jsonl`(`aligned === false`), `rsi` 원장 v1/v2(보안 가드 위반 분리), GitHub 리뷰/CI 스냅샷을 정규화해 사전순 고정 Union-Find(Jaccard `>= 0.6`, `minSupport`, `minDistinctRefs`) 군집화·반감기 랭킹·격리 Holdout 후보 도출 및 프롬프트 비대화 차단(`evaluateCompressionGate`)을 수행합니다. 상세 운영 워크플로우는 **[`docs/RSI_GUIDE_AND_PLAYBOOK.md`](./RSI_GUIDE_AND_PLAYBOOK.md)**를 참조하세요.
 
 ### 12.1 CLI 서브커맨드
 
@@ -554,10 +555,11 @@ node ./src/rsi-reflect.mjs check-budget \
 
 ---
 
-## 13. 전체 테스트 검증 및 관련 문서
+## 13. 전체 테스트 검증 (97종) 및 관련 문서
 
 ```bash
 npm test
 ```
 
+- 실전 RSI 아키텍처·보안 위협 모델·`program.md` 완결 가이드·예제는 **[`docs/RSI_GUIDE_AND_PLAYBOOK.md`](./RSI_GUIDE_AND_PLAYBOOK.md)** 및 **[`examples/rsi/`](../examples/rsi/README.md)**를 참조하세요.
 - 역할·작업별 상세 모델 카탈로그, 2원 쿼터 버킷 구조 및 폴백 정책은 **[`docs/MODEL_SELECTION_GUIDE.md`](./MODEL_SELECTION_GUIDE.md)**를 참조하세요.
