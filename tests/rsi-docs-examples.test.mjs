@@ -265,8 +265,9 @@ test("docs-rsi-3. templates/gon-orca-bots.SKILL.md가 압축 게이트 예산(<=
   }
 });
 
-test("docs-rsi-4. docs/RSI_GUIDE_AND_PLAYBOOK.md · README.md · examples/rsi/README.md의 모든 내부 상대 링크가 실재 파일/디렉터리를 가리킨다", () => {
+test("docs-rsi-4. docs/RSI_QUICK_USAGE.md · docs/RSI_GUIDE_AND_PLAYBOOK.md · README.md · examples/rsi/README.md의 모든 내부 상대 링크가 실재 파일/디렉터리를 가리킨다", () => {
   const targetDocs = [
+    path.join(REPO_ROOT, "docs/RSI_QUICK_USAGE.md"),
     path.join(REPO_ROOT, "docs/RSI_GUIDE_AND_PLAYBOOK.md"),
     path.join(REPO_ROOT, "README.md"),
     path.join(REPO_ROOT, "examples/rsi/README.md"),
@@ -458,4 +459,61 @@ test("docs-rsi-5. examples/rsi Quickstart 배치 그대로 실제 rsi-runner.mjs
   } finally {
     await rm(tmpRoot, { recursive: true, force: true });
   }
+});
+
+test("docs-rsi-6. docs/RSI_QUICK_USAGE.md가 실제 rsi-program/1 스키마 키와 rsi-runner/rsi-reflect CLI 레시피 및 상호 링크 정합성을 충족한다", () => {
+  const quickDocPath = path.join(REPO_ROOT, "docs/RSI_QUICK_USAGE.md");
+  const quickText = readFileSync(quickDocPath, "utf8");
+
+  for (const requiredToken of [
+    "scope.allowedPatterns",
+    "scope.extraForbiddenPatterns",
+    "frozen.repoPaths",
+    "antiBloat",
+    "budget",
+    "evaluation",
+    "rsi-runner.mjs lock",
+    "rsi-runner.mjs run",
+    "--dry-run",
+    "rsi-runner.mjs verify",
+    "rsi-runner.mjs digest",
+    "rsi-runner.mjs recover",
+    "rsi-reflect.mjs summarize",
+    "--as-of",
+    "--split-salt-file",
+    "rsi-reflect.mjs check-budget",
+    "--before-file",
+    "--after-file",
+    "07:45",
+    "./RSI_GUIDE_AND_PLAYBOOK.md",
+    "../examples/rsi/README.md",
+    "../examples/rsi/pilot-web-profile/program.md",
+  ]) {
+    assert.equal(
+      quickText.includes(requiredToken),
+      true,
+      `docs/RSI_QUICK_USAGE.md에 필수 정합성 키워드('${requiredToken}')가 누락됨`
+    );
+  }
+
+  for (const nonExistentKey of ["mutablePaths", "immutablePaths"]) {
+    assert.equal(
+      quickText.includes(nonExistentKey),
+      false,
+      `docs/RSI_QUICK_USAGE.md에 실제 rsi-program/1 스키마에 없는 키('${nonExistentKey}')가 포함됨`
+    );
+  }
+
+  const readmeText = readFileSync(path.join(REPO_ROOT, "README.md"), "utf8");
+  const playbookText = readFileSync(path.join(REPO_ROOT, "docs/RSI_GUIDE_AND_PLAYBOOK.md"), "utf8");
+  assert.equal(
+    readmeText.includes("./docs/RSI_QUICK_USAGE.md"),
+    true,
+    "README.md에 ./docs/RSI_QUICK_USAGE.md 상호 링크가 누락됨"
+  );
+  assert.equal(
+    playbookText.includes("./RSI_QUICK_USAGE.md"),
+    true,
+    "docs/RSI_GUIDE_AND_PLAYBOOK.md에 ./RSI_QUICK_USAGE.md 상호 링크가 누락됨"
+  );
 });
