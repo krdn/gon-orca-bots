@@ -265,8 +265,9 @@ test("docs-rsi-3. templates/gon-orca-bots.SKILL.md가 압축 게이트 예산(<=
   }
 });
 
-test("docs-rsi-4. docs/RSI_GUIDE_AND_PLAYBOOK.md · README.md · examples/rsi/README.md의 모든 내부 상대 링크가 실재 파일/디렉터리를 가리킨다", () => {
+test("docs-rsi-4. docs/RSI_QUICK_USAGE.md · docs/RSI_GUIDE_AND_PLAYBOOK.md · README.md · examples/rsi/README.md의 모든 내부 상대 링크가 실재 파일/디렉터리를 가리킨다", () => {
   const targetDocs = [
+    path.join(REPO_ROOT, "docs/RSI_QUICK_USAGE.md"),
     path.join(REPO_ROOT, "docs/RSI_GUIDE_AND_PLAYBOOK.md"),
     path.join(REPO_ROOT, "README.md"),
     path.join(REPO_ROOT, "examples/rsi/README.md"),
@@ -458,4 +459,170 @@ test("docs-rsi-5. examples/rsi Quickstart 배치 그대로 실제 rsi-runner.mjs
   } finally {
     await rm(tmpRoot, { recursive: true, force: true });
   }
+});
+
+test("docs-rsi-6. docs/RSI_QUICK_USAGE.md의 모든 bash 코드블록이 bash -n을 통과하고 실제 스키마·명령별 필수 플래그·상호 링크 정합성을 충족한다", () => {
+  const quickDocPath = path.join(REPO_ROOT, "docs/RSI_QUICK_USAGE.md");
+  const quickText = readFileSync(quickDocPath, "utf8");
+
+  // 1) 모든 ```bash 코드블록 추출 및 bash -n 구문 유효성 검증
+  const bashBlocks = [];
+  const bashFenceRe = /^```bash[ \t]*\n([\s\S]*?)^```[ \t]*$/gm;
+  let fenceMatch;
+  while ((fenceMatch = bashFenceRe.exec(quickText.replace(/\r\n/g, "\n"))) !== null) {
+    bashBlocks.push(fenceMatch[1]);
+  }
+  assert.ok(bashBlocks.length > 0, "docs/RSI_QUICK_USAGE.md에 ```bash 코드블록이 최소 1개 이상 필요함");
+
+  for (let i = 0; i < bashBlocks.length; i += 1) {
+    const checkProc = spawnSync("bash", ["-n"], {
+      input: bashBlocks[i],
+      encoding: "utf8",
+      timeout: 10000,
+    });
+    assert.equal(
+      checkProc.status,
+      0,
+      `docs/RSI_QUICK_USAGE.md bash 코드블록 #${i + 1} 구문 오류(bash -n 실패): ${checkProc.stderr}`
+    );
+  }
+
+  // 2) 줄바꿈(\) 이어쓰기를 결합한 논리 명령 단위로 서브커맨드 + 필수 플래그 결합 검증
+  const logicalCommands = bashBlocks.flatMap((block) =>
+    block
+      .replace(/\\\n[ \t]*/g, " ")
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0 && !line.startsWith("#"))
+  );
+
+  const findMatchingCommands = (scriptName, subcommand) => {
+    const cmdRe = new RegExp(`\\b${scriptName.replace(".", "\\.")}["']?\\s+${subcommand}\\b`);
+    return logicalCommands.filter((cmd) => cmdRe.test(cmd));
+  };
+
+  /** @type {Array<{ script: string, sub: string, requiredFlags: string[] }>} */
+  const commandSpecs = [
+    { script: "rsi-runner.mjs", sub: "lock", requiredFlags: ["--worktree", "--program-ref"] },
+    {
+      script: "rsi-runner.mjs",
+      sub: "run",
+      requiredFlags: ["--worktree", "--program-ref", "--holdout-dir"],
+    },
+    { script: "rsi-runner.mjs", sub: "verify", requiredFlags: ["--run-dir", "--worktree"] },
+    { script: "rsi-runner.mjs", sub: "digest", requiredFlags: ["--run-dir"] },
+    { script: "rsi-runner.mjs", sub: "recover", requiredFlags: ["--run-dir", "--worktree"] },
+    {
+      script: "rsi-reflect.mjs",
+      sub: "summarize",
+      requiredFlags: ["--as-of", "--split-salt-file", "--out-holdout-queue"],
+    },
+    {
+      script: "rsi-reflect.mjs",
+      sub: "check-budget",
+      requiredFlags: ["--path", "--before-file", "--after-file"],
+    },
+  ];
+
+  for (const spec of commandSpecs) {
+    const matched = findMatchingCommands(spec.script, spec.sub);
+    assert.ok(
+      matched.length > 0,
+      `docs/RSI_QUICK_USAGE.md bash 블록에 '${spec.script} ${spec.sub}' 명령이 누락됨`
+    );
+    const allHaveFlags = matched.every((cmd) =>
+      spec.requiredFlags.every((flag) => new RegExp(`(?:^|\\s)${flag}(?:\\s|$)`).test(cmd))
+    );
+    assert.equal(
+      allHaveFlags,
+      true,
+      `'${spec.script} ${spec.sub}'의 모든 명령에 필수 플래그(${spec.requiredFlags.join(", ")}) 결합이 충족되어야 함: ${matched.join(" | ")}`
+    );
+  }
+
+  // run --dry-run 사전 점검 명령과 본 실행 명령 2개 이상 각각에 필수 플래그 결합 검증
+  const runCmds = findMatchingCommands("rsi-runner.mjs", "run");
+  assert.ok(
+    runCmds.length >= 2,
+    `rsi-runner.mjs run 명령은 --dry-run 및 본 실행 최소 2건 이상이어야 함(실제=${runCmds.length})`
+  );
+  assert.equal(
+    runCmds.every((cmd) =>
+      ["--worktree", "--program-ref", "--holdout-dir"].every((flag) =>
+        new RegExp(`(?:^|\\s)${flag}(?:\\s|$)`).test(cmd)
+      )
+    ),
+    true,
+    `모든 rsi-runner.mjs run 명령 각각에 --worktree/--program-ref/--holdout-dir 필수: ${runCmds.join(" | ")}`
+  );
+  assert.ok(
+    runCmds.some((cmd) => /\s--dry-run(?:\s|$)/.test(cmd)),
+    "rsi-runner.mjs run --dry-run 사전 점검 명령이 누락됨"
+  );
+  assert.ok(
+    runCmds.some((cmd) => !/\s--dry-run(?:\s|$)/.test(cmd)),
+    "rsi-runner.mjs run 본 실행 명령이 누락됨"
+  );
+
+  // check-budget 안전 임시 파일(mktemp + trap) 및 RUN_DIR 미설정 시 즉시 실패 가드 검증
+  const allBashText = bashBlocks.join("\n");
+  assert.equal(allBashText.includes("mktemp"), true, "check-budget 예제에 mktemp 사용 필요");
+  assert.equal(allBashText.includes("trap "), true, "check-budget 예제에 trap 정리 구문 필요");
+  assert.equal(
+    allBashText.includes("/tmp/before-skill.md"),
+    false,
+    "고정 경로 /tmp/before-skill.md 덮어쓰기 패턴 금지"
+  );
+  assert.equal(
+    allBashText.includes("${RUN_DIR:?"),
+    true,
+    "RUN_DIR 추출 실패/미설정 시 즉시 중단하는 : \"${RUN_DIR:?...}\" 가드 필요"
+  );
+  assert.equal(
+    allBashText.includes("${RUN_DIR:-"),
+    false,
+    "RUN_DIR 누락 시 고정 예시 경로로 폴백(${RUN_DIR:-...})하는 패턴 금지"
+  );
+
+  // 3) 실제 rsi-program/1 스키마 필드명, 경로 일반화, 상호 링크 정합성 검증
+  for (const requiredToken of [
+    "scope.allowedPatterns",
+    "scope.extraForbiddenPatterns",
+    "frozen.repoPaths",
+    "antiBloat",
+    "budget",
+    "evaluation",
+    "07:45",
+    "./RSI_GUIDE_AND_PLAYBOOK.md",
+    "./INSTALLATION_GUIDE.md",
+    "../examples/rsi/README.md",
+    "../examples/rsi/pilot-web-profile/program.md",
+  ]) {
+    assert.equal(
+      quickText.includes(requiredToken),
+      true,
+      `docs/RSI_QUICK_USAGE.md에 필수 정합성 키워드('${requiredToken}')가 누락됨`
+    );
+  }
+
+  for (const forbiddenToken of ["mutablePaths", "immutablePaths", "/home/gon"]) {
+    assert.equal(
+      quickText.includes(forbiddenToken),
+      false,
+      `docs/RSI_QUICK_USAGE.md에 금지/하드코딩 토큰('${forbiddenToken}')이 포함됨`
+    );
+  }
+
+  const readmeText = readFileSync(path.join(REPO_ROOT, "README.md"), "utf8");
+  const playbookText = readFileSync(path.join(REPO_ROOT, "docs/RSI_GUIDE_AND_PLAYBOOK.md"), "utf8");
+  assert.equal(
+    readmeText.includes("./docs/RSI_QUICK_USAGE.md"),
+    true,
+    "README.md에 ./docs/RSI_QUICK_USAGE.md 상호 링크가 누락됨"
+  );
+  assert.equal(
+    playbookText.includes("./RSI_QUICK_USAGE.md"),
+    true,
+    "docs/RSI_GUIDE_AND_PLAYBOOK.md에 ./RSI_QUICK_USAGE.md 상호 링크가 누락됨"
+  );
 });

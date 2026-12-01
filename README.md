@@ -2,7 +2,7 @@
 
 Orca 다중 에이전트 환경을 위한 **멀티프로젝트 자율 오케스트레이션 · 이종 모델 가문 교차검증 · 다중 언어(TS/Rust/Docker) 스칼라 정량 평가 · 3계층 재귀적 자가 개선(RSI) 코어 프레임워크**입니다.
 
-- **핵심 스펙**: 외부 npm 의존성 **`0개`** · 순수 Node.js(`>=20.0.0`) 실행 모듈 **`17종`** (`package.json` CLI `bin` `15종`) · 단위/통합/적대적 보안/E2E 테스트 **`97종`** (`13개` 스위트) · 상시 유휴 토큰 **`0`**
+- **핵심 스펙**: 외부 npm 의존성 **`0개`** · 순수 Node.js(`>=20.0.0`) 실행 모듈 **`17종`** (`package.json` CLI `bin` `15종`) · 단위/통합/적대적 보안/E2E 테스트 **`105종`** (`14개` 스위트) · 상시 유휴 토큰 **`0`**
 - **단일 런타임 · 이종 가문 · 원클릭 배포**: 전원 `Antigravity` 단일 런타임 위에서 `Google Gemini 4`(공유 버킷) ↔ `Anthropic Claude 5.5`(독립 3P 버킷) 반전 감사를 강제하며, 다중 계정(`$HOME`) 멱등 부트스트랩 설치·진단기([`scripts/install.mjs`](./scripts/install.mjs))로 어느 Linux·macOS 장비에서도 즉시 배포할 수 있습니다.
 
 ### 6대 핵심 기둥
@@ -88,7 +88,7 @@ flowchart LR
 
 ## 2. 실전 3계층 재귀적 자가 개선 (RSI) & 0-토큰 반성 아키텍처
 
-`gon-orca-bots`는 고정된 파운데이션 모델 가중치(Frozen Weights) 위에서 타깃 코드·라우팅 프로파일·파라미터·`SKILL.md`·검증 하네스를 정량 스칼라 지표로 자율 진화시키는 **실무형 하네스 엔지니어링 RSI**를 구현합니다. 상세 위협 모델·`rsi-program/1` 계약 스키마·종료 코드 매뉴얼은 **[`docs/RSI_GUIDE_AND_PLAYBOOK.md`](./docs/RSI_GUIDE_AND_PLAYBOOK.md)**를 참조하세요.
+`gon-orca-bots`는 고정된 파운데이션 모델 가중치(Frozen Weights) 위에서 타깃 코드·라우팅 프로파일·파라미터·`SKILL.md`·검증 하네스를 정량 스칼라 지표로 자율 진화시키는 **실무형 하네스 엔지니어링 RSI**를 구현합니다. 일상 복붙 프롬프트·표준 CLI 레시피는 **[`docs/RSI_QUICK_USAGE.md`](./docs/RSI_QUICK_USAGE.md)**, 상세 위협 모델·`rsi-program/1` 계약 스키마·종료 코드 매뉴얼은 **[`docs/RSI_GUIDE_AND_PLAYBOOK.md`](./docs/RSI_GUIDE_AND_PLAYBOOK.md)**를 참조하세요.
 
 ### 글로벌 5대 프론티어 패턴 반영 요약
 
@@ -102,7 +102,7 @@ flowchart LR
 
 ### 3계층 RSI 운영 루프
 
-1. **Layer 1 — Inner Loop ([`rsi-runner.mjs`](./src/rsi-runner.mjs) 무인 등반)**: 링크 자식 워크트리(`rsi/*` 브랜치)에서 `bwrap` 커널 격리 변이 어댑터(`patch-json` / `command` / `agent-cli`)를 실행하고, 2단계 분리 평가(`Train` 개선 및 계약 내 `evaluation.holdout` 구성 시 회차·누적 하락폭이 `budget.holdoutTolerance`·`budget.cumulativeHoldoutTolerance` 이내 — 기본값 모두 `0`이므로 기본 설정 시 비회귀 강제, 양수 설정 시 해당 허용치 이내 하락 허용)와 결정론적 점수 이득(`evaluation.requireDeterministicGain: true` 기본값 · 계약에서 `false` 해제 가능, `> 0` 순증 필수) 조건을 모두 충족한 변경만 `KEEP`(단일 CAS 커밋 승격)합니다. 하나라도 위반하면 즉시 `git reset --hard`로 `safeSha`에 원복(`REVERT`)하며 기각 패치는 아카이브에 보존합니다.
+1. **Layer 1 — Inner Loop ([`rsi-runner.mjs`](./src/rsi-runner.mjs) 무인 등반)**: 링크 자식 워크트리(`rsi/*` 브랜치)에서 `bwrap` 커널 격리 변이 어댑터(`patch-json` / `command` / `agent-cli`)를 실행하고, 2단계 분리 평가(`Train` 개선 및 계약 내 `evaluation.holdout` 구성 시 회차·누적 하락폭이 `budget.holdoutTolerance`(기본값 `0`)·`budget.cumulativeHoldoutTolerance`(생략 시 `budget.holdoutTolerance` 상속 — 둘 다 생략 시 모두 `0`으로 비회귀 강제, 회차 허용치만 양수로 지정하면 누적 허용치도 해당 값을 따름) 이내)와 결정론적 점수 이득(`evaluation.requireDeterministicGain: true` 기본값 · 계약에서 `false` 해제 가능, `> 0` 순증 필수) 조건을 모두 충족한 변경만 `KEEP`(단일 CAS 커밋 승격)합니다. 하나라도 위반하면 즉시 `git reset --hard`로 `safeSha`에 원복(`REVERT`)하며 기각 패치는 아카이브에 보존합니다.
 2. **Layer 2 — Middle Loop ([`rsi-reflect.mjs`](./src/rsi-reflect.mjs) 주간 실패 부검·Holdout 대기열·압축 게이트)**: `decision-arbiter` 원장(PR 식별 5변종)·`taste-ledger.jsonl`·`rsi` 원장(보안 가드 위반 9종은 `securityClusters`로 분리)·GitHub 리뷰/CI 스냅샷을 0-토큰 결정론 군집화해 격리 대기열(`holdout-candidates.jsonl`, 소유자 승인 전 봉인 승격 금지)과 `check-budget` RRSI 압축 게이트로 연결합니다.
 3. **Layer 3 — Outer Loop (`rsi-ledger/2` DGM 계통수·패치 아카이브)**: `run_end.branchSuggestions`와 `patches/<nodeId>.patch`를 토대로 유망 Stepping Stone에서 새 자식 워크트리를 분기해 후속 등반을 이어가며, `verify` 통과 및 실증 개선이 입증된 최종 결과만 `orca-optimizer`가 Draft PR로 제안하고 `dev-reviewer`가 이종 가문 감사합니다.
 
@@ -117,6 +117,7 @@ flowchart LR
 
 | 실증 케이스 | 실행 조건 및 격리 검증 | 실측 점수 개선 결과 |
 | --- | --- | --- |
+| **실전 파일럿 등반 — `standard-web-docker` 라우팅 프로파일** ([`examples/rsi/pilot-web-profile/program.md`](./examples/rsi/pilot-web-profile/program.md), PR #5 `master` 병합) | `bwrap` 커널 샌드박스 + `patch-json` 무네트워크 + `subject`/`scorer` 2단계 분리 + 5차 이종 교차 감사 (`profiles/standard-web-docker.json`, `rsi-runner verify` `ok: true`) | **`Git 공개 Train 144건 52.78 → 100.0`** (원시 `52.7778 → 100`, `KEEP 4 / REVERT 0`) / **`로컬 봉인 Holdout 20건 50.0 → 100.0`** *(저장소 외부 비공개 봉인 세트 기준)* |
 | **Quickstart 스타터 등반 E2E** ([`examples/rsi/`](./examples/rsi/README.md)) | `bwrap` 커널 샌드박스 + `patch-json` 무네트워크 + `subject`/`scorer` 2단계 분리 ([`tests/rsi-docs-examples.test.mjs`](./tests/rsi-docs-examples.test.mjs) `docs-rsi-5` 자동 E2E 검증, `lock → run → verify(ok: true) → digest`) | **`Train 80.3 → 99.08`** / **`Holdout 77.28 → 98.90`** (`KEEP 1건`, 원시값 `99.076` / `98.896`) |
 
 ---
@@ -127,6 +128,7 @@ flowchart LR
 | --- | --- |
 | 📦 **[신규 시스템 전체 설치 및 부트스트랩 가이드 (`docs/INSTALLATION_GUIDE.md`)](./docs/INSTALLATION_GUIDE.md)** | 새 PC·서버 최초 설치, `scripts/install.mjs` 멱등 부트스트랩, 봇 생성·`SOUL.md` 주입, `doctor` 진단 |
 | 📐 **[아키텍처 및 핵심 설계 명세 (`docs/ARCHITECTURE.md`)](./docs/ARCHITECTURE.md)** | HOTL 4대 운영 철학, 판단(System One) vs 결정(코드 진리표) 분리, `eval-harness` 수식, 컨텍스트 위생 규약 |
+| ⚡ **[RSI 실전 빠른 사용 가이드 (`docs/RSI_QUICK_USAGE.md`)](./docs/RSI_QUICK_USAGE.md)** | Orca 채팅 복붙 프롬프트 3종, 신규 프로젝트 3가지 준비물, `rsi-runner`/`rsi-reflect` 표준 CLI 복붙 레시피, 주간 반성·타깃 기준 |
 | 🔄 **[실전 RSI 종합 가이드 · 보안 위협 모델 · 운영 플레이북 (`docs/RSI_GUIDE_AND_PLAYBOOK.md`)](./docs/RSI_GUIDE_AND_PLAYBOOK.md)** | 글로벌 5대 패턴, 적대적 감사 4대 위협 원장, `rsi-program/1` 전체 스키마, `rsi-runner`/`rsi-reflect` CLI 및 복구 매뉴얼 |
 | 🧪 **[복사 즉시 실행 RSI 스타터 예제 세트 (`examples/rsi/README.md`)](./examples/rsi/README.md)** | `program.example.md` · `propose-weights-patch.mjs` · 2단계 `run-subject.mjs`/`score-subject.mjs` 5분 로컬 Quickstart |
 | 🛠️ **[CLI 및 프로그래밍 API 상세 레퍼런스 (`docs/CLI_AND_API_REFERENCE.md`)](./docs/CLI_AND_API_REFERENCE.md)** | 17종 실행 모듈의 전체 CLI 서브커맨드·플래그, 입출력 JSON 스키마, 종료 코드 및 Node.js ESM Export 명세 |
@@ -136,7 +138,7 @@ flowchart LR
 
 ---
 
-## 4. 디렉터리 및 17종 실행 모듈 · 10종 템플릿 · 97종 테스트 구조
+## 4. 디렉터리 및 17종 실행 모듈 · 10종 템플릿 · 105종 테스트 구조
 
 ```text
 gon-orca-bots/
@@ -144,22 +146,24 @@ gon-orca-bots/
 ├── package.json                           # ESM 패키지 · 15종 CLI(bin) · install/doctor/test 스크립트 (외부 의존성 0개)
 ├── scripts/
 │   └── install.mjs                        # 다중 계정($HOME) 멱등 부트스트랩 설치 · SOUL/스킬 주입 · doctor 진단기
-├── docs/                                  # 종합 설계·설치·RSI·CLI/API·온보딩·금융·모델 가이드 (7종)
+├── docs/                                  # 종합 설계·설치·RSI 빠른/종합·CLI/API·온보딩·금융·모델 가이드 (8종)
 │   ├── INSTALLATION_GUIDE.md              # 신규 시스템 전체 설치 및 부트스트랩 가이드
 │   ├── ARCHITECTURE.md                    # 4대 철학 · 결정론 진리표 · 평가 수식 · 컨텍스트 위생 설계 명세
+│   ├── RSI_QUICK_USAGE.md                 # RSI 실전 빠른 사용 가이드 (복붙 프롬프트 · 3가지 준비물 · 표준 CLI 레시피)
 │   ├── RSI_GUIDE_AND_PLAYBOOK.md          # 실전 RSI 종합 가이드 · 적대적 위협 모델 · 운영 플레이북
 │   ├── CLI_AND_API_REFERENCE.md           # 17종 실행 모듈 CLI 옵션 및 ESM API 상세 레퍼런스
 │   ├── ONBOARDING_AND_PLAYBOOK.md         # 신규 프로젝트 온보딩 및 4대 실전 운영 시나리오
 │   ├── GON_STOCK03_GUIDE.md               # gon-stock03 금융 도메인 실전 적용 매뉴얼
 │   └── MODEL_SELECTION_GUIDE.md           # Antigravity 현역 19종 모델 분석 · 2원 쿼터 · 역할별 선택 기준
 ├── examples/
-│   └── rsi/                               # 복사 즉시 실행 RSI 스타터 예제 세트 (5분 Quickstart)
+│   └── rsi/                               # 복사 즉시 실행 RSI 스타터 및 실전 파일럿 예제 세트
 │       ├── README.md                      # 스타터 구조 설명 및 단계별 로컬 E2E 가이드
 │       ├── program.example.md             # rsi-program/1 표준 계약 예제 (2단계 subject+scorer · patch-json)
 │       ├── propose-weights-patch.mjs      # 무네트워크 순수 Node.js patch-json 변이 제안기 예제
-│       └── eval/
-│           ├── run-subject.mjs            # Stage 1 subject: 읽기 전용 워크트리 후보 실행 (무Git·무Holdout)
-│           └── score-subject.mjs          # Stage 2 scorer: 무워크트리 격리 채점 및 단일 JSON 출력
+│       ├── eval/
+│       │   ├── run-subject.mjs            # Stage 1 subject: 읽기 전용 워크트리 후보 실행 (무Git·무Holdout)
+│       │   └── score-subject.mjs          # Stage 2 scorer: 무워크트리 격리 채점 및 단일 JSON 출력
+│       └── pilot-web-profile/             # PR #5 실전 등반 완료 예제 (program.md · proposer · eval · train 144건)
 ├── profiles/                              # 도메인·규모별 트리아지 및 RSI 가드레일 프로파일 (4종)
 │   ├── standard-web-docker.json           # React/Next + Docker + 운영 서버 배포형 표준 풀스택 프로파일
 │   ├── minimal-3bot.json                  # CLI · 라이브러리 · 소형 백엔드 3봇 경량 프로파일
@@ -194,7 +198,7 @@ gon-orca-bots/
 │   ├── multi-bot-factory.SKILL.md         # 다중 봇 팩토리 토폴로지 설계·온보딩 스킬
 │   ├── pr-review-checklist.SKILL.md       # 범용 TS/Rust/SQL/Docker PR 감사 체크리스트 스킬
 │   └── bug-reproduction.SKILL.md          # 최소 재현 테스트 선행 디버깅 스킬
-└── tests/                                 # 단위 · 통합 · 적대적 보안 · E2E 테스트 스위트 (13파일 · 총 97종)
+└── tests/                                 # 단위 · 통합 · 적대적 보안 · E2E 테스트 스위트 (14파일 · 총 105종)
     ├── install-bootstrap.test.mjs         # 임시 HOME 2회 멱등 설치 · bot.json 매핑 · ARBITER 폐포 검증 (4종)
     ├── v2-multi-project.test.mjs          # 4종 표기 · 슬러그 보안 · 복합 스택 · 군단 매핑 · Compose 15종 검증 (9종)
     ├── triage-router.test.mjs             # 라우터 · 프로파일 · 미분류 Fail-Safe · Gemini<->Claude 분기 (17종)
@@ -203,7 +207,8 @@ gon-orca-bots/
     ├── rsi-adversarial.test.mjs           # 적대적 Git 커밋 우회 · TOCTOU · ignored 오염 · 제어면 변조 격리 (12종)
     ├── rsi-runner.test.mjs                # 2단계 평가 강제 · fd 3 nonce · bwrap 무Git 격리 · CAS · recover (9종)
     ├── rsi-reflect.test.mjs               # 0-토큰 결정론 군집 · Holdout 대기열 · RRSI 압축 게이트 (4종)
-    ├── rsi-docs-examples.test.mjs         # 스타터 예제 계약/평가 · rsi-runner E2E · SKILL 압축 · 상대 링크 (5종)
+    ├── rsi-docs-examples.test.mjs         # 스타터 예제 계약/평가 · rsi-runner E2E · SKILL 압축 · 문서 링크/CLI 정합성 (6종)
+    ├── pilot-routing-parity.test.mjs      # standard-web-docker 실전 RSI 등반 채점기·라우터 동치 및 경계 반례 검증 (7종)
     ├── automation-precheck.test.mjs       # KRX 휴장일 & 주간 드리프트 Fail-Open 사전 검사 (4종)
     ├── gon-stock03-eval.test.mjs          # gon-stock03 브리핑 · 리플레이 · RSI 통합 (3종)
     ├── post-close-sync.test.mjs           # 장후 결정론 동기화 상태 · 에스컬레이션 (3종)
@@ -214,7 +219,7 @@ gon-orca-bots/
 
 ## 5. 빠른 시작 & 핵심 CLI 레시피 (Quick Start)
 
-### ① 부트스트랩 설치 · 상태 진단 · 전체 97종 테스트
+### ① 부트스트랩 설치 · 상태 진단 · 전체 105종 테스트
 
 ```bash
 # 로컬 런타임(~/.local/opt/gon-orca-bots, ~/.local/opt/decision-arbiter) 및 전역 스킬 멱등 설치
@@ -223,7 +228,7 @@ npm --prefix ~/orca/projects/gon-orca-bots run install:system
 # 읽기 전용 설치 정합성·심볼릭 링크·17종 모듈 해시·봇 상태 진단
 npm --prefix ~/orca/projects/gon-orca-bots run doctor
 
-# 전체 97종 단위·통합·적대적 보안·E2E 테스트 실행 (외부 npm 패키지 불필요)
+# 전체 105종 단위·통합·적대적 보안·E2E 테스트 실행 (외부 npm 패키지 불필요)
 npm --prefix ~/orca/projects/gon-orca-bots test
 ```
 

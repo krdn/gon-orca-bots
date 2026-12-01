@@ -3,6 +3,7 @@
 이 문서는 **`krdn/gon-orca-bots`**의 자율 재귀적 자기개선(RSI, Recursive Self-Improvement) 런타임(**[`rsi-runner.mjs`](../src/rsi-runner.mjs)** · **[`rsi-program.mjs`](../src/rsi-program.mjs)** · **[`rsi-exec.mjs`](../src/rsi-exec.mjs)** · **[`rsi-guard.mjs`](../src/rsi-guard.mjs)** · **[`rsi-climber.mjs`](../src/rsi-climber.mjs)** · **[`rsi-reflect.mjs`](../src/rsi-reflect.mjs)**)을 소유자와 에이전트 봇 모두가 완벽히 이해하고 안전하게 실행하기 위한 **단일 종합 기준서**입니다.
 
 - **핵심 철학**: 프롬프트 권고가 아니라 **Linux 커널 샌드박스(`bwrap`) · 하드닝 Git · 3면 해시 잠금 · 2단계 분리 평가(`subject` + `scorer`) · 0-토큰 결정론 반성**으로 경계를 강제합니다.
+- **빠른 사용 요약본**: 자연어 지시 프롬프트·3가지 준비물·표준 CLI 복붙 레시피만 빠르게 보려면 **[`docs/RSI_QUICK_USAGE.md`](./RSI_QUICK_USAGE.md)**를 먼저 열어 보세요.
 - **즉시 실행 예제**: 복사해서 5분 만에 로컬 검증할 수 있는 스타터 세트는 **[`examples/rsi/`](../examples/rsi/README.md)**에 있습니다.
 - **관련 문서**: [아키텍처 명세](./ARCHITECTURE.md) · [CLI/API 레퍼런스](./CLI_AND_API_REFERENCE.md) · [온보딩 플레이북](./ONBOARDING_AND_PLAYBOOK.md) · [설치 가이드](./INSTALLATION_GUIDE.md)
 
