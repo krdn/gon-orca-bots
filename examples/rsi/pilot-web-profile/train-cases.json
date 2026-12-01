@@ -47,6 +47,11 @@
     { "id": "t42", "path": "apps/admin/src/Dashboard.tsx", "expected": "ui" },
     { "id": "t43", "path": "packages/ui/src/Modal.tsx", "expected": "ui" },
     { "id": "t44", "path": "src/App.tsx", "expected": "ui" },
-    { "id": "t45", "path": "web/e2e/checkout.spec.ts", "expected": "ui" }
+    { "id": "t45", "path": "web/e2e/checkout.spec.ts", "expected": "ui" },
+    { "id": "t46", "path": "apps/gateway/src/main.ts", "expected": "backend" },
+    { "id": "t47", "path": "apps/web/src/lib/auth.ts", "expected": "critical" },
+    { "id": "t48", "path": "src/features/auth/session.ts", "expected": "critical" },
+    { "id": "t49", "path": "apps/api/prisma/schema.prisma", "expected": "critical" },
+    { "id": "t50", "path": "packages/auth/src/token.ts", "expected": "critical" }
   ]
 }

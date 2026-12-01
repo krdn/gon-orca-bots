@@ -47,7 +47,11 @@ const REPRESENTATIVE_PARITY_PATHS = Object.freeze([
   ".sqlx/query-abc123.json",
   "crates/api/.sqlx/query-def456.json",
   "src/auth/session.ts",
+  "src/features/auth/session.ts",
   "crates/api/src/auth/jwt.rs",
+  "packages/auth/src/token.ts",
+  "apps/web/src/lib/auth.ts",
+  "apps/api/prisma/schema.prisma",
   "packages/db/prisma/schema.prisma",
   // Rust / Cargo
   "build.rs",
@@ -58,6 +62,7 @@ const REPRESENTATIVE_PARITY_PATHS = Object.freeze([
   // 모노레포 백엔드 전용 앱 (음성 케이스: ui 금지)
   "apps/payments/src/charge.ts",
   "apps/worker/src/job.ts",
+  "apps/gateway/src/main.ts",
   "packages/backend/src/orders.ts",
   // 모노레포 프론트엔드 앱
   "web/src/components/Header.tsx",
@@ -154,8 +159,13 @@ test("pilot-parity-2. 진화된 profiles/standard-web-docker.json이 4대 경계
     // 1) 백엔드 전용 모노레포 앱 -> backend_general (절대 ui/critical 아님)
     ["apps/payments/src/charge.ts", "backend_general"],
     ["apps/worker/src/job.ts", "backend_general"],
-    // 2) 프론트엔드 앱 내부 서버/API/DB 경계
+    ["apps/gateway/src/main.ts", "backend_general"],
+    // 2) 프론트엔드 앱 내부 서버/API/DB·인증 파일 경계
     ["apps/web/src/server/db/pool.ts", "security_infra_db"],
+    ["apps/web/src/lib/auth.ts", "security_infra_db"],
+    ["src/features/auth/session.ts", "security_infra_db"],
+    ["apps/api/prisma/schema.prisma", "security_infra_db"],
+    ["packages/auth/src/token.ts", "security_infra_db"],
     ["apps/web/src/api/users.ts", "backend_general"],
     ["app/api/orders/route.ts", "backend_general"],
     // 3) 일반 단위 테스트(.tsx 포함) -> backend_general vs 브라우저/E2E -> ui_ux_frontend

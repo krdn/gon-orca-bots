@@ -65,14 +65,17 @@ const MUTATION_STAGES = Object.freeze([
         "(^|/)compose(?:[-.][^/]+)?\\.ya?ml$",
         `${NOT_DOC}.*(?:^|/)\\.sqlx/`,
         `${NOT_DOC}.*(?:^|/)(?:prisma|drizzle)/`,
+        "\\.prisma$",
         "(^|/)build\\.rs$",
         "(^|/)(?:\\.cargo/config\\.toml|rust-toolchain(?:\\.toml)?)$",
         `${NOT_DOC}.*(?:^|/)(?:auth|security|crypto|payment|billing|db|database|migrations)/`,
+        `${NOT_DOC}.*(?:^|/)(?:auth|security|crypto|payment|billing)\\.(?:[cm]?[jt]sx?|rs|py|go|sql)$`,
         "(^|/)middleware\\.(?:[cm]?[jt]s)$",
       ]);
       next.pathRules.designAudit = mergeUniquePatterns(next.pathRules.designAudit, [
         "(^|/)compose(?:[-.][^/]+)?\\.ya?ml$",
         "(^|/)migrations/.*\\.sql$",
+        "\\.prisma$",
       ]);
       return next;
     },

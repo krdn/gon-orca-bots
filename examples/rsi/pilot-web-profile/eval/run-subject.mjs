@@ -73,8 +73,10 @@ export function loadAndValidateProfile(worktreeDir, split = "train") {
         throw new Error(`pathRules.${group}[${idx}] 패턴이 비어 있거나 문자열이 아닙니다.`);
       }
       // 정규식 컴파일 검증
-      // eslint-disable-next-line no-new
-      new RegExp(pattern);
+      const compiled = new RegExp(pattern);
+      if (!(compiled instanceof RegExp)) {
+        throw new Error(`pathRules.${group}[${idx}] 정규식 컴파일 실패`);
+      }
       return pattern;
     });
   }
