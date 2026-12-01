@@ -49,13 +49,19 @@ const SCORER_TO_ROUTER_DOMAIN = Object.freeze({
   docs: "docs_chore",
 });
 
-/** 추가 경계·음성 반례 (3차 감사 B1/M1/m1~m4 전수 포함) */
+/** 추가 경계·음성 반례 (3·4차 감사 M1/M2/Astra Major 1/m1~m5 전수 포함) */
 const EXTRA_BOUNDARY_CASES = Object.freeze([
   ["src/security/prompts/policy.mdx", "security_infra_db"],
   ["app/billing/prompts/refund.md", "security_infra_db"],
   ["server/security/prompts/policy.md", "security_infra_db"],
+  ["src/auth/prompts.md", "security_infra_db"],
   ["src/lib/e2e/session.ts", "security_infra_db"],
   ["apps/web/src/lib/auth.tsx", "security_infra_db"],
+  ["packages/redis-client/src/hooks/cache.ts", "backend_general"],
+  ["packages/api-client/src/hooks/fetch.ts", "backend_general"],
+  ["packages/kis-client/src/hooks/order.ts", "backend_general"],
+  ["apps/nest-app/src/hooks/guard.ts", "backend_general"],
+  ["apps/payment-app/src/hooks/pay.ts", "backend_general"],
   ["app/license.go", "backend_general"],
   ["src/app/authors.cjs", "ui_ux_frontend"],
   ["app/public.txt", "ui_ux_frontend"],
@@ -66,6 +72,7 @@ const EXTRA_BOUNDARY_CASES = Object.freeze([
   ["hooks/pre-commit.mjs", "backend_general"],
   [".github/actions/pages/index.js", "backend_general"],
   ["docs/prompts/guide.md", "docs_chore"],
+  ["src/security/README.md", "docs_chore"],
   ["src/components/README.MD", "docs_chore"],
   ["server/README.TXT", "docs_chore"],
   ["prisma/README.RST", "docs_chore"],
@@ -301,8 +308,8 @@ test("pilot-parity-6. score-routing.mjs는 비정상 캡처(truncated 포함)·0
       assert.equal(res.hardGatesPassed, false);
     }
 
-    // 2) critical / ui / docs 중 어느 하나라도 0건인 데이터셋 거부
-    for (const missingDomain of ["critical", "ui", "docs"]) {
+    // 2) critical / backend / ui / docs 중 어느 하나라도 0건인 데이터셋 거부
+    for (const missingDomain of ["critical", "backend", "ui", "docs"]) {
       const subset = balancedCases.filter((c) => c.expected !== missingDomain);
       const zeroDomainRes = evaluateRoutingCapture(
         { exitCode: 0, signal: null, timedOut: false, truncated: false, stdout: validStdout },
@@ -311,6 +318,30 @@ test("pilot-parity-6. score-routing.mjs는 비정상 캡처(truncated 포함)·0
       assert.equal(zeroDomainRes.hardGatesPassed, false, `${missingDomain} 0건 거부 실패`);
       assert.equal(zeroDomainRes.totalScore, 0);
     }
+
+    // 2-b) designAudit에 잘못된 정규식 포함 시 컴파일 실패 거부
+    const badDesignAuditRes = evaluateRoutingCapture(
+      {
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        truncated: false,
+        stdout: JSON.stringify({
+          ok: true,
+          project: "standard-web-docker",
+          pathRules: {
+            critical: ["(^|/)Dockerfile"],
+            backend: ["^server/"],
+            ui: ["^src/components/"],
+            designAudit: ["[invalid-regex"],
+          },
+        }),
+      },
+      balancedCases
+    );
+    assert.equal(badDesignAuditRes.hardGatesPassed, false);
+    assert.equal(badDesignAuditRes.totalScore, 0);
+    assert.equal(badDesignAuditRes.deterministicScore, 0);
 
     // 3) 261자 패턴 길이 초과 거부
     const pattern261 = `^src/${"a".repeat(256)}`;
