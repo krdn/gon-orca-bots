@@ -46,9 +46,15 @@
     "backend": [
       "^\\.github/workflows/",
       "(^|/)package(-lock)?\\.json$",
-      "^(server|api|shared|lib|scripts)/",
-      "^tests/(?!browser/|e2e/).*\\.(test|spec)\\.",
-      "(^|/)tsconfig.*\\.json$"
+      "^(?!(?!.*(?:^|/)prompts/).*\\.(?:md|mdx|rst)$)(?!(?:.*/)?(?:README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing|LICENSE|license|NOTICE|notice|AUTHORS|authors)(?:\\.(?:md|mdx|txt|rst))?$)(?:server|api|shared|lib|scripts)/",
+      "^(?!(?:.*/)?(?:tests/(?:browser|e2e)|browser|e2e|playwright)/)(?:(?:.*/)?(?:__tests__|tests)/.*\\.(?:ts|tsx|js|jsx|mjs|cjs)$|.*\\.(?:test|spec)\\.(?:ts|tsx|js|jsx|mjs|cjs)$)",
+      "(^|/)tsconfig.*\\.json$",
+      "(^|/)Cargo\\.(?:toml|lock)$",
+      "\\.rs$",
+      "(^|/)(?:CMakeLists|requirements(?:-[^/]+)?|allowlist|constraints)\\.txt$",
+      "^(?:(?:apps|packages|services)/[^/]+/)?(?:src/|app/|src/app/)?(?:server|api|actions|trpc|jobs|workers|grpc)/(?:prompts/.*\\.(?:md|mdx)$|.*\\.(?:[cm]?[jt]sx?|rs|py|go|sh|json|ya?ml)$)",
+      "^(?!(?:.*/)?(?:tests/(?:browser|e2e)|e2e|playwright)/).*(?:^|/)actions\\.(?:ts|js|mjs)$",
+      "^(?!(?!.*(?:^|/)prompts/).*\\.(?:md|mdx|rst)$)(?!(?:.*/)?(?:README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing|LICENSE|license|NOTICE|notice|AUTHORS|authors)(?:\\.(?:md|mdx|txt|rst))?$)apps/(?:api|server|worker|workers|gateway|payments|billing)/"
     ],
     "ui": [
       "^(src/pages|src/components|src/app|app|pages|components)/",
