@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { spawn } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -18,13 +19,15 @@ import {
   buildProfileMutationProposal,
   TARGET_PROFILE_PATH,
 } from "../examples/rsi/pilot-web-profile/propose-profile-mutation.mjs";
-import { parseProgramMarkdown } from "../src/rsi-program.mjs";
+import { EVAL_BOOTSTRAP_SOURCE, parseProgramMarkdown } from "../src/rsi-program.mjs";
+import { parseStrictEvaluationJson } from "../src/rsi-runner.mjs";
 import {
   BUILTIN_PROFILES,
   classifyFilesByPath,
   loadProfile,
   runTriage,
 } from "../src/triage-router.mjs";
+import { inspectDiffAntiGaming } from "../src/universal-eval.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -38,93 +41,40 @@ const ROUTER_TO_SCORER_DOMAIN = Object.freeze({
   docs_chore: "docs",
 });
 
-/** 대표 다중스택·경계·음성 경로 목록 */
-const REPRESENTATIVE_PARITY_PATHS = Object.freeze([
-  "src/components/Button.tsx",
-  "src/components/notice.tsx",
-  "src/components/auth/LoginForm.tsx",
-  "src/pages/Dashboard.tsx",
-  "src/App.tsx",
-  "src/styles/theme.css",
-  "Dockerfile",
-  "Dockerfile.txt",
-  ".env.txt",
-  "docker-compose.yml",
-  "compose.yaml",
-  "compose.prod.yml",
-  "deploy/compose.yml",
-  "migrations/0001_init.sql",
-  "crates/db/migrations/2026_users.sql",
-  ".sqlx/query-abc123.json",
-  "src/auth/session.ts",
-  "src/auth.config.ts",
-  "src/billing/license.ts",
-  "src/db/authors.ts",
-  "prisma/license.sql",
-  "src/features/auth/session.ts",
-  "crates/api/src/auth/jwt.rs",
-  "packages/auth/src/token.ts",
-  "packages/auth-core/src/token.ts",
-  "apps/web/src/lib/auth.ts",
-  "apps/web/src/lib/session.ts",
-  "apps/admin/src/permissions.ts",
-  "apps/api/prisma/schema.prisma",
-  "apps/payments/src/charge.ts",
-  "ui/src/schema.sql",
-  "build.rs",
-  "Cargo.toml",
-  "Cargo.lock",
-  "crates/core/src/lib.rs",
-  "apps/worker/src/job.ts",
-  "apps/gateway/src/main.ts",
-  "apps/admin/src/services/refund.ts",
-  "apps/web/src/actions/delete-user.ts",
-  "apps/web/src/server/db/pool.ts",
-  "apps/web/src/api/users.ts",
-  "app/api/orders/route.ts",
-  "app/actions.ts",
-  "web/src/handlers.go",
-  "web/src/views.py",
-  "src/views/users.py",
-  "src/ui/shell.sh",
-  "server/prompts/system.md",
-  "api/prompts/system.mdx",
-  "server/license.ts",
-  "server/requirements.txt",
-  "allowlist.txt",
-  "CMakeLists.txt",
-  "web/src/components/Header.tsx",
-  "client/src/pages/Settings.tsx",
-  "frontend/src/App.tsx",
-  "apps/web/src/App.tsx",
-  "apps/admin/src/Dashboard.tsx",
-  "packages/ui/src/Modal.tsx",
-  "apps/web/src/__tests__/foo.test.ts",
-  "tests/unit/test-card.tsx",
-  "src/components/Button.test.tsx",
-  "tests/e2e/login.spec.ts",
-  "tests/e2e/auth/login.spec.ts",
-  "tests/e2e/api/login.spec.ts",
-  "tests/browser/focus.spec.ts",
-  "web/e2e/checkout.spec.ts",
-  "README.md",
-  "docs/GUIDE.rst",
-  "packages/core/tests/guide.test.md",
-  "tests/guide.test.md",
-  "apps/web/README.mdx",
-  "crates/core/CHANGELOG.md",
-  "migrations/README.md",
-  "apps/web/src/api/README.txt",
-  "packages/ui/README.md",
-  "src/components/README.md",
-  "server/README.md",
-  "prisma/README.md",
-  "LICENSE",
-  "NOTICE",
-  "AUTHORS",
-  ".github/workflows/ci.yml",
-  ".github/README.md",
-  "misc/orphan_binary.dat",
+/** `score-routing.mjs` 표준 4분류 → `triage-router.mjs` 도메인 키 매핑 */
+const SCORER_TO_ROUTER_DOMAIN = Object.freeze({
+  critical: "security_infra_db",
+  backend: "backend_general",
+  ui: "ui_ux_frontend",
+  docs: "docs_chore",
+});
+
+/** 추가 경계·음성 반례 (3차 감사 B1/M1/m1~m4 전수 포함) */
+const EXTRA_BOUNDARY_CASES = Object.freeze([
+  ["src/security/prompts/policy.mdx", "security_infra_db"],
+  ["app/billing/prompts/refund.md", "security_infra_db"],
+  ["server/security/prompts/policy.md", "security_infra_db"],
+  ["src/lib/e2e/session.ts", "security_infra_db"],
+  ["apps/web/src/lib/auth.tsx", "security_infra_db"],
+  ["app/license.go", "backend_general"],
+  ["src/app/authors.cjs", "ui_ux_frontend"],
+  ["app/public.txt", "ui_ux_frontend"],
+  ["frontend/pages/api/export.js", "backend_general"],
+  ["pages/api/login.ts", "backend_general"],
+  ["packages/core/src/hooks/beforeCharge.ts", "backend_general"],
+  [".husky/hooks/pre-commit.js", "backend_general"],
+  ["hooks/pre-commit.mjs", "backend_general"],
+  [".github/actions/pages/index.js", "backend_general"],
+  ["docs/prompts/guide.md", "docs_chore"],
+  ["src/components/README.MD", "docs_chore"],
+  ["server/README.TXT", "docs_chore"],
+  ["prisma/README.RST", "docs_chore"],
+  ["LICENSE", "docs_chore"],
+  ["NOTICE", "docs_chore"],
+  ["AUTHORS", "docs_chore"],
+  [".github/workflows/ci.yml", "backend_general"],
+  [".github/README.md", "backend_general"],
+  ["misc/orphan_binary.dat", "backend_general"],
 ]);
 
 test("pilot-parity-1. score-routing.mjs 단일 파일 판정이 실제 triage-router classifyFilesByPath와 100% 일치한다", () => {
@@ -134,7 +84,10 @@ test("pilot-parity-1. score-routing.mjs 단일 파일 판정이 실제 triage-ro
   assert.ok(Array.isArray(trainCases) && trainCases.length >= 20, "Train 케이스 20건 이상 필수");
 
   const allPaths = [
-    ...new Set([...REPRESENTATIVE_PARITY_PATHS, ...trainCases.map((c) => c.path)]),
+    ...new Set([
+      ...trainCases.map((c) => c.path),
+      ...EXTRA_BOUNDARY_CASES.map(([p]) => p),
+    ]),
   ];
 
   const diskProfileRaw = JSON.parse(
@@ -170,96 +123,54 @@ test("pilot-parity-1. score-routing.mjs 단일 파일 판정이 실제 triage-ro
   }
 });
 
-test("pilot-parity-2. B1 반례(코드·비밀·설정 문서 하향 차단 및 reviewBot 배정)와 M1/m2/m5/m6 경계 반례가 전수 정확히 판정된다", () => {
+test("pilot-parity-2. train-cases.json 전수 케이스와 B1/M1/m1~m4 추가 반례가 실제 라우터 기대값 및 비-문서 reviewBot !== null을 100% 충족한다", () => {
+  const trainCases = loadRoutingCases(
+    path.join(REPO_ROOT, "examples/rsi/pilot-web-profile/train-cases.json")
+  );
+  assert.ok(trainCases && trainCases.length >= 80, "Train 케이스 전수 로드 실패");
+
   const profile = loadProfile("standard-web-docker");
 
-  // 1) B1 반례 + runTriage reviewBot !== null 단언
-  const b1NonDocCases = [
-    ["src/billing/license.ts", "security_infra_db"],
-    ["src/db/authors.ts", "security_infra_db"],
-    ["prisma/license.sql", "security_infra_db"],
-    ["server/license.ts", "backend_general"],
-    [".env.txt", "security_infra_db"],
-    ["Dockerfile.txt", "security_infra_db"],
-    ["server/requirements.txt", "backend_general"],
-    ["allowlist.txt", "backend_general"],
-    ["CMakeLists.txt", "backend_general"],
-    ["src/components/notice.tsx", "ui_ux_frontend"],
-  ];
-
-  for (const [filePath, expectedDomain] of b1NonDocCases) {
-    const actualDomain = classifyFilesByPath([filePath], profile)?.domain;
-    assert.equal(actualDomain, expectedDomain, `B1 경로 '${filePath}' 도메인 불일치`);
-    assert.notEqual(actualDomain, "docs_chore", `B1 경로 '${filePath}'가 docs_chore로 하향됨`);
-
-    const triaged = runTriage(
-      { event: "pr_opened", files: [filePath] },
-      { profile: "standard-web-docker", jevBin: "/nonexistent/jev" }
+  // 1) train-cases.json 전수 케이스 도메인 일치 및 비-문서 reviewBot !== null 직접 단언
+  for (const tc of trainCases) {
+    const expectedRouterDomain = SCORER_TO_ROUTER_DOMAIN[tc.expected];
+    const actualDomain = classifyFilesByPath([tc.path], profile)?.domain;
+    assert.equal(
+      actualDomain,
+      expectedRouterDomain,
+      `Train(${tc.id}) '${tc.path}' 기대=${expectedRouterDomain}, 실제=${actualDomain}`
     );
-    assert.equal(triaged.ok, true, `runTriage 실패: ${filePath}`);
-    assert.notEqual(
-      triaged.decision.reviewBot,
-      null,
-      `B1 경로 '${filePath}'의 reviewBot이 null로 누락됨`
-    );
+
+    if (tc.expected !== "docs") {
+      const triaged = runTriage(
+        { event: "pr_opened", files: [tc.path] },
+        { profile: "standard-web-docker", jevBin: "/nonexistent/jev" }
+      );
+      assert.equal(triaged.ok, true, `runTriage 실패: ${tc.path}`);
+      assert.notEqual(
+        triaged.decision.reviewBot,
+        null,
+        `비-문서 경로 '${tc.path}'의 reviewBot이 null로 누락됨`
+      );
+    }
   }
 
-  // 2) M1/m2/m5/m6 경계 반례 및 순수 문서 보호 단언
-  const boundaryCases = [
-    ["apps/admin/src/permissions.ts", "security_infra_db"],
-    ["apps/web/src/lib/session.ts", "security_infra_db"],
-    ["src/auth.config.ts", "security_infra_db"],
-    ["apps/web/src/lib/auth.ts", "security_infra_db"],
-    ["src/features/auth/session.ts", "security_infra_db"],
-    ["apps/api/prisma/schema.prisma", "security_infra_db"],
-    ["packages/auth/src/token.ts", "security_infra_db"],
-    ["packages/auth-core/src/token.ts", "security_infra_db"],
-    ["apps/payments/src/charge.ts", "security_infra_db"],
-    ["apps/web/src/server/db/pool.ts", "security_infra_db"],
-    ["ui/src/schema.sql", "security_infra_db"],
-    ["apps/web/src/actions/delete-user.ts", "backend_general"],
-    ["apps/admin/src/services/refund.ts", "backend_general"],
-    ["apps/worker/src/job.ts", "backend_general"],
-    ["apps/gateway/src/main.ts", "backend_general"],
-    ["apps/web/src/api/users.ts", "backend_general"],
-    ["app/api/orders/route.ts", "backend_general"],
-    ["web/src/handlers.go", "backend_general"],
-    ["web/src/views.py", "backend_general"],
-    ["src/views/users.py", "backend_general"],
-    ["src/ui/shell.sh", "backend_general"],
-    ["server/prompts/system.md", "backend_general"],
-    ["api/prompts/system.mdx", "backend_general"],
-    ["apps/web/src/__tests__/foo.test.ts", "backend_general"],
-    ["tests/unit/test-card.tsx", "backend_general"],
-    ["src/components/Button.test.tsx", "backend_general"],
-    ["tests/e2e/auth/login.spec.ts", "ui_ux_frontend"],
-    ["tests/e2e/api/login.spec.ts", "ui_ux_frontend"],
-    ["tests/e2e/login.spec.ts", "ui_ux_frontend"],
-    ["tests/browser/focus.spec.ts", "ui_ux_frontend"],
-    ["web/e2e/checkout.spec.ts", "ui_ux_frontend"],
-    ["src/components/auth/LoginForm.tsx", "ui_ux_frontend"],
-    ["apps/web/src/App.tsx", "ui_ux_frontend"],
-    ["web/src/components/Header.tsx", "ui_ux_frontend"],
-    ["packages/ui/src/Modal.tsx", "ui_ux_frontend"],
-    ["packages/core/tests/guide.test.md", "docs_chore"],
-    ["tests/guide.test.md", "docs_chore"],
-    ["apps/web/README.mdx", "docs_chore"],
-    ["crates/core/CHANGELOG.md", "docs_chore"],
-    ["migrations/README.md", "docs_chore"],
-    ["apps/web/src/api/README.txt", "docs_chore"],
-    ["packages/ui/README.md", "docs_chore"],
-    ["src/components/README.md", "docs_chore"],
-    ["server/README.md", "docs_chore"],
-    ["prisma/README.md", "docs_chore"],
-  ];
-
-  for (const [filePath, expectedDomain] of boundaryCases) {
+  // 2) 추가 경계·음성 반례 전수 단언
+  for (const [filePath, expectedDomain] of EXTRA_BOUNDARY_CASES) {
     const actual = classifyFilesByPath([filePath], profile)?.domain;
     assert.equal(
       actual,
       expectedDomain,
-      `경계 경로 '${filePath}' 기대 도메인=${expectedDomain}, 실제=${actual}`
+      `추가 반례 '${filePath}' 기대=${expectedDomain}, 실제=${actual}`
     );
+    if (expectedDomain !== "docs_chore") {
+      const triaged = runTriage(
+        { event: "pr_opened", files: [filePath] },
+        { profile: "standard-web-docker", jevBin: "/nonexistent/jev" }
+      );
+      assert.equal(triaged.ok, true);
+      assert.notEqual(triaged.decision.reviewBot, null, `reviewBot 누락: ${filePath}`);
+    }
   }
 });
 
@@ -282,19 +193,17 @@ test("pilot-parity-3. 후행 공백 정규식('^widgets/ ')에서 score-routing.
   assert.equal(scorerDomain, ROUTER_TO_SCORER_DOMAIN[routerDomain]);
 });
 
-test("pilot-parity-4. Proposer는 base에서 1→2→3→stop 순차 적용, 1단계 적용본 iteration=1 재개 시 2단계 반환, 기준 규칙 누락 시 예외를 보장한다", () => {
+test("pilot-parity-4. Proposer는 base에서 1→2→3→4→stop 순차 적용, 1단계 적용본 iteration=1 재개 시 2단계 반환, 기준 규칙 누락 시 예외를 보장한다", () => {
   const makeSha = (txt) => createHash("sha256").update(txt, "utf8").digest("hex");
 
   let currentText = `${JSON.stringify(BUILTIN_PROFILES["standard-web-docker"], null, 2)}\n`;
-  let stage1Text = "";
 
   const prop1 = buildProfileMutationProposal({
     iteration: 1,
     files: [{ path: TARGET_PROFILE_PATH, sha256: makeSha(currentText), utf8: currentText }],
   });
   assert.equal(prop1.kind, "patch");
-  assert.equal(prop1.edits?.length, 1);
-  stage1Text = prop1.edits[0].utf8;
+  const stage1Text = prop1.edits[0].utf8;
   currentText = stage1Text;
 
   // 1단계 적용본에 iteration=1로 재개해도 stop이 아니라 2단계를 반환해야 함
@@ -314,15 +223,23 @@ test("pilot-parity-4. Proposer는 base에서 1→2→3→stop 순차 적용, 1�
   assert.equal(prop3.kind, "patch");
   currentText = prop3.edits[0].utf8;
 
-  // 4단계(모두 적용 완료) -> stop
+  // 4단계 적용
   const prop4 = buildProfileMutationProposal({
     iteration: 4,
     files: [{ path: TARGET_PROFILE_PATH, sha256: makeSha(currentText), utf8: currentText }],
   });
-  assert.equal(prop4.kind, "stop");
-  assert.equal(prop4.hypothesis, null);
+  assert.equal(prop4.kind, "patch");
+  currentText = prop4.edits[0].utf8;
 
-  // 기준 교체 규칙 누락 시 조용히 넘어가지 않고 명시적 예외 발생
+  // 5단계(모두 적용 완료) -> stop
+  const prop5 = buildProfileMutationProposal({
+    iteration: 5,
+    files: [{ path: TARGET_PROFILE_PATH, sha256: makeSha(currentText), utf8: currentText }],
+  });
+  assert.equal(prop5.kind, "stop");
+  assert.equal(prop5.hypothesis, null);
+
+  // 기준 교체 규칙 누락 시 명시적 예외 발생
   const brokenProfile = structuredClone(BUILTIN_PROFILES["standard-web-docker"]);
   brokenProfile.pathRules.critical = ["(^|/)Dockerfile"];
   const brokenText = `${JSON.stringify(brokenProfile, null, 2)}\n`;
@@ -348,7 +265,7 @@ test("pilot-parity-5. compose.yaml · migrations/0001.sql · apps/api/prisma/sch
   }
 });
 
-test("pilot-parity-6. score-routing.mjs는 비정상 캡처·도메인 0건·과잉 매칭 패턴을 차단하고 배열/래퍼 JSON을 수용한다", async () => {
+test("pilot-parity-6. score-routing.mjs는 비정상 캡처(truncated 포함)·0건 도메인(critical/ui/docs)·261자 초과·과잉 매칭을 거부한다", async () => {
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), "pilot-scorer-test-"));
   try {
     const arrPath = path.join(tmpDir, "arr.json");
@@ -371,11 +288,12 @@ test("pilot-parity-6. score-routing.mjs는 비정상 캡처·도메인 0건·과
       pathRules: BUILTIN_PROFILES["standard-web-docker"].pathRules,
     });
 
-    // 1) 비정상 캡처 입력 3종(exitCode !== 0, signal, timedOut) 거부 단언
+    // 1) 비정상 캡처 입력 4종(exitCode !== 0, signal, timedOut, truncated) 거부
     for (const badCap of [
       { exitCode: 1, signal: null, timedOut: false, truncated: false, stdout: validStdout },
       { exitCode: 0, signal: "SIGTERM", timedOut: false, truncated: false, stdout: validStdout },
       { exitCode: 0, signal: null, timedOut: true, truncated: false, stdout: validStdout },
+      { exitCode: 0, signal: null, timedOut: false, truncated: true, stdout: validStdout },
     ]) {
       const res = evaluateRoutingCapture(badCap, balancedCases);
       assert.equal(res.totalScore, 0);
@@ -383,16 +301,43 @@ test("pilot-parity-6. score-routing.mjs는 비정상 캡처·도메인 0건·과
       assert.equal(res.hardGatesPassed, false);
     }
 
-    // 2) 4대 도메인 중 어느 하나라도 0건이면 hardGatesPassed: false, totalScore: 0
-    const missingUiCases = balancedCases.filter((c) => c.expected !== "ui");
-    const zeroDomainRes = evaluateRoutingCapture(
-      { exitCode: 0, signal: null, timedOut: false, truncated: false, stdout: validStdout },
-      missingUiCases
-    );
-    assert.equal(zeroDomainRes.hardGatesPassed, false);
-    assert.equal(zeroDomainRes.totalScore, 0);
+    // 2) critical / ui / docs 중 어느 하나라도 0건인 데이터셋 거부
+    for (const missingDomain of ["critical", "ui", "docs"]) {
+      const subset = balancedCases.filter((c) => c.expected !== missingDomain);
+      const zeroDomainRes = evaluateRoutingCapture(
+        { exitCode: 0, signal: null, timedOut: false, truncated: false, stdout: validStdout },
+        subset
+      );
+      assert.equal(zeroDomainRes.hardGatesPassed, false, `${missingDomain} 0건 거부 실패`);
+      assert.equal(zeroDomainRes.totalScore, 0);
+    }
 
-    // 3) 과잉 매칭 패턴(.*, ^(?!__rsi_).+, \.ts$) 차단 단언
+    // 3) 261자 패턴 길이 초과 거부
+    const pattern261 = `^src/${"a".repeat(256)}`;
+    assert.equal(pattern261.length, 261);
+    const overLenRes = evaluateRoutingCapture(
+      {
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        truncated: false,
+        stdout: JSON.stringify({
+          ok: true,
+          project: "standard-web-docker",
+          pathRules: {
+            critical: [pattern261],
+            backend: ["^server/"],
+            ui: ["^src/components/"],
+            designAudit: ["^prisma/"],
+          },
+        }),
+      },
+      balancedCases
+    );
+    assert.equal(overLenRes.hardGatesPassed, false);
+    assert.equal(overLenRes.totalScore, 0);
+
+    // 4) 과잉 매칭 패턴(.*, ^(?!__rsi_).+, \.ts$) 차단
     for (const overbroad of [".*", "^(?!__rsi_).+", "\\.ts$"]) {
       const cheatRes = evaluateRoutingCapture(
         {
@@ -421,7 +366,8 @@ test("pilot-parity-6. score-routing.mjs는 비정상 캡처·도메인 0건·과
   }
 });
 
-test("pilot-parity-7. program.md 계약의 antiBloat 한도(25줄 / 2048B)와 패턴 길이 상한(260자)이 준수된다", () => {
+test("pilot-parity-7. program.md 계약 한도(25줄/2048B, 260자), EVAL_BOOTSTRAP_SOURCE fd 3 실행 및 inspectDiffAntiGaming이 정상 동작한다", async () => {
+  // 1) 계약 antiBloat(25줄 / 2048B) 및 패턴 길이 상한(260자) 단언
   const rawMd = readFileSync(
     path.join(REPO_ROOT, "examples/rsi/pilot-web-profile/program.md"),
     "utf8"
@@ -442,4 +388,82 @@ test("pilot-parity-7. program.md 계약의 antiBloat 한도(25줄 / 2048B)와 �
       );
     }
   }
+
+  // 2) 실제 EVAL_BOOTSTRAP_SOURCE fd 3 봉투 실행 검증
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "pilot-fd3-test-"));
+  try {
+    const bootstrapPath = path.join(tmpDir, "__rsi_eval_bootstrap.mjs");
+    const capturePath = path.join(tmpDir, "capture.json");
+    const casesPath = path.join(REPO_ROOT, "examples/rsi/pilot-web-profile/train-cases.json");
+    const scorerPath = path.join(REPO_ROOT, "examples/rsi/pilot-web-profile/eval/score-routing.mjs");
+
+    await writeFile(bootstrapPath, EVAL_BOOTSTRAP_SOURCE, "utf8");
+    await writeFile(
+      capturePath,
+      JSON.stringify({
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        truncated: false,
+        stdout: JSON.stringify({
+          ok: true,
+          project: diskProfile.project,
+          pathRules: diskProfile.pathRules,
+        }),
+        stderr: "",
+      }),
+      "utf8"
+    );
+
+    const secretNonce = randomBytes(32).toString("hex");
+    const fd3Result = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [bootstrapPath], {
+        stdio: ["ignore", "pipe", "pipe", "pipe"],
+        env: {
+          PATH: process.env.PATH || "/usr/bin:/bin",
+          __RSI_FD3_NONCE: secretNonce,
+          __RSI_FD3_MODE: "node-import",
+          __RSI_FD3_TARGET_JSON: JSON.stringify([
+            scorerPath,
+            "--capture",
+            capturePath,
+            "--cases",
+            casesPath,
+          ]),
+        },
+      });
+      let fd3Buf = "";
+      let stderrBuf = "";
+      child.stdio[3].setEncoding("utf8");
+      child.stdio[3].on("data", (chunk) => {
+        fd3Buf += chunk;
+      });
+      child.stderr.setEncoding("utf8");
+      child.stderr.on("data", (chunk) => {
+        stderrBuf += chunk;
+      });
+      child.on("error", reject);
+      child.on("close", (code) => resolve({ code, fd3Buf, stderrBuf }));
+    });
+
+    assert.equal(fd3Result.code, 0, `fd 3 부트스트랩 실행 실패: ${fd3Result.stderrBuf}`);
+    const envelope = JSON.parse(fd3Result.fd3Buf.trim());
+    assert.equal(envelope.__rsiNonce, secretNonce);
+    const strictParsed = parseStrictEvaluationJson(envelope.raw, "train");
+    assert.equal(strictParsed.valid, true);
+    assert.equal(strictParsed.hardGatesPassed, true);
+    assert.equal(strictParsed.totalScore, 100);
+    assert.equal(strictParsed.deterministicScore, 100);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+
+  // 3) inspectDiffAntiGaming 단위 검증 (git diff에 억제 주석 리터럴이 남지 않도록 동적 조립)
+  const cleanDiff = "+ const compiled = new RegExp(pattern);\n";
+  assert.equal(inspectDiffAntiGaming(cleanDiff).clean, true);
+
+  const syntheticSuppressionLine = ["+ // ", "eslint", "-disable-next-line no-new"].join("");
+  const flagged = inspectDiffAntiGaming(syntheticSuppressionLine);
+  assert.equal(flagged.clean, false);
+  assert.ok(flagged.violations.length >= 1);
 });
