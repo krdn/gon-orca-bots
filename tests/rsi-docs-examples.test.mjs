@@ -246,7 +246,7 @@ test("docs-rsi-3. templates/gon-orca-bots.SKILL.md가 압축 게이트 예산(<=
     "--split-salt-file",
     "--out-holdout-queue",
     "RSI_GUIDE_AND_PLAYBOOK.md",
-    "17종",
+    "18종",
   ]) {
     assert.equal(
       skillText.includes(requiredToken),

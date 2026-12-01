@@ -206,7 +206,7 @@ node "$HOME/.local/opt/gon-orca-bots/rsi-reflect.mjs" check-budget \
 
 - **종합 설계·위협 모델·전체 스키마·종료 코드**: [`docs/RSI_GUIDE_AND_PLAYBOOK.md`](./RSI_GUIDE_AND_PLAYBOOK.md)
 - **신규 장비 설치·부트스트랩·자동화 등록**: [`docs/INSTALLATION_GUIDE.md`](./INSTALLATION_GUIDE.md)
-- **프로젝트 전체 아키텍처·17종 모듈 요약**: [`README.md`](../README.md)
+- **프로젝트 전체 아키텍처·18종 모듈 요약**: [`README.md`](../README.md)
 - **5분 로컬 Quickstart 스타터 예제**: [`examples/rsi/README.md`](../examples/rsi/README.md)
 - **PR #5 실전 등반 계약·제안기·평가기**: [`examples/rsi/pilot-web-profile/program.md`](../examples/rsi/pilot-web-profile/program.md)
-- **17종 모듈 전체 CLI·ESM API 명세**: [`docs/CLI_AND_API_REFERENCE.md`](./CLI_AND_API_REFERENCE.md)
+- **18종 모듈 전체 CLI·ESM API 명세**: [`docs/CLI_AND_API_REFERENCE.md`](./CLI_AND_API_REFERENCE.md)

@@ -17,7 +17,7 @@
 
 ## 2. 전체 시스템 계층 및 상호작용 구조 (v2.1 · 13봇 물리 분리 체제)
 
-시스템은 **① 전 프로젝트 공용 3봇(`생성봇 · decision-arbiter · orca-optimizer`)**, **② 비금융 전 프로젝트 범용 4봇(`dev-orchestrator · dev-core · dev-ui · dev-reviewer`, `ops: null → dev-core` 폴백)**, **③ 금융 전용 6봇(`gon-stock03-*`, `krdn/gon-stock03` 단독 고정)**, 그리고 **④ Zero-Config 스택 레지스트리 및 17종 결정론 코어·RSI 엔진(`~/.local/opt/gon-orca-bots`)**으로 물리 분리되며, 13개 모든 봇과 워커는 **순수 `Antigravity` 단일 런타임** 위에서 동작합니다.
+시스템은 **① 전 프로젝트 공용 3봇(`생성봇 · decision-arbiter · orca-optimizer`)**, **② 비금융 전 프로젝트 범용 4봇(`dev-orchestrator · dev-core · dev-ui · dev-reviewer`, `ops: null → dev-core` 폴백)**, **③ 금융 전용 6봇(`gon-stock03-*`, `krdn/gon-stock03` 단독 고정)**, 그리고 **④ Zero-Config 스택 레지스트리 및 18종 결정론 코어·RSI 엔진(`~/.local/opt/gon-orca-bots`)**으로 물리 분리되며, 13개 모든 봇과 워커는 **순수 `Antigravity` 단일 런타임** 위에서 동작합니다.
 
 > **[v2.1 멀티프로젝트 4대 안전 불변식 (Opus 5.5 × Astra 6.2 1·2차 교차 검증 반영)]**
 > 1. **물리적 군단 이원화 & 무실행(`Zero-Exec`) 오프라인 검증(`SQLX_OFFLINE=true`)**: 오직 `canonicalRepoKey === "krdn/gon-stock03"`만 금융 6봇과 `/tmp/gon-stock03-kis.lock`을 쓰며, 그 외 모든 프로젝트는 `dev-*` 범용 4봇으로 배정됩니다. `project-registry.mjs`는 심볼릭 링크를 거부하고 `--base-ref`(`git show`)로 커밋된 매니페스트만 읽으며, `buildSafeExecEnv`로 `DATABASE_URL`·토큰을 제거해 `192.168.0.5` 운영 DB 접촉을 차단합니다.
@@ -44,7 +44,7 @@ flowchart TB
         StockOnly["gon-stock03-ops & analyst\n(금융 도메인 전용 장전·장후 점검·브리핑·리플레이)"]
     end
 
-    subgraph Engine["⚙️ 계층 3: 결정론적 코어·RSI 스크립트 엔진 (src/ · 17종 · ~/.local/opt/gon-orca-bots)"]
+    subgraph Engine["⚙️ 계층 3: 결정론적 코어·RSI 스크립트 엔진 (src/ · 18종 · ~/.local/opt/gon-orca-bots)"]
         REG["project-registry.mjs\n(Zero-Exec 다중 언어 스캐너 · SQLX_OFFLINE)"]
         TR["triage-router.mjs\n(동적 프로젝트 해석 · 군단 이원화)"]
         PRE["automation-precheck.mjs & post-close-sync.mjs\n(Fail-Open 스킵 · 장후 결정론 동기화)"]

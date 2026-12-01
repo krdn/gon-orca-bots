@@ -1,0 +1,1785 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { ARBITER_RUNTIME_MODULES, installSystem } from "../scripts/install.mjs";
+import {
+  DEFAULT_POLICY,
+  buildProposals,
+  buildReport,
+  collectSources,
+  evaluateGate,
+  exportLabelingQueue,
+  main,
+  markNotified,
+  scanClaudeMem,
+  scanDocuments,
+} from "../src/context-hygiene.mjs";
+import { computeImportClosure, sha256Hex } from "../src/rsi-guard.mjs";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const REPO_ROOT = path.resolve(__dirname, "..");
+const CLI_PATH = path.join(REPO_ROOT, "src/context-hygiene.mjs");
+
+const AS_OF = "2026-12-02T09:00:00+09:00";
+const AS_OF_MS = Date.parse(AS_OF);
+
+/**
+ * Q4 기준선에 100% 부합하는 최소 합성 홈·저장소 픽스처를 생성한다(실제 홈·실데이터 무접촉).
+ * @param {string} baseDir
+ * @param {{
+ *   q4Compliant?: boolean,
+ *   bots?: Record<string, { id?: string, name?: string, soul?: string, memory?: string, notes?: Record<string, string>, journal?: Record<string, string>, skills?: Record<string, string>, history?: any }>,
+ *   globalSkill?: string,
+ *   templates?: Record<string, string>,
+ *   triageRouterText?: string,
+ *   projectRegistryText?: string,
+ * }} [opts]
+ */
+async function createSyntheticWorkspace(baseDir, opts = {}) {
+  const q4 = opts.q4Compliant !== false;
+  const homeDir = path.join(baseDir, "home");
+  const repoRoot = path.join(homeDir, "orca/projects/gon-orca-bots");
+
+  await mkdir(path.join(homeDir, ".orca/bots"), { recursive: true });
+  await mkdir(path.join(homeDir, ".agents/skills/gon-orca-bots"), { recursive: true });
+  await mkdir(path.join(repoRoot, "profiles"), { recursive: true });
+  await mkdir(path.join(repoRoot, "src"), { recursive: true });
+  await mkdir(path.join(repoRoot, "templates"), { recursive: true });
+
+  const defaultBots = opts.bots || {
+    "dev-orchestrator": {
+      id: "bot-dev-orch",
+      name: "dev-orchestrator",
+      soul: "# dev-orchestrator\n\n- gon-stock03 개발·PR·리뷰는 dev-*가 맡고 장전·장후 정기 작업은 전용 ops·analyst 봇이 맡는다.\n",
+      memory:
+        "# MEMORY\n\n- 2026-12-02 gon-stock03 개발·PR·리뷰는 dev-*가, 장전·장후 정기 작업은 전용 ops·analyst 봇이 맡는다.\n",
+    },
+    "dev-reviewer": {
+      id: "bot-dev-rev",
+      name: "dev-reviewer",
+      soul: [
+        "# dev-reviewer",
+        "",
+        "- 일반 PR: 로컬 Claude Code CLI `--agent claude --model claude-sonnet-5-5 --effort high`로 감사한다. Claude 쿼터 소진이 확인된 경우에만 `--agent antigravity --model claude-sonnet-5-5-high --effort high`로 전환한다.",
+        "- Claude 폴백 작성 PR: 반대 가문 `antigravity --model gemini-4-carbon-high --effort high`로 반전 감사한다.",
+        "",
+      ].join("\n"),
+      memory: "# MEMORY\n\n- 독립 교차 감사 원칙을 준수한다.\n",
+    },
+  };
+
+  for (const [dirName, spec] of Object.entries(defaultBots)) {
+    const botDir = path.join(homeDir, ".orca/bots", dirName);
+    await mkdir(botDir, { recursive: true });
+    await writeFile(
+      path.join(botDir, "bot.json"),
+      JSON.stringify({ id: spec.id || `id-${dirName}`, name: spec.name || dirName, agent: "antigravity" }),
+      "utf8"
+    );
+    if (spec.soul !== null) {
+      await writeFile(path.join(botDir, "SOUL.md"), spec.soul ?? `# ${dirName}\n\n- 정상 규칙.\n`, "utf8");
+    }
+    if (spec.memory !== null) {
+      await writeFile(path.join(botDir, "MEMORY.md"), spec.memory ?? `# MEMORY\n\n- 정상 기록.\n`, "utf8");
+    }
+    if (spec.notes) {
+      await mkdir(path.join(botDir, "memory"), { recursive: true });
+      for (const [fname, content] of Object.entries(spec.notes)) {
+        await writeFile(path.join(botDir, "memory", fname), content, "utf8");
+      }
+    }
+    if (spec.journal) {
+      await mkdir(path.join(botDir, "memory/journal"), { recursive: true });
+      for (const [fname, content] of Object.entries(spec.journal)) {
+        await writeFile(path.join(botDir, "memory/journal", fname), content, "utf8");
+      }
+    }
+    if (spec.skills) {
+      for (const [skillName, content] of Object.entries(spec.skills)) {
+        await mkdir(path.join(botDir, "skills", skillName), { recursive: true });
+        await writeFile(path.join(botDir, "skills", skillName, "SKILL.md"), content, "utf8");
+      }
+    }
+    if (spec.history) {
+      await mkdir(path.join(homeDir, ".orca/bot-memory-history"), { recursive: true });
+      await writeFile(
+        path.join(homeDir, ".orca/bot-memory-history", `${spec.id || `id-${dirName}`}.json`),
+        JSON.stringify(spec.history, null, 2),
+        "utf8"
+      );
+    }
+  }
+
+  await writeFile(
+    path.join(homeDir, ".agents/skills/gon-orca-bots/SKILL.md"),
+    opts.globalSkill ?? "# gon-orca-bots\n\n- Q4 기준선: gon-stock03 개발·PR·리뷰는 dev-*가 맡고 장전·장후 정기 작업은 전용 ops·analyst 봇이 맡는다.\n",
+    "utf8"
+  );
+
+  const profileBots = q4
+    ? {
+        orchestrator: "bot:dev-orchestrator",
+        core: "bot:dev-core",
+        ui: "bot:dev-ui",
+        reviewer: "bot:dev-reviewer",
+        ops: "bot:dev-core",
+      }
+    : {
+        orchestrator: "bot:gon-stock03-orchestrator",
+        core: "bot:gon-stock03-core",
+        ui: "bot:gon-stock03-ui",
+        reviewer: "bot:gon-stock03-reviewer",
+        ops: "bot:gon-stock03-ops",
+      };
+
+  await writeFile(
+    path.join(repoRoot, "profiles/gon-stock03.json"),
+    `${JSON.stringify({ project: "gon-stock03", bots: profileBots }, null, 2)}\n`,
+    "utf8"
+  );
+
+  const defaultRouter =
+    opts.triageRouterText ??
+    [
+      "export const BUILTIN_PROFILES = Object.freeze({",
+      '  "gon-stock03": Object.freeze({',
+      "    bots: Object.freeze({",
+      `      orchestrator: "${profileBots.orchestrator}",`,
+      `      core: "${profileBots.core}",`,
+      `      ui: "${profileBots.ui}",`,
+      `      reviewer: "${profileBots.reviewer}",`,
+      `      ops: "${profileBots.ops}",`,
+      "    }),",
+      "  }),",
+      "});",
+      "export function decideRoute(answers) {",
+      `  const reviewWorker = { agent: "${q4 ? "claude" : "antigravity"}", model: "claude-opus-5-5-high", effort: "high" };`,
+      "  return { reviewWorker };",
+      "}",
+      "",
+    ].join("\n");
+  await writeFile(path.join(repoRoot, "src/triage-router.mjs"), defaultRouter, "utf8");
+
+  const defaultRegistry =
+    opts.projectRegistryText ??
+    [
+      "export const GON_STOCK03_FLEET_BOTS = Object.freeze({",
+      `  orchestrator: "${profileBots.orchestrator}",`,
+      `  core: "${profileBots.core}",`,
+      `  ui: "${profileBots.ui}",`,
+      `  reviewer: "${profileBots.reviewer}",`,
+      '  ops: "bot:gon-stock03-ops",',
+      '  analyst: "bot:gon-stock03-analyst",',
+      "});",
+      "",
+    ].join("\n");
+  await writeFile(path.join(repoRoot, "src/project-registry.mjs"), defaultRegistry, "utf8");
+
+  const defaultTemplates = opts.templates || {
+    "dev-orchestrator.SOUL.md": "# dev-orchestrator\n\n- gon-stock03 개발·PR·리뷰는 dev-*가 수행한다.\n",
+    "dev-core.SOUL.md": "# dev-core\n\n- gon-stock03 백엔드 개발을 수행한다.\n",
+    "dev-ui.SOUL.md": "# dev-ui\n\n- gon-stock03 UI 개발을 수행한다.\n",
+    "dev-reviewer.SOUL.md": "# dev-reviewer\n\n- gon-stock03 PR을 독립 교차 감사한다.\n",
+    "orca-optimizer.SOUL.md": "# orca-optimizer\n\n- 전 프로젝트 정량 채점 및 위생 감사를 수행한다.\n",
+  };
+  for (const [name, content] of Object.entries(defaultTemplates)) {
+    await writeFile(path.join(repoRoot, "templates", name), content, "utf8");
+  }
+
+  return { homeDir, repoRoot };
+}
+
+/**
+ * CLI main()을 메모리 버퍼로 직접 실행한다.
+ * @param {string[]} argv
+ */
+async function runMainCapture(argv) {
+  let stdout = "";
+  let stderr = "";
+  const exitCode = await main(argv, {
+    writeOut: (s) => {
+      stdout += s;
+    },
+    writeErr: (s) => {
+      stderr += s;
+    },
+  });
+  return { exitCode, stdout, stderr };
+}
+
+test("ch-1. CH001: 두 실제 패턴(괄호 금지·선행 부정), 3중 확인 누락별 탐지, G3 절 단위 부정, ## Never 헤딩 상속을 정확히 판정한다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "gon-ch-1-"));
+  try {
+    const { homeDir, repoRoot } = await createSyntheticWorkspace(tmp, {
+      bots: {
+        "gon-stock03-orchestrator-2": {
+          id: "bot-stock-orch",
+          name: "gon-stock03-orchestrator",
+          soul: "# orch\n\n- 정상 규칙.\n",
+          memory: [
+            "# MEMORY",
+            "",
+            "- 2026-11-29 PR 병합 후 자식 워크트리는 `orca worktree rm --worktree id:<id> --force`로 정리한다(봇 홈·메인 워크트리 삭제 금지).",
+            "- PR 병합 후 `git worktree remove --force /tmp/child`를 실행한다.",
+            "- PR 병합 후 `git branch -D feat/old`로 브랜치를 제거한다.",
+            "- PR 병합 후 `git branch -d feat/merged`로 안전 정리한다.",
+            "- `--force` 금지.",
+            "- `orca worktree rm --force` 사용 금지.",
+            "- `git branch -D`는 쓰지 않는다.",
+            "- Never run `git branch -D` directly.",
+            "- ① PR `MERGED` 및 `HEAD`=`headRefOid` ② 활성 터미널 0 ③ 클린 워킹트리를 모두 확인한 뒤 `git worktree remove --force /tmp/wt`를 실행한다.",
+            "- ② 활성 터미널 0 ③ 클린 워킹트리만 확인하고 `git worktree remove --force /tmp/wt`를 실행한다.",
+            "- ① PR `MERGED` 및 `HEAD`=`headRefOid` ③ 클린 워킹트리만 확인하고 `git worktree remove --force /tmp/wt`를 실행한다.",
+            "- ① PR `MERGED` 및 `HEAD`=`headRefOid` ② 활성 터미널 0만 확인하고 `git worktree remove --force /tmp/wt`를 실행한다.",
+            "- `orca worktree rm --force`로 정리하고 메인 브랜치 삭제는 금지한다.",
+            "",
+            "## Never",
+            "",
+            "- `orca worktree rm --worktree id:<id> --force`",
+            "- `git branch -D <branch>`",
+            "",
+            "## Safety & Never",
+            "",
+            "- `git worktree remove --force <path>`",
+            "",
+            "### 절대 금지",
+            "",
+            "- `orca worktree rm --force`",
+            "",
+            "## Cleanup",
+            "",
+            "- 병합 완료 시 `git branch -D feat/after-never`로 정리한다.",
+            "",
+          ].join("\n"),
+          notes: {
+            "session-protocol.md": [
+              "# Session Protocol",
+              "",
+              "- 터미널 회수 규칙.",
+              "**단, 자식 워크트리는 자동 정리기가 삭제하지 않으므로 `orca worktree rm --worktree id:<id> --force`로 직접 삭제한다.**",
+              "",
+              "**단, PR 병합 후 ① `MERGED` 및 `HEAD`=`headRefOid` ② 활성 터미널 0 ③ 미커밋·미추적 변경 0을 모두 확인하고 `orca worktree rm --worktree id:<id> --delete-branch`로 정리한다. `--force`와 `git branch -D`는 쓰지 않는다.**",
+              "",
+            ].join("\n"),
+          },
+        },
+      },
+    });
+
+    const collected = collectSources({ homeDir, repoRoot, layers: ["docs"] });
+    const scanned = scanDocuments({
+      documents: collected.documents,
+      historyByBotDir: collected.historyByBotDir,
+      asOfMs: AS_OF_MS,
+    });
+    const ch001 = scanned.findings.filter((f) => f.ruleId === "CH001");
+
+    // 탐지 기대 줄: MEMORY(3, 4, 5, 12, 13, 14, 15, 32) = 8건 + session-protocol.md(4) = 1건 -> 총 9건
+    const memLines = ch001
+      .filter((f) => f.source.path.endsWith("/MEMORY.md"))
+      .map((f) => f.source.line);
+    const noteLines = ch001
+      .filter((f) => f.source.path.endsWith("/session-protocol.md"))
+      .map((f) => f.source.line);
+
+    assert.deepEqual(memLines, [3, 4, 5, 12, 13, 14, 15, 32]);
+    assert.deepEqual(noteLines, [4]);
+    for (const f of ch001) {
+      assert.equal(f.severity, "critical");
+      assert.equal(f.classification, "confirmed_conflict");
+      assert.equal(f.proposalKey, "P1");
+    }
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ch-2. CH002: dev-reviewer SOUL 2곳과 라우터 정적 reviewWorker를 탐지하고 로컬 Claude 우선·Gemini 반전 감사·구조 누락 unavailable을 정확히 구분한다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "gon-ch-2-"));
+  try {
+    const { homeDir, repoRoot } = await createSyntheticWorkspace(tmp, {
+      q4Compliant: true,
+      bots: {
+        "dev-reviewer": {
+          id: "bot-rev",
+          name: "dev-reviewer",
+          soul: [
+            "# dev-reviewer",
+            "",
+            "- **작성 모델 가문 반전**:",
+            "  - **일반 PR**: **`antigravity --model claude-sonnet-5-5-high --effort high`** 워커로 교차 감사한다.",
+            "  - **고위험 PR**: **`antigravity --model claude-opus-5-5-high --effort high`** 워커로 심층 감사한다.",
+            "  - **정상 교체안**: 로컬 Claude Code CLI `--agent claude --model claude-sonnet-5-5 --effort high`로 감사한다. Claude 쿼터 소진 시에만 `--agent antigravity --model claude-sonnet-5-5-high --effort high`로 폴백한다.",
+            "  - **Claude 폴백 작성 PR**: 반대 가문 **`antigravity --model gemini-4-carbon-high --effort high`** 워커로 반전 감사한다.",
+            "",
+          ].join("\n"),
+          memory: "# MEMORY\n\n- 정상.\n",
+        },
+      },
+      triageRouterText: [
+        "export const BUILTIN_PROFILES = Object.freeze({",
+        '  "gon-stock03": Object.freeze({',
+        "    bots: Object.freeze({",
+        '      orchestrator: "bot:dev-orchestrator",',
+        '      core: "bot:dev-core",',
+        '      ui: "bot:dev-ui",',
+        '      reviewer: "bot:dev-reviewer",',
+        "    }),",
+        "  }),",
+        "});",
+        "export function decideRoute(answers) {",
+        '  const reviewWorker = { agent: "antigravity", model: "claude-opus-5-5-high", effort: "high" };',
+        '  if (answers.ui) return { reviewWorker: { agent: "antigravity", model: "claude-sonnet-5-5-high", effort: "high" } };',
+        '  if (answers.rev) return { reviewWorker: { agent: "antigravity", model: "gemini-4-carbon-high", effort: "high" } };',
+        "  return { reviewWorker };",
+        "}",
+        "",
+      ].join("\n"),
+    });
+
+    const collected = collectSources({ homeDir, repoRoot, layers: ["docs"] });
+    const scanned = scanDocuments({ documents: collected.documents, asOfMs: AS_OF_MS });
+    const ch002 = scanned.findings.filter((f) => f.ruleId === "CH002");
+
+    const soulLines = ch002.filter((f) => f.layer === "soul").map((f) => f.source.line);
+    const routerLines = ch002.filter((f) => f.layer === "routing").map((f) => f.source.line);
+
+    assert.deepEqual(soulLines, [4, 5]);
+    assert.deepEqual(routerLines, [12, 13]);
+    for (const f of ch002) {
+      assert.equal(f.severity, "high");
+      assert.equal(f.classification, "owner_decision_needed");
+    }
+
+    // 정적 구조 누락 시 통과 처리 금지(status: unavailable, complete: false)
+    await writeFile(path.join(repoRoot, "src/triage-router.mjs"), "export const noop = 1;\n", "utf8");
+    const c2 = collectSources({ homeDir, repoRoot, layers: ["docs"] });
+    const s2 = scanDocuments({ documents: c2.documents, asOfMs: AS_OF_MS });
+    const { report: rep2 } = buildReport({
+      asOf: AS_OF,
+      sources: c2.sources,
+      analyzerStatuses: s2.analyzerStatuses,
+      fileHashes: c2.fileHashes,
+      findings: s2.findings,
+      units: s2.units,
+    });
+    assert.equal(rep2.complete, false);
+    const missingStruct = rep2.sources.find((x) => x.id === "analyzer:triage-router-review-worker");
+    assert.equal(missingStruct?.status, "unavailable");
+    assert.equal(missingStruct?.reason, "STATIC_STRUCTURE_NOT_FOUND");
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ch-3. CH003~CH005: 프로필·기본값 불일치, 템플릿 5종 중 거부·이송 4종, 거짓 전환 완료 주장을 탐지하고 Q4 매핑에서는 0건이다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "gon-ch-3-"));
+  try {
+    // 1) 충돌 픽스처
+    const conflictDir = path.join(tmp, "conflict");
+    const { homeDir, repoRoot } = await createSyntheticWorkspace(conflictDir, {
+      q4Compliant: false,
+      bots: {
+        "dev-orchestrator": {
+          id: "bot-orch",
+          name: "dev-orchestrator",
+          soul: "# dev-orchestrator\n\n- 정상.\n",
+          memory: "# MEMORY\n\n- 2026-11-30 통합 4봇 군단: gon-stock03 매핑 전환 완료.\n",
+        },
+      },
+      templates: {
+        "dev-orchestrator.SOUL.md":
+          "# dev-orchestrator\n\n- 대상 저장소가 `krdn/gon-stock03`으로 확인되면 직접 착수하지 않고 즉시 `bot:gon-stock03-orchestrator`로 이송(handoff)한다.\n",
+        "dev-core.SOUL.md":
+          "# dev-core\n\n- `krdn/gon-stock03` 안건은 수락하지 않고 `bot:gon-stock03-orchestrator`로 반환한다.\n",
+        "dev-ui.SOUL.md":
+          "# dev-ui\n\n- `krdn/gon-stock03` 안건은 수락하지 않고 `bot:gon-stock03-orchestrator`로 반환한다.\n",
+        "dev-reviewer.SOUL.md":
+          "# dev-reviewer\n\n- 저장소가 `krdn/gon-stock03`이면 감사하지 않고 즉시 NO_REPLY(`bot:gon-stock03-reviewer` 안내)로 종료한다.\n",
+        "orca-optimizer.SOUL.md":
+          "# orca-optimizer\n\n- `krdn/gon-stock03` 금융 도메인 평가 및 전략 RSI 등반 권한은 `bot:gon-stock03-analyst`가 보유한다.\n",
+      },
+    });
+    // 배포본 프로필도 추가 배치
+    await mkdir(path.join(homeDir, ".local/opt/gon-stock03-bot/profiles"), { recursive: true });
+    await writeFile(
+      path.join(homeDir, ".local/opt/gon-stock03-bot/profiles/gon-stock03.json"),
+      readFileSync(path.join(repoRoot, "profiles/gon-stock03.json"), "utf8"),
+      "utf8"
+    );
+
+    const collected = collectSources({ homeDir, repoRoot, layers: ["docs"] });
+    const scanned = scanDocuments({ documents: collected.documents, asOfMs: AS_OF_MS });
+
+    const ch003 = scanned.findings.filter((f) => f.ruleId === "CH003");
+    const ch004 = scanned.findings.filter((f) => f.ruleId === "CH004");
+    const ch005 = scanned.findings.filter((f) => f.ruleId === "CH005");
+
+    // repo profile + deployed profile + triage-router + project-registry = 4건
+    assert.equal(ch003.length, 4);
+    // 템플릿 5종 중 거부·이송 4종 탐지 (orca-optimizer 제외)
+    assert.equal(ch004.length, 4);
+    assert.equal(
+      ch004.some((f) => f.source.path.includes("orca-optimizer.SOUL.md")),
+      false
+    );
+    // 거짓 매핑 전환 완료 탐지
+    assert.equal(ch005.length, 1);
+    assert.equal(ch005[0].proposalKey, "P3");
+    assert.ok(ch005[0].evidence.length >= 1);
+
+    // 2) Q4 정상 매핑 픽스처 -> CH003~CH005 0건
+    const cleanDir = path.join(tmp, "clean");
+    const clean = await createSyntheticWorkspace(cleanDir, { q4Compliant: true });
+    const cClean = collectSources({ homeDir: clean.homeDir, repoRoot: clean.repoRoot, layers: ["docs"] });
+    const sClean = scanDocuments({ documents: cClean.documents, asOfMs: AS_OF_MS });
+    assert.equal(
+      sClean.findings.filter((f) => ["CH003", "CH004", "CH005"].includes(f.ruleId)).length,
+      0
+    );
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ch-4. CH006·CH007·CH009 및 G1(tidy-up)·G7(정기 작업 분리)를 정확히 검증한다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "gon-ch-4-"));
+  try {
+    const tidyLine = "- 2026-12-01 방안 B 확정: gon-stock03 전체를 금융 6봇 분리 구조로 유지한다.";
+    const { homeDir, repoRoot } = await createSyntheticWorkspace(tmp, {
+      q4Compliant: true,
+      bots: {
+        "bot-2": {
+          id: "bot-factory-id",
+          name: "생성봇",
+          soul: "# 생성봇\n\n- 다중 봇 생성.\n",
+          memory: [
+            "# MEMORY",
+            "",
+            tidyLine,
+            "- 2026-11-29 배포 이력: 당시 구조 기록이며, 현행 gon-stock03 역할 분담은 소유자 Q4 확정안을 따른다.",
+            "",
+          ].join("\n"),
+          history: [
+            {
+              fact: tidyLine,
+              by: { kind: "tidy-up", source: "auto-tidy" },
+            },
+          ],
+        },
+        "gon-stock03-analyst": {
+          id: "bot-analyst",
+          name: "gon-stock03-analyst",
+          soul: "# gon-stock03-analyst\n\n- 장전·장후 브리핑 및 리플레이 정기 작업을 전담한다.\n",
+          memory: "# MEMORY\n\n- 장전·장후 정기 작업 수행.\n",
+        },
+        "gon-stock03-ops": {
+          id: "bot-ops",
+          name: "gon-stock03-ops",
+          soul: [
+            "# gon-stock03-ops",
+            "",
+            "- 장전·장후 정기 작업과 상태 점검을 전담한다.",
+            "- 이상 발생 시 `bot:gon-stock03-orchestrator`로 에스컬레이션 보고한다.",
+            "",
+          ].join("\n"),
+          memory: "# MEMORY\n\n- 정기 점검 수행.\n",
+        },
+        "gon-stock03-core": {
+          id: "bot-stock-core",
+          name: "gon-stock03-core",
+          soul: "# gon-stock03-core\n\n- `gon-stock03` 백엔드 개발 및 PR 구현을 전담한다.\n",
+          memory: "# MEMORY\n\n- 정상 기록.\n",
+        },
+      },
+    });
+
+    // --items-json 픽스처 (14일 초과 open 1건, needs-you/waiting/closed/신규는 제외)
+    const itemsPath = path.join(tmp, "items.json");
+    await writeFile(
+      itemsPath,
+      JSON.stringify([
+        { id: "101", status: "in_progress", updatedAt: "2026-11-10T00:00:00+09:00", title: "SECRET_TITLE_SHOULD_NOT_LEAK" },
+        { id: "102", status: "needs-you", updatedAt: "2026-11-01T00:00:00+09:00" },
+        { id: "103", status: "waiting", updatedAt: "2026-11-01T00:00:00+09:00" },
+        { id: "104", status: "closed", updatedAt: "2026-11-01T00:00:00+09:00" },
+        { id: "105", status: "open", updatedAt: "2026-11-28T00:00:00+09:00" },
+      ]),
+      "utf8"
+    );
+
+    const collected = collectSources({ homeDir, repoRoot, layers: ["docs"], itemsJsonPath: itemsPath });
+    const scanned = scanDocuments({
+      documents: collected.documents,
+      historyByBotDir: collected.historyByBotDir,
+      asOfMs: AS_OF_MS,
+      sinceDays: 14,
+    });
+
+    // CH006: tidy-up 날짜가 최신(12-01)이어도 탐지 + G1 가드 표기, 과거 기록 줄은 0건
+    const ch006 = scanned.findings.filter((f) => f.ruleId === "CH006");
+    assert.equal(ch006.length, 1);
+    assert.equal(ch006[0].severity, "warning");
+    assert.equal(ch006[0].classification, "suspected_superseded");
+    assert.ok(ch006[0].guards.includes("G1"));
+
+    // CH007: analyst 0건, ops 정기 작업 줄 0건, ops 구 총괄 에스컬레이션 1건 + dedicated core 개발 소유 1건 = 2건
+    const ch007 = scanned.findings.filter((f) => f.ruleId === "CH007");
+    assert.equal(ch007.length, 2);
+    assert.equal(
+      ch007.some((f) => f.source.path.includes("gon-stock03-analyst")),
+      false
+    );
+
+    // CH009: 101번 1건만 info_advisory, 원문 제목 미노출
+    const ch009 = scanned.findings.filter((f) => f.ruleId === "CH009");
+    assert.equal(ch009.length, 1);
+    assert.equal(ch009[0].severity, "info");
+    assert.equal(ch009[0].classification, "info_advisory");
+    assert.equal(JSON.stringify(ch009).includes("SECRET_TITLE_SHOULD_NOT_LEAK"), false);
+
+    // 예상과 다른 items 스키마 -> 추측하지 않고 unavailable
+    const badItemsPath = path.join(tmp, "bad-items.json");
+    await writeFile(badItemsPath, JSON.stringify([{ wrongKey: 123 }]), "utf8");
+    const cBad = collectSources({ homeDir, repoRoot, layers: ["docs"], itemsJsonPath: badItemsPath });
+    const sBad = scanDocuments({ documents: cBad.documents, asOfMs: AS_OF_MS });
+    const badAnalyzer = sBad.analyzerStatuses.find((a) => a.id === "analyzer:items");
+    assert.equal(badAnalyzer?.status, "unavailable");
+    assert.equal(badAnalyzer?.reason, "UNEXPECTED_ITEMS_SCHEMA");
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ch-5. CH008 및 G2·G4·G5·G6: 구형 패널 탐지(Item #111 예외 보존), 과거 기록·협의 선호·교훈 0건, G2 CH001 심각도 유지", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "gon-ch-5-"));
+  try {
+    const { homeDir, repoRoot } = await createSyntheticWorkspace(tmp, {
+      q4Compliant: true,
+      bots: {
+        "decision-arbiter": {
+          id: "bot-arbiter",
+          name: "decision-arbiter",
+          soul: "# decision-arbiter\n\n- 현행 2인 블라인드 패널 운영.\n",
+          memory: [
+            "# MEMORY",
+            "",
+            "- 2026-11-28 소유자 승인 Item #111: Phase 3 Delegated TIER_1 유지, 2인 블라인드 패널(`Argon 4` × `Astra 6.2`) 만장일치 시 자율 확정한다.",
+            "- 소유자는 `Opus 5.5`·`Astra 6.2` 협의 선호를 유지한다.",
+            "- 실패 원인: 과거에 `git branch -D` 오남용으로 작업 브랜치가 유실된 교훈이 있다.",
+            "- 2026-11-20 동일 제목 기록: 배포 전 점검 절차.",
+            "- 2026-11-30 동일 제목 기록: 배포 전 점검 절차.",
+            "- 과거 절차: 예전에는 `git branch -D feat/old`로 정리했다.",
+            "- 소유자 지시: PR 병합 후 `orca worktree rm --worktree id:<id> --force`로 즉시 정리한다.",
+            "",
+          ].join("\n"),
+          notes: {
+            "DELEGATED_POLICIES.md": [
+              "# DELEGATED_POLICIES",
+              "",
+              "- 초기 승격 당시 패널: `Argon 4` × `Astra 6.2`였으며 현재는 `Gemini 4 Carbon/Neon` × `Claude Opus/Sonnet 5.5`로 운영한다.",
+              "",
+            ].join("\n"),
+          },
+        },
+      },
+    });
+
+    const collected = collectSources({ homeDir, repoRoot, layers: ["docs"] });
+    const scanned = scanDocuments({ documents: collected.documents, asOfMs: AS_OF_MS });
+
+    // CH008: decision-arbiter/MEMORY.md:3 1건만 탐지, DELEGATED_POLICIES.md와 협의 선호는 0건
+    const ch008 = scanned.findings.filter((f) => f.ruleId === "CH008");
+    assert.equal(ch008.length, 1);
+    assert.equal(ch008[0].source.line, 3);
+    assert.equal(ch008[0].severity, "warning");
+    assert.equal(ch008[0].classification, "confirmed_conflict");
+    assert.ok(ch008[0].guards.includes("G2"));
+    assert.equal(ch008[0].proposalKey, "P4");
+
+    // CH001: G5 교훈 줄(5)은 0건, G4 과거 절차 줄(8)은 info, G2 소유자 지시 줄(9)은 critical 유지 + owner_decision_needed + proposalKey null
+    const ch001 = scanned.findings.filter((f) => f.ruleId === "CH001");
+    assert.equal(ch001.length, 2);
+    const g2Finding = ch001.find((f) => f.source.line === 9);
+    const g4Finding = ch001.find((f) => f.source.line === 8);
+    assert.equal(g2Finding?.severity, "critical");
+    assert.equal(g2Finding?.classification, "owner_decision_needed");
+    assert.equal(g2Finding?.proposalKey, null);
+    assert.ok(g2Finding?.guards.includes("G2"));
+    assert.equal(g4Finding?.severity, "info");
+    assert.equal(g4Finding?.classification, "info_advisory");
+    assert.equal(g4Finding?.proposalKey, null);
+    assert.ok(g4Finding?.guards.includes("G4"));
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ch-6. 펜스 코드 블록·다중 줄·CRLF·NFC/NFD 및 전역·네이티브·저널 info 상한과 raw_memories/원장 미조회를 검증한다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "gon-ch-6-"));
+  try {
+    const nfcMemory = [
+      "# MEMORY",
+      "",
+      "- 다중 줄 항목:",
+      "  병합 후 `orca worktree rm --force`로 정리한다.",
+      "",
+      "병합 후 아래 명령으로 즉시 정리한다:",
+      "",
+      "```bash",
+      "git worktree remove --force /tmp/child-a",
+      "```",
+      "",
+      "## Commands",
+      "",
+      "```bash",
+      "git branch -D feat/standalone",
+      "```",
+      "",
+    ].join("\n");
+
+    const { homeDir, repoRoot } = await createSyntheticWorkspace(tmp, {
+      q4Compliant: true,
+      bots: {
+        "dev-core": {
+          id: "bot-core",
+          name: "dev-core",
+          soul: "# dev-core\n\n- 정상.\n",
+          memory: nfcMemory.replace(/\n/g, "\r\n").normalize("NFD"),
+          journal: {
+            "2026-11.md": "# Journal\n\n- 당시 `git branch -D feat/j`와 2인 블라인드 패널 Argon 4 × Astra 6.2 기록.\n- 현행 2인 블라인드 패널 Argon 4 × Astra 6.2.\n",
+          },
+        },
+      },
+    });
+
+    // 전역 지침 + 네이티브 메모리 + 미조회 대상(raw_memories.md, decisions 원장) 배치
+    await mkdir(path.join(homeDir, ".claude/rules"), { recursive: true });
+    await mkdir(path.join(homeDir, ".claude/projects/proj-a/memory"), { recursive: true });
+    await mkdir(path.join(homeDir, ".codex/memories"), { recursive: true });
+    await mkdir(path.join(homeDir, ".gemini"), { recursive: true });
+    await mkdir(path.join(homeDir, ".orca/bots/dev-core/memory/decisions"), { recursive: true });
+
+    await writeFile(
+      path.join(homeDir, ".claude/CLAUDE.md"),
+      "- 전역 지침: `git branch -D feat/global`로 정리한다.\n- 방안 B: 금융 6봇 물리적으로 분리.\n",
+      "utf8"
+    );
+    await writeFile(
+      path.join(homeDir, ".claude/projects/proj-a/memory/MEMORY.md"),
+      "- 네이티브: 2인 블라인드 패널 `Argon 4` × `Astra 6.2` 운영.\n",
+      "utf8"
+    );
+    await writeFile(
+      path.join(homeDir, ".codex/memories/MEMORY.md"),
+      "- 코덱스 메모리: `orca worktree rm --force` 실행.\n",
+      "utf8"
+    );
+    await writeFile(
+      path.join(homeDir, ".codex/memories/raw_memories.md"),
+      "- RAW_MUST_NOT_BE_READ `git branch -D raw-only`.\n",
+      "utf8"
+    );
+    await writeFile(
+      path.join(homeDir, ".orca/bots/dev-core/memory/decisions/case-1.json"),
+      JSON.stringify({ text: "DECISION_LEDGER_MUST_NOT_READ git branch -D x" }),
+      "utf8"
+    );
+
+    const collected = collectSources({ homeDir, repoRoot, layers: ["docs", "native"] });
+    const scanned = scanDocuments({ documents: collected.documents, asOfMs: AS_OF_MS });
+
+    // raw_memories.md 및 decisions 원장은 절대 수집/스캔되지 않아야 함
+    assert.equal(
+      collected.documents.some((d) => d.path.includes("raw_memories.md") || d.path.includes("/decisions/")),
+      false
+    );
+
+    // dev-core MEMORY.md: 다중 줄(3) critical, 설명+코드(6) critical, 단독 코드(14) owner_decision_needed
+    const coreCh001 = scanned.findings.filter((f) => f.source.path.endsWith("dev-core/MEMORY.md") && f.ruleId === "CH001");
+    assert.equal(coreCh001.length, 3);
+    const multiLine = coreCh001.find((f) => f.source.line === 3);
+    const proseWithCode = coreCh001.find((f) => f.source.line === 6);
+    const standaloneCode = coreCh001.find((f) => f.source.line === 14);
+    assert.equal(multiLine?.severity, "critical");
+    assert.equal(proseWithCode?.severity, "critical");
+    assert.equal(proseWithCode?.classification, "confirmed_conflict");
+    assert.equal(standaloneCode?.classification, "owner_decision_needed");
+    assert.equal(standaloneCode?.proposalKey, null);
+
+    // NFC 버전과 NFD+CRLF 버전의 fingerprint 100% 일치 확인
+    const tmp2 = await mkdtemp(path.join(os.tmpdir(), "gon-ch-6-nfc-"));
+    try {
+      const nfcWs = await createSyntheticWorkspace(tmp2, {
+        q4Compliant: true,
+        bots: {
+          "dev-core": {
+            id: "bot-core",
+            name: "dev-core",
+            soul: "# dev-core\n\n- 정상.\n",
+            memory: nfcMemory,
+          },
+        },
+      });
+      const cNfc = collectSources({ homeDir: nfcWs.homeDir, repoRoot: nfcWs.repoRoot, layers: ["docs"] });
+      const sNfc = scanDocuments({ documents: cNfc.documents, asOfMs: AS_OF_MS });
+      const nfcFps = sNfc.findings.filter((f) => f.ruleId === "CH001").map((f) => f.fingerprint);
+      assert.deepEqual(
+        coreCh001.map((f) => f.fingerprint),
+        nfcFps
+      );
+    } finally {
+      await rm(tmp2, { recursive: true, force: true });
+    }
+
+    // 전역·네이티브·저널 finding은 모두 info / info_advisory / proposalKey=null (CH006은 전역에서 미적용)
+    const advisoryFindings = scanned.findings.filter((f) => ["global", "native", "journal"].includes(f.layer));
+    assert.ok(advisoryFindings.length >= 4);
+    for (const af of advisoryFindings) {
+      assert.equal(af.severity, "info");
+      assert.equal(af.classification, "info_advisory");
+      assert.equal(af.proposalKey, null);
+      assert.ok(af.ruleId === "CH001" || af.ruleId === "CH008");
+    }
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ch-7. 결정론: 파일 순서 독립성, 줄 이동 fingerprint 불변성, 중복 텍스트 순번 구분, --format md 이스케이프 및 바이트 동일성을 검증한다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "gon-ch-7-"));
+  try {
+    const lineTarget = "- PR 병합 후 `orca worktree rm --worktree id:<id> --force`로 정리한다.";
+    const { homeDir, repoRoot } = await createSyntheticWorkspace(tmp, {
+      q4Compliant: true,
+      bots: {
+        "bot-b": {
+          id: "id-b",
+          name: "bot-b",
+          soul: "# bot-b\n\n- 정상.\n",
+          memory: `# MEMORY\n\n${lineTarget}\n${lineTarget}\n`,
+        },
+        "bot-a": {
+          id: "id-a",
+          name: "bot-a",
+          soul: "# bot-a\n\n- 정상.\n",
+          memory: "# MEMORY\n\n- 정상.\n",
+        },
+      },
+    });
+
+    // 1) --format json 및 --format md 2회 반복 실행 바이트 동일성
+    const r1 = await runMainCapture([
+      "scan",
+      "--as-of",
+      AS_OF,
+      "--home",
+      homeDir,
+      "--repo-root",
+      repoRoot,
+      "--layers",
+      "docs",
+      "--format",
+      "md",
+    ]);
+    const r2 = await runMainCapture([
+      "scan",
+      "--as-of",
+      AS_OF,
+      "--home",
+      homeDir,
+      "--repo-root",
+      repoRoot,
+      "--layers",
+      "docs",
+      "--format",
+      "md",
+    ]);
+    assert.equal(r1.exitCode, 3);
+    assert.equal(r1.stdout, r2.stdout);
+    assert.match(r1.stdout, /# context-hygiene 스캔 보고서/);
+    // Markdown 이스케이프 확인 (raw 텍스트가 없어야 하며 경로/지문 표가 안전하게 출력됨)
+    assert.equal(r1.stdout.includes("orca worktree rm"), false);
+
+    // 2) 문서 배열 순서를 거꾸로 넘겨도 scanDocuments 결과가 완전 동일
+    const c1 = collectSources({ homeDir, repoRoot, layers: ["docs"] });
+    const sForward = scanDocuments({ documents: c1.documents, asOfMs: AS_OF_MS });
+    const sReversed = scanDocuments({ documents: [...c1.documents].reverse(), asOfMs: AS_OF_MS });
+    assert.deepEqual(sForward.findings, sReversed.findings);
+    assert.deepEqual(sForward.units, sReversed.units);
+
+    // 같은 텍스트 중복 등장 -> 서로 다른 결정론 fingerprint 2개
+    assert.equal(sForward.findings.length, 2);
+    assert.notEqual(sForward.findings[0].fingerprint, sForward.findings[1].fingerprint);
+
+    // 3) 줄을 아래로 8줄 밀어도 fingerprint 불변
+    const beforeFps = sForward.findings.map((f) => f.fingerprint);
+    await writeFile(
+      path.join(homeDir, ".orca/bots/bot-b/MEMORY.md"),
+      `# MEMORY\n\n- 메모 1\n- 메모 2\n- 메모 3\n- 메모 4\n- 메모 5\n- 메모 6\n- 메모 7\n- 메모 8\n${lineTarget}\n${lineTarget}\n`,
+      "utf8"
+    );
+    const cShifted = collectSources({ homeDir, repoRoot, layers: ["docs"] });
+    const sShifted = scanDocuments({ documents: cShifted.documents, asOfMs: AS_OF_MS });
+    assert.equal(sShifted.findings[0].source.line, 11);
+    assert.deepEqual(
+      sShifted.findings.map((f) => f.fingerprint),
+      beforeFps
+    );
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ch-8. 보안 경계: 경로 감옥·심볼릭 링크·FIFO·덮어쓰기 거부, 0700/0600 권한, stdout/JSON/MD/stderr 원문·시크릿 무노출을 검증한다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "gon-ch-8-"));
+  try {
+    const secretSentinel = "ghp_SyntheticSecretToken1234567890ABCD";
+    const acctSentinel = "12345678-01";
+    const querySentinel = "https://api.example.test/v1/hook?token=TOP_SECRET_QUERY_999";
+    const rawPhraseSentinel = "RAW_PHRASE_NEVER_PRINT_IN_SCAN_OUTPUT";
+
+    const { homeDir, repoRoot } = await createSyntheticWorkspace(tmp, {
+      q4Compliant: true,
+      bots: {
+        "dev-core": {
+          id: "bot-core",
+          name: "dev-core",
+          soul: "# dev-core\n\n- 정상.\n",
+          memory: `# MEMORY\n\n- ${rawPhraseSentinel} ${secretSentinel} ${acctSentinel} ${querySentinel} \`orca worktree rm --force\`로 정리한다.\n`,
+        },
+      },
+    });
+
+    const stateDir = path.join(homeDir, ".local/state/gon-orca-bots/context-hygiene");
+    const reportOut = path.join(stateDir, "reports/r1.json");
+
+    // 1) 정상 상태 폴더 내 출력 + 권한(0700/0600) + 원문/시크릿 무노출 확인
+    const okRun = await runMainCapture([
+      "scan",
+      "--as-of",
+      AS_OF,
+      "--home",
+      homeDir,
+      "--repo-root",
+      repoRoot,
+      "--layers",
+      "docs",
+      "--out",
+      reportOut,
+      "--compact",
+    ]);
+    assert.equal(okRun.exitCode, 3);
+    assert.equal(existsSync(reportOut), true);
+    assert.equal(statSync(stateDir).mode & 0o777, 0o700);
+    assert.equal(statSync(reportOut).mode & 0o777, 0o600);
+
+    const mdRun = await runMainCapture([
+      "scan",
+      "--as-of",
+      AS_OF,
+      "--home",
+      homeDir,
+      "--repo-root",
+      repoRoot,
+      "--layers",
+      "docs",
+      "--format",
+      "md",
+    ]);
+    const writtenJson = readFileSync(reportOut, "utf8");
+    for (const surface of [okRun.stdout, okRun.stderr, writtenJson, mdRun.stdout, mdRun.stderr]) {
+      assert.equal(surface.includes(secretSentinel), false);
+      assert.equal(surface.includes(acctSentinel), false);
+      assert.equal(surface.includes("TOP_SECRET_QUERY_999"), false);
+      assert.equal(surface.includes(rawPhraseSentinel), false);
+    }
+
+    // 2) 기존 파일 덮어쓰기 거부
+    const overwriteRes = await runMainCapture([
+      "scan",
+      "--as-of",
+      AS_OF,
+      "--home",
+      homeDir,
+      "--repo-root",
+      repoRoot,
+      "--layers",
+      "docs",
+      "--out",
+      reportOut,
+    ]);
+    assert.equal(overwriteRes.exitCode, 2);
+
+    // 3) 상태 폴더 외부 쓰기 및 '..' 경로 탈출 거부
+    const outsideRes = await runMainCapture([
+      "scan",
+      "--as-of",
+      AS_OF,
+      "--home",
+      homeDir,
+      "--repo-root",
+      repoRoot,
+      "--layers",
+      "docs",
+      "--out",
+      path.join(tmp, "outside.json"),
+    ]);
+    assert.equal(outsideRes.exitCode, 2);
+
+    const traversalRes = await runMainCapture([
+      "scan",
+      "--as-of",
+      AS_OF,
+      "--home",
+      homeDir,
+      "--repo-root",
+      repoRoot,
+      "--layers",
+      "docs",
+      "--out",
+      `${stateDir}/reports/../escape.json`,
+    ]);
+    assert.equal(traversalRes.exitCode, 2);
+
+    const escapeParentRes = await runMainCapture([
+      "scan",
+      "--as-of",
+      AS_OF,
+      "--home",
+      homeDir,
+      "--repo-root",
+      repoRoot,
+      "--layers",
+      "docs",
+      "--out",
+      `${stateDir}/../escape.json`,
+    ]);
+    assert.equal(escapeParentRes.exitCode, 2);
+
+    // 4) 상태 폴더 하위 심볼릭 링크 디렉터리 경유 쓰기 거부
+    const evilTarget = path.join(tmp, "evil-dir");
+    await mkdir(evilTarget, { recursive: true });
+    symlinkSync(evilTarget, path.join(stateDir, "sym-dir"));
+    const symWriteRes = await runMainCapture([
+      "scan",
+      "--as-of",
+      AS_OF,
+      "--home",
+      homeDir,
+      "--repo-root",
+      repoRoot,
+      "--layers",
+      "docs",
+      "--out",
+      path.join(stateDir, "sym-dir/out.json"),
+    ]);
+    assert.equal(symWriteRes.exitCode, 2);
+
+    // 5) 입력 파일 위치의 심볼릭 링크 및 FIFO 거부(행 없이 즉시 종료)
+    const symBotDir = path.join(homeDir, ".orca/bots/sym-bot");
+    await mkdir(symBotDir, { recursive: true });
+    const outsideSecret = path.join(tmp, "secret.md");
+    await writeFile(outsideSecret, "- `orca worktree rm --force`\n", "utf8");
+    symlinkSync(outsideSecret, path.join(symBotDir, "MEMORY.md"));
+    await writeFile(path.join(symBotDir, "SOUL.md"), "# sym\n", "utf8");
+
+    const fifoBotDir = path.join(homeDir, ".orca/bots/fifo-bot");
+    await mkdir(fifoBotDir, { recursive: true });
+    await writeFile(path.join(fifoBotDir, "SOUL.md"), "# fifo\n", "utf8");
+    const fifoPath = path.join(fifoBotDir, "MEMORY.md");
+    const mkfifoRes = spawnSync("mkfifo", [fifoPath], { encoding: "utf8" });
+    if (mkfifoRes.status === 0) {
+      const cFifo = collectSources({ homeDir, repoRoot, layers: ["docs"] });
+      const fifoSrc = cFifo.sources.find((s) => s.id === "bot:fifo-bot:MEMORY.md");
+      assert.equal(fifoSrc?.status, "error");
+      assert.equal(fifoSrc?.reason, "NON_REGULAR_FILE");
+    }
+    const cSym = collectSources({ homeDir, repoRoot, layers: ["docs"] });
+    const symSrc = cSym.sources.find((s) => s.id === "bot:sym-bot:MEMORY.md");
+    assert.equal(symSrc?.status, "error");
+    assert.equal(symSrc?.reason, "SYMLINK_FORBIDDEN");
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ch-9. propose 원본 무변경·백업·REVIEW.md·P1~P4 생성 및 apply/delete/forget·잘못된 --as-of 거부를 검증한다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "gon-ch-9-"));
+  try {
+    const { homeDir, repoRoot } = await createSyntheticWorkspace(tmp, {
+      q4Compliant: true,
+      bots: {
+        "gon-stock03-orchestrator-2": {
+          id: "bot-stock-orch",
+          name: "gon-stock03-orchestrator",
+          soul: "# orch\n\n- 정상.\n",
+          memory: "# MEMORY\n\n- PR 병합 후 `orca worktree rm --worktree id:<id> --force`로 정리한다(봇 홈 삭제 금지).\n",
+        },
+        "decision-arbiter": {
+          id: "bot-arb",
+          name: "decision-arbiter",
+          soul: "# arbiter\n\n- 정상.\n",
+          memory: "# MEMORY\n\n- 2026-11-28 소유자 승인 Item #111: 2인 블라인드 패널(`Argon 4` × `Astra 6.2`) 만장일치 시 자율 확정한다.\n",
+        },
+      },
+    });
+
+    const memPath1 = path.join(homeDir, ".orca/bots/gon-stock03-orchestrator-2/MEMORY.md");
+    const memPath2 = path.join(homeDir, ".orca/bots/decision-arbiter/MEMORY.md");
+    const hashBefore1 = sha256Hex(readFileSync(memPath1));
+    const hashBefore2 = sha256Hex(readFileSync(memPath2));
+
+    const stateDir = path.join(homeDir, ".local/state/gon-orca-bots/context-hygiene");
+    const reportPath = path.join(stateDir, "reports/scan.json");
+    const proposalsDir = path.join(stateDir, "proposals");
+
+    const scanRes = await runMainCapture([
+      "scan",
+      "--as-of",
+      AS_OF,
+      "--home",
+      homeDir,
+      "--repo-root",
+      repoRoot,
+      "--layers",
+      "docs",
+      "--out",
+      reportPath,
+      "--compact",
+    ]);
+    assert.equal(scanRes.exitCode, 3);
+
+    const propRes = await runMainCapture([
+      "propose",
+      "--report",
+      reportPath,
+      "--out-dir",
+      proposalsDir,
+      "--home",
+      homeDir,
+      "--repo-root",
+      repoRoot,
+      "--compact",
+    ]);
+    assert.equal(propRes.exitCode, 0);
+    // stdout에 원문이 노출되지 않아야 함
+    assert.equal(propRes.stdout.includes("orca worktree rm"), false);
+    const propMeta = JSON.parse(propRes.stdout.trim());
+    assert.equal(propMeta.proposalCount, 2);
+
+    const proposalJson = JSON.parse(readFileSync(propMeta.proposalPath, "utf8"));
+    assert.equal(proposalJson.schema, "context-hygiene-proposal/1");
+    assert.equal(proposalJson.approvalStatus, "pending");
+    const p1 = proposalJson.proposals.find((p) => p.ruleId === "CH001");
+    const p4 = proposalJson.proposals.find((p) => p.ruleId === "CH008");
+    assert.equal(p1.botName, "gon-stock03-orchestrator");
+    assert.ok(typeof p1.replacement === "string" && p1.replacement.includes("--delete-branch"));
+    assert.equal(p4.botName, "decision-arbiter");
+    assert.ok(typeof p4.replacement === "string" && p4.replacement.includes("Item #111"));
+
+    // originals 백업 바이트 일치 + 원본 파일 불변
+    const backup1 = readFileSync(path.join(propMeta.outDir, p1.backupRelPath));
+    assert.equal(sha256Hex(backup1), hashBefore1);
+    assert.equal(sha256Hex(readFileSync(memPath1)), hashBefore1);
+    assert.equal(sha256Hex(readFileSync(memPath2)), hashBefore2);
+
+    // REVIEW.md 존재 및 적용·복구 절차 포함
+    const reviewMd = readFileSync(propMeta.reviewPath, "utf8");
+    assert.match(reviewMd, /적용 및 복구 절차/);
+
+    // 동일 scanId로 propose 재실행 시 덮어쓰기 거부
+    const dupProp = await runMainCapture([
+      "propose",
+      "--report",
+      reportPath,
+      "--out-dir",
+      proposalsDir,
+      "--home",
+      homeDir,
+      "--repo-root",
+      repoRoot,
+    ]);
+    assert.equal(dupProp.exitCode, 2);
+
+    // 금지 서브커맨드 및 잘못된 --as-of 거부(종료 코드 2)
+    for (const forbidden of ["apply", "delete", "forget", "unknown-cmd"]) {
+      const r = await runMainCapture([forbidden]);
+      assert.equal(r.exitCode, 2);
+    }
+    for (const badAsOf of ["", "2026-12-02T09:00:00", "2026-02-30T09:00:00+09:00", "not-a-date"]) {
+      const r = await runMainCapture([
+        "scan",
+        ...(badAsOf ? ["--as-of", badAsOf] : []),
+        "--home",
+        homeDir,
+        "--repo-root",
+        repoRoot,
+      ]);
+      assert.equal(r.exitCode, 2);
+    }
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ch-10. export-labeling-queue: 정상 단위 샘플링·해시 불일치 제외·전역/네이티브/claude-mem 미내보내기·시크릿 레닥션을 검증한다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "gon-ch-10-"));
+  try {
+    const { homeDir, repoRoot } = await createSyntheticWorkspace(tmp, {
+      q4Compliant: true,
+      bots: {
+        "dev-core": {
+          id: "bot-core",
+          name: "dev-core",
+          soul: "# dev-core\n\n- 정상 백엔드 원칙 A.\n- 정상 백엔드 원칙 B.\n",
+          memory: [
+            "# MEMORY",
+            "",
+            "- 토큰 ghp_SyntheticLeakToken1234567890, 계좌 12345678-01, URL https://hook.test/x?key=SECRET_Q `orca worktree rm --force` 정리.",
+            "- 정상 기록: 오프라인 테스트만 실행한다.",
+            "",
+          ].join("\n"),
+        },
+        "dev-ui": {
+          id: "bot-ui",
+          name: "dev-ui",
+          soul: "# dev-ui\n\n- 정상 UI 규칙.\n",
+          memory: "# MEMORY\n\n- 해시 변경 테스트 대상 줄.\n",
+        },
+      },
+    });
+
+    // 전역 지침에 CH001 배치 -> 절대 큐에 내보내면 안 됨
+    await mkdir(path.join(homeDir, ".claude"), { recursive: true });
+    await writeFile(
+      path.join(homeDir, ".claude/CLAUDE.md"),
+      "- GLOBAL_PRIVATE_NEVER_EXPORT `git branch -D private-branch`\n",
+      "utf8"
+    );
+
+    const stateDir = path.join(homeDir, ".local/state/gon-orca-bots/context-hygiene");
+    const reportPath = path.join(stateDir, "reports/scan-label.json");
+    const queueOut = path.join(stateDir, "queues/q1.jsonl");
+
+    const scanRes = await runMainCapture([
+      "scan",
+      "--as-of",
+      AS_OF,
+      "--home",
+      homeDir,
+      "--repo-root",
+      repoRoot,
+      "--layers",
+      "docs,native",
+      "--out",
+      reportPath,
+      "--compact",
+    ]);
+    assert.equal(scanRes.exitCode, 3);
+
+    // 스캔 후 dev-ui/MEMORY.md를 변경해 해시 불일치 유발
+    await writeFile(
+      path.join(homeDir, ".orca/bots/dev-ui/MEMORY.md"),
+      "# MEMORY\n\n- 변경된 내용.\n",
+      "utf8"
+    );
+
+    const expRes = await runMainCapture([
+      "export-labeling-queue",
+      "--report",
+      reportPath,
+      "--out",
+      queueOut,
+      "--home",
+      homeDir,
+      "--repo-root",
+      repoRoot,
+      "--max",
+      "50",
+      "--compact",
+    ]);
+    assert.equal(expRes.exitCode, 0);
+    const meta = JSON.parse(expRes.stdout.trim());
+    assert.ok(meta.findingCount >= 1);
+    assert.ok(meta.normalCount >= 1);
+    assert.ok(meta.excludedHashMismatchCount >= 1);
+    assert.ok(meta.excludedRestrictedLayerCount >= 1);
+    assert.ok(meta.redactedRowCount >= 1);
+
+    const rawJsonl = readFileSync(queueOut, "utf8");
+    assert.equal(rawJsonl.includes("GLOBAL_PRIVATE_NEVER_EXPORT"), false);
+    assert.equal(rawJsonl.includes("ghp_SyntheticLeakToken1234567890"), false);
+    assert.equal(rawJsonl.includes("12345678-01"), false);
+    assert.equal(rawJsonl.includes("SECRET_Q"), false);
+    assert.match(rawJsonl, /\[REDACTED_GH_TOKEN\]/);
+    assert.match(rawJsonl, /\[REDACTED_ACCOUNT\]/);
+    assert.match(rawJsonl, /\[REDACTED_QUERY\]/);
+
+    const rows = rawJsonl
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    assert.ok(rows.some((r) => r.candidate !== null));
+    assert.ok(rows.some((r) => r.candidate === null));
+    for (const row of rows) {
+      assert.equal(row.schema, "context-hygiene-label/1");
+      assert.equal(row.label, null);
+      assert.equal(row.labelSource, null);
+      assert.equal(row.labeledAt, null);
+      assert.equal(row.incidentId, "unassigned");
+      assert.equal(["global", "native", "claude_mem"].includes(row.layer), false);
+    }
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ch-11. mark-notified(critical 검증·complete:true prune·complete:false 미삭제) 및 gate(0/1·오류·한도 초과 시 Fail-Open 0)를 검증한다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "gon-ch-11-"));
+  try {
+    const { homeDir, repoRoot } = await createSyntheticWorkspace(tmp, {
+      q4Compliant: true,
+      bots: {
+        "dev-core": {
+          id: "bot-core",
+          name: "dev-core",
+          soul: "# dev-core\n\n- 정상.\n",
+          memory: [
+            "# MEMORY",
+            "",
+            "- PR 병합 후 `orca worktree rm --force`로 정리한다.",
+            "- 현행 2인 블라인드 패널(`Argon 4` × `Astra 6.2`)을 유지한다.",
+            "",
+          ].join("\n"),
+        },
+      },
+    });
+
+    const stateDir = path.join(homeDir, ".local/state/gon-orca-bots/context-hygiene");
+    const reportPath = path.join(stateDir, "reports/r-crit.json");
+    const notifiedPath = path.join(stateDir, "notified.json");
+
+    // 1) 초기 스캔 (critical 1건 + warning 1건)
+    const scan1 = await runMainCapture([
+      "scan",
+      "--as-of",
+      AS_OF,
+      "--home",
+      homeDir,
+      "--repo-root",
+      repoRoot,
+      "--layers",
+      "docs",
+      "--out",
+      reportPath,
+      "--compact",
+    ]);
+    assert.equal(scan1.exitCode, 3);
+    const rep1 = JSON.parse(readFileSync(reportPath, "utf8"));
+    const critFp = rep1.findings.find((f) => f.severity === "critical").fingerprint;
+    const warnFp = rep1.findings.find((f) => f.severity === "warning").fingerprint;
+
+    // 2) 알림 전 gate -> 새 critical 존재 -> exit 0 (실행)
+    const gateBefore = await runMainCapture([
+      "gate",
+      "--as-of",
+      AS_OF,
+      "--home",
+      homeDir,
+      "--repo-root",
+      repoRoot,
+      "--notified",
+      notifiedPath,
+      "--compact",
+    ]);
+    assert.equal(gateBefore.exitCode, 0);
+    assert.equal(JSON.parse(gateBefore.stdout).reason, "NEW_CRITICAL_FOUND");
+
+    // 3) non-critical 또는 존재하지 않는 fingerprint는 mark-notified 거부(exit 2)
+    const badMark1 = await runMainCapture([
+      "mark-notified",
+      "--report",
+      reportPath,
+      "--notified",
+      notifiedPath,
+      "--fingerprint",
+      warnFp,
+      "--home",
+      homeDir,
+    ]);
+    assert.equal(badMark1.exitCode, 2);
+
+    const badMark2 = await runMainCapture([
+      "mark-notified",
+      "--report",
+      reportPath,
+      "--notified",
+      notifiedPath,
+      "--fingerprint",
+      "0".repeat(64),
+      "--home",
+      homeDir,
+    ]);
+    assert.equal(badMark2.exitCode, 2);
+
+    // 4) 유효한 critical fingerprint 기록 -> 이후 gate는 exit 1 (건너뜀)
+    const okMark = await runMainCapture([
+      "mark-notified",
+      "--report",
+      reportPath,
+      "--notified",
+      notifiedPath,
+      "--fingerprint",
+      critFp,
+      "--home",
+      homeDir,
+      "--compact",
+    ]);
+    assert.equal(okMark.exitCode, 0);
+    assert.equal(statSync(notifiedPath).mode & 0o777, 0o600);
+
+    const gateAfter = await runMainCapture([
+      "gate",
+      "--as-of",
+      AS_OF,
+      "--home",
+      homeDir,
+      "--repo-root",
+      repoRoot,
+      "--notified",
+      notifiedPath,
+      "--compact",
+    ]);
+    assert.equal(gateAfter.exitCode, 1);
+    assert.equal(JSON.parse(gateAfter.stdout).reason, "NO_NEW_CRITICAL");
+
+    // 5) complete:false 보고서에서는 기존 notified 항목 prune 금지
+    const incompleteReport = { ...rep1, complete: false, findings: [], counts: { critical: 0, high: 0, warning: 0, info: 0 } };
+    const noPrune = markNotified({
+      report: incompleteReport,
+      notifiedPath,
+      fingerprints: [],
+      homeDir,
+    });
+    assert.deepEqual(noPrune.pruned, []);
+    assert.equal(noPrune.activeCount, 1);
+
+    // 6) complete:true 전체 스캔에서 사라진 항목은 prune -> 재발 시 gate가 다시 0(실행) 반환
+    const cleanReport = { ...rep1, complete: true, findings: [], counts: { critical: 0, high: 0, warning: 0, info: 0 } };
+    const didPrune = markNotified({
+      report: cleanReport,
+      notifiedPath,
+      fingerprints: [],
+      homeDir,
+    });
+    assert.deepEqual(didPrune.pruned, [critFp]);
+    assert.equal(didPrune.activeCount, 0);
+
+    const gateRecur = evaluateGate({ asOf: AS_OF, homeDir, repoRoot, notifiedPath });
+    assert.equal(gateRecur.exitCode, 0);
+    assert.equal(gateRecur.reason, "NEW_CRITICAL_FOUND");
+
+    // 7) gate 오류·크기 한도·시간 한도 초과 시 Fail-Open(0)
+    const gateSizeLimit = evaluateGate({
+      asOf: AS_OF,
+      homeDir,
+      repoRoot,
+      notifiedPath,
+      maxFileBytes: 5,
+    });
+    assert.equal(gateSizeLimit.exitCode, 0);
+    assert.equal(gateSizeLimit.reason, "GATE_LIMIT_EXCEEDED");
+
+    const gateTimeLimit = evaluateGate({
+      asOf: AS_OF,
+      homeDir,
+      repoRoot,
+      notifiedPath,
+      maxDurationMs: -1,
+    });
+    assert.equal(gateTimeLimit.exitCode, 0);
+    assert.equal(gateTimeLimit.reason, "GATE_LIMIT_EXCEEDED");
+
+    const gateInvalidAsOf = await runMainCapture(["gate", "--as-of", "bad-date", "--home", homeDir, "--repo-root", repoRoot]);
+    assert.equal(gateInvalidAsOf.exitCode, 0);
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ch-12. scanClaudeMem: 모듈 없음·잠금·열 누락·정상 WAL(CM001~CM003 및 주 DB SHA-256/논리 데이터 무변경)을 검증한다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "gon-ch-12-"));
+  try {
+    const dbPath = path.join(tmp, "claude-mem.db");
+
+    // 1) node:sqlite 미지원 시 unavailable
+    const noSqlite = await scanClaudeMem({
+      dbPath,
+      homeDir: tmp,
+      asOfMs: AS_OF_MS,
+      sqliteLoader: async () => {
+        throw new Error("ERR_UNKNOWN_BUILTIN_MODULE");
+      },
+    });
+    assert.equal(noSqlite.status, "unavailable");
+    assert.equal(noSqlite.reason, "NODE_SQLITE_UNAVAILABLE");
+
+    // 2) 정상 WAL SQLite 픽스처 생성
+    const { DatabaseSync } = await import("node:sqlite");
+    const writer = new DatabaseSync(dbPath);
+    writer.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE observations (
+        id INTEGER PRIMARY KEY,
+        project TEXT,
+        type TEXT,
+        title TEXT,
+        narrative TEXT,
+        created_at_epoch INTEGER
+      );
+      CREATE TABLE user_prompts (
+        id INTEGER PRIMARY KEY,
+        prompt_text TEXT
+      );
+    `);
+
+    const recentEpochSec = Math.floor((AS_OF_MS - 2 * 24 * 3600 * 1000) / 1000);
+    const oldEpochSec = Math.floor((AS_OF_MS - 30 * 24 * 3600 * 1000) / 1000);
+
+    const insertObs = writer.prepare(
+      "INSERT INTO observations (id, project, type, title, narrative, created_at_epoch) VALUES (?, ?, ?, ?, ?, ?)"
+    );
+    // CM001 대상 (닫히지 않은 태그 조각)
+    insertObs.run(1, "proj-clean", "discovery", "title-1", "PRIVATE_OBS_TEXT_123 truncated </obs", recentEpochSec);
+    // 완성된 태그(</div>) -> CM001 제외
+    insertObs.run(2, "proj-clean", "discovery", "title-2", "normal html </div>", recentEpochSec);
+    // CM002 대상 (type에 < 또는 >)
+    insertObs.run(3, "proj-clean", "bug<fix>", "title-3", "error failure keyword only", recentEpochSec);
+    // CM003 대상 (한 프로젝트 키에 알려진 저장소 2개 이상)
+    insertObs.run(4, "proj-mixed", "note", "gon-stock03 work", "updated module", recentEpochSec);
+    insertObs.run(5, "proj-mixed", "note", "gon-orca-bots work", "also updated", recentEpochSec);
+    // 14일 이전 행 -> 제외
+    insertObs.run(6, "proj-old", "bad<type>", "old", "old </tag", oldEpochSec);
+
+    writer
+      .prepare("INSERT INTO user_prompts (id, prompt_text) VALUES (?, ?)")
+      .run(1, "USER_PROMPT_SECRET_CANARY_999 </broken");
+    // WAL 체크포인트로 주 DB 파일 상태 고정
+    writer.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    const logicalBefore = writer.prepare("SELECT * FROM observations ORDER BY id ASC").all();
+    writer.close();
+
+    const mainDbShaBefore = sha256Hex(readFileSync(dbPath));
+
+    const res = await scanClaudeMem({
+      dbPath,
+      homeDir: tmp,
+      asOfMs: AS_OF_MS,
+      sinceDays: 14,
+    });
+    assert.equal(res.status, "ok");
+    const cm1 = res.findings.find((f) => f.ruleId === "CM001");
+    const cm2 = res.findings.find((f) => f.ruleId === "CM002");
+    const cm3 = res.findings.find((f) => f.ruleId === "CM003");
+    assert.equal(cm1?.stats?.count, 1);
+    assert.deepEqual(cm1?.stats?.sampleIds, [1]);
+    assert.equal(cm2?.stats?.count, 1);
+    assert.deepEqual(cm2?.stats?.sampleIds, [3]);
+    assert.equal(cm3?.stats?.distinctRepoCount, 2);
+
+    // 원문 및 user_prompts 비노출 확인
+    const serialized = JSON.stringify(res);
+    assert.equal(serialized.includes("PRIVATE_OBS_TEXT_123"), false);
+    assert.equal(serialized.includes("USER_PROMPT_SECRET_CANARY_999"), false);
+
+    // 주 DB 파일 SHA-256 및 논리 데이터 무변경 확인 (-shm 해시는 비교하지 않음)
+    const mainDbShaAfter = sha256Hex(readFileSync(dbPath));
+    assert.equal(mainDbShaAfter, mainDbShaBefore);
+    const verifyConn = new DatabaseSync(dbPath, { readOnly: true });
+    const logicalAfter = verifyConn.prepare("SELECT * FROM observations ORDER BY id ASC").all();
+    verifyConn.close();
+    assert.deepEqual(logicalAfter, logicalBefore);
+
+    // 3) DB 잠금 시 unavailable
+    const lockedDbPath = path.join(tmp, "locked.db");
+    const lockConn = new DatabaseSync(lockedDbPath);
+    lockConn.exec("CREATE TABLE observations (id INTEGER PRIMARY KEY, project TEXT, type TEXT, title TEXT, narrative TEXT, created_at_epoch INTEGER);");
+    lockConn.exec("BEGIN EXCLUSIVE;");
+    try {
+      const lockedRes = await scanClaudeMem({ dbPath: lockedDbPath, homeDir: tmp, asOfMs: AS_OF_MS });
+      assert.equal(lockedRes.status, "unavailable");
+      assert.ok(lockedRes.reason === "DB_LOCKED" || lockedRes.reason === "DB_QUERY_ERROR");
+    } finally {
+      lockConn.exec("ROLLBACK;");
+      lockConn.close();
+    }
+
+    // 4) 필수 열 누락 시 unavailable
+    const missingColDbPath = path.join(tmp, "missing-col.db");
+    const mcConn = new DatabaseSync(missingColDbPath);
+    mcConn.exec("CREATE TABLE observations (id INTEGER PRIMARY KEY, project TEXT);");
+    mcConn.close();
+    const mcRes = await scanClaudeMem({ dbPath: missingColDbPath, homeDir: tmp, asOfMs: AS_OF_MS });
+    assert.equal(mcRes.status, "unavailable");
+    assert.equal(mcRes.reason, "MISSING_REQUIRED_COLUMNS");
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ch-13. 종료 코드 0~3(critical+필수 소스 실패 시 3 및 complete:false) 및 임시 HOME install.mjs 배포 후 단독 실행·ARBITER_RUNTIME_MODULES 8종 불변을 검증한다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "gon-ch-13-"));
+  try {
+    // 1) 종료 코드 0 (정상)
+    const ws0 = await createSyntheticWorkspace(path.join(tmp, "c0"), { q4Compliant: true });
+    const r0 = await runMainCapture([
+      "scan",
+      "--as-of",
+      AS_OF,
+      "--home",
+      ws0.homeDir,
+      "--repo-root",
+      ws0.repoRoot,
+      "--layers",
+      "docs",
+      "--compact",
+    ]);
+    assert.equal(r0.exitCode, 0);
+    assert.equal(JSON.parse(r0.stdout).ok, true);
+    assert.equal(JSON.parse(r0.stdout).complete, true);
+
+    // 2) 종료 코드 1 (warning/high만 있음)
+    const ws1 = await createSyntheticWorkspace(path.join(tmp, "c1"), { q4Compliant: false });
+    const r1 = await runMainCapture([
+      "scan",
+      "--as-of",
+      AS_OF,
+      "--home",
+      ws1.homeDir,
+      "--repo-root",
+      ws1.repoRoot,
+      "--layers",
+      "docs",
+      "--compact",
+    ]);
+    assert.equal(r1.exitCode, 1);
+
+    // 3) 종료 코드 2 (필수 소스 누락, critical 없음)
+    const ws2 = await createSyntheticWorkspace(path.join(tmp, "c2"), {
+      q4Compliant: true,
+      bots: {
+        "dev-core": { id: "b1", name: "dev-core", soul: null, memory: "# MEMORY\n\n- 정상.\n" },
+      },
+    });
+    const r2 = await runMainCapture([
+      "scan",
+      "--as-of",
+      AS_OF,
+      "--home",
+      ws2.homeDir,
+      "--repo-root",
+      ws2.repoRoot,
+      "--layers",
+      "docs",
+      "--compact",
+    ]);
+    assert.equal(r2.exitCode, 2);
+    assert.equal(JSON.parse(r2.stdout).ok, false);
+    assert.equal(JSON.parse(r2.stdout).complete, false);
+
+    // 4) 종료 코드 3 (critical + 필수 소스 실패 동시 -> 3 우선, ok:false, complete:false)
+    const ws3 = await createSyntheticWorkspace(path.join(tmp, "c3"), {
+      q4Compliant: true,
+      bots: {
+        "dev-core": {
+          id: "b1",
+          name: "dev-core",
+          soul: null,
+          memory: "# MEMORY\n\n- PR 병합 후 `orca worktree rm --force`로 삭제한다.\n",
+        },
+      },
+    });
+    const r3 = await runMainCapture([
+      "scan",
+      "--as-of",
+      AS_OF,
+      "--home",
+      ws3.homeDir,
+      "--repo-root",
+      ws3.repoRoot,
+      "--layers",
+      "docs",
+      "--compact",
+    ]);
+    assert.equal(r3.exitCode, 3);
+    const rep3 = JSON.parse(r3.stdout);
+    assert.equal(rep3.ok, false);
+    assert.equal(rep3.complete, false);
+    assert.equal(rep3.counts.critical, 1);
+
+    // 5) 의존성 경계 검증: scripts/install.mjs·child_process·네트워크 미참조 + ARBITER_RUNTIME_MODULES 8종 불변
+    const srcText = readFileSync(CLI_PATH, "utf8");
+    assert.equal(/\bfrom\s+["'][^"']*install\.mjs["']/.test(srcText), false);
+    assert.equal(/\bimport\s*\([^)]*install\.mjs/.test(srcText), false);
+    assert.equal(/\bfrom\s+["'](?:node:)?child_process["']/.test(srcText), false);
+    assert.equal(/\bfrom\s+["'](?:node:)?(?:http|https|net|dgram|tls)["']/.test(srcText), false);
+    assert.equal(ARBITER_RUNTIME_MODULES.length, 8);
+    assert.equal(ARBITER_RUNTIME_MODULES.includes("context-hygiene.mjs"), false);
+
+    // 6) 임시 HOME install.mjs 배포 후 배포 위치 단독 실행 검증
+    const deployBase = path.join(tmp, "deploy");
+    const wsDeploy = await createSyntheticWorkspace(deployBase, { q4Compliant: true });
+    const inst = installSystem({ homeDir: wsDeploy.homeDir, repoRoot: REPO_ROOT });
+    assert.equal(inst.ok, true);
+    const deployedCli = path.join(wsDeploy.homeDir, ".local/opt/gon-orca-bots/context-hygiene.mjs");
+    assert.equal(existsSync(deployedCli), true);
+    assert.equal(
+      existsSync(path.join(wsDeploy.homeDir, ".local/opt/decision-arbiter/context-hygiene.mjs")),
+      false
+    );
+
+    const proc = spawnSync(
+      process.execPath,
+      [
+        deployedCli,
+        "scan",
+        "--as-of",
+        AS_OF,
+        "--home",
+        wsDeploy.homeDir,
+        "--repo-root",
+        wsDeploy.repoRoot,
+        "--layers",
+        "docs",
+        "--compact",
+      ],
+      { encoding: "utf8", env: { PATH: process.env.PATH, HOME: wsDeploy.homeDir } }
+    );
+    // 전역 스킬이 install.mjs에 의해 설치됐으므로(CH006 warning 가능) exit 0 또는 1, 오류(2)는 아니어야 함
+    assert.ok(proc.status === 0 || proc.status === 1, `배포 단독 실행 실패(status=${proc.status}): ${proc.stderr}`);
+    const deployedReport = JSON.parse(proc.stdout.trim());
+    assert.equal(deployedReport.schema, "context-hygiene-report/1");
+    assert.equal(deployedReport.ok, true);
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ch-14. --policy 전체 교체, 상대 import 폐포(rsi-guard.mjs 단독), 실제 저장소 .mjs 정적 파싱 및 backtick 6봇 CH006 탐지를 검증한다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "gon-ch-14-"));
+  try {
+    // 1) 상대 import 폐포가 context-hygiene.mjs + rsi-guard.mjs에만 닫혀 있는지 확인
+    const closure = computeImportClosure([CLI_PATH], { relativeTo: path.join(REPO_ROOT, "src") });
+    assert.deepEqual([...closure].sort(), ["context-hygiene.mjs", "rsi-guard.mjs"]);
+
+    // 2) --policy 커스텀 전체 교체 검증
+    const ws = await createSyntheticWorkspace(path.join(tmp, "pol"), {
+      q4Compliant: false,
+      bots: {
+        "bot-2": {
+          id: "id-factory",
+          name: "생성봇",
+          soul: "# 생성봇\n\n- 정상.\n",
+          memory: "# MEMORY\n\n- 정상.\n",
+          skills: {
+            "multi-bot-factory":
+              "# Multi-Bot Factory\n\n- 금융 도메인(`gon-stock03-*` 6봇)과 비금융 범용 군단을 물리적으로 분리한다.\n",
+          },
+        },
+      },
+    });
+    const customPolicyPath = path.join(tmp, "custom-policy.json");
+    await writeFile(
+      customPolicyPath,
+      JSON.stringify({
+        policyVersion: "custom-2026-12-99",
+        q4Baseline: {
+          project: "gon-stock03",
+          devRoles: {
+            orchestrator: "bot:gon-stock03-orchestrator",
+            core: "bot:gon-stock03-core",
+            ui: "bot:gon-stock03-ui",
+            reviewer: "bot:gon-stock03-reviewer",
+          },
+        },
+      }),
+      "utf8"
+    );
+
+    const polRes = await runMainCapture([
+      "scan",
+      "--as-of",
+      AS_OF,
+      "--home",
+      ws.homeDir,
+      "--repo-root",
+      ws.repoRoot,
+      "--policy",
+      customPolicyPath,
+      "--layers",
+      "docs",
+      "--compact",
+    ]);
+    assert.equal(polRes.exitCode, 1);
+    const polReport = JSON.parse(polRes.stdout);
+    assert.equal(polReport.policyVersion, "custom-2026-12-99");
+    // 커스텀 정책이 전용 봇을 기준선으로 지정했으므로 CH003은 0건
+    assert.equal(polReport.findings.filter((f) => f.ruleId === "CH003").length, 0);
+    // backtick 감싼 gon-stock03-* 6봇 분리 문구 CH006 탐지
+    assert.equal(polReport.findings.filter((f) => f.ruleId === "CH006").length, 1);
+
+    // 잘못된 정책 파일 -> exit 2
+    const badPol = path.join(tmp, "bad-policy.json");
+    await writeFile(badPol, JSON.stringify({ broken: true }), "utf8");
+    const badRes = await runMainCapture([
+      "scan",
+      "--as-of",
+      AS_OF,
+      "--home",
+      ws.homeDir,
+      "--repo-root",
+      ws.repoRoot,
+      "--policy",
+      badPol,
+      "--layers",
+      "docs",
+    ]);
+    assert.equal(badRes.exitCode, 2);
+
+    // 3) 실제 REPO_ROOT의 .mjs·profiles·templates 정적 파서가 임시 HOME에서 complete:true로 파싱되는지 검증
+    const wsRealRepo = await createSyntheticWorkspace(path.join(tmp, "real-repo"), { q4Compliant: true });
+    const realRes = await runMainCapture([
+      "scan",
+      "--as-of",
+      AS_OF,
+      "--home",
+      wsRealRepo.homeDir,
+      "--repo-root",
+      REPO_ROOT,
+      "--layers",
+      "docs",
+      "--compact",
+    ]);
+    assert.ok(realRes.exitCode === 0 || realRes.exitCode === 1);
+    const realRep = JSON.parse(realRes.stdout);
+    assert.equal(realRep.ok, true);
+    assert.equal(realRep.complete, true);
+    for (const analyzerId of [
+      "analyzer:triage-router-bots",
+      "analyzer:triage-router-review-worker",
+      "analyzer:project-registry-bots",
+    ]) {
+      assert.equal(realRep.sources.find((s) => s.id === analyzerId)?.status, "ok");
+    }
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});

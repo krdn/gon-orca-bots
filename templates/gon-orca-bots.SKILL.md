@@ -1,11 +1,11 @@
 ---
 name: gon-orca-bots
-description: krdn/gon-orca-bots v2.1.2 프레임워크의 17종 실행 모듈(멀티프로젝트 Zero-Config 스택 레지스트리, 동적 트리아지 라우팅, 네임스페이스 의사결정 게이트, 계층형 인간 안목 원장, 범용 TS/Rust/Docker 및 금융 스칼라 정량 평가, bwrap 샌드박스 무인 RSI 러너 및 0-토큰 실패 반성·압축 게이트, 장후 동기화, 자동화 사전 검사, 토큰·위생 감사)과 부트스트랩 설치·진단기(install.mjs)를 실행·점검·온보딩할 때 사용한다. "멀티프로젝트 라우팅", "스택 스캔", "Docker 포트 점검", "범용 평가기", "토큰 감사", "위생 점검", "트리아지 라우터", "의사결정 게이트", "취향 원장", "Taste Ledger", "RSI 등반", "rsi-runner", "rsi-reflect", "압축 게이트", "힐클라이밍", "장전 브리핑 채점", "orca-optimizer", "gon-orca-bots" 요청 시 사용.
+description: krdn/gon-orca-bots v2.1.2 18종 실행 모듈(스택 레지스트리, 트리아지 라우팅, 의사결정 게이트, Taste 원장, 범용·금융 스칼라 평가, bwrap RSI 러너, 실패 반성·압축 게이트, 컨텍스트 정화·모순 감사, 토큰·위생 점검)과 install.mjs를 실행·점검할 때 사용한다. "멀티프로젝트 라우팅", "스택 스캔", "Docker 포트 점검", "범용 평가기", "토큰 감사", "컨텍스트 정화", "context-hygiene", "트리아지 라우터", "의사결정 게이트", "Taste Ledger", "rsi-runner", "rsi-reflect", "압축 게이트", "orca-optimizer", "gon-orca-bots" 요청 시 사용.
 ---
 
 # gon-orca-bots v2.1.2 멀티프로젝트·RSI 통합 운영 스킬
 
-`krdn/gon-orca-bots`(`~/orca/projects/gon-orca-bots`, 중립 배포 경로 `~/.local/opt/gon-orca-bots`, `v2.1.2`)의 **17종 실행 모듈**을 표준 CLI로 호출해 **범용 중립 4봇(`dev-orchestrator`, `dev-core`, `dev-ui`, `dev-reviewer`)**, **금융 전용 6봇(`gon-stock03-*`)**, **전 프로젝트 공용 3봇(`decision-arbiter`, `orca-optimizer`, `생성봇`)** 총 13봇 생태계를 무충돌로 운영한다.
+`krdn/gon-orca-bots`(`~/orca/projects/gon-orca-bots`, 중립 경로 `~/.local/opt/gon-orca-bots`)의 **18종 실행 모듈** CLI로 범용 4봇(`dev-*`), 금융 6봇(`gon-stock03-*`), 공용 3봇(`decision-arbiter`, `orca-optimizer`, `생성봇`) 생태계를 운영한다.
 
 ## 1. 핵심 원칙 및 군단 분리 불변식
 
@@ -17,7 +17,7 @@ description: krdn/gon-orca-bots v2.1.2 프레임워크의 17종 실행 모듈(�
   3. **오프라인 검증 & CI 미구축 가드**: `verifyCommands`는 `SQLX_OFFLINE=true` 및 `DATABASE_URL`/토큰 제거로 `192.168.0.5` 운영 DB 접촉을 차단하며, 원격 CI 없는 PR은 `dev-reviewer`가 격리 오프라인 검증 1회를 직접 수행한다.
   4. **인라인 시각 카드**: `ORCA_CHAT_SCRATCH_DIR` 설정 채팅 보고 시 `orca-chat-visuals/SKILL.md` HTML 카드를 병행 제공한다.
 
-## 2. 작업별 실행 명령 (17종 모듈)
+## 2. 작업별 실행 명령 (18종 모듈)
 
 ### ① 스택 레지스트리 및 트리아지 라우팅 (`project-registry.mjs` · `triage-router.mjs`)
 `Zero-Exec`(심볼릭 링크 거부, `--base-ref` `git show` 위변조 방어)로 TS/Rust/Docker 스택을 스캔하고 `Gemini 4 ↔ Claude 5.5` 이종 가문 워커를 배정한다.
@@ -53,7 +53,7 @@ node ~/.local/opt/gon-orca-bots/rsi-runner.mjs lock --worktree <링크워크트�
 node ~/.local/opt/gon-orca-bots/rsi-runner.mjs run --worktree <링크워크트리> --program-ref HEAD:examples/rsi/program.example.md --holdout-dir <외부Holdout> --dry-run --compact
 node ~/.local/opt/gon-orca-bots/rsi-runner.mjs verify --run-dir ~/.local/state/gon-orca-bots/rsi/<runId> --worktree <링크워크트리> --compact
 node ~/.local/opt/gon-orca-bots/rsi-runner.mjs recover --run-dir ~/.local/state/gon-orca-bots/rsi/<runId> --worktree <링크워크트리> --compact
-node ~/.local/opt/gon-orca-bots/rsi-runner.mjs digest --run-dir ~/.local/state/gon-orca-bots/rsi/<runId>
+node ~/.local/opt/gon-orca-bots/rsi-runner.mjs digest --run-dir ~/.local/state/gon-orca-bots/rsi/"$RUN_ID"
 ```
 
 ### ⑤ 0-토큰 실패 부검 반성 및 RRSI 압축 게이트 (`rsi-reflect.mjs`)
@@ -64,10 +64,11 @@ node ~/.local/opt/gon-orca-bots/rsi-reflect.mjs summarize --as-of 2026-12-01T09:
 git show master:templates/gon-orca-bots.SKILL.md > /tmp/before-skill.md && node ~/.local/opt/gon-orca-bots/rsi-reflect.mjs check-budget --path SKILL.md --before-file /tmp/before-skill.md --after-file templates/gon-orca-bots.SKILL.md --compact
 ```
 
-### ⑥ 0-토큰 감사·사전 검사·장후 동기화 및 부트스트랩 검증 (`token-audit.mjs` · `automation-precheck.mjs` · `post-close-sync.mjs`)
-수정 후 97종 테스트를 검증하며, 로컬 런타임 반영(`install:system`)·`SOUL.md` 덮어쓰기(`install:souls`)는 소유자 승인 후 수동 실행한다.
+### ⑥ 0-토큰 컨텍스트 정화·토큰 감사·사전 검사·장후 동기화 (`context-hygiene.mjs` · `token-audit.mjs` · `automation-precheck.mjs` · `post-close-sync.mjs`)
+수정 후 `npm test`로 검증하며, 로컬 배포(`install:system`)·`SOUL.md` 반영(`install:souls`)은 소유자 승인 후 수동 실행한다.
 
 ```bash
+node ~/.local/opt/gon-orca-bots/context-hygiene.mjs scan --as-of "$(date -Iseconds)" --compact
 node ~/.local/opt/gon-orca-bots/token-audit.mjs --days 7 --compact
 npm --prefix ~/orca/projects/gon-orca-bots test
 npm --prefix ~/orca/projects/gon-orca-bots run doctor
