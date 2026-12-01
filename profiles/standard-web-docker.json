@@ -71,10 +71,16 @@
       "^(?!(.*/)?((README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing)(\\.(mdx?|txt|rst|MDX?|TXT|RST))?|(LICENSE|license|NOTICE|notice|AUTHORS|authors)(\\.(mdx?|rst|MDX?|RST))?)$)apps/(?:api|server|worker|workers|gateway|payments|billing)/"
     ],
     "ui": [
-      "^(src/pages|src/components|src/app|app|pages|components)/",
-      "^(tests/browser|tests/e2e|e2e)/",
+      "^(?!(.*/)?((README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing)(\\.(mdx?|txt|rst|MDX?|TXT|RST))?|(LICENSE|license|NOTICE|notice|AUTHORS|authors)(\\.(mdx?|rst|MDX?|RST))?)$)(?:src/)?(?:pages|components|app)/",
+      "^(?!(.*/)?((README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing)(\\.(mdx?|txt|rst|MDX?|TXT|RST))?|(LICENSE|license|NOTICE|notice|AUTHORS|authors)(\\.(mdx?|rst|MDX?|RST))?)$)(?:tests/(?:browser|e2e)|__e2e__|e2e)/",
       "(^|/)index\\.html$",
-      "(^|/)playwright\\.config\\."
+      "(^|/)playwright\\.config\\.",
+      "^(?:(?:apps|packages)/)?(?:web|frontend|client|ui|admin|dashboard|portal|storefront|console)/(?:tests/(?:browser|e2e)|__e2e__|e2e)/.*\\.(?:[cm]?[jt]sx?|json|html)$",
+      "^(?:(?:apps|packages)/)?(?:design-[^/]+|[^/]+-(?:web|ui|frontend|portal))/(?:tests/(?:browser|e2e)|__e2e__|e2e)/.*\\.(?:[cm]?[jt]sx?|json|html)$",
+      "^(?:apps|packages)/(?:web|frontend|client|ui|admin|dashboard|portal|storefront|console)/(?:src/)?(?:components|pages|layouts|styles|hooks|widgets)/.*\\.(?:tsx|jsx|ts|js|mjs|css|scss|sass|less|vue|svelte|astro|html)$",
+      "^(?:(?:apps|packages)/(?:design-[a-z0-9-]+|[a-z0-9-]+-(?:web|ui|frontend|portal))|web|frontend|client|ui)/(?:src/)?(?:components|pages|layouts|styles|hooks|widgets)/.*\\.(?:tsx|jsx|ts|js|mjs|css|scss|sass|less|vue|svelte|astro|html)$",
+      "^(?:apps|packages)/(?!(?![^/]+-(?:ui|web|frontend|portal|components)/)(?:[^/]+-(?:core|gateway|server|api|service)|(?:api|server|backend|worker|billing|payment|auth)[^/]*)/).*\\.(?:[jt]sx|s?css|sass|less|vue|svelte|astro)$",
+      "^(?!\\.|(?:apps|packages|services|backend|server|api|infra|deploy|scripts)/).*\\.(?:[jt]sx|s?css|sass|less|vue|svelte|astro)$"
     ],
     "designAudit": [
       "^prisma/schema\\.prisma$",
