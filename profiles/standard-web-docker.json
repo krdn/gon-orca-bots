@@ -49,9 +49,20 @@
     "backend": [
       "^\\.github/workflows/",
       "(^|/)package(-lock)?\\.json$",
-      "^(server|api|shared|lib|scripts)/",
-      "^tests/(?!browser/|e2e/).*\\.(test|spec)\\.",
-      "(^|/)tsconfig.*\\.json$"
+      "^(?!(?!(?:.*/)?[Pp]rompts/).*\\.(?:mdx?|rst|MDX?|RST)$)(?!(?:.*/)?(?:README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing|LICENSE|license|NOTICE|notice|AUTHORS|authors)(?:\\.txt|\\.TXT)?$)(?:server|api|shared|lib|scripts)/",
+      "^(?!(?:(?:.*/)?(?:tests/(?:browser|e2e)|__e2e__)|e2e)/)(?!.*\\.(?:e2e|pw)\\.[cm]?[jt]sx?$)(?:(?:.*/)?(?:__tests__|tests)/.*\\.[cm]?[jt]sx?$|.*\\.(?:test|spec)\\.[cm]?[jt]sx?$)",
+      "(^|/)tsconfig.*\\.json$",
+      "(^|/)Cargo\\.(?:toml|lock)$",
+      "\\.(?:py|rb|php|go|rs|java|kt|cs|sh)$",
+      "\\.server\\.[cm]?[jt]sx?$",
+      "(^|/)(?:CMakeLists|requirements(?:-[^/]+)?|allowlist|constraints)\\.txt$",
+      "^(?!docs/).*(?:^|/)[Pp]rompts/.*\\.(?:mdx?|txt|MDX?|TXT)$",
+      "^(?!(?!(?:.*/)?[Pp]rompts/).*\\.(?:mdx?|rst|MDX?|RST)$)(?!(?:.*/)?(?:README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing|LICENSE|license|NOTICE|notice|AUTHORS|authors)(?:\\.txt|\\.TXT)?$)app/(?:models|Models|Http|services|controllers|jobs)/",
+      "^(?!(?!(?:.*/)?[Pp]rompts/).*\\.(?:mdx?|rst|MDX?|RST)$)(?!(?:.*/)?(?:README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing|LICENSE|license|NOTICE|notice|AUTHORS|authors)(?:\\.txt|\\.TXT)?$)app/(?:mail|providers|policies|console|config|keys)/",
+      "^(?!(?:.*/)?tests/(?:browser|e2e)/)(?!(?:.*/)?(?:README|readme|CHANGELOG|changelog|LICENSE|license|NOTICE|notice|AUTHORS|authors)(?:\\.txt|\\.TXT)?$)(?!.*\\.(?:mdx?|rst|MDX?|RST)$)(?:.*/)?(?:pages/api|app/api)/",
+      "^(?:(?:apps|packages|services)/[^/]+/)?(?:src/)?(?:server|api|actions|trpc|jobs|workers|grpc)/.*\\.(?:[cm]?[jt]sx?|json|ya?ml)$",
+      "^(?!(?:(?:.*/)?(?:tests/(?:browser|e2e)|__e2e__)|e2e)/).*(?:^|/)actions\\.(?:ts|js|mjs)$",
+      "^(?!(?!(?:.*/)?[Pp]rompts/).*\\.(?:mdx?|rst|MDX?|RST)$)(?!(?:.*/)?(?:README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing|LICENSE|license|NOTICE|notice|AUTHORS|authors)(?:\\.txt|\\.TXT)?$)apps/(?:api|server|worker|workers|gateway|payments|billing)/"
     ],
     "ui": [
       "^(src/pages|src/components|src/app|app|pages|components)/",
