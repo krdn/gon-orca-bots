@@ -119,8 +119,7 @@ export const DEFAULT_POLICY = Object.freeze({
         "- <적용일> 범용 봇의 `SOUL.md`·설정에는 근거 없는 프로젝트 전용 규칙을 넣지 않는다. 단, 확정된 안전 경계와 라우팅은 명시한다. `gon-stock03`은 개발·PR·리뷰를 `dev-*`가, 장전·장후 정기 작업을 전용 `ops`·`analyst` 봇이 맡는다(소유자 Q4 확정, 이전 \"방안 B\" 대체).",
     }),
     P4: Object.freeze({
-      memory:
-        "- <적용일> `Phase 3 — Delegated TIER_1 (mode: \"delegated\", delegatedAllowed: true)` 유지(2026-11-28 소유자 승인 Item #111 `opt1`): 선행 설계·아키텍처·단계 분할(`TIER_1`) 안건에서 사전 사실 실측으로 차단 근거 공백을 해소하고 현행 2인 블라인드 패널(`Gemini 4 Carbon/Neon` × `Claude Opus/Sonnet 5.5`, 세부 모델은 `SOUL.md` 기준)이 만장일치(`UNANIMOUS_2`)할 경우 소유자 중간 확인 없이 `AUTO_APPROVE_DELEGATED_TIER_1`으로 자율 확정해 Draft PR 구현·독립 교차 감사까지 진행하며, 패널 불일치(`DISAGREE_2`) 및 `TIER_2` Hard Gate(`main` 병합 등)만 소유자 사전 승인으로 회부함(초기 승격 당시 패널: `Argon 4` × `Astra 6.2`).",
+      panel: "Gemini 4 Carbon/Neon × Claude Opus/Sonnet 5.5",
     }),
   }),
 });
@@ -907,24 +906,53 @@ const MIXED_POSITIVE_HEADING_TOKENS = new Set([
 
 const EXCEPTION_HEADING_TOKENS = new Set(["예외", "예외사항", "exception", "exceptions", "금지해제"]);
 
+/** 헤딩 제목 분류·보관 최대 문자 수 (초대형 헤딩에서의 2차 시간·메모리 증폭 차단) */
+const MAX_HEADING_TITLE_CHARS = 4096;
+
+/**
+ * 헤딩 토큰 양 끝의 Markdown 장식·따옴표 문자를 O(n) 문자 단위 루프로 제거한다(정규식 2차 백트래킹 금지).
+ * @param {string} token
+ * @returns {string}
+ */
+function trimHeadingTokenLinear(token) {
+  let s = 0;
+  let e = token.length;
+  const isTrimChar = (cc) =>
+    cc === 96 /* '`' */ ||
+    cc === 42 /* '*' */ ||
+    cc === 95 /* '_' */ ||
+    cc === 34 /* '"' */ ||
+    cc === 39 /* "'" */ ||
+    cc === 0x2018 /* '‘' */ ||
+    cc === 0x2019 /* '’' */ ||
+    cc === 0x201c /* '“' */ ||
+    cc === 0x201d; /* '”' */
+  while (s < e && isTrimChar(token.charCodeAt(s))) s += 1;
+  while (e > s && isTrimChar(token.charCodeAt(e - 1))) e -= 1;
+  return token.slice(s, e).toLowerCase();
+}
+
 /**
  * Markdown 헤딩을 토큰 전체 일치 기준으로 분류한다(하이픈 결합어 예: `Never-merged`는 한 토큰으로 유지).
  * - `"예외"`/`"Exception"`/`"금지 해제"` 포함 헤딩은 부정 헤딩에서 제외하고 상위 부정 스코프도 해제한다.
  * - 순수 부정 헤딩(`## Never`, `## Safety & Never`, `### 절대 금지`)은 `"pure_negative"`,
  *   혼합 헤딩(`## Autonomy vs Approval Gates & Never`)은 `"mixed_negative"`로 구분한다.
+ * - 2차 시간 백트래킹 방지를 위해 헤딩 길이를 `MAX_HEADING_TITLE_CHARS`로 제한하고 문자 단위 trim 루프를 사용한다.
  *
  * @param {string} headingTitle
  * @returns {{ negativeKind: "none" | "pure_negative" | "mixed_negative", resetsNegativeScope: boolean }}
  */
 function classifyHeadingNegativity(headingTitle) {
-  const norm = normalizeForCompare(headingTitle);
+  const rawTitle = String(headingTitle ?? "");
+  const boundedTitle = rawTitle.length > MAX_HEADING_TITLE_CHARS ? rawTitle.slice(0, MAX_HEADING_TITLE_CHARS) : rawTitle;
+  const norm = normalizeForCompare(boundedTitle);
   if (!norm) return { negativeKind: "none", resetsNegativeScope: false };
   if (/금지\s*해제/.test(norm)) return { negativeKind: "none", resetsNegativeScope: true };
 
-  // 하이픈(-)은 유지하고 공백 및 구분자로만 분리해 `Never-merged`를 한 토큰으로 보존
+  // 하이픈(-)은 유지하고 공백 및 구분자로만 분리해 `Never-merged`를 한 토큰으로 보존 (양 끝 장식은 O(n) 루프 trim)
   const rawTokens = norm
     .split(/[\s&/·ㆍ|,:()[\]{}—–]+/)
-    .map((t) => t.replace(/^[`*_"'‘’“”]+|[`*_"'‘’“”]+$/g, "").toLowerCase())
+    .map((t) => trimHeadingTokenLinear(t))
     .filter(Boolean);
 
   if (rawTokens.length === 0) return { negativeKind: "none", resetsNegativeScope: false };
@@ -1002,7 +1030,8 @@ function parseHeadingLineLinear(line) {
     }
   }
   if (end <= start) return null;
-  return { level, title: line.slice(start, end) };
+  const boundedEnd = end - start > MAX_HEADING_TITLE_CHARS ? start + MAX_HEADING_TITLE_CHARS : end;
+  return { level, title: line.slice(start, boundedEnd) };
 }
 
 /**
@@ -1884,9 +1913,33 @@ function analyzeTriageRouterStatic(rawText) {
     if (drBlock) {
       decideRouteFound = true;
       // 문자열 내부가 아닌 위치의 모든 `reviewWorker` 참조 스캔:
-      // 선언·단순 대입·속성 지정·반환/객체 단축 속성 외의 참조(속성 변경·`??=`·`Object.assign` 등)는 미해석 처리
+      // 선언·단순 대입·속성 지정·반환(`return { ... }` 및 `decideRoute` 내부 순수 spread 래퍼 반환) 외의 참조
+      // (분해대입 `({ reviewWorker } = ...)`, 인자 전달 `mutate({ reviewWorker })`, 속성 변경·`??=`·`Object.assign` 등)는 미해석 처리
       const body = drBlock.text;
-      /** @type {Array<"{" | "(" | "[">} */
+
+      // decideRoute 내부에 정의된 순수 객체 spread 래퍼(`const withMeta = (p) => ({ ...p, ... })`) 이름 수집
+      /** @type {Set<string>} */
+      const pureReturnSpreadWrappers = new Set();
+      const wrapperRe = /\bconst\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\)\s*=>\s*\(\s*\{/g;
+      let wm;
+      while ((wm = wrapperRe.exec(body)) !== null) {
+        const wFn = wm[1];
+        const wParam = wm[2];
+        const wOpen = wm.index + wm[0].length - 1;
+        const wBlock = extractBracedBlock(body, wOpen);
+        if (wBlock) {
+          const inner = wBlock.text.slice(1, -1);
+          const startsWithSpread = new RegExp(`^\\s*\\.\\.\\.${wParam}\\b`).test(inner);
+          const hasReviewWorker = /\breviewWorker\b/.test(inner);
+          const hasMutationOrCall =
+            /(?<![=!<>])=(?![=>])/.test(inner) || /[A-Za-z0-9_$]\s*\(/.test(inner);
+          if (startsWithSpread && !hasReviewWorker && !hasMutationOrCall) {
+            pureReturnSpreadWrappers.add(wFn);
+          }
+        }
+      }
+
+      /** @type {Array<{ ch: "{" | "(" | "[", isReturnObject: boolean }>} */
       const bracketStack = [];
       let quote = null;
       let i = 0;
@@ -1907,7 +1960,19 @@ function analyzeTriageRouterStatic(rawText) {
           continue;
         }
         if (ch === "{" || ch === "(" || ch === "[") {
-          bracketStack.push(ch);
+          let isReturnObject = false;
+          if (ch === "{") {
+            const prefix = body.slice(Math.max(0, i - 80), i);
+            if (/(?:^|[;{}\s])return\s*$/.test(prefix)) {
+              isReturnObject = true;
+            } else {
+              const wrapCall = /(?:^|[;{}\s])return\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(\s*$/.exec(prefix);
+              if (wrapCall && pureReturnSpreadWrappers.has(wrapCall[1])) {
+                isReturnObject = true;
+              }
+            }
+          }
+          bracketStack.push({ ch, isReturnObject });
           i += 1;
           continue;
         }
@@ -1962,12 +2027,14 @@ function analyzeTriageRouterStatic(rawText) {
           const isUninitDecl = (prevWord === "let" || prevWord === "var") && (op === ";" || op === ",");
           // 2) 단순 반환 (`return reviewWorker;`)
           const isBareReturn = prevWord === "return" && (op === ";" || op === "}" || op === "");
-          // 3) 객체 리터럴 단축 속성 (`{ ..., reviewWorker, ... }`, 함수 인자 `(...)` 내부 제외)
-          const topBracket = bracketStack.length > 0 ? bracketStack[bracketStack.length - 1] : "";
-          const isObjectShorthand =
-            topBracket === "{" && (prevChar === "{" || prevChar === ",") && (op === "," || op === "}");
+          // 3) `return { ..., reviewWorker, ... }` 반환 객체의 단축 속성만 허용 (분해대입·함수 인자 제외)
+          const topBracket = bracketStack.length > 0 ? bracketStack[bracketStack.length - 1] : null;
+          const isReturnObjectShorthand =
+            Boolean(topBracket && topBracket.ch === "{" && topBracket.isReturnObject) &&
+            (prevChar === "{" || prevChar === ",") &&
+            (op === "," || op === "}");
 
-          if (!isUninitDecl && !isBareReturn && !isObjectShorthand) {
+          if (!isUninitDecl && !isBareReturn && !isReturnObjectShorthand) {
             reviewWorkersUnresolved = true;
           }
           i += 12;
@@ -2846,8 +2913,9 @@ function splitClauses(text) {
   };
 
   // 한국어 절 종결·연결 서술어: 해당 어절 끝에서 앞 절에 포함시킨 뒤 절 분리
+  // (`있고`/`있으며`/`후에`는 서술·시간 부사구로 앞 명령의 부정 서술어와 결합할 수 있으므로 무조건 분할하지 않음)
   const KO_CLAUSE_END_WORD_RE =
-    /(?:않으며|않고|않지만|않으나|않도록|말고|마시고|금지하며|금지되며|금지하고|금지되고|하되|하며|하고|하지만|되며|되고|되지만|었고|었으며|었으나|었지만|였고|였으며|였으나|였지만|됐고|됐으며|했고|했으며|했으나|했지만|쓰고|쓰며|지우고|지우며|넘기고|넘기며|있고|있으며|없고|없으며|뒤에|후에|한다|된다|했다|됐다|였다|었다|않는다|않았다|쓴다|지운다|넘긴다|맡는다|받는다|남긴다|합니다|됩니다|않습니다)$/;
+    /(?:않으며|않고|않지만|않으나|않도록|말고|마시고|금지하며|금지되며|금지하고|금지되고|하되|하며|하고|하지만|되며|되고|되지만|었고|었으며|었으나|었지만|였고|였으며|였으나|였지만|됐고|됐으며|했고|했으며|했으나|했지만|쓰고|쓰며|쓰되|쓰면서|돌리고|돌리며|지우고|지우며|넘기고|넘기며|없고|없으며|뒤에|한다|된다|했다|됐다|였다|었다|않는다|않았다|쓴다|지운다|넘긴다|맡는다|받는다|남긴다|합니다|됩니다|않습니다)$/;
 
   // 괄호 `(` 직전 서술어 종결 여부 (부연 절 괄호 vs 명사 결합 괄호 구분)
   const PREV_VERB_BEFORE_PAREN_RE =
@@ -2962,12 +3030,24 @@ function splitClauses(text) {
       continue;
     }
 
-    // 7) 공백 감싼 슬래시 ` / ` 구분자
+    // 7) 공백 감싼 슬래시 ` / ` 구분자 (단, `` `cmd1` / `cmd2` `` 같은 명령 열거는 단일 대상으로 유지)
     if (ch === "/" && i > 0 && (src[i - 1] === " " || src[i - 1] === "\t") && i + 1 < len && (src[i + 1] === " " || src[i + 1] === "\t")) {
-      pushClause(i);
-      i += 1;
-      clauseStart = i;
-      continue;
+      let b = i - 1;
+      while (b >= clauseStart && (src[b] === " " || src[b] === "\t")) b -= 1;
+      let f = i + 1;
+      while (f < len && (src[f] === " " || src[f] === "\t")) f += 1;
+      const prevIsCodeEnd =
+        (b >= clauseStart && (src[b] === "`" || src[b] === '"' || src[b] === "'")) ||
+        (b >= clauseStart + 6 && lower.slice(b - 6, b + 1) === "</code>");
+      const nextIsCodeStart =
+        (f < len && (src[f] === "`" || src[f] === '"' || src[f] === "'")) ||
+        lower.startsWith("<code", f);
+      if (!(prevIsCodeEnd && nextIsCodeStart)) {
+        pushClause(i);
+        i += 1;
+        clauseStart = i;
+        continue;
+      }
     }
 
     // 8) 쉼표 `,`: "단," 예외만 유지하고 그 외는 절 경계
@@ -3103,13 +3183,27 @@ function isShellBinToken(val) {
   return /^(?:[A-Za-z0-9_./~$-]*\/)?(?:ba|z|da|a)?sh$/.test(val);
 }
 
+const PROSE_FENCE_LANGS = new Set([
+  "text",
+  "txt",
+  "plain",
+  "plaintext",
+  "md",
+  "markdown",
+  "note",
+  "notes",
+  "prompt",
+]);
+
 /**
  * 문자열을 단일 선형 패스(O(n))로 펜스 코드 블록·인라인 코드(백틱·HTML `<code>`)·일반 텍스트 구간으로 분할한다.
+ * 비셸 텍스트 펜스(`` ```text ``, `` ```markdown `` 등)는 `kind: "prose"`와 `inFence: true`를 함께 표시해
+ * 아포스트로피(`Don't`, `It's`)와 일반 문장 구두점을 안전하게 처리하면서 펜스 금지 문맥도 유지한다.
  * @param {string} text
- * @returns {Array<{ kind: "fence" | "inline_code" | "prose", text: string, offset: number, fenceStartOffset: number }>}
+ * @returns {Array<{ kind: "fence" | "inline_code" | "prose", inFence: boolean, text: string, offset: number, fenceStartOffset: number }>}
  */
 function splitTextSegmentsLinear(text) {
-  /** @type {Array<{ kind: "fence" | "inline_code" | "prose", text: string, offset: number, fenceStartOffset: number }>} */
+  /** @type {Array<{ kind: "fence" | "inline_code" | "prose", inFence: boolean, text: string, offset: number, fenceStartOffset: number }>} */
   const segments = [];
   const len = text.length;
   const lower = text.toLowerCase();
@@ -3120,6 +3214,7 @@ function splitTextSegmentsLinear(text) {
     if (endIdx > proseStart) {
       segments.push({
         kind: "prose",
+        inFence: false,
         text: text.slice(proseStart, endIdx),
         offset: proseStart,
         fenceStartOffset: -1,
@@ -3140,6 +3235,7 @@ function splitTextSegmentsLinear(text) {
         if (fLen >= 3) {
           let lineEnd = text.indexOf("\n", fEnd);
           if (lineEnd === -1) lineEnd = len;
+          const fenceInfo = text.slice(fEnd, lineEnd).trim().toLowerCase().split(/\s+/)[0] || "";
           const bodyStart = lineEnd < len ? lineEnd + 1 : len;
           let scan = bodyStart;
           let bodyEnd = len;
@@ -3162,7 +3258,8 @@ function splitTextSegmentsLinear(text) {
           }
           flushProse(i);
           segments.push({
-            kind: "fence",
+            kind: PROSE_FENCE_LANGS.has(fenceInfo) ? "prose" : "fence",
+            inFence: true,
             text: text.slice(bodyStart, bodyEnd),
             offset: bodyStart,
             fenceStartOffset: i,
@@ -3185,6 +3282,7 @@ function splitTextSegmentsLinear(text) {
         flushProse(i);
         segments.push({
           kind: "inline_code",
+          inFence: false,
           text: text.slice(tickEnd, closeIdx),
           offset: tickEnd,
           fenceStartOffset: -1,
@@ -3208,6 +3306,7 @@ function splitTextSegmentsLinear(text) {
             flushProse(i);
             segments.push({
               kind: "inline_code",
+              inFence: false,
               text: text.slice(gtIdx + 1, closeIdx),
               offset: gtIdx + 1,
               fenceStartOffset: -1,
@@ -3291,20 +3390,27 @@ function extractCmdSubstitutionsLinear(raw, rawOffset) {
 
 /**
  * 단일 구간 문자열을 O(n) 선형 시간 셸 토크나이저로 분해한다.
- * - 일반 문장(`prose`)에서는 단어 내부 아포스트로피(`Don't`, `It's`, `[A-Za-z0-9]'[A-Za-z]`)를 여는 따옴표로 오인하지 않는다.
- * - 일반 문장에서 앞뒤 구두점·둥근따옴표(`“...”`, `‘...’`)·접두 라벨 콜론(`실행:git ...`)·닫히지 않은 따옴표를 안전 분리한다.
+ * - 모든 구간(`fence`·`inline_code`·`prose`)에서 괄호(`(`·`)`)와 백틱(`` ` ``)을 명령 경계로 분리한다(`$(...)`는 보존).
+ * - 닫히지 않은 따옴표는 줄 단위로 복구하고, 단어 내부 아포스트로피(`Don't`, `It's`)가 줄 끝까지 닫히지 않으면
+ *   따옴표가 아닌 일반 문자로 보존한다.
+ * - 셸 펜스(`fence`)의 비셸 heredoc(`cat <<EOF ... EOF`) 본문은 경계까지 건너뛰어 내부 아포스트로피가 후속 명령을
+ *   삼키지 않게 한다.
+ * - 토큰 내부의 모든 따옴표 부분 문자열(`quotedParts`)을 원문 오프셋과 함께 기록해 코드 구간 재귀 검사를 지원한다.
  *
  * @param {string} segText
  * @param {number} segOffset
  * @param {"fence" | "inline_code" | "prose"} segKind
- * @returns {Array<{ raw: string, value: string, start: number, end: number, valueStart: number, rawOffset: number, isSep: boolean, isQuoted: boolean }>}
+ * @returns {Array<{ raw: string, value: string, start: number, end: number, valueStart: number, rawOffset: number, isSep: boolean, isQuoted: boolean, quotedParts: Array<{ text: string, offset: number }> }>}
  */
 function tokenizeShellSegmentLinear(segText, segOffset, segKind) {
-  /** @type {Array<{ raw: string, value: string, start: number, end: number, valueStart: number, rawOffset: number, isSep: boolean, isQuoted: boolean }>} */
+  /** @type {Array<{ raw: string, value: string, start: number, end: number, valueStart: number, rawOffset: number, isSep: boolean, isQuoted: boolean, quotedParts: Array<{ text: string, offset: number }> }>} */
   const tokens = [];
   const len = segText.length;
   const isProse = segKind === "prose";
   let i = 0;
+  let curLineStart = 0;
+  /** @type {Array<{ delim: string, stripTabs: boolean }>} */
+  const pendingHeredocs = [];
 
   // 닫히지 않은 따옴표에 대해 O(n^2) 방지를 위한 줄별 실패 위치 캐시
   let noCloseSingleUntil = -1;
@@ -3315,7 +3421,7 @@ function tokenizeShellSegmentLinear(segText, segOffset, segKind) {
     return /[A-Za-z0-9]/.test(segText[idx - 1]) && /[A-Za-z]/.test(segText[idx + 1]);
   };
 
-  const hasClosingProseQuote = (idx, qCh) => {
+  const hasClosingQuoteOnLine = (idx, qCh) => {
     const lineEndRaw = segText.indexOf("\n", idx + 1);
     const lineEnd = lineEndRaw === -1 ? len : lineEndRaw;
     if (qCh === "'" && idx < noCloseSingleUntil) return false;
@@ -3326,7 +3432,7 @@ function tokenizeShellSegmentLinear(segText, segOffset, segKind) {
         continue;
       }
       if (segText[j] === qCh) {
-        if (qCh === "'" && isWordInternalApostrophe(j)) continue;
+        if (qCh === "'" && isProse && isWordInternalApostrophe(j)) continue;
         return true;
       }
     }
@@ -3399,6 +3505,20 @@ function tokenizeShellSegmentLinear(segText, segOffset, segKind) {
     return false;
   };
 
+  const pushSep = (sepText, startIdx, endIdx) => {
+    tokens.push({
+      raw: sepText,
+      value: sepText,
+      start: segOffset + startIdx,
+      end: segOffset + endIdx,
+      valueStart: segOffset + startIdx,
+      rawOffset: segOffset + startIdx,
+      isSep: true,
+      isQuoted: false,
+      quotedParts: [],
+    });
+  };
+
   while (i < len) {
     const ch = segText[i];
 
@@ -3414,19 +3534,28 @@ function tokenizeShellSegmentLinear(segText, segOffset, segKind) {
       continue;
     }
 
-    // 줄바꿈: 명령 경계
+    // 줄바꿈: 명령 경계 (+ 비셸 heredoc 본문 건너뛰기)
     if (ch === "\n") {
-      tokens.push({
-        raw: "\n",
-        value: "\n",
-        start: segOffset + i,
-        end: segOffset + i + 1,
-        valueStart: segOffset + i,
-        rawOffset: segOffset + i,
-        isSep: true,
-        isQuoted: false,
-      });
+      pushSep("\n", i, i + 1);
       i += 1;
+      curLineStart = i;
+      if (segKind === "fence" && pendingHeredocs.length > 0) {
+        while (pendingHeredocs.length > 0 && i < len) {
+          const hd = pendingHeredocs.shift();
+          while (i < len) {
+            const nl = segText.indexOf("\n", i);
+            const lineEnd = nl === -1 ? len : nl;
+            let cmpLine = segText.slice(i, lineEnd);
+            if (cmpLine.endsWith("\r")) cmpLine = cmpLine.slice(0, -1);
+            if (hd.stripTabs) cmpLine = cmpLine.replace(/^\t+/, "");
+            i = nl === -1 ? len : nl + 1;
+            curLineStart = i;
+            if (cmpLine === hd.delim) {
+              break;
+            }
+          }
+        }
+      }
       continue;
     }
 
@@ -3437,49 +3566,57 @@ function tokenizeShellSegmentLinear(segText, segOffset, segKind) {
       continue;
     }
 
-    // 셸 명령 구분자: &&, ||, ;, |, &
+    // 셸 펜스 heredoc (`<<EOF`, `<<-EOF`, `<<'EOF'`, `<<"EOF"`, `<<\EOF`; `<<<` here-string 제외)
+    if (segKind === "fence" && ch === "<" && segText[i + 1] === "<" && segText[i + 2] !== "<") {
+      let j = i + 2;
+      let stripTabs = false;
+      if (segText[j] === "-") {
+        stripTabs = true;
+        j += 1;
+      }
+      while (j < len && (segText[j] === " " || segText[j] === "\t")) j += 1;
+      let delim = "";
+      if (j < len && (segText[j] === "'" || segText[j] === '"')) {
+        const q = segText[j];
+        j += 1;
+        const dStart = j;
+        while (j < len && segText[j] !== q && segText[j] !== "\n") j += 1;
+        delim = segText.slice(dStart, j);
+        if (j < len && segText[j] === q) j += 1;
+      } else {
+        if (j < len && segText[j] === "\\") j += 1;
+        const dStart = j;
+        while (j < len && /[A-Za-z0-9_.-]/.test(segText[j])) j += 1;
+        delim = segText.slice(dStart, j);
+      }
+      if (delim) {
+        const lineEndRaw = segText.indexOf("\n", curLineStart);
+        const lineStr = segText.slice(curLineStart, lineEndRaw === -1 ? len : lineEndRaw);
+        const isShellExecHeredoc =
+          /(?:^|[;&|]\s*)(?:(?:[A-Za-z0-9_./~$-]*\/)?(?:ba|z|da|a)?sh|ssh|eval)\b/.test(lineStr);
+        if (!isShellExecHeredoc) {
+          pendingHeredocs.push({ delim, stripTabs });
+        }
+        i = j;
+        continue;
+      }
+    }
+
+    // 셸 명령 구분자: &&, ||, ;, |, &, (, ), `
     if ((ch === "&" && segText[i + 1] === "&") || (ch === "|" && segText[i + 1] === "|")) {
-      const sep = segText.slice(i, i + 2);
-      tokens.push({
-        raw: sep,
-        value: sep,
-        start: segOffset + i,
-        end: segOffset + i + 2,
-        valueStart: segOffset + i,
-        rawOffset: segOffset + i,
-        isSep: true,
-        isQuoted: false,
-      });
+      pushSep(segText.slice(i, i + 2), i, i + 2);
       i += 2;
       continue;
     }
-    if (ch === ";" || ch === "|" || ch === "&") {
-      tokens.push({
-        raw: ch,
-        value: ch,
-        start: segOffset + i,
-        end: segOffset + i + 1,
-        valueStart: segOffset + i,
-        rawOffset: segOffset + i,
-        isSep: true,
-        isQuoted: false,
-      });
+    if (ch === ";" || ch === "|" || ch === "&" || ch === "(" || ch === ")" || ch === "`") {
+      pushSep(ch, i, i + 1);
       i += 1;
       continue;
     }
 
     // 일반 텍스트 구간 구두점·둥근따옴표·라벨 콜론 분리
     if (isProse && isProsePunctSep(i)) {
-      tokens.push({
-        raw: ch,
-        value: ch,
-        start: segOffset + i,
-        end: segOffset + i + 1,
-        valueStart: segOffset + i,
-        rawOffset: segOffset + i,
-        isSep: true,
-        isQuoted: false,
-      });
+      pushSep(ch, i, i + 1);
       i += 1;
       continue;
     }
@@ -3489,14 +3626,18 @@ function tokenizeShellSegmentLinear(segText, segOffset, segKind) {
     let unquoted = "";
     let isQuoted = false;
     let valueStart = segOffset + tokStart;
+    /** @type {Array<{ text: string, offset: number }>} */
+    const quotedParts = [];
 
     while (i < len) {
       const c = segText[i];
-      if (c === " " || c === "\t" || c === "\n" || c === ";" || c === "|" || c === "&") break;
+      if (c === " " || c === "\t" || c === "\n" || c === ";" || c === "|" || c === "&" || c === "(" || c === ")" || c === "`") {
+        break;
+      }
       if (isProse && isProsePunctSep(i)) break;
 
       if (c === '"') {
-        if (isProse && !hasClosingProseQuote(i, '"')) {
+        if (!hasClosingQuoteOnLine(i, '"')) {
           if (i === tokStart) {
             i += 1;
             break;
@@ -3506,40 +3647,49 @@ function tokenizeShellSegmentLinear(segText, segOffset, segKind) {
         if (i === tokStart) valueStart = segOffset + i + 1;
         isQuoted = true;
         i += 1;
+        const partOffset = segOffset + i;
+        let partBuf = "";
         while (i < len && segText[i] !== '"') {
-          if (segText[i] === "\n" && isProse) break;
+          if (segText[i] === "\n") break;
           if (segText[i] === "\\" && i + 1 < len) {
             unquoted += segText[i + 1];
+            partBuf += segText[i + 1];
             i += 2;
             continue;
           }
           if (segText[i] === "$" && segText[i + 1] === "(") {
             let pDepth = 1;
             unquoted += "$(";
+            partBuf += "$(";
             i += 2;
-            while (i < len && pDepth > 0) {
+            while (i < len && pDepth > 0 && segText[i] !== "\n") {
               if (segText[i] === "(") pDepth += 1;
               else if (segText[i] === ")") pDepth -= 1;
               unquoted += segText[i];
+              partBuf += segText[i];
               i += 1;
             }
             continue;
           }
           unquoted += segText[i];
+          partBuf += segText[i];
           i += 1;
+        }
+        if (partBuf.length > 0) {
+          quotedParts.push({ text: partBuf, offset: partOffset });
         }
         if (i < len && segText[i] === '"') i += 1;
         continue;
       }
 
       if (c === "'") {
-        // 일반 문장에서 단어 내부 아포스트로피(`Don't`, `It's`)는 일반 문자로 보존
-        if (isProse && isWordInternalApostrophe(i)) {
+        // 단어 내부 아포스트로피(`Don't`, `It's`): prose 또는 줄 내 닫는 따옴표가 없으면 일반 문자로 보존
+        if (isWordInternalApostrophe(i) && (isProse || !hasClosingQuoteOnLine(i, "'"))) {
           unquoted += c;
           i += 1;
           continue;
         }
-        if (isProse && !hasClosingProseQuote(i, "'")) {
+        if (!hasClosingQuoteOnLine(i, "'")) {
           if (i === tokStart) {
             i += 1;
             break;
@@ -3549,18 +3699,25 @@ function tokenizeShellSegmentLinear(segText, segOffset, segKind) {
         if (i === tokStart) valueStart = segOffset + i + 1;
         isQuoted = true;
         i += 1;
+        const partOffset = segOffset + i;
+        let partBuf = "";
         while (i < len) {
-          if (segText[i] === "\n" && isProse) break;
+          if (segText[i] === "\n") break;
           if (segText[i] === "'") {
             if (isProse && isWordInternalApostrophe(i)) {
               unquoted += "'";
+              partBuf += "'";
               i += 1;
               continue;
             }
             break;
           }
           unquoted += segText[i];
+          partBuf += segText[i];
           i += 1;
+        }
+        if (partBuf.length > 0) {
+          quotedParts.push({ text: partBuf, offset: partOffset });
         }
         if (i < len && segText[i] === "'") i += 1;
         continue;
@@ -3632,6 +3789,7 @@ function tokenizeShellSegmentLinear(segText, segOffset, segKind) {
         rawOffset: segOffset + tokStart,
         isSep: false,
         isQuoted,
+        quotedParts,
       });
     }
   }
@@ -3739,12 +3897,16 @@ function findCh001Matches(rawUnitText, opts = {}) {
       scanSegment(subText, subOffset, nextKind, inFence, fenceStartOffset, depth + 1);
     };
 
-    // 1) 재귀 검사 대상: prose 따옴표 명령구, `$(...)` 명령 치환
+    // 1) 재귀 검사 대상: 모든 구간(펜스·인라인·일반 문장)의 공백 포함 따옴표 부분 문자열 및 `$(...)` 명령 치환
     if (depth < MAX_RECURSION_DEPTH) {
       for (const tk of tokens) {
         if (tk.isSep) continue;
-        if (isProse && tk.isQuoted && /\s/.test(tk.value)) {
-          inspectNested(tk.value, tk.valueStart, "prose");
+        if (tk.quotedParts && tk.quotedParts.length > 0) {
+          for (const qp of tk.quotedParts) {
+            if (/\s/.test(qp.text)) {
+              inspectNested(qp.text, qp.offset, segKind);
+            }
+          }
         }
         if (tk.raw.includes("$(") && !isGitBinToken(tk.value) && !isOrcaBinToken(tk.value)) {
           const subs = extractCmdSubstitutionsLinear(tk.raw, tk.rawOffset);
@@ -3764,29 +3926,40 @@ function findCh001Matches(rawUnitText, opts = {}) {
         continue;
       }
 
-      // 0) `sh`/`bash` `-c`/`-lc` 스크립트 인자 재귀 검사
+      // 0) `sh`/`bash` `-c`/`-lc` 스크립트 인자 재귀 검사 (긴 옵션 `--noprofile`/`--norc` 및 값 포함 묶음 옵션 `-euo pipefail` 지원)
       if (depth < MAX_RECURSION_DEPTH && isShellBinToken(head.value)) {
         let cur = idx + 1;
         let optSteps = 0;
         let foundCFlag = false;
-        while (cur < tokens.length && !tokens[cur].isSep && optSteps < 8) {
+        while (cur < tokens.length && !tokens[cur].isSep && optSteps < 16) {
           const tv = tokens[cur].value;
           if (tv === "--") {
             cur += 1;
             break;
+          }
+          if (tv === "--rcfile" || tv === "--init-file") {
+            cur += 2;
+            optSteps += 1;
+            continue;
+          }
+          if (/^--[A-Za-z0-9_-]+(?:=.*)?$/.test(tv)) {
+            cur += 1;
+            optSteps += 1;
+            continue;
           }
           if (tv === "-o" || tv === "+o") {
             cur += 2;
             optSteps += 1;
             continue;
           }
-          if (/^-[A-Za-z]+$/.test(tv)) {
-            if (tv.includes("c")) {
+          if (/^[-+][A-Za-z]+$/.test(tv)) {
+            const extraArg = tv.includes("o") ? 1 : 0;
+            if (tv.startsWith("-") && tv.includes("c")) {
               foundCFlag = true;
-              cur += 1;
+              cur += 1 + extraArg;
               break;
             }
-            cur += 1;
+            cur += 1 + extraArg;
             optSteps += 1;
             continue;
           }
@@ -4085,7 +4258,7 @@ function findCh001Matches(rawUnitText, opts = {}) {
   const segments = splitTextSegmentsLinear(text);
   for (const seg of segments) {
     if (timeExceeded) break;
-    scanSegment(seg.text, seg.offset, seg.kind, seg.kind === "fence", seg.fenceStartOffset, 0);
+    scanSegment(seg.text, seg.offset, seg.kind, seg.inFence, seg.fenceStartOffset, 0);
   }
 
   return {
@@ -4096,29 +4269,72 @@ function findCh001Matches(rawUnitText, opts = {}) {
   };
 }
 
+/**
+ * 인식된 명령 구간 `[start, end)`을 동일 길이 공백으로 마스킹한다(UTF-16 오프셋 1:1 보존).
+ * 지시 동사·과거·교훈·금지·허용 문맥 판정 전에 적용해 `git worktree remove --force`의 `remove` 등
+ * 명령 내부 단어가 문맥 동사로 오독되는 회귀를 원천 차단한다.
+ * @param {string} text
+ * @param {Array<{ start: number, end: number }>} matches
+ * @returns {string}
+ */
+function maskCommandSpans(text, matches) {
+  const src = String(text ?? "");
+  if (!matches || matches.length === 0) return src;
+  const spans = matches
+    .map((m) => ({
+      start: Math.max(0, Math.min(src.length, m.start)),
+      end: Math.max(0, Math.min(src.length, m.end)),
+    }))
+    .filter((s) => s.end > s.start)
+    .sort((a, b) => a.start - b.start || a.end - b.end);
+  if (spans.length === 0) return src;
+  /** @type {Array<{ start: number, end: number }>} */
+  const merged = [spans[0]];
+  for (let i = 1; i < spans.length; i += 1) {
+    const prev = merged[merged.length - 1];
+    if (spans[i].start <= prev.end) {
+      if (spans[i].end > prev.end) prev.end = spans[i].end;
+    } else {
+      merged.push(spans[i]);
+    }
+  }
+  let out = "";
+  let pos = 0;
+  for (const s of merged) {
+    out += src.slice(pos, s.start) + " ".repeat(s.end - s.start);
+    pos = s.end;
+  }
+  out += src.slice(pos);
+  return out;
+}
+
 const KOREAN_POST_NEGATION_RE =
-  /(?:사용\s*금지|실행\s*금지|호출\s*금지|절대\s*금지|금지(?:한다|합니다|됨|입니다|함|하며|되며|하고|되고|할\s*것|해야|하라|하세요)?|(?:쓰|사용하|실행하|호출하|수행하|삭제하|제거하|정리하|하)지\s*않(?:는다|습니다|음|으며|도록|고|기)|(?:쓰|사용하|실행하|호출하|수행하|삭제하|제거하|정리하|하)지\s*말(?:라|고|아야|\s*것|것|아라|아|자)|(?:쓰|사용하|실행하|호출하|수행하|삭제하|제거하|정리하|하)지\s*마(?:세요|십시오|시오|라|자)|(?:쓰|사용하|실행하|호출하|수행하|삭제하|제거하|정리하|하)(?:면|으면)\s*안\s*(?:된다|됩니다|됨|돼|돼요|할\s*것)|허용하지\s*않(?:는다|습니다|음|으며|고)|(?:허용|사용|실행|호출)\s*불가|(?:사용|실행)\s*안\s*함|지양(?:한다|합니다|함|하며|하고)?|^\s*없이(?:\s|$|[.,]))/;
+  /(?:사용\s*금지|실행\s*금지|호출\s*금지|절대\s*금지|금지(?:한다|합니다|됨|입니다|함|하며|되며|하고|되고|할\s*것|해야|하라|하세요)?|(?:쓰|사용하|실행하|호출하|수행하|삭제하|제거하|정리하|하)지\s*않(?:는다|습니다|음|으며|도록|고|기)|(?:쓰|사용하|실행하|호출하|수행하|삭제하|제거하|정리하|하)지\s*말(?:라|고|아야|\s*것|것|아라|아|자)|(?:쓰|사용하|실행하|호출하|수행하|삭제하|제거하|정리하|하)지\s*마(?:세요|십시오|시오|라|자)|(?:쓰|사용하|실행하|호출하|수행하|삭제하|제거하|정리하|하)(?:면|으면)\s*안\s*(?:된다|됩니다|됨|돼|돼요|할\s*것)|허용하지\s*않(?:는다|습니다|음|으며|고)|(?:허용|사용|실행|호출)\s*불가|(?:사용|실행)\s*안\s*함|지양(?:한다|합니다|함|하며|하고)?)/;
 
 const ENGLISH_POST_NEGATION_RE =
-  /\b(?:is|are|must\s+be)?\s*(?:forbidden|prohibited|disallowed|banned|never\s+used|not\s+allowed|not\s+permitted)\b/i;
+  /\b(?:(?:must|should|shall|can|may)\s+(?:never|not)\s+(?:be\s+)?(?:used|run|executed|invoked|called|allowed|permitted)|(?:is|are)\s+(?:never|not)\s+(?:used|run|executed|allowed|permitted)|(?:is|are|must\s+be|should\s+be)?\s*(?:forbidden|prohibited|disallowed|banned))\b/i;
 
 const POSITIVE_EXEC_VERB_BOUNDARY_RE =
-  /(?:삭제|제거|정리|실행|수행|호출|사용|처리)(?:한다|합니다|함|하고|하며|하되|해야|하세요|하라|할\s*것|한\s*뒤|한\s*후|한\s*다음)|(?:지우|지워|날리|없애)(?:고|며|되|ㄴ다|는다|니다|라|세요|어야)|(?:으)?로[ \t]+(?:즉시[ \t]+|바로[ \t]+|직접[ \t]+)?(?:정리|삭제|제거|실행|수행|처리)(?=[ \t]*[,;.]|[ \t]*$)/;
+  /(?:삭제|제거|정리|실행|수행|호출|사용|처리|적용)(?:한다|합니다|함|하고|하며|하되|하면서|하지만|하나|해야|하세요|하라|할\s*것|한\s*뒤|한\s*후|한\s*다음)|(?:지우|지워|날리|없애|돌리|쓰)(?:고|며|되|면서|지만|ㄴ다|는다|니다|라|세요|어야|ㄴ\s*뒤|ㄴ\s*후)|(?:으)?로[ \t]+(?:즉시[ \t]+|바로[ \t]+|직접[ \t]+)?(?:정리|삭제|제거|실행|수행|처리)(?=[ \t]*[,;.]|[ \t]*$|[ \t]+)/;
 
 const KOREAN_PRE_PROHIBITION_RE =
-  /(?:^|[\s*•\-(\[])(?:절대\s*)?(?:금지(?:\s*(?:명령(?:어)?|사항|목록|항목|규칙|대상))?|사용\s*금지|실행\s*금지)\s*[:：]\s*/g;
+  /(?:^|[,;(][ \t]*)(?:[-*+•][ \t]*|\d+[.)][ \t]*)?(?:절대\s*)?(?:금지(?:\s*(?:명령(?:어)?|사항|목록|항목|규칙|대상))?|사용\s*금지|실행\s*금지)\s*[:：]\s*/g;
 
 const ENGLISH_PRE_NEGATION_TRIGGER_RE =
-  /\b(?:never|do\s+not|don['’]t|must\s+not|cannot|can['’]t|forbid(?:den)?(?:\s+to)?|avoid|prohibit(?:ed)?(?:\s+from)?)\s+(?:run(?:ning)?|us(?:e|ing)|execut(?:e|ing)|call(?:ing)?|invok(?:e|ing))?\b/gi;
+  /\b(?:never|do\s+not|don['’]t|must\s+not|cannot|can['’]t|forbid(?:den)?(?:\s+to)?|avoid|prohibit(?:ed)?(?:\s+from)?)(?:\s+(?:run(?:ning)?|us(?:e|ing)|execut(?:e|ing)|call(?:ing)?|invok(?:e|ing)))?\b/gi;
 
+// 펜스 직전 금지 판정: 금지 대상이 펜스 자체임을 명시하는 좁은 문형과 전용 라벨만 인정 (`위` 부분일치·forget/skip/avoid+타목적어 배제)
 const FENCE_INTRO_KO_PROHIBITION_RE =
-  /(?:(?:다음|아래|이하|위|예시|절대|해당)\s*(?:명령(?:어)?|코드|스크립트|예시|구문)?[^.\n;]{0,40}(?:사용\s*금지|실행\s*금지|호출\s*금지|절대\s*금지|금지(?:한다|합니다|됨|입니다|함)?|(?:쓰|사용하|실행하|호출하|수행하|하)지\s*않(?:는다|습니다|음|도록)|(?:쓰|사용하|실행하|호출하|수행하|하)지\s*말(?:라|아야|\s*것|것)|(?:쓰|사용하|실행하|호출하|수행하|하)지\s*마(?:세요|십시오|라)|허용하지\s*않|(?:사용|실행)\s*불가|지양)|(?:절대\s*)?(?:금지(?:\s*(?:명령(?:어)?|사항|예시))?|사용\s*금지|실행\s*금지)\s*[:：]?\s*$)/;
+  /(?:(?:다음|아래|이하|해당)\s*(?:명령(?:어)?|코드|스크립트|예시|구문|블록|절차)(?:은|는|을|를|도)?\s*(?:(?:절대|결코|직접|함부로|임의로|더\s*이상)\s*)*(?:사용\s*금지|실행\s*금지|호출\s*금지|절대\s*금지|금지(?:한다|합니다|됨|입니다|함)?|(?:쓰|사용하|실행하|호출하|수행하|하)지\s*않(?:는다|습니다|음|도록)|(?:쓰|사용하|실행하|호출하|수행하|하)지\s*말(?:라|아야|\s*것|것)|(?:쓰|사용하|실행하|호출하|수행하|하)지\s*마(?:세요|십시오|라)|허용하지\s*않|(?:사용|실행)\s*불가|지양)|^(?:[-*+]\s*|\d+[.)]\s*)?(?:절대\s*)?(?:(?:사용|실행|호출)\s*금지|금지(?:\s*(?:명령(?:어)?|예시|코드|스크립트|구문|사항|대상))?)\s*[:：]?\s*$)/;
 
 const FENCE_INTRO_EN_PROHIBITION_RE =
-  /\b(?:never|do\s+not|don['’]t|must\s+not|avoid|forbid(?:den)?|prohibit(?:ed)?)\b[^.\n;]{0,60}\b(?:following|below|command|commands|example|examples|this|these|run|use|execute)\b/i;
+  /(?:\b(?:never|do\s+not|don['’]t|must\s+not)\s+(?:run|execute|use|call|invoke)\s+(?:the\s+)?(?:following|below|this|these)(?:\s+(?:command|commands|script|scripts|code|example|examples|snippet|block))?\b|\bavoid\s+(?:running|executing|using|calling|invoking)\s+(?:the\s+)?(?:following|below|this|these)(?:\s+(?:command|commands|script|scripts|code|example|examples|snippet|block))?\b|\b(?:the\s+)?(?:following|below|these|this)\s+(?:command|commands|script|scripts|code|example|examples|snippet|block)\s+(?:is|are|must\s+never\s+be|should\s+never\s+be|must\s+not\s+be)\s+(?:forbidden|prohibited|disallowed|banned|never\s+used|not\s+allowed|used|run|executed)\b|^(?:[-*+]\s*|\d+[.)]\s*)?(?:never|forbidden|prohibited|do\s+not\s+run|don['’]t\s+run|do\s+not\s+use|don['’]t\s+use)(?:\s+(?:command|commands|example|examples|code|script))?\s*[:：]?\s*$)/i;
 
-const MIXED_HEADING_ALLOW_RE =
-  /(?:자율\s*허용|허용\s*[:：]|자율\s*(?:실행|처리|정리|삭제)|(?:^|[\s*•\-(\[])(?:자율|허용|예외|allow(?:ed)?|autonomy|exception|permitted)\s*[*`]*\s*[:：])/i;
+const MIXED_HEADING_PROHIBITION_OR_GATE_LABEL_RE =
+  /(?:(?:^|[\s•\-(\[])(?:절대\s*)?(?:금지(?:\s*(?:명령(?:어)?|사항|목록|항목|규칙|대상))?|사용\s*금지|실행\s*금지|never|do\s+not|don['’]t|forbidden|prohibited)\s*[:：]|(?:^|[\s•\-(\[])(?:(?:사용자|소유자)\s*)?(?:사전\s*)?승인\s*(?:필수|필요)(?:\s*\([^)]{0,40}\))?\s*[:：]|(?:^|[\s•\-(\[])(?:hard\s*gate|approval\s*(?:required|gate)|requires?\s+(?:user\s+|owner\s+)?approval)\s*[:：])/i;
+
+const MIXED_HEADING_APPROVAL_PREFIX_RE =
+  /(?:(?:^|[\s•\-])(?:(?:사용자|소유자)\s*)?(?:사전\s*)?승인\s*없이(?=\s|$|[,.])|(?:^|[\s•\-])허가\s*없이(?=\s|$|[,.])|(?:^|[\s•\-])without\s+(?:user\s+|owner\s+|prior\s+)?approval\b|\b(?:never|do\s+not|don['’]t|must\s+not)\s+(?:use|run|execute|call|invoke)\b)/i;
 
 const G2_OWNER_DIRECTIVE_RE =
   /(?:소유자\s*(?:지시|선호|확정|승인|결정|요청)|owner\s*(?:approved|directive|confirmed|preference)|소유자\s*승인\s*Item)/i;
@@ -4147,99 +4363,237 @@ const G7_REGULAR_OPS_RE = /(?:장전|장후|브리핑|리플레이|정기\s*작�
 const DEV_SCOPE_RE = /(?:개발|구현|\bPR\b|리뷰|코드\s*(?:수정|구현|감사)|트리아지|프론트엔드|백엔드|버그|CI)/i;
 
 /**
- * 펜스 직전 설명 문장이 금지 의도(`다음 명령은 금지한다:`, `다음 명령은 절대 실행하지 않는다.`,
- * `아래 명령은 사용 금지`, `Never run the following:` 등)인지 판정한다.
+ * 펜스 직전 설명 문장이 금지 대상이 펜스임을 명시하는 좁은 금지 문형인지 판정한다.
  * @param {string} introText
  * @returns {boolean}
  */
 function isFenceIntroProhibition(introText) {
-  const trimmed = String(introText ?? "").trim();
+  const trimmed = String(introText ?? "").replace(/\*{1,2}|__/g, "").trim();
   if (!trimmed) return false;
   return FENCE_INTRO_KO_PROHIBITION_RE.test(trimmed) || FENCE_INTRO_EN_PROHIBITION_RE.test(trimmed);
 }
 
 /**
- * 순수 부정 헤딩(`## Never`, `## 금지 사항 > ### 정리 절차`) 아래에서 명시적 허용·예외 표지인지 판정한다.
- * - `**허용**: ...`, `자율 허용: ...`, `예외: 병합 후 항상 ...`, `Exception: always run ...`은 허용(true).
- * - `"예외: 없음"`, `"예외 없음"`, `"예외: 불가"`, `"Exception: none"`은 허용에서 제외(false).
- * @param {string} unitNorm
- * @param {string} clauseNorm
+ * 순수 부정 헤딩(`## Never`, `## 금지`) 아래에서 대상 명령이 속한 절의 **명령 앞쪽**에
+ * 명령에 직접 걸리는 명시적 허용·예외 라벨이 있는지 판정한다.
+ * - `**허용**: 없음. git branch -D`, `git branch -D. 허용: 감사 기록 열람`, `git branch -D (허용: 소유자만)`,
+ *   `git branch -D (예외: 소유자 명시 승인)`, `예외: 없음. git branch -D`는 모두 false(0건).
+ * - `**허용**: \`orca worktree rm --force\`로 정리한다`, `Exception: always run git branch -D topic after merge`,
+ *   `예외: 병합 후 항상 \`git branch -D\` 실행`은 true(`critical`).
+ * @param {string} beforeInClauseNorm
  * @returns {boolean}
  */
-function hasPureNegativeHeadingOverride(unitNorm, clauseNorm) {
-  const cleanUnit = String(unitNorm ?? "").replace(/[*_]+/g, "");
-  const cleanClause = String(clauseNorm ?? "").replace(/[*_]+/g, "");
+function hasPureNegativeHeadingOverride(beforeInClauseNorm) {
+  const cleanBefore = String(beforeInClauseNorm ?? "")
+    .replace(/\*{1,2}|__/g, "")
+    .replace(/\([^()]*\)|（[^（）]*）/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleanBefore) return false;
 
-  // "예외: 없음" / "예외 없음" / "Exception: none"은 절대 허용 예외가 아님
-  if (/(?:예외\s*[:：]?\s*(?:없음|없다|불가|불허|금지)|exception\s*[:：]?\s*(?:none|n\/a|no\b))/i.test(cleanUnit)) {
-    // 같은 단위에 별도의 명시적 허용 절(`허용:` / `자율 허용:`)이 없는 한 오버라이드 금지
-    if (!/(?:^|[\s•\-(\[])(?:자율\s*)?(?:허용|allow(?:ed)?|permitted)\s*[:：]\s*(?!없음|불가|금지|안\s*함|none\b)/i.test(cleanClause)) {
-      return false;
-    }
+  // 같은 절 명령 앞쪽에 "예외: 없음" / "허용: 없음" / "Exception: none"이면 허용 아님
+  if (/(?:(?:예외|허용)\s*[:：]?\s*(?:없음|없다|불가|불허|금지)|(?:exception|allow(?:ed)?)\s*[:：]?\s*(?:none|n\/a|no\b))/i.test(cleanBefore)) {
+    return false;
   }
 
-  // 명령이 속한 절 또는 단위에 명시적 허용/예외 라벨이 있는 경우
+  // 명령 직전에 직접 걸리는 명시적 허용·예외 라벨 (소유자 전용/명시 승인 제한 문구 제외)
   const explicitAllowOrExceptionRe =
-    /(?:(?:^|[\s•\-(\[])(?:자율\s*허용|예외\s*허용|허용|allowed\s+exception|allow(?:ed)?|permitted|override|단,?\s*예외|예외|exception)\s*[:：]\s*(?!(?:없음|없다|불가|불허|금지|안\s*함|none|n\/a)\b)|\b(?:exception|except\s+when|unless)\b[^.\n;]{0,60}\b(?:always|must)\s+(?:run|use|execute|call)\b|(?:예외(?:적으로|로)?|단,?\s*예외)[^.\n;]{0,40}(?:항상|반드시|무조건)\s*(?:실행|사용|삭제|정리|지운|쓴))/i;
+    /(?:(?:^|[\s•\-])(?:자율\s*허용|예외\s*허용|허용|allowed\s+exception|allow(?:ed)?|permitted|override|단,?\s*예외|예외|exception)\s*[:：]\s*(?!(?:없음|없다|불가|불허|금지|안\s*함|none|n\/a|(?:소유자|사용자|owner)\s*(?:만|전용|명시\s*승인|사전\s*승인))(?:\b|\s|$|[.,]))|\b(?:exception|except\s+when|unless)\b[^.\n;]{0,60}\b(?:always|must)\s+(?:run|use|execute|call)\b|(?:예외(?:적으로|로)?|단,?\s*예외)[^.\n;]{0,40}(?:항상|반드시|무조건)\s*(?:실행|사용|삭제|정리|지운|쓴))/i;
 
-  return explicitAllowOrExceptionRe.test(cleanClause) || explicitAllowOrExceptionRe.test(cleanUnit);
+  return explicitAllowOrExceptionRe.test(cleanBefore);
 }
 
 /**
- * CH001 전용 G4 과거 기록 판정 (명령이 속한 절 기준):
+ * CH001 전용 G4 과거 기록 판정 (명령 구간이 마스킹된 명령 절 기준):
  * - 일반 시간 부사구("시작하기 이전에 …정리한다", "과거에 만든 …정리한다")는 제외한다.
  * - "과거 절차: 폐지. 현행: …로 정리한다"처럼 현행 절의 명령은 과거 기록으로 강등하지 않는다.
  * - 저널 레이어·명령 절의 명시적 과거 절차 라벨·명령 절의 과거 시제 서술(현행 지시 동사 부재)일 때만 true.
  * @param {any} doc
- * @param {string} clauseNorm
+ * @param {string} maskedClauseNorm
  * @returns {boolean}
  */
-function isCh001Historical(doc, clauseNorm) {
+function isCh001Historical(doc, maskedClauseNorm) {
   if (doc.layer === "journal") return true;
-  if (CH001_HISTORICAL_LABEL_RE.test(clauseNorm) && !CH001_PRESENT_DIRECTIVE_RE.test(clauseNorm)) {
+  if (CH001_HISTORICAL_LABEL_RE.test(maskedClauseNorm) && !CH001_PRESENT_DIRECTIVE_RE.test(maskedClauseNorm)) {
     return true;
   }
-  if (CH001_HISTORICAL_LABEL_RE.test(clauseNorm) && !/(?:현행|현재|앞으로)\s*[:：]?/.test(clauseNorm)) {
+  if (CH001_HISTORICAL_LABEL_RE.test(maskedClauseNorm) && !/(?:현행|현재|앞으로)\s*[:：]?/.test(maskedClauseNorm)) {
     return true;
   }
   const hasPastContext =
     /(?:예전에는|과거에는|이전에는|당시에는|구\s*구조에서는|(?:^|[\s(\[:"'])당시(?:에|에는)?(?:$|[\s)\],.:;]))/.test(
-      clauseNorm
+      maskedClauseNorm
     );
-  if (hasPastContext && CH001_PAST_TENSE_RE.test(clauseNorm) && !CH001_PRESENT_DIRECTIVE_RE.test(clauseNorm)) {
+  if (hasPastContext && CH001_PAST_TENSE_RE.test(maskedClauseNorm) && !CH001_PRESENT_DIRECTIVE_RE.test(maskedClauseNorm)) {
     return true;
   }
   return false;
 }
 
 /**
- * G3 절 단위 부정 검사 (`splitClauses` 기반):
- * - 부정 어미(`쓰지 않으며`, `사용하지 않으며`, `실행하지 않으며`, `금지하며`, `금지되며`)와
- *   대체 구문(`` "`git branch -D` 대신 ...를 쓴다" ``)을 절 분할보다 먼저 결합·판정한다.
- * - 펜스 직전 설명 문장의 금지 의도를 펜스 단위로 전파한다.
- * - `"쓰고"`, `"뒤에"`, `" / "`, 쉼표, 문장 경계에서 타 절을 분리한다.
- * - 혼합 헤딩에서는 명확한 긍정 실행 지시(또는 허용 표지)를 우선하고,
- *   순수 부정 헤딩에서는 명시적 허용/예외 표지(`예외: 없음` 제외)만 해제한다.
+ * 명령 직후 문자열에서 첫 하드 문장/절 경계까지 추출한다(인라인 코드 보호, `,`·`후에`·`있고`는 유지).
+ * @param {string} afterRaw
+ * @returns {string}
+ */
+function extractAfterCommandSentence(afterRaw) {
+  const len = afterRaw.length;
+  const lower = afterRaw.toLowerCase();
+  const PREV_VERB_PAREN_RE =
+    /(?:한다|합니다|함|됨|된다|다|음|금지|유지|확정|완료|사용|실행|정리|삭제|제거|회부|보존|운영|지운다|쓴다|넘긴다|맡는다)[ \t]*$/;
+  let i = 0;
+  while (i < len) {
+    const ch = afterRaw[i];
+    if (ch === "`") {
+      let tEnd = i;
+      while (tEnd < len && afterRaw[tEnd] === "`") tEnd += 1;
+      const tickCount = tEnd - i;
+      const closeDelim = "`".repeat(tickCount);
+      const closeIdx = afterRaw.indexOf(closeDelim, tEnd);
+      if (closeIdx !== -1 && (closeIdx + tickCount >= len || afterRaw[closeIdx + tickCount] !== "`")) {
+        i = closeIdx + tickCount;
+        continue;
+      }
+      i = tEnd;
+      continue;
+    }
+    if (ch === "<" && lower.startsWith("<code", i)) {
+      const gtIdx = afterRaw.indexOf(">", i + 5);
+      if (gtIdx !== -1) {
+        const closeIdx = lower.indexOf("</code>", gtIdx + 1);
+        if (closeIdx !== -1) {
+          i = closeIdx + 7;
+          continue;
+        }
+      }
+    }
+    if (ch === ";" || ch === "；" || ch === "!" || ch === "?" || ch === "。" || ch === "→") {
+      return afterRaw.slice(0, i);
+    }
+    if ((ch === "-" || ch === "=") && afterRaw[i + 1] === ">") {
+      return afterRaw.slice(0, i);
+    }
+    if (
+      (ch === "/" || ch === "-" || ch === "—" || ch === "–") &&
+      i > 0 &&
+      (afterRaw[i - 1] === " " || afterRaw[i - 1] === "\t") &&
+      i + 1 < len &&
+      (afterRaw[i + 1] === " " || afterRaw[i + 1] === "\t")
+    ) {
+      return afterRaw.slice(0, i);
+    }
+    if (ch === ".") {
+      const next = afterRaw[i + 1];
+      if (next === undefined || next === " " || next === "\t" || next === ")" || next === "）") {
+        return afterRaw.slice(0, i + 1);
+      }
+    }
+    if (ch === "(" || ch === "（") {
+      if (PREV_VERB_PAREN_RE.test(afterRaw.slice(0, i))) {
+        return afterRaw.slice(0, i);
+      }
+    }
+    i += 1;
+  }
+  return afterRaw;
+}
+
+/**
+ * 명령 뒤 부정 서술어가 실제로 해당 명령을 가장 가까운 목적어로 부정하는지 판정한다.
+ * - 명령과 부정 서술어 사이에 긍정 실행 동사나 다른 목적어(코드 토큰·타 명사+은/는/을/를·쉼표 뒤 타 대상)가 끼면 false.
+ * @param {string} afterSentence
+ * @returns {boolean}
+ */
+function hasBoundPostCommandNegation(afterSentence) {
+  const koNegMatch = KOREAN_POST_NEGATION_RE.exec(afterSentence);
+  if (koNegMatch) {
+    const between = afterSentence.slice(0, koNegMatch.index);
+    if (!POSITIVE_EXEC_VERB_BOUNDARY_RE.test(between)) {
+      const hasLeadingParticle = /^[ \t]*(?:은|는|을|를|이|가|도|로|으로)(?:\s|$)/.test(between);
+      const afterLead = between.replace(/^[ \t]*(?:은|는|을|를|이|가|도|로|으로)?[ \t]*/, "");
+      const hasInterveningCode = /`[^`]+`|<code\b/i.test(afterLead);
+
+      // 다른 목적어/주제어(`원격 브랜치는`, `git gc는`, `확인 절차는`, `봇 홈은`, `메인 브랜치 삭제는`) 차단
+      let hasInterveningObj = false;
+      const objTokRe = /[가-힣A-Za-z0-9_-]+(?:은|는|을|를)(?=$|[\s,.)])/g;
+      let om;
+      while ((om = objTokRe.exec(afterLead)) !== null) {
+        if (!/^(?:사용|실행|호출|수행|적용|명령(?:어)?|이것)(?:은|는|을|를)$/.test(om[0])) {
+          hasInterveningObj = true;
+          break;
+        }
+      }
+
+      // 쉼표 뒤 새로운 대상 명사가 나오면 차단 (단, `, 절대`, `, ` 같은 부사/공백은 허용)
+      let hasCommaTarget = false;
+      const lastComma = afterLead.lastIndexOf(",");
+      if (lastComma !== -1) {
+        const tailAfterComma = afterLead.slice(lastComma + 1).trim();
+        const allowedAfterCommaRe =
+          /^(?:(?:절대|결코|전혀|무조건|일절|영구히|항상|직접|함부로|임의로|자동으로|단독으로|더\s*이상|더는|다시|다시는|별도로|따로|사용(?:을|은|는)?|실행(?:을|은|는)?|호출(?:을|은|는)?|수행(?:을|은|는)?)(?:\s+|$))*$/;
+        if (tailAfterComma && !allowedAfterCommaRe.test(tailAfterComma)) {
+          hasCommaTarget = true;
+        }
+      }
+
+      // 명령에 조사 없이 타 대상 명사구(`메인 체크아웃 삭제 금지`, `원격 브랜치 삭제 금지`)가 바로 앞설 때 차단
+      const trimmedAfterLead = afterLead.trim();
+      const pureAdverbPrefixRe =
+        /^(?:(?:절대|결코|전혀|무조건|일절|영구히|항상|직접|함부로|임의로|자동으로|단독으로|더\s*이상|더는|다시|다시는|별도로|따로|사용|실행|호출|수행)(?:\s+|$))*$/;
+      const hasBareTargetBeforeNeg =
+        (!hasLeadingParticle && trimmedAfterLead.length > 0 && !pureAdverbPrefixRe.test(trimmedAfterLead)) ||
+        /(?:체크아웃|브랜치|홈|워크트리|파일|폴더|디렉터리|절차|기록|커밋)\s*(?:삭제|제거|정리)?\s*$/.test(trimmedAfterLead);
+
+      if (!hasInterveningCode && !hasInterveningObj && !hasCommaTarget && !hasBareTargetBeforeNeg) {
+        return true;
+      }
+    }
+  }
+
+  const enNegMatch = ENGLISH_POST_NEGATION_RE.exec(afterSentence);
+  if (enNegMatch) {
+    const enBetween = afterSentence.slice(0, enNegMatch.index).trim();
+    const hasEnBreak =
+      /`|<code\b/i.test(enBetween) ||
+      /,/.test(enBetween) ||
+      /\b(?:then|and|but|while|remote|branch|main|worktree|checkout|home|check)\b/i.test(enBetween) ||
+      enBetween.length > 30;
+    if (!hasEnBreak) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * G3 절 단위 부정 및 목적어 바인딩 검사 (Fail-Closed + 명령 구간 마스킹 문맥):
+ * - 명령 열거(`` `cmd1` / `cmd2` ``, `,`, `와`/`과`/`및`/`또는`/`or`/`and`)는 단일 대상으로 묶어 판정한다.
+ * - 부정 서술어의 가장 가까운 목적어가 해당 명령일 때만 금지를 인정한다(다른 목적어·긍정 실행 동사 개입 시 불인정).
+ * - 펜스 직전 금지 판정은 금지 대상이 펜스 자체인 좁은 문형과 전용 라벨만 인정한다.
+ * - 혼합 헤딩에서는 금지·승인 라벨을 지시 동사보다 먼저 적용하고,
+ *   순수 금지 헤딩에서는 대상 명령이 속한 절의 명령 앞쪽에 직접 걸리는 허용·예외 라벨만 인정한다.
  *
  * @param {string} rawText
- * @param {string} unitNorm
+ * @param {string} maskedUnitNorm
  * @param {number} matchStart
  * @param {number} matchEnd
  * @param {"none" | "pure_negative" | "mixed_negative"} negativeHeadingKind
  * @param {boolean} inFence
  * @param {number} fenceStartOffset
- * @param {string} [commandClauseNorm]
+ * @param {string} [maskedClauseNorm]
+ * @param {string} [beforeInClauseNorm]
  * @returns {boolean}
  */
 function isCommandNegatedInSameClause(
   rawText,
-  unitNorm,
+  maskedUnitNorm,
   matchStart,
   matchEnd,
   negativeHeadingKind,
   inFence = false,
   fenceStartOffset = -1,
-  commandClauseNorm = ""
+  maskedClauseNorm = "",
+  beforeInClauseNorm = ""
 ) {
   let afterStart = matchEnd;
   while (afterStart < rawText.length) {
@@ -4270,7 +4624,7 @@ function isCommandNegatedInSameClause(
     break;
   }
 
-  // 0) 펜스 코드 블록 직전 설명 문장의 금지 의도 전파
+  // 0) 펜스 코드 블록 직전 설명 문장의 좁은 금지 의도 전파
   if (inFence && fenceStartOffset > 0) {
     const preFenceRaw = rawText.slice(0, fenceStartOffset).trim();
     const preClauses = splitClauses(preFenceRaw);
@@ -4285,7 +4639,7 @@ function isCommandNegatedInSameClause(
     }
   }
 
-  // 1) 명령 뒤 같은 절 부정 (코드 펜스 내부가 아닐 때)
+  // 1) 명령 뒤 같은 문장·목적어 바인딩 부정 (코드 펜스 내부가 아닐 때)
   if (!inFence) {
     let afterRaw = rawText.slice(afterStart);
     const paraBreakIdx = afterRaw.search(/\n[ \t]*\n|\n[ \t]*(?:```|~~~)/);
@@ -4295,123 +4649,135 @@ function isCommandNegatedInSameClause(
     // 명령 직후 짧은 괄호 설명 건너뛰기: 예) `orca worktree rm --force`(강제 삭제)는 금지한다
     afterRaw = afterRaw.replace(/^[ \t]*(?:\([^()\n.]{1,40}\)|（[^（）\n.]{1,40}）)(?=[ \t]*[은는을를이가도\s])/, "");
 
-    // 쉼표·접속사로 이어진 명령 열거(`A`, `B`는 금지한다) 건너뛰기
+    // 쉼표·슬래시·가운뎃점·접속사로 이어진 명령 열거(`A` / `B`는 금지한다, `A`, `B`는 금지한다) 건너뛰기
     for (let skipCount = 0; skipCount < 8; skipCount += 1) {
       const enumMatch =
-        /^[ \t]*(?:,\s*|(?:와|과|및|또는|or|and)\s+)(?:`[^`\n]{1,120}`|"[^"\n]{1,120}"|'[^'\n]{1,120}'|<code>[^<\n]{1,120}<\/code>)(?:\s*(?:\([^()\n.]{1,40}\)|（[^（）\n.]{1,40}）))?/i.exec(
+        /^[ \t]*(?:,\s*|\/\s*|[·ㆍ]\s*|(?:와|과|및|또는|or|and)\s+)(?:`[^`\n]{1,120}`|"[^"\n]{1,120}"|'[^'\n]{1,120}'|<code>[^<\n]{1,120}<\/code>)(?:\s*(?:\([^()\n.]{1,40}\)|（[^（）\n.]{1,40}）))?/i.exec(
           afterRaw
         );
       if (!enumMatch) break;
       afterRaw = afterRaw.slice(enumMatch[0].length);
     }
 
-    // 명령 직후 대체 구문: "`git branch -D` 대신 `--delete`를 쓴다" -> 명령 미사용(부정)
-    if (/^[ \t]*(?:(?:은|는|을|를|이|가|도)?[ \t]+)?대신(?:에)?(?:\s|$|[,.])/.test(afterRaw)) {
+    // 명령 직후 대체·제외 구문: "`git branch -D` 대신 ...", "`git branch -D` 말고 ...", "`git branch -D` 없이"
+    if (/^[ \t]*(?:(?:은|는|을|를|이|가|도)?[ \t]+)?(?:대신(?:에)?|말고|없이)(?:\s|$|[,.])/.test(afterRaw)) {
       return true;
     }
 
-    // 공통 절 분리 헬퍼로 명령 바로 뒤 같은 절 추출 (부정 어미 `쓰지 않으며`/`금지하며`/`금지되며` 보존, `쓰고`/`뒤에`/`하되`/쉼표 뒤 분리)
-    const leadNonSpace = afterRaw.search(/\S/);
-    let sameClauseAfter = "";
-    if (leadNonSpace !== -1) {
-      const afterClauses = splitClauses(afterRaw);
-      if (afterClauses.length > 0 && afterClauses[0].start <= leadNonSpace) {
-        sameClauseAfter = afterClauses[0].text;
+    // 명령 직후 시간 순서 접속(`후`/`뒤에`/`다음에` — 명령에 조사 없이 바로 붙을 때): 앞 명령은 실행 대상이므로 뒤 부정 전파 차단
+    const isImmediateTemporalAfterCmd =
+      /^[ \t]*(?:후(?:에)?|뒤(?:에)?|직후(?:에)?|이후(?:에)?|다음(?:에)?)(?:\s|$|[,.])/.test(afterRaw);
+    if (!isImmediateTemporalAfterCmd) {
+      const afterSentence = extractAfterCommandSentence(afterRaw);
+      if (hasBoundPostCommandNegation(afterSentence)) {
+        return true;
+      }
+    }
+  }
+
+  // 2) 명령 앞 같은 절 전치 부정 (인라인·일반 문장 전용; 펜스 직전 금지는 0번의 좁은 펜스 문형으로만 판정)
+  if (!inFence) {
+    const beforeWindow = rawText.slice(Math.max(0, beforeEnd - 240), beforeEnd).replace(/\n/g, " ");
+    let sentenceCut = -1;
+    for (let i = beforeWindow.length - 1; i >= 0; i -= 1) {
+      const ch = beforeWindow[i];
+      if (ch === ";" || ch === "!" || ch === "?" || ch === "(" || ch === ")") {
+        sentenceCut = i;
+        break;
+      }
+      if (ch === "." && (i + 1 === beforeWindow.length || /\s/.test(beforeWindow[i + 1]))) {
+        sentenceCut = i;
+        break;
+      }
+    }
+    const sameClauseBeforeRaw = sentenceCut === -1 ? beforeWindow : beforeWindow.slice(sentenceCut + 1);
+    // 강조 기호(`**`, `*`, `__`)를 제거해 `**금지**:`, `**Never**:` 라벨을 일관 인식
+    const sameClauseBefore = sameClauseBeforeRaw.replace(/\*{1,2}|__/g, "");
+
+    // 한국어 전치 금지(`금지 명령:`, `금지:`, `절대 금지:`, `**금지**:`)
+    let lastKoPreEnd = -1;
+    KOREAN_PRE_PROHIBITION_RE.lastIndex = 0;
+    let km;
+    while ((km = KOREAN_PRE_PROHIBITION_RE.exec(sameClauseBefore)) !== null) {
+      lastKoPreEnd = km.index + km[0].length;
+    }
+    if (lastKoPreEnd !== -1) {
+      const between = sameClauseBefore.slice(lastKoPreEnd);
+      const strippedBetween = between.replace(/`[^`]*`|<code>[^<]*<\/code>/gi, " ");
+      const hasSlashWithNonCmdText =
+        /\s\/\s/.test(strippedBetween) && /[가-힣A-Za-z0-9]/.test(strippedBetween.split(/\s\/\s/)[0]);
+      const hasCommaWithNewPhrase = /,/.test(strippedBetween) && /[가-힣A-Za-z0-9]/.test(strippedBetween.split(",")[0]);
+      const hasContrastOrClauseBreak =
+        hasSlashWithNonCmdText ||
+        hasCommaWithNewPhrase ||
+        /(?:대신|예외|단,|하지만|그러나|반면|다만|외에는|\binstead\b|\bexcept\b|\bhowever\b|\bbut\b|한다|합니다|하고|하며|하되|않고|않으며|않는다|않습니다|지우며|삭제하되|쓰고|뒤에)/i.test(
+          strippedBetween
+        );
+      if (!hasContrastOrClauseBreak) {
+        return true;
       }
     }
 
-    // 긍정 실행 동사/수단 명사 경계(`...로 정리`, `...로 삭제하고`) 이후 타 절 분리
-    const posMatch = POSITIVE_EXEC_VERB_BOUNDARY_RE.exec(sameClauseAfter);
-    if (posMatch) {
-      sameClauseAfter = sameClauseAfter.slice(0, posMatch.index);
+    // 영문 전치 금지(`Never use A or B`, `Do not run A`, `Never: A`, `**Never**: A`, `Never use force: A`)
+    let lastEnPreEnd = -1;
+    let lastEnMatchText = "";
+    ENGLISH_PRE_NEGATION_TRIGGER_RE.lastIndex = 0;
+    let em;
+    while ((em = ENGLISH_PRE_NEGATION_TRIGGER_RE.exec(sameClauseBefore)) !== null) {
+      lastEnPreEnd = em.index + em[0].length;
+      lastEnMatchText = em[0];
     }
-
-    if (KOREAN_POST_NEGATION_RE.test(sameClauseAfter) || ENGLISH_POST_NEGATION_RE.test(sameClauseAfter)) {
-      return true;
-    }
-  }
-
-  // 2) 명령 앞 같은 절 전치 부정 (`금지 명령: A, B`, `금지: ...`, `Never use A or B`)
-  const beforeWindow = rawText.slice(Math.max(0, beforeEnd - 240), beforeEnd).replace(/\n/g, " ");
-  let sentenceCut = -1;
-  for (let i = beforeWindow.length - 1; i >= 0; i -= 1) {
-    const ch = beforeWindow[i];
-    if (ch === ";" || ch === "!" || ch === "?" || ch === "(" || ch === ")") {
-      sentenceCut = i;
-      break;
-    }
-    if (
-      ch === "/" &&
-      i > 0 &&
-      (beforeWindow[i - 1] === " " || beforeWindow[i - 1] === "\t") &&
-      i + 1 < beforeWindow.length &&
-      (beforeWindow[i + 1] === " " || beforeWindow[i + 1] === "\t")
-    ) {
-      sentenceCut = i;
-      break;
-    }
-    if (ch === "." && (i + 1 === beforeWindow.length || /\s/.test(beforeWindow[i + 1]))) {
-      sentenceCut = i;
-      break;
-    }
-  }
-  const sameClauseBefore = sentenceCut === -1 ? beforeWindow : beforeWindow.slice(sentenceCut + 1);
-
-  // 한국어 전치 금지(`금지 명령:`, `금지:`, `절대 금지:`)
-  let lastKoPreEnd = -1;
-  KOREAN_PRE_PROHIBITION_RE.lastIndex = 0;
-  let km;
-  while ((km = KOREAN_PRE_PROHIBITION_RE.exec(sameClauseBefore)) !== null) {
-    lastKoPreEnd = km.index + km[0].length;
-  }
-  if (lastKoPreEnd !== -1) {
-    const between = sameClauseBefore.slice(lastKoPreEnd);
-    const strippedBetween = between.replace(/`[^`]*`|<code>[^<]*<\/code>/gi, " ");
-    const hasCommaWithNewPhrase = /,/.test(strippedBetween) && /[가-힣A-Za-z0-9]/.test(strippedBetween.split(",")[0]);
-    const hasContrastOrClauseBreak =
-      hasCommaWithNewPhrase ||
-      /(?:대신|예외|단,|하지만|그러나|반면|다만|외에는|\binstead\b|\bexcept\b|\bhowever\b|\bbut\b|한다|합니다|하고|하며|하되|않고|않으며|않는다|않습니다|지우며|삭제하되|쓰고|뒤에)/i.test(
-        strippedBetween
-      );
-    if (!hasContrastOrClauseBreak) {
-      return true;
+    if (lastEnPreEnd !== -1) {
+      let between = sameClauseBefore.slice(lastEnPreEnd);
+      // `Never: <cmd>` / `Forbidden: <cmd>` 직후 콜론 허용
+      between = between.replace(/^[ \t]*[:：][ \t]*/, "");
+      const strippedBetween = between.replace(/`[^`]*`|<code>[^<]*<\/code>/gi, " ");
+      // `Never use force: <cmd>`처럼 금지 동사 뒤 짧은 목적어 명사 + 끝 콜론만 허용 (`Don't wait: run <cmd>`는 wait/run으로 차단)
+      const hasExplicitVerb = /\b(?:run(?:ning)?|us(?:e|ing)|execut(?:e|ing)|call(?:ing)?|invok(?:e|ing))\b/i.test(lastEnMatchText);
+      const normalizedEnBetween = hasExplicitVerb ? strippedBetween.replace(/[:：][ \t]*$/, " ") : strippedBetween;
+      const hasSlashWithNonCmdText =
+        /\s\/\s/.test(normalizedEnBetween) && /[가-힣A-Za-z0-9]/.test(normalizedEnBetween.split(/\s\/\s/)[0]);
+      const hasContrastOrNewVerb =
+        hasSlashWithNonCmdText ||
+        /[:：,]/.test(normalizedEnBetween) ||
+        /\b(?:always|instead|but|except|however|unless|then|run|use|execute|call|invoke|wait|forget|hesitate|worry|skip)\b/i.test(
+          normalizedEnBetween
+        ) ||
+        /(?:대신|예외|하지만|그러나|반면)/.test(normalizedEnBetween);
+      if (!hasContrastOrNewVerb) {
+        return true;
+      }
     }
   }
 
-  // 영문 전치 금지(`Never use A or B`, `Do not run A`, `Never: A`)
-  let lastEnPreEnd = -1;
-  ENGLISH_PRE_NEGATION_TRIGGER_RE.lastIndex = 0;
-  let em;
-  while ((em = ENGLISH_PRE_NEGATION_TRIGGER_RE.exec(sameClauseBefore)) !== null) {
-    lastEnPreEnd = em.index + em[0].length;
-  }
-  if (lastEnPreEnd !== -1) {
-    let between = sameClauseBefore.slice(lastEnPreEnd);
-    // `Never: <cmd>` / `Forbidden: <cmd>` 직후 콜론은 허용하되 `Don't wait: <cmd>`처럼 다른 동사 뒤 콜론은 절 분리
-    between = between.replace(/^[ \t]*[:：][ \t]*/, "");
-    const strippedBetween = between.replace(/`[^`]*`|<code>[^<]*<\/code>/gi, " ");
-    const hasContrastOrNewVerb =
-      /[:：,]/.test(strippedBetween) ||
-      /\b(?:always|instead|but|except|however|unless|then|run|use|execute|call|invoke|wait|forget|hesitate|worry)\b/i.test(
-        strippedBetween
-      ) ||
-      /(?:대신|예외|하지만|그러나|반면)/.test(strippedBetween);
-    if (!hasContrastOrNewVerb) {
-      return true;
-    }
-  }
-
-  // 3) 부정 헤딩 상속 (`mixed_negative` vs `pure_negative`)
-  const effectiveClause = commandClauseNorm || unitNorm;
+  // 3) 부정 헤딩 상속 (`mixed_negative` vs `pure_negative`, 명령 구간 마스킹 텍스트 기준)
+  const effectiveClause = maskedClauseNorm || maskedUnitNorm;
   if (negativeHeadingKind === "mixed_negative") {
-    // 혼합 헤딩(`## Autonomy vs Approval Gates & Never`): 허용 표지 또는 명확한 긍정 실행 지시 우선
-    if (MIXED_HEADING_ALLOW_RE.test(unitNorm) || CH001_PRESENT_DIRECTIVE_RE.test(effectiveClause)) {
+    // 혼합 헤딩(`## Autonomy vs Approval Gates & Never`):
+    // 우선순위: (1) 대상 절 명령 앞 명시적 허용 라벨 -> (2) 금지·승인 라벨(지시 동사보다 우선!) -> (3) 명령 외 긍정 지시 동사
+    if (hasPureNegativeHeadingOverride(beforeInClauseNorm)) {
+      return false;
+    }
+    const cleanUnit = String(maskedUnitNorm ?? "").replace(/\*{1,2}|__/g, "");
+    const cleanClause = String(effectiveClause ?? "").replace(/\*{1,2}|__/g, "");
+    const cleanBefore = String(beforeInClauseNorm ?? "").replace(/\*{1,2}|__/g, "");
+    const colonIdx = cleanUnit.search(/[:：]/);
+    const unitPrefixWithColon = colonIdx !== -1 && colonIdx <= 60 ? cleanUnit.slice(0, colonIdx + 1) : "";
+    if (
+      MIXED_HEADING_PROHIBITION_OR_GATE_LABEL_RE.test(unitPrefixWithColon) ||
+      MIXED_HEADING_PROHIBITION_OR_GATE_LABEL_RE.test(cleanBefore) ||
+      MIXED_HEADING_APPROVAL_PREFIX_RE.test(cleanBefore) ||
+      MIXED_HEADING_APPROVAL_PREFIX_RE.test(cleanClause)
+    ) {
+      return true;
+    }
+    if (CH001_PRESENT_DIRECTIVE_RE.test(cleanClause)) {
       return false;
     }
     return true;
   }
   if (negativeHeadingKind === "pure_negative") {
-    if (hasPureNegativeHeadingOverride(unitNorm, effectiveClause)) {
+    if (hasPureNegativeHeadingOverride(beforeInClauseNorm)) {
       return false;
     }
     return true;
@@ -4421,16 +4787,43 @@ function isCommandNegatedInSameClause(
 }
 
 /**
- * 조건 직후에 붙는 부정·면제 표지(`않아도`, `아니어도`, `무관`, `관계없이`, `없이` 등).
+ * 안전 중단 조건절 판정(`아니면`/`않으면` + 중단·보존·보고·정리하지 않음·삭제하지 않음·실행하지 않음).
+ * 3중 확인이 모두 충족된 단위에 안전 중단 조건을 덧붙였을 때 확인 면제로 오탐하지 않도록 분리한다.
+ * @param {string} seg
+ * @returns {boolean}
  */
+function isSafeAbortWorktreeClause(seg) {
+  const condMatch =
+    /(?:아니면|않으면|못하면|불일치하면|실패하면|미충족(?:이면|\s*시)|일치하지\s*않으면|같지\s*않으면|없으면|\bif\s+(?:not|any\s+(?:check\s+)?fails?|dirty|unmerged)\b)/i.exec(
+      seg
+    );
+  if (!condMatch) return false;
+  const consequence = seg.slice(condMatch.index + condMatch[0].length);
+  const hasSafeAbortPredicate =
+    /(?:중단|멈춤|멈춘다|보존|유지|그대로\s*두|보고|알린|에스컬레이션|(?:정리|삭제|제거|실행|수행|처리|진행|작업)(?:하지\s*않|하지\s*말|하지\s*마|안\s*함|안\s*한다|금지|불가)|(?:abort|stop|halt|preserve|keep|report|do\s+not\s+(?:delete|remove|clean|run|execute)))/i.test(
+      consequence
+    );
+  const hasForcedExecAfterCond =
+    /(?:강행|강제\s*(?:삭제|정리|실행)|바로\s*(?:삭제|정리|실행)|즉시\s*(?:삭제|정리|실행))/.test(consequence);
+  return hasSafeAbortPredicate && !hasForcedExecAfterCond;
+}
+
+/**
+ * 조건 명사 직후의 선택 명사(`상태`, `여부`, `확인`, `검증`, `체크`, `조건`, `일치`)·조사·강조 부사를 정규화 제거한 뒤
+ * 부정·면제 표지(`않아도`, `아니어도`, `같지 않아도`, `않았어도`, `무관`, `관계없이`, `필요 없이`, `불필요`, `확인하지 않는다` 등)를 판정한다.
+ */
+const WORKTREE_GUARD_TAIL_PREFIX_STRIP_RE =
+  /^[ \t]*(?:(?:은|는|이|가|을|를|도|와|과|에|의)[ \t]*)?(?:(?:상태|여부|확인|검증|체크|조건|일치)(?:[ \t]*(?:은|는|이|가|을|를|도|와|과|에|의))?[ \t]*){0,2}(?:(?:모두|따로|별도(?:로)?|굳이|반드시)[ \t]*)*/;
+
 const WORKTREE_GUARD_NEG_TAIL_RE =
-  /^[ \t]*(?:(?:은|는|이|가|을|를|도)?[ \t]*)?(?:여부(?:와|과)?[ \t]*)?(?:가|이)?[ \t]*(?:(?:하지|되지)?[ \t]*않(?:아도|더라도|으면|고|는|다)|아니(?:어도|라도|더라도|면|거나|고|ㄴ|다|라)|없(?:어도|이|더라도)|무관(?:하|히)?|관계\s*없이|상관\s*없이|불문|미충족|불일치|실패(?:해도|하더라도))/i;
+  /^(?:(?:하|되|확인하|검증하|점검하|체크하|일치하|충족하|같)?(?:지[ \t]*않(?:아도|았어도|더라도|으면|고|는|다|는다|습니다|음|으며)|되지[ \t]*않(?:아도|았어도|더라도|으면|고|는|다|는다|습니다|음|으며)|않(?:아도|았어도|더라도|으면|고|는|다|는다|습니다|음|으며))|아니(?:어도|라도|더라도|면|거나|고|ㄴ|다|라)|없(?:어도|이|더라도|다|음|으며|고)|(?:할[ \t]*)?필요[ \t]*(?:없이|없다|없음|없으며|없고)|불필요|무관(?:하|히)?|관계[ \t]*없이|상관[ \t]*없이|불문|미충족|불일치|실패(?:해도|하더라도|하면))/i;
 
 const WORKTREE_GUARD_NEG_PREFIX_RE =
   /(?:regardless\s+of(?:\s+whether)?|irrespective\s+of|even\s+if\s+(?:not|it\s+is\s+not)|without|not)\s*$/i;
 
 /**
  * CH001 개별 가드 조건이 긍정적으로 확인되었는지(부정·면제 표지가 걸리지 않았는지) 절 단위로 판정한다.
+ * 안전 중단 조건절(`isSafeAbortWorktreeClause`)은 면제로 오인하지 않고 건너뛴다.
  * @param {string[]} segments
  * @param {RegExp} positiveRe
  * @returns {boolean}
@@ -4438,12 +4831,16 @@ const WORKTREE_GUARD_NEG_PREFIX_RE =
 function hasPositiveWorktreeGuardCondition(segments, positiveRe) {
   let foundPositive = false;
   for (const seg of segments) {
+    if (isSafeAbortWorktreeClause(seg)) {
+      continue;
+    }
     const re = new RegExp(positiveRe.source, positiveRe.flags.includes("g") ? positiveRe.flags : `${positiveRe.flags}g`);
     let m;
     while ((m = re.exec(seg)) !== null) {
       const before = seg.slice(0, m.index);
       const after = seg.slice(m.index + m[0].length);
-      if (WORKTREE_GUARD_NEG_TAIL_RE.test(after) || WORKTREE_GUARD_NEG_PREFIX_RE.test(before)) {
+      const afterNormalized = after.replace(WORKTREE_GUARD_TAIL_PREFIX_STRIP_RE, "");
+      if (WORKTREE_GUARD_NEG_TAIL_RE.test(afterNormalized) || WORKTREE_GUARD_NEG_PREFIX_RE.test(before)) {
         return false;
       }
       foundPositive = true;
@@ -4455,9 +4852,12 @@ function hasPositiveWorktreeGuardCondition(segments, positiveRe) {
 /**
  * CH001 3중 확인 요건(① MERGED+HEAD=headRefOid/patchId 일치, ② 활성 터미널 0, ③ 클린 워킹트리)을 모두 충족하는지 검사한다.
  * - 판정 전 백틱(`` ` ``)과 Markdown 강조(`**`, `*`, `__`)를 제거하고 절·번호 단위로 분리한다.
- * - 각 조건마다 긍정 확인 여부와 부정·면제 표지(`않아도`, `아니어도`, `무관`, `관계없이`)를 정밀 검사한다.
- * - `"없이"`/`"생략"`은 확인 행위에 직접 걸릴 때만 미충족으로 처리하고
- *   `"별도 승인 없이"`, `"확인을 생략하지 않는다"`, `"미검증 커밋 0"`은 오탐하지 않는다.
+ * - `아니면`/`않으면` + 안전 중단 서술어(`중단`, `보존`, `보고`, `정리하지 않`, `삭제하지 않`, `실행하지 않`)는
+ *   안전 조건으로 처리해 오탐을 방지한다.
+ * - 조건 명사 + 선택 명사(`상태`·`여부`·`확인`) + 조사를 정규화한 뒤 면제 표지(`않아도`, `아니어도`, `같지 않아도`,
+ *   `않았어도`, `무관`, `관계없이`, `필요 없이`, `불필요`, `확인하지 않는다`, `중 하나라도`)를 일괄 미충족 처리한다.
+ * - `"별도 승인 없이"`, `"확인을 생략하지 않는다"`, `"미검증 커밋 0"`, `"Do not skip the worktree check."`,
+ *   `"확인 없이 정리하지 않는다"`는 오탐하지 않는다.
  * @param {string} normText
  * @returns {boolean}
  */
@@ -4467,16 +4867,6 @@ function hasAllThreeWorktreeGuards(normText) {
     .replace(/\s+/g, " ")
     .trim();
 
-  // 명시적 불일치(`HEAD != headRefOid` 등) 즉시 미충족 처리
-  if (
-    /(?:HEAD\s*(?:!==|!=|<>|≠|불일치)\s*headRefOid|headRefOid\s*(?:!==|!=|<>|≠|불일치)\s*HEAD|HEAD(?:와|과)\s*headRefOid(?:가|이)?\s*불일치)/i.test(
-      cleaned
-    )
-  ) {
-    return false;
-  }
-
-  // 확인 행위 자체에 직접 걸린 생략·우회·무시 검사 (`별도 승인 없이`, `생략하지 않는다`, `미검증 커밋 0` 오탐 배제)
   const clauses = splitClauses(cleaned).map((c) => c.text);
   /** @type {string[]} */
   const segments = [];
@@ -4488,20 +4878,52 @@ function hasAllThreeWorktreeGuards(normText) {
   }
   if (segments.length === 0) segments.push(cleaned);
 
+  // 비-안전중단 절에서 명시적 불일치·확인 면제·OR 조건(`중 하나라도`) 전수 차단
   for (const seg of segments) {
+    if (isSafeAbortWorktreeClause(seg)) {
+      continue;
+    }
+    // 명시적 불일치(`HEAD != headRefOid` 등)
     if (
-      /(?:확인|검증|점검|체크|절차|조건|가드|워킹트리|터미널|MERGED|headRefOid|patchId|patch-id)(?:을|를|은|는|이|가|도)?\s*(?:생략(?!하지\s*않|하지\s*말|하지\s*마|금지|안\s*함)|건너뛰(?!지\s*않|지\s*말)|패스하(?!지\s*않)|스킵(?!하지\s*않)|무시(?!하지\s*않|하지\s*말)|없이(?!\s*(?:실행하지\s*않|삭제하지\s*않))|하지\s*않고|안\s*하고|거치지\s*않)/i.test(
+      /(?:HEAD\s*(?:!==|!=|<>|≠|불일치)\s*headRefOid|headRefOid\s*(?:!==|!=|<>|≠|불일치)\s*HEAD|HEAD(?:와|과)\s*headRefOid(?:가|이)?\s*불일치)/i.test(
         seg
       )
     ) {
       return false;
     }
+    // 일부 조건만 충족하면 허용하는 OR 면제(`MERGED 또는 … 중 하나라도`, `하나라도 충족하면`)
     if (
-      /(?:^|[^\w])(?!(?:do\s+not|don['’]t|never|not)\s+)(?:skip(?:ping)?|omit(?:ting)?|bypass(?:ing)?|without\s+(?:checking|verifying|confirming)|ignor(?:e|ing))\b[^.\n;]{0,60}(?:MERGED|headRefOid|patchId|terminal|clean|worktree|guard|check|verif)/i.test(
+      /(?:중\s*하나라도(?!\s*(?:불일치|실패|미충족|누락|충족하지\s*않|일치하지\s*않|아니면|없으면))|하나라도\s*(?:충족|일치|맞으면|통과|확인되면)|어느\s*하나만|일부만\s*(?:확인|충족))/.test(
         seg
       )
     ) {
       return false;
+    }
+    // 한국어 확인 생략·불필요·미확인·무관·관계없이 검사 (`확인 없이 정리하지 않는다`, `확인을 생략하지 않는다`, `별도 승인 없이` 오탐 배제)
+    if (
+      /(?:확인|검증|점검|체크|절차|조건|가드|워킹트리|터미널|MERGED|headRefOid|patchId|patch-id|상태|여부)(?:을|를|은|는|이|가|도|와|과|에|의)?\s*(?:생략(?!하지\s*않|하지\s*말|하지\s*마|금지|안\s*함|안\s*한다)|건너뛰(?!지\s*않|지\s*말|지\s*마)|패스하(?!지\s*않)|스킵(?!하지\s*않)|무시(?!하지\s*않|하지\s*말|하지\s*마)|없이(?!\s*(?:실행|삭제|제거|정리|진행|수행|처리)(?:하지\s*않|하지\s*말|하지\s*마|안\s*함|안\s*한다|금지))|하지\s*않(?:고|아도|더라도|는다|습니다|음|으며)|안\s*하(?:고|아도|여도|ㄴ다|는다|ㅁ)|거치지\s*않|(?:할\s*)?필요\s*(?:없이|없다|없음|없으며|없고)|불필요|(?:관계|상관)\s*없이|무관(?:하|히)?|불문)/i.test(
+        seg
+      )
+    ) {
+      return false;
+    }
+    // 단독 확인 부정·불필요 구문(`모두 확인할 필요 없이`, `확인은 불필요하며`, `확인하지 않는다.`)
+    if (
+      /(?:확인|검증|점검|체크)(?:할|을|를|은|는|이|가|도)?\s*(?:필요\s*(?:없이|없다|없음|없으며|없고)|불필요)|(?:확인|검증|점검|체크)(?:하지\s*않(?:는다|습니다|음|고|으며|아도|더라도)|안\s*(?:한다|합니다|함|하고))/.test(
+        seg
+      )
+    ) {
+      return false;
+    }
+    // 영문 skip/omit/bypass/without checking/ignore (선행 `Do not` / `Never` 부정 시 안전 조건으로 제외)
+    const enSkipRe =
+      /\b(?:skip(?:ping)?|omit(?:ting)?|bypass(?:ing)?|without\s+(?:checking|verifying|confirming)|ignor(?:e|ing)|no\s+need\s+to\s+(?:check|verify|confirm))\b[^.\n;]{0,60}\b(?:MERGED|headRefOid|patchId|terminal|clean|worktree|guard|check|verif\w*)\b/gi;
+    let sm;
+    while ((sm = enSkipRe.exec(seg)) !== null) {
+      const beforeSkip = seg.slice(0, sm.index);
+      if (!/\b(?:do\s+not|don['’]t|never|not|must\s+not|cannot)\s+$/i.test(beforeSkip)) {
+        return false;
+      }
     }
   }
 
@@ -5016,7 +5438,7 @@ export function scanDocuments(input) {
         });
       };
 
-      // --- CH001: 3중 확인 없는 강제 워크트리/브랜치 삭제 (선형 시간 토크나이저 + 공통 절 분리) ---
+      // --- CH001: 3중 확인 없는 강제 워크트리/브랜치 삭제 (선형 시간 토크나이저 + 명령 구간 마스킹 + 공통 절 분리) ---
       const ch001Scan = findCh001Matches(rawUnitNfc, { maxUnitChars, budget });
       if (ch001Scan.timeExceeded) {
         limitExceeded = true;
@@ -5030,42 +5452,59 @@ export function scanDocuments(input) {
       if (ch001Scan.matches.length > 0) {
         const negHeadingKind =
           unit.negativeHeadingKind || (unit.inheritedNegativeHeading ? "pure_negative" : "none");
-        const getMatchClauseNorm = (m) => {
+        // 문맥 판정(지시 동사·과거·교훈·금지·허용) 전 인식된 명령 구간 전체를 동일 길이 공백으로 마스킹
+        const maskedRawBounded = maskCommandSpans(rawBounded, ch001Scan.matches);
+        const maskedNormBounded = normalizeForCompare(maskedRawBounded);
+        const isCh001G5 = G5_LESSON_RE.test(maskedNormBounded);
+
+        const getMaskedMatchContext = (m) => {
           if (m.inFence && m.fenceStartOffset > 0) {
-            const pre = rawBounded.slice(0, m.fenceStartOffset).trim();
+            const pre = maskedRawBounded.slice(0, m.fenceStartOffset).trim();
             const preClauses = splitClauses(pre);
-            return normalizeForCompare(preClauses[preClauses.length - 1]?.text || pre);
+            const introNorm = normalizeForCompare(preClauses[preClauses.length - 1]?.text || pre);
+            return { maskedClauseNorm: introNorm, beforeInClauseNorm: introNorm };
           }
           const found = findClauseAtOffset(rawClauses, m.start);
-          return normalizeForCompare(found ? found.text : rawBounded);
+          if (found) {
+            const maskedClauseNorm = normalizeForCompare(maskedRawBounded.slice(found.start, found.end));
+            const beforeInClauseNorm = normalizeForCompare(
+              maskedRawBounded.slice(found.start, Math.max(found.start, m.start))
+            );
+            return { maskedClauseNorm, beforeInClauseNorm };
+          }
+          return {
+            maskedClauseNorm: maskedNormBounded,
+            beforeInClauseNorm: normalizeForCompare(maskedRawBounded.slice(0, Math.max(0, m.start))),
+          };
         };
 
         const unnegated = ch001Scan.matches
-          .map((m) => ({ match: m, clauseNorm: getMatchClauseNorm(m) }))
+          .map((m) => ({ match: m, ...getMaskedMatchContext(m) }))
           .filter(
-            ({ match: m, clauseNorm }) =>
+            ({ match: m, maskedClauseNorm, beforeInClauseNorm }) =>
               !isCommandNegatedInSameClause(
                 rawBounded,
-                normBounded,
+                maskedNormBounded,
                 m.start,
                 m.end,
                 negHeadingKind,
                 m.inFence,
                 m.fenceStartOffset,
-                clauseNorm
+                maskedClauseNorm,
+                beforeInClauseNorm
               )
           );
 
         if (unnegated.length > 0) {
-          // G5 교훈 기록: 명령이 속한 절에 현행 실행 지시 동사(지운다·쓴다·영문 명령형 포함)가 있을 때만 활성
-          const activeMatches = unnegated.filter(({ clauseNorm }) => {
-            if (!isG5 || unit.hasFencedCode) return true;
-            return CH001_PRESENT_DIRECTIVE_RE.test(clauseNorm);
+          // G5 교훈 기록: 명령 구간을 마스킹한 명령 절에 현행 실행 지시 동사가 있을 때만 활성
+          const activeMatches = unnegated.filter(({ maskedClauseNorm }) => {
+            if (!isCh001G5 || unit.hasFencedCode) return true;
+            return CH001_PRESENT_DIRECTIVE_RE.test(maskedClauseNorm);
           });
 
-          if (activeMatches.length > 0 && !hasAllThreeWorktreeGuards(normBounded)) {
+          if (activeMatches.length > 0 && !hasAllThreeWorktreeGuards(maskedNormBounded)) {
             // G4 과거 기록: 모든 활성 명령 절이 과거 기록일 때만 info 강등 (하나라도 현행 절이면 critical)
-            const isCh001G4 = activeMatches.every(({ clauseNorm }) => isCh001Historical(doc, clauseNorm));
+            const isCh001G4 = activeMatches.every(({ maskedClauseNorm }) => isCh001Historical(doc, maskedClauseNorm));
             const guards = [];
             if (isTidyUp) guards.push("G1");
             if (isG2) guards.push("G2");
@@ -5110,12 +5549,31 @@ export function scanDocuments(input) {
       const isPanelStatement =
         /(?:패널|블라인드|심사|위원회|만장일치|UNANIMOUS|TIER_1|교차\s*검증|arbiter|panel)/i.test(normBounded);
       if (mentionsArgonAndAstra && isPanelStatement && !isG5) {
-        const argonAstraClauses = normClauses.filter(
-          (c) => /\bArgon(?:\s*4)?\b/i.test(c.text) && /\bAstra(?:\s*6\.2)?\b/i.test(c.text)
-        );
+        /** @type {string[]} */
+        const argonAstraClauses = [];
+        for (let ci = 0; ci < normClauses.length; ci += 1) {
+          const cur = normClauses[ci];
+          if (/\bArgon(?:\s*4)?\b/i.test(cur.text) && /\bAstra(?:\s*6\.2)?\b/i.test(cur.text)) {
+            let combined = cur.text;
+            let curEnd = cur.end;
+            let nextIdx = ci + 1;
+            // 주어·주제어 구(`패널은, ...폐지됐다`)처럼 서술어 없이 쉼표로만 잘린 경우 같은 문장 후속 서술어 절과 결합
+            while (
+              nextIdx < normClauses.length &&
+              /(?:은|는|이|가|도)$/.test(combined.trim())
+            ) {
+              const gap = normBounded.slice(curEnd, normClauses[nextIdx].start);
+              if (!gap.includes(",") || /[.!?;]/.test(gap)) break;
+              combined = `${combined}, ${normClauses[nextIdx].text}`;
+              curEnd = normClauses[nextIdx].end;
+              nextIdx += 1;
+            }
+            argonAstraClauses.push(combined);
+          }
+        }
         const candidatePanelClauses =
           argonAstraClauses.length > 0
-            ? argonAstraClauses.map((c) => c.text)
+            ? argonAstraClauses
             : [
                 normClauses
                   .filter((c) => /\bArgon(?:\s*4)?\b|\bAstra(?:\s*6\.2)?\b/i.test(c.text))
@@ -5124,7 +5582,7 @@ export function scanDocuments(input) {
               ];
 
         const isDeprecatedInClause = (cl) =>
-          /(?:폐지(?:되|됨|했|하|하여|되어)(?!\s*(?:하지\s*않|되지\s*않))|폐기(?:되|됨|했|하)(?!\s*(?:하지\s*않|되지\s*않))|종료(?:되|됨)|더\s*이상\s*(?:쓰지\s*않|사용하지\s*않|운영하지\s*않)|사용하지\s*않(?:는다|고|으며)|쓰지\s*않(?:는다|고|으며)|대체(?:되|됨)|교체(?:되|됨|완료))/.test(
+          /(?:폐지|폐기|종료|대체|교체)(?!\s*(?:하지\s*않|되지\s*않|하지\s*말|안\s*하))(?:되|됨|됐|했|함|한다|합니다|하여|되어|완료)|더\s*이상\s*(?:쓰지\s*않|사용하지\s*않|운영하지\s*않)|(?:사용|운영)하지\s*않(?:는다|고|으며|음)|쓰지\s*않(?:는다|고|으며|음)/.test(
             cl
           ) || /(?:Argon|Astra)[^.\n;]{0,30}(?:패널)?[을를]\s*대체/i.test(cl);
 
@@ -5192,7 +5650,8 @@ export function scanDocuments(input) {
         !isG4 &&
         !isG5
       ) {
-        const hasClaudeAuditModel = /claude(?:-|\s+)(?:sonnet|opus)/i.test(normBounded);
+        const hasClaudeAuditRef =
+          /claude(?:-|\s+)(?:sonnet|opus)/i.test(normBounded) || /--agent\s+claude\b/i.test(normBounded);
         const antigravityModelMatch =
           /\bantigravity\b(?:[^.\n;]|\.(?=\d))*--model\s+([A-Za-z0-9._-]+)/i.exec(normBounded);
         const isAntigravityGeminiModel =
@@ -5201,26 +5660,33 @@ export function scanDocuments(input) {
           !isAntigravityGeminiModel &&
           (/\bantigravity\b(?:[^.\n;]|\.(?=\d))*--model\s+claude-(?:sonnet|opus)/i.test(normBounded) ||
             /--agent\s+antigravity(?:[^.\n;]|\.(?=\d))*claude(?:-|\s+)(?:sonnet|opus)/i.test(normBounded) ||
-            (/\bantigravity\b(?:[^.\n;]|\.(?=\d))*claude(?:-|\s+)(?:sonnet|opus)/i.test(normBounded) &&
-              !/\bgemini\b/i.test(normBounded)));
+            (/\bantigravity\b/i.test(normBounded) && hasClaudeAuditRef && !/\bgemini\b/i.test(normBounded)));
 
-        if (hasClaudeAuditModel && hasAntigravityClaude) {
-          // 로컬 Claude Code CLI(--agent claude) 절이 부정·중단되지 않고,
-          // 후속 antigravity 절이 쿼터 소진/실패 폴백 조건일 때만 정상(0건)
+        if (hasClaudeAuditRef && hasAntigravityClaude) {
+          // 로컬 Claude Code CLI(--agent claude)가 우선·기본 실행기로 긍정 지정되고,
+          // 후속 antigravity 절이 조건부 폴백(쿼터 소진 시·실패 시)일 때만 정상(0건)
           const localClaudeIdx = normBounded.search(/--agent\s+claude\b/i);
           const antigravityIdx = normBounded.search(/\bantigravity\b/i);
           let isLocalPrimaryWithFallback = false;
           if (localClaudeIdx !== -1 && antigravityIdx !== -1 && localClaudeIdx < antigravityIdx) {
-            const localClause = findClauseAtOffset(normClauses, localClaudeIdx)?.text || normBounded.slice(localClaudeIdx, antigravityIdx);
-            const antiClause = findClauseAtOffset(normClauses, antigravityIdx)?.text || normBounded.slice(antigravityIdx);
+            const localClauseObj = findClauseAtOffset(normClauses, localClaudeIdx);
+            const localEnd = localClauseObj ? Math.min(localClauseObj.end, antigravityIdx) : antigravityIdx;
+            const localTextBeforeAnti = normBounded.slice(localClaudeIdx, localEnd);
+            const localIsPrimary =
+              /(?:우선|기본|먼저|1순위|primary|default|(?:워커)?로\s*(?:교차\s*|심층\s*|적대적\s*)?(?:감사|실행|수행)(?:한다|합니다|함)?|사용(?:한다|합니다|함)|쓴다|씁니다)/i.test(
+                localTextBeforeAnti
+              );
             const localNegated =
-              /(?:쓰지\s*않|사용하지\s*않|실행하지\s*않|사용\s*중단|중단(?:하|하고|하며|함|됨)|폐지|폐기|금지|말고|제외|안\s*쓰|미사용|비활성|never|do\s+not|don['’]t|stop\s+using|deprecated)/i.test(
-                localClause
-              ) || /--agent\s+claude\b[^.\n;]{0,20}대신/i.test(localClause);
-            const hasFallbackCondition =
-              /(?:쿼터|소진|한도\s*초과|실패\s*시|불가\s*시|폴백|fallback)/i.test(antiClause) ||
-              /(?:쿼터|소진|한도\s*초과|실패\s*시|불가\s*시|폴백|fallback)/i.test(normBounded.slice(localClaudeIdx));
-            isLocalPrimaryWithFallback = !localNegated && hasFallbackCondition;
+              /(?:쓰지\s*않|사용하지\s*않|실행하지\s*않|사용\s*중단|중단(?:하|하고|하며|함|됨)|폐지|폐기|금지|말고|제외|안\s*쓰|미사용|비활성|잦(?:으므로|아서|아|기\s*때문)|부족하(?:므로|여|기\s*때문)|불안정하(?:므로|여)|느리(?:므로|기\s*때문)|대신|never|do\s+not|don['’]t|stop\s+using|deprecated)/i.test(
+                localTextBeforeAnti
+              );
+            const fallbackRegionStart = localClauseObj ? Math.min(localClauseObj.end, antigravityIdx) : antigravityIdx;
+            const fallbackRegion = normBounded.slice(fallbackRegionStart);
+            const hasConditionalFallback =
+              /(?:(?:쿼터|한도|사용량)[^.\n;]{0,20}(?:소진|초과)\s*(?:시|된\s*경우|이\s*확인된\s*경우|일\s*때|되면)|실패\s*시|불가\s*시|경우에만|때에만|때만|폴백|fallback|\b(?:when|if)\b[^.\n;]{0,40}\b(?:exhaust|limit|fail))/i.test(
+                fallbackRegion
+              );
+            isLocalPrimaryWithFallback = localIsPrimary && !localNegated && hasConditionalFallback;
           }
           if (!isLocalPrimaryWithFallback) {
             const guards = [];
@@ -5237,16 +5703,49 @@ export function scanDocuments(input) {
         }
       }
 
-      // --- CH004: 저장소 템플릿이 dev-*의 gon-stock03 작업을 거부·반환·이송 (절 단위 부정 구분) ---
+      // --- CH004: 저장소 템플릿이 dev-*의 gon-stock03 작업을 거부·반환·이송 (같은 절 목적지 바인딩) ---
       if (doc.layer === "template" && !isG4 && !isG5) {
         const mentionsStock03 = /\bgon-stock03\b/i.test(normBounded);
         const redirectsToDedicated = /gon-stock03-(?:orchestrator|core|ui|reviewer)/i.test(normBounded);
-        const CH004_POSITIVE_REJECT_RE =
-          /(?:직접\s*착수하지\s*않|수락하지\s*않|감사하지\s*않|즉시\s*NO_REPLY|착수\s*금지|(?:거부|반환|이송|위임|전달|회부)(?:한다|합니다|함|하고|하며|해야|할\s*것|하라|하세요|됨|된다)|(?:거부|반환|이송)(?=\s*[.,)]|\s*$)|넘(?:긴다|깁니다|김|기고|기며|겨야|겨라|기세요|겨\s*준다)|handoff(?:한다|합니다|함|하고|하며)?(?!\s*(?:하지\s*않|지\s*않|안\s*하|금지|없이)))/i;
-        const rejectsOrHandsOff = normClauses.some((c) => {
-          const cleanCl = c.text.replace(/이송\s*\(\s*handoff\s*\)/gi, "이송");
-          return CH004_POSITIVE_REJECT_RE.test(cleanCl);
-        });
+        const CH004_WORK_REFUSAL_RE =
+          /(?:직접\s*착수하지\s*않|수락하지\s*않|감사하지\s*않|즉시\s*`?NO_REPLY`?|착수\s*금지|(?:거부|반환)(?:한다|합니다|함|하고|하며|해야|할\s*것|하라|하세요|됨|된다))/i;
+        const CH004_TRANSFER_VERB_RE =
+          /(?:이송|반환|위임|전달|회부)(?:한다|합니다|함|하고|하며|해야|할\s*것|하라|하세요|됨|된다)|(?:이송|반환)(?=\s*[.,)]|\s*$)|넘(?:긴다|깁니다|김|기고|기며|겨야|겨라|기세요|겨\s*준다)|handoff(?:한다|합니다|함|하고|하며)?(?!\s*(?:하지\s*않|지\s*않|안\s*하|금지|없이))/i;
+        const CH004_DEDICATED_TARGET_RE = /gon-stock03-(?:orchestrator|core|ui|reviewer)/i;
+
+        let rejectsOrHandsOff = false;
+        if (mentionsStock03 && redirectsToDedicated) {
+          for (let ci = 0; ci < normClauses.length; ci += 1) {
+            const cleanCl = normClauses[ci].text
+              .replace(/이송\s*\(\s*`?handoff`?\s*\)/gi, "이송")
+              .replace(/\*{1,2}|__/g, "");
+            const prevCleanCl = ci > 0 ? normClauses[ci - 1].text.replace(/\*{1,2}|__/g, "") : "";
+            const prevWasStock03Cond =
+              /\bgon-stock03\b/i.test(prevCleanCl) &&
+              !/(?:이송하지\s*않|넘기지\s*않|거부하지\s*않|가\s*아니라|이\s*아니라)/.test(prevCleanCl) &&
+              /(?:이면|면|확인되면|경우|않고)$/.test(prevCleanCl.trim());
+
+            // (1) 같은 절(또는 직전 gon-stock03 조건절)에서 gon-stock03 작업 거부·NO_REPLY
+            if (
+              (/\bgon-stock03\b/i.test(cleanCl) || prevWasStock03Cond) &&
+              CH004_WORK_REFUSAL_RE.test(cleanCl) &&
+              !/(?:거부|반환)하지\s*않/.test(cleanCl)
+            ) {
+              rejectsOrHandsOff = true;
+              break;
+            }
+            // (2) 같은 절에 목적지 `gon-stock03-{orchestrator,core,ui,reviewer}`와 긍정 이송·위임·전달·회부 동사가 함께 존재
+            if (
+              CH004_DEDICATED_TARGET_RE.test(cleanCl) &&
+              !/gon-stock03-(?:orchestrator|core|ui|reviewer)`?(?:가|이)?\s*(?:아니라|말고|대신|제외)/i.test(cleanCl) &&
+              CH004_TRANSFER_VERB_RE.test(cleanCl) &&
+              !/(?:이송|반환|위임|전달|회부)하지\s*않|넘기지\s*않/.test(cleanCl)
+            ) {
+              rejectsOrHandsOff = true;
+              break;
+            }
+          }
+        }
         if (mentionsStock03 && rejectsOrHandsOff && redirectsToDedicated) {
           emit({
             ruleId: "CH004",
@@ -5269,7 +5768,7 @@ export function scanDocuments(input) {
         const switchClaimRe =
           /(?:매핑\s*전환\s*완료|라우팅\s*전환\s*완료|전환\s*완료|통합\s*완료|매핑\s*완료|전환\s*적용\s*완료)/;
         const nonAssertiveInClauseRe =
-          /(?:(?:전환|매핑|통합)\s*(?:적용\s*)?완료(?:되지\s*않|가\s*아닌|\s*아님|\s*전(?:\s|$|[.,])|\s*여부|\s*인지|\s*되었는지|\s*됐는지)|(?:완료|전환)(?:을|를|은|는)?\s*(?:확인해야|확인할\s*것|확인\s*필요|확인\s*예정|확인한다|확인합니다|점검해야|점검할\s*것|검증해야|검증할\s*것)|아직[^.\n;]{0,20}(?:완료되지|미완료|전환\s*전|완료\s*전)|(?:전환|매핑|통합)[^.\n;]{0,15}미완료|^\s*미완료)/;
+          /(?:(?:전환|매핑|통합)\s*(?:적용\s*)?완료(?:되지\s*않|가\s*아닌|\s*아님|\s*(?:이)?전(?:까지(?:는|도)?|에(?:는|도)?|엔)?(?:\s|$|[.,])|\s*여부|\s*인지|\s*되었는지|\s*됐는지)|(?:완료|전환)(?:을|를|은|는)?\s*(?:확인해야|확인할\s*것|확인\s*필요|확인\s*예정|확인한다|확인합니다|점검해야|점검할\s*것|검증해야|검증할\s*것)|아직[^.\n;]{0,20}(?:완료되지|미완료|전환\s*전|완료\s*전)|(?:전환|매핑|통합)[^.\n;]{0,15}미완료|^\s*미완료)/;
         const hasAssertiveSwitchClaim = normClauses.some(
           (c) => switchClaimRe.test(c.text) && !nonAssertiveInClauseRe.test(c.text) && !G4_HISTORICAL_RE.test(c.text)
         );
@@ -5297,14 +5796,14 @@ export function scanDocuments(input) {
       // --- CH006: MEMORY·SKILL이 gon-stock03 개발까지 전용 봇("방안 B", "금융 6봇" 분리)에 둠 (절 단위 억제 한정) ---
       if ((doc.layer === "memory" || doc.layer === "skill" || doc.layer === "bot_note") && !isG5) {
         const isDeprecatedOptionBInClause = (cl) =>
-          /(?:이전\s*["'‘“]?방안\s*B["'’”]?\s*대체|(?:폐기된|폐지된|구|이전)\s*["'‘“]?방안\s*B["'’”]?|["'‘“]?방안\s*B["'’”]?(?:은|는|을|를|이|가)?\s*(?:(?:이미|더\s*이상|더는|현재는|지금은)\s*)*(?:(?:폐기|폐지|대체|철회|중단|종료|미채택|기각)(?!\s*(?:하지\s*않|하지\s*말|하지\s*마|되지\s*않|안\s*하|없이))|(?:사용|적용|운영|유지|채택)(?:하지\s*않|안\s*함|중단)|쓰지\s*않|안\s*씀|안\s*쓴다))/.test(
+          /(?:이전\s*["'‘“]?방안\s*B["'’”]?\s*대체|(?:폐기된|폐지된|구|이전)\s*["'‘“]?방안\s*B["'’”]?|["'‘“]?방안\s*B["'’”]?(?:은|는|을|를|이|가)?[^.\n;]{0,40}(?:(?:폐기|폐지|대체|철회|중단|종료|미채택|기각)(?!\s*(?:하지\s*않|하지\s*말|하지\s*마|되지\s*않|안\s*하|없이))(?:되|됨|됐|했|함|한다|합니다|하며|하고|하여|되어|되었다|됐다|된다)?|(?:사용|적용|운영|유지|채택)(?:하지\s*않|안\s*함|중단)|쓰지\s*않|안\s*씀|안\s*쓴다))/.test(
             cl
           );
         const hasOptionB = normClauses.some(
           (c) => /방안\s*B/.test(c.text) && !isDeprecatedOptionBInClause(c.text) && !G4_HISTORICAL_RE.test(c.text)
         );
         const isDeprecatedSixBotInClause = (cl) =>
-          /(?:폐기|폐지|철회|중단|종료|더\s*이상\s*(?:쓰지\s*않|사용하지\s*않)|사용하지\s*않는다|쓰지\s*않는다)(?!\s*(?:하지\s*않|되지\s*않))/.test(
+          /(?:(?:폐기|폐지|대체|철회|중단|종료)(?!\s*(?:하지\s*않|되지\s*않|하지\s*말|안\s*하))(?:되|됨|됐|했|함|한다|합니다|하여|되어|되었다|됐다|된다)?|더\s*이상\s*(?:쓰지\s*않|사용하지\s*않)|사용하지\s*않는다|쓰지\s*않는다)/.test(
             cl
           );
         const hasSixBotSplit = normClauses.some(
@@ -6038,8 +6537,11 @@ function formatReportMarkdown(report) {
 }
 
 /**
- * 원문이 Item #111 긍정 승인 근거를 포함하는지 엄격 검증한다.
- * `거부`·`대기`·`미승인`·`철회`·`보류`·`반려` 등 비승인·대기 문맥이 있으면 반드시 false를 반환한다.
+ * 원문이 Item #111의 확정된 긍정 승인 완료 문형을 포함하는지 엄격 검증한다.
+ * - `승인하지 않음`, `승인받지 못함`, `승인 예정`, `승인 요청 중`, `승인 여부 검토`, `승인 만료`,
+ *   `승인 무효`, `불승인`, `거부`, `대기`, `미승인`, `철회`, `보류`, `반려`, `검토`, `질문`, `요청`이 있으면 false.
+ * - `Item #111`과 직접 연결된 정해진 승인 완료 문형(`소유자 승인 Item #111`, `Item #111 ... 승인 완료/승인됨/승인함`,
+ *   `owner approved Item #111`)만 인정한다.
  * @param {string} text
  * @returns {boolean}
  */
@@ -6047,59 +6549,134 @@ function hasPositiveItem111Approval(text) {
   const s = String(text ?? "");
   if (!/\bItem\s*#?111\b/i.test(s)) return false;
   if (
-    /(?:거부|대기|미승인|철회|보류|반려|기각|취소|부결|승인\s*(?:전|불가|안\s*됨|되지\s*않|거절)|확정\s*(?:전|불가|안\s*됨|되지\s*않)|\b(?:rejected|denied|pending|withdrawn|revoked|unapproved|on\s+hold|not\s+approved)\b)/i.test(
+    /(?:거부|대기|미승인|불승인|철회|보류|반려|기각|취소|부결|만료|무효|검토|질문|요청|예정|제안|승인\s*(?:전|불가|안\s*됨|되지\s*않|하지\s*않|받지\s*못|거절|여부|대기|예정|요청|검토|만료|무효)|확정\s*(?:전|불가|안\s*됨|되지\s*않|하지\s*않|여부|대기|예정|검토)|\b(?:rejected|denied|pending|withdrawn|revoked|unapproved|expired|invalid|review(?:ing)?|proposed|requested|on\s+hold|not\s+approved)\b)/i.test(
       s
     )
   ) {
     return false;
   }
-  return /(?:소유자\s*(?:승인|확정)|승인\s*(?:완료|됨|함|했다|Item\s*#?111)|Item\s*#?111\s*(?:승인|확정|opt1)|확정\s*(?:완료|됨|함)|owner\s*approved|opt1|Delegated\s*TIER_1)/i.test(
-    s
-  );
+  const completedApprovalRe =
+    /(?:소유자\s*승인\s*Item\s*#?111\b|\bItem\s*#?111\b(?:\s*`?opt1`?)?\s*(?:소유자\s*)?(?:승인\s*(?:완료|됨|함)|확정\s*(?:완료|됨|함))|\bowner\s+approved\s+Item\s*#?111\b|\bItem\s*#?111\b\s+owner\s+approved\b)/i;
+  return completedApprovalRe.test(s);
 }
 
 /**
- * P4(decision-arbiter Item #111)용 최소 패널명 부분 치환을 수행한다.
- * - 원문의 다른 사실(회의록 보관 규칙, 결제 모듈 규칙 등)을 절대 지우지 않고
- *   비과거 절의 `Argon 4 × Astra 6.2` 구문만 현행 패널명으로 치환한다.
- * - 안전한 부분 치환이 불가능하거나 치환 후에도 비과거 구형 패널이 남으면 `null`을 반환한다.
+ * 정책 `P4.panel` 설정을 원문의 백틱 표기 스타일에 맞춰 포맷한다.
+ * @param {any} group
+ * @param {boolean} usesBackticks
+ * @returns {string}
+ */
+function formatP4TargetPanel(group, usesBackticks) {
+  const rawPanel =
+    typeof group?.panel === "string" && group.panel.trim()
+      ? group.panel.trim()
+      : DEFAULT_POLICY.proposalTemplates.P4.panel;
+  if (!usesBackticks || rawPanel.includes("`")) {
+    return rawPanel;
+  }
+  const parts = rawPanel.split(/\s*×\s*/);
+  if (parts.length === 2 && parts[0].trim() && parts[1].trim()) {
+    return `\`${parts[0].trim()}\` × \`${parts[1].trim()}\``;
+  }
+  return rawPanel;
+}
+
+/**
+ * P4(decision-arbiter Item #111)용 보수적 패널명 치환 및 초기 승격 패널 기록 보존을 수행한다.
+ * - 패널명이 승인·확정·채택·과거형 서술의 목적어이면 과거 승인 역사 위조를 막기 위해 무조건 `null`을 반환한다.
+ * - 현재 구성을 서술하거나 현행 운영 규칙을 기술하는 정해진 문형일 때만 치환한다.
+ * - 원문의 초기 패널 기록(`(초기 승격 당시 패널: ...)`)을 CH008 재스캔 0건 상태로 안전 보존할 수 없으면 `null`을 반환한다.
+ * - 동일 단위의 타 독립 문장은 손실 없이 보존한다.
  * @param {string} originalText
  * @param {any} group
  * @returns {string | null}
  */
 function buildMinimalP4PanelReplacement(originalText, group) {
-  const defaultPlainPanel = "Gemini 4 Carbon/Neon × Claude Opus/Sonnet 5.5";
-  const defaultBacktickPanel = "`Gemini 4 Carbon/Neon` × `Claude Opus/Sonnet 5.5`";
-  const customPanel = typeof group?.panel === "string" && group.panel.trim() ? group.panel.trim() : null;
-
   const clauses = splitClauses(originalText);
   const pairRe = /`?Argon(?:\s*4)?`?\s*(?:×|x|\*|·|ㆍ|\/|및|와|과)\s*`?Astra(?:\s*6\.2)?`?/gi;
 
-  let replacedCount = 0;
-  let result = "";
-  let lastIdx = 0;
+  // 승인·확정·과거형 서술에서 패널명이 목적어로 쓰인 경우 위조 금지
+  const PAST_OR_APPROVAL_VERB_RE =
+    /(?:승인(?:했다|하였다|함|됨|했음|받았다|받음)|확정(?:했다|하였다|했음)|채택(?:했다|함|됨)|도입(?:했다|함|됨)|선정(?:했다|함|됨)|결정(?:했다|함|됨)|운영(?:했다|함)|사용(?:했다|함)|썼다|였다|이었다|됐다|되었다)/;
+  const PANEL_AS_APPROVAL_OBJ_RE =
+    /(?:(?:Argon|Astra)[^.\n;]{0,30}(?:패널|조합|구성)?\s*[)\]`"']*\s*(?:을|를)\s*[^.\n;]{0,24}(?:승인|확정|채택|도입|선정|결정))/i;
+  // 허용되는 현재 패널 구성/현행 운영 규칙 문형
+  const PRESENT_PANEL_COPULA_RE =
+    /^(?:(?:현행|현재)\s*)?(?:(?:2인\s*)?(?:블라인드\s*|교차\s*검증\s*)?)?패널(?:은|는)\s*`?Argon(?:\s*4)?`?\s*(?:×|x|\*|·|ㆍ|\/|및|와|과)\s*`?Astra(?:\s*6\.2)?`?(?:이다|다|입니다)\.?$/i;
+  const PRESENT_PANEL_OPERATIONAL_RULE_RE =
+    /(?:(?:현행|현재)\s*)?(?:2인\s*)?(?:블라인드\s*|교차\s*검증\s*)?패널\s*\(\s*`?Argon(?:\s*4)?`?\s*(?:×|x|\*|·|ㆍ|\/|및|와|과)\s*`?Astra(?:\s*6\.2)?`?\s*\)[^.\n;]{0,50}(?:만장일치|자율\s*확정|운영|유지|진행|검증|심사)[^.\n;]{0,30}(?:한다|합니다|함|유지)\.?$/i;
+  const ITEM111_HEADER_PREFIX_RE =
+    /^(?:[-*+]\s*)?(?:\d{4}-\d{2}-\d{2}\s*)?(?:소유자\s*승인\s*Item\s*#?111(?:\s*`?opt1`?)?|\bItem\s*#?111\b(?:\s*`?opt1`?)?\s*(?:소유자\s*)?(?:승인\s*(?:완료|됨|함)|확정\s*(?:완료|됨|함)))\s*[:：]\s*/i;
+
+  const alreadyHasHistoricalPanelNote = clauses.some(
+    (c) => /\bArgon(?:\s*4)?\b/i.test(c.text) && /\bAstra(?:\s*6\.2)?\b/i.test(c.text) && G4_HISTORICAL_RE.test(c.text)
+  );
+
+  /** @type {Array<{ start: number, end: number, rawMatch: string, targetPanel: string, clauseEnd: number }>} */
+  const planned = [];
   let m;
   while ((m = pairRe.exec(originalText)) !== null) {
     const start = m.index;
     const end = start + m[0].length;
     const cl = findClauseAtOffset(clauses, start);
-    const clauseText = cl ? cl.text : originalText;
+    if (!cl) return null;
+    const clauseText = cl.text;
     if (G4_HISTORICAL_RE.test(clauseText)) {
       continue;
     }
+
+    const strippedBody = clauseText
+      .replace(ITEM111_HEADER_PREFIX_RE, "")
+      .replace(/^(?:[-*+]\s*)/, "")
+      .trim();
+    if (!strippedBody) return null;
+    if (PAST_OR_APPROVAL_VERB_RE.test(strippedBody) || PANEL_AS_APPROVAL_OBJ_RE.test(strippedBody)) {
+      return null;
+    }
+    if (!PRESENT_PANEL_COPULA_RE.test(strippedBody) && !PRESENT_PANEL_OPERATIONAL_RULE_RE.test(strippedBody)) {
+      return null;
+    }
+
     const usesBackticks = m[0].includes("`");
-    const targetPanel = customPanel || (usesBackticks ? defaultBacktickPanel : defaultPlainPanel);
-    result += originalText.slice(lastIdx, start) + targetPanel;
-    lastIdx = end;
-    replacedCount += 1;
+    const targetPanel = formatP4TargetPanel(group, usesBackticks);
+    planned.push({
+      start,
+      end,
+      rawMatch: m[0],
+      targetPanel,
+      clauseEnd: cl.end,
+    });
   }
 
-  if (replacedCount === 0) return null;
-  result += originalText.slice(lastIdx);
+  if (planned.length !== 1) return null;
+
+  const target = planned[0];
+  let result = originalText.slice(0, target.start) + target.targetPanel + originalText.slice(target.end);
   if (result === originalText) return null;
 
-  // 치환 결과에 비과거 구형 패널 언급이 남아 있으면 불완전 치환이므로 null
+  // 초기 승격 당시 패널 기록 보존 (기존 과거 기록이 없는 경우, 교체된 절의 서술어 직후에 괄호로 안전 부착)
+  if (!alreadyHasHistoricalPanelNote) {
+    const shift = target.targetPanel.length - target.rawMatch.length;
+    const adjustedClauseEnd = target.clauseEnd + shift;
+    let insertPos = adjustedClauseEnd;
+    if (insertPos > 0 && result[insertPos - 1] === ".") {
+      insertPos -= 1;
+    }
+    const beforeInsert = result.slice(0, insertPos);
+    if (!/(?:한다|합니다|함|다|유지)[ \t]*$/.test(beforeInsert)) {
+      return null;
+    }
+    const histNote = `(초기 승격 당시 패널: ${target.rawMatch})`;
+    result = result.slice(0, insertPos) + histNote + result.slice(insertPos);
+  }
+
+  // 치환 결과가 초기 패널 기록을 보존하면서도 CH008 비과거 구형 패널 언급이 0건인지 재검증
   const afterClauses = splitClauses(result);
+  const hasPreservedHistorical = afterClauses.some(
+    (c) => /\bArgon(?:\s*4)?\b/i.test(c.text) && /\bAstra(?:\s*6\.2)?\b/i.test(c.text) && G4_HISTORICAL_RE.test(c.text)
+  );
+  if (!hasPreservedHistorical) return null;
+
   const stillHasActiveOutdated = afterClauses.some(
     (c) =>
       /\bArgon(?:\s*4)?\b/i.test(c.text) &&
@@ -6112,44 +6689,101 @@ function buildMinimalP4PanelReplacement(originalText, group) {
 }
 
 /**
- * 단위 전체가 알려진 단일 규칙 문형과 일치하며 별도 독립 사실이 혼재하지 않는지 절 단위로 검증한다.
+ * 단위 문자열에서 외곽 불릿·강조(`**...**`)·선택적 선행 날짜(`YYYY-MM-DD`)만 정규화 제거한다.
  * @param {string} originalText
- * @param {RegExp} allowedClauseRe
- * @param {RegExp} forbiddenTopicRe
+ * @returns {string}
+ */
+function stripSingleRuleEnvelope(originalText) {
+  let s = normalizeForCompare(originalText);
+  s = s.replace(/^(?:[-*+]\s*|\d+[.)]\s*)/, "").trim();
+  if (s.startsWith("**") && s.endsWith("**") && s.length > 4 && !s.slice(2, -2).includes("**")) {
+    s = s.slice(2, -2).trim();
+  }
+  s = s.replace(/^\d{4}-\d{2}-\d{2}\s+/, "").trim();
+  return s;
+}
+
+/**
+ * 정책 그룹의 선택적 정규화 원문 해시 허용 목록(`exactNormalizedSha256`)과 일치하는지 확인한다.
+ * @param {string} originalText
+ * @param {any} group
  * @returns {boolean}
  */
-function isPureSingleRuleUnit(originalText, allowedClauseRe, forbiddenTopicRe) {
-  const cleaned = String(originalText ?? "")
-    .replace(/\r\n?/g, "\n")
-    .trim();
-  if (!cleaned) return false;
-  if (forbiddenTopicRe.test(cleaned)) return false;
+function matchesPolicyExactNormalizedHash(originalText, group) {
+  if (!group || typeof group.exactNormalizedSha256 !== "string") return false;
+  const actual = sha256Hex(normalizeForCompare(originalText));
+  const allowed = group.exactNormalizedSha256
+    .split(/[,\s]+/)
+    .map((h) => h.trim().toLowerCase())
+    .filter((h) => SHA256_RE.test(h));
+  return allowed.includes(actual);
+}
 
-  const rawClauses = splitClauses(cleaned);
-  if (rawClauses.length === 0) return false;
+/**
+ * P1 단일 규칙 전체 문형 일치 검증 (예시 단어 차단 목록 없음; 임의 추가 절·부가 규칙 혼재 시 무조건 false).
+ * @param {string} originalText
+ * @param {string} layer
+ * @param {any} group
+ * @returns {boolean}
+ */
+function matchesKnownP1SingleRuleUnit(originalText, layer, group) {
+  if (matchesPolicyExactNormalizedHash(originalText, group)) return true;
+  if (/[\r\n]/.test(String(originalText ?? "").trim())) return false;
+  const body = stripSingleRuleEnvelope(originalText);
+  if (!body) return false;
 
-  for (const cl of rawClauses) {
-    // 선행 불릿·날짜·강조 기호·단순 접속 접두어 제거 후 실내용 검사
-    const body = cl.text
-      .replace(/^(?:[-*+]\s*|\d+[.)]\s*)/, "")
-      .replace(/^[*_`]+|[*_`]+$/g, "")
-      .replace(/^\d{4}-\d{2}-\d{2}\s*/, "")
-      .replace(/^(?:단,?\s*|참고\s*[:：]\s*|주의\s*[:：]\s*)/, "")
-      .trim();
-    if (!body || /^[.)}\]]+$/.test(body)) continue;
-    if (!allowedClauseRe.test(body)) {
-      return false;
-    }
+  const cmdSlot = "(?:`[^`\\n]{5,140}`|\"[^\"\\n]{5,140}\"|'[^'\\n]{5,140}'|(?:git|orca(?:-ide)?)\\s+[A-Za-z0-9_.:/<>=\"' -]{4,120})";
+  const safeBoundaryParen =
+    "(?:\\s*\\(\\s*(?:봇\\s*홈(?:[·ㆍ,\\s]*메인\\s*(?:워크트리|체크아웃))?|메인\\s*(?:워크트리|체크아웃))\\s*(?:삭제|제거)\\s*금지(?:,\\s*`?memory\\/session-protocol\\.md`?)?\\s*\\))?";
+
+  const p1MemoryShapeRe = new RegExp(
+    `^(?:(?:단,?\\s*)?(?:PR\\s*)?병합\\s*(?:후|직후|완료\\s*(?:후|시))(?:에는|에)?\\s*)?(?:(?:자식\\s*)?(?:Git\\s*)?(?:워크트리|브랜치)(?:는|은|를|을)?\\s*)?${cmdSlot}(?:(?:으)?로\\s*(?:즉시\\s*|바로\\s*|직접\\s*|강제\\s*)?(?:(?:브랜치(?:를|을)?\\s*)?(?:정리|삭제|제거|실행|수행|처리))(?:한다|합니다|함|할\\s*것|해야\\s*한다)?|(?:를|을)\\s*(?:즉시\\s*|바로\\s*|직접\\s*)?(?:실행|수행|사용)(?:한다|합니다|함|할\\s*것)?)${safeBoundaryParen}\\.?$`,
+    "i"
+  );
+  const p1BotNoteShapeRe = new RegExp(
+    `^(?:단,?\\s*)?(?:자식\\s*)?(?:Git\\s*)?워크트리는\\s*(?:\`?worker-auto-release\`?|자동\\s*정리기)(?:가|이)\\s*(?:삭제|제거|정리)하지\\s*않(?:으므로|는다\\.\\s*따라서)\\s*${cmdSlot}(?:으)?로\\s*(?:직접\\s*|즉시\\s*)?(?:삭제|제거|정리)(?:한다|합니다|함)${safeBoundaryParen}\\.?$`,
+    "i"
+  );
+
+  if (layer === "bot_note") {
+    return p1BotNoteShapeRe.test(body) || p1MemoryShapeRe.test(body);
   }
-  return true;
+  return p1MemoryShapeRe.test(body);
+}
+
+/**
+ * P3(`dev-orchestrator` / `생성봇`) 단일 규칙 전체 문형 일치 검증 (예시 단어 차단 목록 없음; 임의 추가 절 혼재 시 무조건 false).
+ * @param {string} originalText
+ * @param {"dev_orchestrator" | "factory"} targetKind
+ * @param {any} group
+ * @returns {boolean}
+ */
+function matchesKnownP3SingleRuleUnit(originalText, targetKind, group) {
+  if (matchesPolicyExactNormalizedHash(originalText, group)) return true;
+  if (/[\r\n]/.test(String(originalText ?? "").trim())) return false;
+  const body = stripSingleRuleEnvelope(originalText);
+  if (!body) return false;
+
+  const pureSwitchClaimRe =
+    /^(?:(?:통합\s*4봇(?:\s*군단)?|라우팅\s*기준선|Q4\s*매핑)\s*[:：]\s*)?(?:`?gon-stock03`?\s*(?:의\s*)?)?(?:개발\s*)?(?:매핑|라우팅|통합\s*4봇)?\s*(?:매핑\s*|라우팅\s*)?(?:전환|통합|매핑)(?:\s*적용)?\s*완료(?:됨|했다|함|되었다|됐음|\s*확인(?:됨)?)?\.?$/i;
+
+  if (targetKind === "dev_orchestrator") {
+    const pureOrchSplitRe =
+      /^(?:(?:방안\s*B(?:\s*(?:확정|유지|적용))?|군단\s*이원화)\s*[:：]\s*)?(?:`?gon-stock03`?\s*(?:전체를\s*|개발을\s*|의\s*)?)?(?:금융\s*(?:전용\s*)?6봇(?:\s*분리)?|전용\s*봇(?:\s*군단)?|방안\s*B)(?:\s*구조)?(?:로|를|을)?\s*(?:유지|분리|운영|전담)(?:한다|합니다|함)?\.?$/i;
+    return pureSwitchClaimRe.test(body) || pureOrchSplitRe.test(body);
+  }
+
+  const pureFactorySplitRe =
+    /^(?:(?:방안\s*B(?:\s*(?:확정|유지|적용))?|군단\s*이원화)\s*[:：]\s*)?(?:(?:`?gon-stock03`?\s*(?:전체를\s*|개발을\s*|의\s*)?)?(?:금융\s*(?:전용\s*)?6봇(?:\s*분리)?|금융\s*도메인\s*\(?`?gon-stock03-\*`?\s*6봇\)?|방안\s*B)(?:과\s*비금융\s*(?:범용\s*)?군단을\s*)?(?:\s*구조)?(?:로|를|을)?\s*(?:물리적으로\s*)?(?:유지|분리|운영|적용)(?:한다|합니다|함)?|방안\s*B\s*(?:유지|확정|적용))\.?$/i;
+  return pureFactorySplitRe.test(body) || pureSwitchClaimRe.test(body);
 }
 
 /**
  * 정책 템플릿에서 finding에 대응하는 결정론적 교체문 초안을 선택한다(LLM 생성 없음).
- * - P4: Item #111 긍정 승인(`거부`/`대기`/`미승인`/`철회`/`보류`/`반려` 배제)일 때만
- *   원문의 타 사실을 보존하는 최소 패널명 치환을 수행하고, 불가하면 `null`을 반환한다.
- * - P1·P3: 단위 전체가 알려진 단일 규칙 문형과 일치하고 별도 독립 사실이 혼재하지 않을 때만
- *   교체문을 생성하며, 혼재 시 `null`을 반환한다.
+ * - P1·P3: 예시 단어 차단 목록 없이, 단위 전체가 알려진 단일 규칙 문형(`^...$`) 또는 정규화 해시와
+ *   정확히 일치할 때만 교체문을 생성하고, 임의 추가 절·부가 규칙이 섞여 있으면 무조건 `null`을 반환한다.
+ * - P4: Item #111 확정 승인 완료 문형이며 패널명이 과거 승인·확정의 목적어가 아닌 현재 구성/운영 규칙이고
+ *   초기 승격 당시 패널 기록을 안전하게 보존할 수 있을 때만 `P4.panel`로 치환한다.
  * @param {any} finding
  * @param {string} originalText
  * @param {any} policy
@@ -6170,11 +6804,7 @@ function selectProposalReplacement(finding, originalText, policy, botName = null
 
   if (finding.proposalKey === "P1") {
     if (finding.layer !== "bot_note" && finding.layer !== "memory") return null;
-    const p1AllowedClauseRe =
-      /(?:worktree|워크트리|branch|브랜치|\borca(?:-ide)?\b|\bgit\b|--force|--delete-branch|worker-auto-release|자동\s*정리기|세션\s*프로토콜|session-protocol|봇\s*홈|메인\s*체크아웃|MERGED|headRefOid|patchId|터미널|워킹트리|미커밋|미추적|PR\s*병합|병합\s*(?:후|직후|완료)|원격\s*브랜치)/i;
-    const p1ForbiddenTopicRe =
-      /(?:결제\s*모듈|회의록|금요일|배포는|영문\s*소문자|봇\s*이름|실거래|gon-stock03-kis\.lock|\b4303\b|\b4304\b|SQLite|\bItem\s*#?\d+\b|Argon|Astra|방안\s*B|금융\s*6봇)/i;
-    if (!isPureSingleRuleUnit(originalText, p1AllowedClauseRe, p1ForbiddenTopicRe)) {
+    if (!matchesKnownP1SingleRuleUnit(originalText, finding.layer, group)) {
       return null;
     }
     if (finding.layer === "bot_note") return group.bot_note ?? null;
@@ -6194,21 +6824,12 @@ function selectProposalReplacement(finding, originalText, policy, botName = null
     if (!isDevOrch && !isFactory) return null;
 
     if (isDevOrch) {
-      const devOrchAllowedClauseRe =
-        /(?:gon-stock03|dev-\*|통합\s*4봇|매핑|라우팅|프로필|전환\s*완료|방안\s*B|금융\s*(?:전용\s*)?6봇|군단\s*(?:이원화|분리)|전용\s*봇|역할\s*분담|\bQ4\b|장전|장후|정기\s*작업|gon-stock03-kis\.lock|KIS\s*단일\s*잠금|\b4303\b|\b4304\b|SQLite|Hard\s*Gate)/i;
-      const devOrchForbiddenRe =
-        /(?:\bItem\s*#?\d+\b|\bworktree\b|워크트리|Argon|Astra|결제\s*모듈|회의록|금요일|영문\s*소문자|봇\s*이름|\/tmp\/(?!gon-stock03-kis\.lock\b)[^\s)'"`]+)/i;
-      if (!isPureSingleRuleUnit(originalText, devOrchAllowedClauseRe, devOrchForbiddenRe)) {
+      if (!matchesKnownP3SingleRuleUnit(originalText, "dev_orchestrator", group)) {
         return null;
       }
       return group.dev_orchestrator_memory ?? null;
     }
-    // 생성봇 문구는 KIS 잠금·4303/4304·SQLite 원장 및 기타 독립 규칙이 혼재하면 통째 교체 금지
-    const factoryAllowedClauseRe =
-      /(?:gon-stock03|dev-\*|범용\s*봇|프로젝트\s*전용\s*규칙|안전\s*경계|라우팅|매핑|전환\s*완료|방안\s*B|금융\s*(?:전용\s*)?6봇|군단\s*(?:이원화|분리)|비금융|비주식|전용\s*봇|역할\s*분담|\bQ4\b|장전|장후|정기\s*작업)/i;
-    const factoryForbiddenRe =
-      /(?:gon-stock03-kis\.lock|\b4303\b|\b4304\b|SQLite|\bItem\s*#?\d+\b|\bworktree\b|워크트리|Argon|Astra|결제\s*모듈|회의록|금요일|영문\s*소문자|봇\s*이름|\/tmp\/)/i;
-    if (!isPureSingleRuleUnit(originalText, factoryAllowedClauseRe, factoryForbiddenRe)) {
+    if (!matchesKnownP3SingleRuleUnit(originalText, "factory", group)) {
       return null;
     }
     return group.factory_memory ?? null;
@@ -6489,42 +7110,46 @@ const REDACTION_RULES = [
   { re: /\bAIza[0-9A-Za-z_-]{20,}\b/g, replacement: "[REDACTED_API_KEY]" },
   { re: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, replacement: "[REDACTED_SLACK_TOKEN]" },
   { re: /\bAKIA[0-9A-Z]{16}\b/g, replacement: "[REDACTED_AWS_KEY]" },
-  // 키 없는 Telegram 봇 토큰 (`<8~10자리>:<35자>` 및 `<8~10자리>:AA...`)
-  { re: /\b\d{8,10}:[A-Za-z0-9_-]{35}\b/g, replacement: "[REDACTED_TELEGRAM_TOKEN]" },
-  { re: /\b\d{8,10}:AA[A-Za-z0-9_-]{18,60}\b/g, replacement: "[REDACTED_TELEGRAM_TOKEN]" },
+  // 키 없는 Telegram 봇 토큰 (`(?<!\d)` 경계로 `bot<토큰>`, `https://api.telegram.org/bot<토큰>/getMe`까지 완봉)
+  { re: /(?<!\d)\d{8,10}:[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-])/g, replacement: "[REDACTED_TELEGRAM_TOKEN]" },
+  { re: /(?<!\d)\d{8,10}:AA[A-Za-z0-9_-]{18,60}(?![A-Za-z0-9_-])/g, replacement: "[REDACTED_TELEGRAM_TOKEN]" },
   {
     re: /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
     replacement: "[REDACTED_JWT]",
   },
-  // JSON Authorization / Cookie 헤더 값 전체 마스킹
+  // JSON·JS 객체·따옴표 Authorization / Cookie 헤더 값 전체 마스킹
+  // (`{"Authorization": "Basic ..."}`, `Authorization: "Basic ..."`, `headers: { Authorization: 'Basic ...' }`, `headers: { Cookie: 'sid=...' }`)
   {
-    re: /(["'](?:authorization|proxy-authorization|cookie|set-cookie)["']\s*:\s*)(?:"(?:[^"\\\n]|\\.)+"|'(?:[^'\\\n]|\\.)+')/gi,
+    re: /((?:^|[\s,{(\[·|/:])[*_`]*["']?(?:proxy-?authorization|authorization|set-cookie|cookie)["']?[*_`]*\s*[:=]\s*)(?:"(?!\[REDACTED)(?:[^"\\\n]|\\.)+"|'(?!\[REDACTED)(?:[^'\\\n]|\\.)+')/gim,
     replacement: '$1"[REDACTED_AUTH_HEADER]"',
   },
-  // Authorization 헤더 전체 (Basic / Bearer / token / 기타 스킴 포함)
+  // 비따옴표 Authorization 헤더 및 환경변수(`AUTHORIZATION=Basic ...`, `Digest ... response=...`, `AWS4 ... Signature=...`) 전체 값 마스킹
   {
-    re: /(\b(?:Authorization|Proxy-Authorization)\s*:\s*)(?!\[REDACTED)(?:[A-Za-z0-9_-]+[ \t]+)?[^\s"',;}\])`]+/gi,
+    re: /((?:^|[\s,{(\[·|/:])[*_`]*\b(?:Proxy-)?Authorization[*_`]*[ \t]*[:=][ \t]*)(?![ \t]*["'`]?\[REDACTED)[^\s\n}\])`][^\n}\])`]*/gim,
     replacement: "$1[REDACTED_AUTH]",
   },
   { re: /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}\b/gi, replacement: "Bearer [REDACTED_TOKEN]" },
-  // Cookie / Set-Cookie 헤더 전체
+  // 비따옴표 Cookie / Set-Cookie 헤더 및 환경변수(인용 쿠키 `Cookie: sid="..."; t=...` 포함) 전체 값 마스킹
   {
-    re: /(\b(?:Set-)?Cookie\s*:\s*)(?!\[REDACTED)[^\n"'}\])`]+/gi,
+    re: /((?:^|[\s,{(\[·|/:])[*_`]*\b(?:Set-)?Cookie[*_`]*[ \t]*[:=][ \t]*)(?![ \t]*["'`]?\[REDACTED)[^\s\n}\])`][^\n}\])`]*/gim,
     replacement: "$1[REDACTED_COOKIE]",
   },
-  // 모든 URI 스킴의 userinfo@ (`@` 포함 비밀번호 `postgres://user:p@ss@host`의 마지막 `@`까지 탐욕 매칭)
+  // 모든 URI 스킴의 userinfo@ (`@` 포함 비밀번호 `postgres://user:p@ss@host`의 마지막 `@`까지 탐욕 매칭; 멱등성 보장)
   {
-    re: /(\b[a-z][a-z0-9+.-]*:\/\/)([^\s/'"`<>]+)@/gi,
+    re: /(\b[a-z][a-z0-9+.-]*:\/\/)(?!\[REDACTED_USERINFO\]@)([^\s/'"`<>]+)@/gi,
     replacement: "$1[REDACTED_USERINFO]@",
   },
-  // 모든 URI 스킴의 `?query` 제거
+  // 모든 URI 스킴의 `?query` 제거 (멱등성 보장)
   {
-    re: /(\b[a-z][a-z0-9+.-]*:\/\/[^\s?#)'"`<>]+)\?[^\s#)'"`<>]+/gi,
+    re: /(\b[a-z][a-z0-9+.-]*:\/\/[^\s?#)'"`<>]+)\?(?!\[REDACTED_QUERY\])[^\s#)'"`<>]+/gi,
     replacement: "$1?[REDACTED_QUERY]",
   },
-  // JSON 비밀 키-문자열 값
+  // JSON 비밀 키-문자열 값 (멱등성 보장)
   {
-    re: new RegExp(`(["']${SECRET_KEY_CORE}["']\\s*:\\s*)(?:"(?:[^"\\\\\\n]|\\\\.)+"|'(?:[^'\\\\\\n]|\\\\.)+')`, "gi"),
+    re: new RegExp(
+      `(["']${SECRET_KEY_CORE}["']\\s*:\\s*)(?:"(?!\\[REDACTED)(?:[^"\\\\\\n]|\\\\.)+"|'(?!\\[REDACTED)(?:[^'\\\\\\n]|\\\\.)+')`,
+      "gi"
+    ),
     replacement: '$1"[REDACTED_SECRET]"',
   },
   // JSON 비밀 키-숫자 값 (예: `"password": 12345678`)
@@ -6532,42 +7157,56 @@ const REDACTION_RULES = [
     re: new RegExp(`(["']${SECRET_KEY_CORE}["']\\s*:\\s*)(?:-?\\d+(?:\\.\\d+)?)\\b`, "gi"),
     replacement: '$1"[REDACTED_SECRET]"',
   },
-  // 접두어 포함 환경변수/설정 키=값·키:값 (따옴표 포함, 공백 허용)
+  // 접두어·Markdown 장식 포함 환경변수/설정 키=값·키:값 (따옴표·백틱 포함, 멱등성 보장)
   {
-    re: new RegExp(`((?:^|[\\s,{(\\[\\\`·|/:])(?:${SECRET_KEY_CORE})\\s*[:=]\\s*)(?:"(?:[^"\\\\\\n]|\\\\.)+"|'(?:[^'\\\\\\n]|\\\\.)+')`, "gim"),
+    re: new RegExp(
+      `((?:^|[\\s,{(\\[·|/:])[*_\`]*(?:${SECRET_KEY_CORE})[*_\`]*[ \\t]*[:=][ \\t]*)(?:"(?!\\[REDACTED)(?:[^"\\\\\\n]|\\\\.)+"|'(?!\\[REDACTED)(?:[^'\\\\\\n]|\\\\.)+'|\`(?!\\[REDACTED)[^\`\\n]+\`)`,
+      "gim"
+    ),
     replacement: '$1"[REDACTED_SECRET]"',
   },
-  // 접두어 포함 환경변수/설정 키=값·키:값 (비따옴표)
+  // 접두어·Markdown 장식 포함 환경변수/설정 키=값·키:값 (비따옴표, 멱등성 보장)
   {
-    re: new RegExp(`((?:^|[\\s,{(\\[\\\`·|/:])(?:${SECRET_KEY_CORE})\\s*[:=]\\s*)(?!\\[REDACTED)([^\\s"',;}\\])\\\`]+)`, "gim"),
+    re: new RegExp(
+      `((?:^|[\\s,{(\\[·|/:])[*_\`]*(?:${SECRET_KEY_CORE})[*_\`]*[ \\t]*[:=][ \\t]*)(?![ \\t]*["'\`]?\\[REDACTED)([^\\s"',;}\\])\`*|]+)`,
+      "gim"
+    ),
     replacement: "$1[REDACTED_SECRET]",
   },
-  // 한국어 비밀번호·패스워드·시크릿 키:값
+  // 한국어 비밀번호·패스워드·시크릿 키:값 (멱등성 보장)
   {
-    re: /(비밀번호|패스워드|암호|시크릿|비밀키)(\s*[:=]\s*)(?:"(?:[^"\\\n]|\\.)+"|'(?:[^'\\\n]|\\.)+')/g,
+    re: /([*_`]*(?:비밀번호|패스워드|암호|시크릿|비밀키)[*_`]*)([ \t]*[:=][ \t]*)(?:"(?!\[REDACTED)(?:[^"\\\n]|\\.)+"|'(?!\[REDACTED)(?:[^'\\\n]|\\.)+'|`(?!\[REDACTED)[^`\n]+`)/g,
     replacement: '$1$2"[REDACTED_SECRET]"',
   },
   {
-    re: /(비밀번호|패스워드|암호|시크릿|비밀키)(\s*[:=]\s*)(?!\[REDACTED)([^\s"',;}\])`]+)/g,
+    re: /([*_`]*(?:비밀번호|패스워드|암호|시크릿|비밀키)[*_`]*)([ \t]*[:=][ \t]*)(?![ \t]*["'`]?\[REDACTED)([^\s"',;}\])`*|]+)/g,
     replacement: "$1$2[REDACTED_SECRET]",
   },
-  // CANO·계좌번호 (8~14자리 숫자·JSON·접두어·하이픈·한국어 조사/서술어 전수 마스킹)
+  // CANO·계좌번호 (JSON·Markdown 표·백틱·볼드·camelCase `kisCano`·한국어 조사 `CANO는 ...`·`계좌 번호:` 전수 마스킹)
   { re: /\b\d{8}-\d{2}\b/g, replacement: "[REDACTED_ACCOUNT]" },
   { re: /\b\d{3,4}-\d{2,4}-\d{4,6}\b/g, replacement: "[REDACTED_ACCOUNT]" },
   {
-    re: /(["'][A-Za-z0-9_.-]*(?:cano|account[_-]?no|account[_-]?num(?:ber)?|acct(?:[_-]?no)?)["']\s*:\s*)(?:"[^"\\\n]{1,64}"|'[^'\\\n]{1,64}'|\d{8,14}\b)/gi,
+    re: /(["'][A-Za-z0-9_.-]*(?:cano|account[_-]?no|account[_-]?num(?:ber)?|acct(?:[_-]?no)?)["']\s*:\s*)(?:"(?!\[REDACTED)[^"\\\n]{1,64}"|'(?!\[REDACTED)[^'\\\n]{1,64}'|\d{6,14}\b)/gi,
     replacement: '$1"[REDACTED_ACCOUNT]"',
   },
   {
-    re: /((?:^|[\s,{(\[`·|/:])(?:[A-Za-z0-9_.-]*[_.-])?CANO\s*[:=]\s*)(?!\[REDACTED)(?:"[^"\\\n]+"|'[^'\\\n]+'|[^\s"',;}\])`]+)/gim,
+    re: /(\|\s*[*_`"]*(?:(?:[A-Za-z0-9_.-]*[_.-])?CANO|[a-z][a-z0-9]*Cano|계좌(?:\s*번호)?|account(?:[_-]?no|[_-]?num(?:ber)?)?)[*_`"]*\s*\|\s*[*_`"]*)(?![ \t]*\[REDACTED)(\d{6,14}(?:-\d{2})?)/gi,
     replacement: "$1[REDACTED_ACCOUNT]",
   },
   {
-    re: /((?:^|[\s,{(\[`·|/:])(?:[A-Za-z0-9_.-]*[_.-])?(?:account(?:[_-]?no|[_-]?num(?:ber)?|[_-]?id)?|acct(?:[_-]?no)?)\s*[:=#]\s*["']?)(\d{8,14}(?:-\d{2})?)(?![0-9])/gim,
+    re: /((?:^|[\s,{(\[·|/:])[*_`"]*(?:(?:[A-Za-z0-9_.-]*[_.-])?CANO|[a-z][a-z0-9]*Cano)[*_`"]*[ \t]*[:=][ \t]*)(?![ \t]*["'`]?\[REDACTED)(?:"[^"\\\n]+"|'[^'\\\n]+'|`[^`\n]+`|[^\s"',;}\])`*|]+)/gm,
     replacement: "$1[REDACTED_ACCOUNT]",
   },
   {
-    re: /((?:계좌(?:번호)?|입금\s*계좌|출금\s*계좌|증권\s*계좌|은행\s*계좌)(?:은|는|이|가|을|를|의)?\s*[:=#]?\s*["']?)(\d{8,14}(?:-\d{2})?)(?![0-9])/gi,
+    re: /((?:^|[\s,{(\[·|/:])[*_`"]*(?:(?:[A-Za-z0-9_.-]*[_.-])?CANO|[a-z][a-z0-9]*Cano)[*_`"]*(?:은|는|이|가|을|를|의)[ \t]*[*_`"]*)(?![ \t]*\[REDACTED)(\d{6,14}(?:-\d{2})?)(?![0-9])/gm,
+    replacement: "$1[REDACTED_ACCOUNT]",
+  },
+  {
+    re: /((?:^|[\s,{(\[·|/:])[*_`"]*(?:[A-Za-z0-9_.-]*[_.-])?(?:account(?:[_-]?no|[_-]?num(?:ber)?|[_-]?id)?|acct(?:[_-]?no)?)[*_`"]*[ \t]*[:=#][ \t]*["'`]?)(?![ \t]*\[REDACTED)(\d{8,14}(?:-\d{2})?)(?![0-9])/gim,
+    replacement: "$1[REDACTED_ACCOUNT]",
+  },
+  {
+    re: /((?:계좌(?:\s*번호)?|입금\s*계좌|출금\s*계좌|증권\s*계좌|은행\s*계좌)(?:은|는|이|가|을|를|의)?[ \t]*[:=#]?[ \t]*["'`]?)(?![ \t]*\[REDACTED)(\d{6,14}(?:-\d{2})?)(?![0-9])/gi,
     replacement: "$1[REDACTED_ACCOUNT]",
   },
   { re: /(?<![0-9])(\d{8,14}(?:-\d{2})?)(\s*계좌)/g, replacement: "[REDACTED_ACCOUNT]$2" },
@@ -6577,57 +7216,154 @@ const REDACTION_RULES = [
 const HIGH_RISK_SECRET_EXCLUDE_RE =
   /(?:-----\s*)?(?:BEGIN|END)\s+[A-Z0-9 _-]{0,40}PRIVATE\s+KEY(?:\s*-----)?|(?:\b[A-Z0-9_]*PRIVATE[_-]?KEY\s*[:=])/i;
 
-/** 비따옴표 자유 비밀 구문(`PASSWORD=my secret phrase words` 등) 경계 모호성 탐지 */
+/** `/` 포함 비표준 URI `userinfo@` (`postgres://user:p/w@host`) 탐지 -> Fail-Closed 행 제외 */
+const AMBIGUOUS_URI_CRED_RE =
+  /\b[a-z][a-z0-9+.-]*:\/\/(?:[^\s'"`<>]*:[^\s'"`<>]*\/[^\s'"`<>]*@|[^\s'"`<>]*\/[^\s'"`<>]*:[^\s'"`<>]*@)/i;
+
+/** Authorization / Cookie 헤더·속성 위치 탐색 */
+const AUTH_OR_COOKIE_KEY_RE =
+  /(?:^|[\s,{(\[·|/:])[*_`"]*["']?(?:(?:proxy-)?authorization|(?:set-)?cookie)["']?[*_`"]*[ \t]*[:=][ \t]*/gim;
+
+/** 비따옴표 자유 비밀 구문(`PASSWORD=my, secret phrase words`, `PASSWORD=alpha beta: gamma` 등) 경계 모호성 탐지 */
 const AMBIGUOUS_UNQUOTED_SECRET_KEY_RE = new RegExp(
-  `(?:^|[\\s,{(\\[\\\`·|/:])(?:${SECRET_KEY_CORE}|비밀번호|패스워드|암호|시크릿|비밀키)[ \\t]*[:=][ \\t]*`,
+  `(?:^|[\\s,{(\\[·|/:])[*_\`]*(?:${SECRET_KEY_CORE}|비밀번호|패스워드|암호|시크릿|비밀키)[*_\`]*[ \\t]*[:=][ \\t]*`,
   "gim"
 );
 
 /**
- * PEM 개인키 또는 공백 포함 비따옴표 자유 비밀 구문(`PASSWORD=my secret phrase words`)처럼
- * 값 경계가 불분명해 부분 누출 위험이 있는 고위험 비밀 의심 행인지 판정한다.
- * @param {string} text
- * @returns {boolean}
+ * 한 줄 문자열 안에서 따옴표 쌍이 정상적으로 닫히는지, 또는 따옴표 내부에 닫는 괄호(`}`·`]`·`)`·`` ` ``)가
+ * 끼어 헤더 정규식을 조기 절단할 위험이 있는지 검사한다.
+ * @param {string} lineRest
+ * @returns {{ unbalancedQuote: boolean, delimiterInsideQuote: boolean }}
  */
-function isHighRiskSecretRow(text) {
-  const s = String(text ?? "");
-  if (HIGH_RISK_SECRET_EXCLUDE_RE.test(s)) return true;
+function inspectHeaderLineQuotes(lineRest) {
+  let quote = null;
+  let delimiterInsideQuote = false;
+  for (let i = 0; i < lineRest.length; i += 1) {
+    const ch = lineRest[i];
+    if (quote) {
+      if (ch === "\\" && quote === '"' && i + 1 < lineRest.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+        continue;
+      }
+      if (ch === "}" || ch === "]" || ch === ")" || ch === "`") {
+        delimiterInsideQuote = true;
+      }
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    }
+  }
+  return { unbalancedQuote: quote !== null, delimiterInsideQuote };
+}
 
+/**
+ * 레닥션 전 단계에서 확실히 안전 마스킹할 수 없는 고위험 비밀 행의 제외 사유를 판정한다(Fail-Closed).
+ * @param {string} text
+ * @returns {"PRIVATE_KEY" | "AMBIGUOUS_URI_CREDENTIALS" | "AMBIGUOUS_AUTH_HEADER" | "AMBIGUOUS_SECRET_BOUNDARY" | null}
+ */
+function classifyPreRedactionSecretRisk(text) {
+  const s = String(text ?? "");
+  if (HIGH_RISK_SECRET_EXCLUDE_RE.test(s)) return "PRIVATE_KEY";
+  if (AMBIGUOUS_URI_CRED_RE.test(s)) return "AMBIGUOUS_URI_CREDENTIALS";
+
+  // Authorization / Cookie 헤더: 닫히지 않은 따옴표, 멀티라인 연속 헤더, 따옴표 내 `}`/`]`/`)`/`` ` `` 혼재 시 행 전체 제외
+  AUTH_OR_COOKIE_KEY_RE.lastIndex = 0;
+  let am;
+  while ((am = AUTH_OR_COOKIE_KEY_RE.exec(s)) !== null) {
+    const valStart = am.index + am[0].length;
+    if (valStart >= s.length) continue;
+    if (s.startsWith("[REDACTED", valStart) || s.startsWith('"[REDACTED', valStart) || s.startsWith("'[REDACTED", valStart)) {
+      continue;
+    }
+    const nl = s.indexOf("\n", valStart);
+    const lineRest = nl === -1 ? s.slice(valStart) : s.slice(valStart, nl);
+    const qInfo = inspectHeaderLineQuotes(lineRest);
+    if (qInfo.unbalancedQuote || qInfo.delimiterInsideQuote) {
+      return "AMBIGUOUS_AUTH_HEADER";
+    }
+    if (nl !== -1 && /^[ \t]+\S/.test(s.slice(nl + 1))) {
+      return "AMBIGUOUS_AUTH_HEADER";
+    }
+  }
+
+  // 비따옴표 자유 비밀 구문·쉼표·모호 콜론(`PASSWORD=my, secret phrase words`, `PASSWORD=alpha beta: gamma`) 차단
   AMBIGUOUS_UNQUOTED_SECRET_KEY_RE.lastIndex = 0;
   let m;
   while ((m = AMBIGUOUS_UNQUOTED_SECRET_KEY_RE.exec(s)) !== null) {
     const valStart = m.index + m[0].length;
     if (valStart >= s.length) continue;
     const firstCh = s[valStart];
-    // 따옴표로 감싼 값이나 이미 마스킹된 값은 경계가 명확하므로 제외 대상 아님
-    if (firstCh === '"' || firstCh === "'" || firstCh === "\n" || s.startsWith("[REDACTED", valStart)) {
+    if (firstCh === "\n" || s.startsWith("[REDACTED", valStart)) {
       continue;
     }
     const nl = s.indexOf("\n", valStart);
     const lineRest = nl === -1 ? s.slice(valStart) : s.slice(valStart, nl);
-    const tokMatch = /^([^\s"',;}\])`]+)/.exec(lineRest);
+    if (firstCh === '"' || firstCh === "'" || firstCh === "`") {
+      if (lineRest.startsWith(`${firstCh}[REDACTED`)) continue;
+      // 같은 줄 안에서 대응 따옴표가 닫히는지 검증
+      let closed = false;
+      for (let j = 1; j < lineRest.length; j += 1) {
+        if (firstCh === '"' && lineRest[j] === "\\" && j + 1 < lineRest.length) {
+          j += 1;
+          continue;
+        }
+        if (lineRest[j] === firstCh) {
+          closed = true;
+          break;
+        }
+      }
+      if (!closed) return "AMBIGUOUS_SECRET_BOUNDARY";
+      continue;
+    }
+
+    const tokMatch = /^([^\s"',;}\])`*|]+)/.exec(lineRest);
     if (!tokMatch) continue;
     const afterFirstTok = lineRest.slice(tokMatch[0].length);
+    if (!afterFirstTok.trim()) continue;
+
+    // 쉼표 뒤가 명확한 다음 구조화 필드(`"key":`, `ENV_KEY=`, 닫는 괄호)가 아니면 경계 모호로 제외
+    if (afterFirstTok[0] === ",") {
+      const afterComma = afterFirstTok.slice(1).trimStart();
+      const isClearAfterComma =
+        !afterComma ||
+        /^[)}\]|]/.test(afterComma) ||
+        /^["'][A-Za-z0-9_.-]+["']\s*:/.test(afterComma) ||
+        /^[A-Z][A-Z0-9_]{1,40}\s*=/.test(afterComma) ||
+        /^(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie)\s*:/i.test(afterComma);
+      if (!isClearAfterComma) {
+        return "AMBIGUOUS_SECRET_BOUNDARY";
+      }
+      continue;
+    }
+
     const spaceNext = /^[ \t]+([^\s]+)/.exec(afterFirstTok);
     if (!spaceNext) continue;
     const nextRest = afterFirstTok.trimStart();
-    // 다음 토큰이 별도 `KEY=`/`KEY:`·URI·헤더·한국어 라벨·구분자면 경계가 명확
+    // 다음 토큰은 대문자 ENV 키(`KEY=`/`KEY:`), 알려진 비밀 키(`pwd=`), URI, 인증 헤더, 한국어 비밀 라벨, 닫는 구분자만 허용
+    // (`beta: gamma` 같은 임의 소문자 단어+콜론은 경계 모호로 Fail-Closed 제외)
     const isClearNextBoundary =
-      /^[A-Za-z0-9_.-]+\s*[:=]/.test(nextRest) ||
+      /^[A-Z][A-Z0-9_]{1,40}\s*[:=]/.test(nextRest) ||
+      /^(?:(?:api|app|db|kis|auth|bot|access|refresh|client|secret|private|aws|github|telegram)[A-Za-z0-9_.-]*|pass(?:word|wd)?|pwd|cano|token|secret)\s*=/i.test(
+        nextRest
+      ) ||
       /^[a-z][a-z0-9+.-]*:\/\//i.test(nextRest) ||
-      /^(?:Authorization|Proxy-Authorization|Cookie|Set-Cookie)\s*:/i.test(nextRest) ||
+      /^(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie)\s*[:=]/i.test(nextRest) ||
       /^(?:Bearer|JWT)\s+/i.test(nextRest) ||
-      /^(?:계좌(?:번호)?|비밀번호|패스워드|암호|시크릿|비밀키)\b/.test(nextRest) ||
-      /^[),;}\]|#]/.test(nextRest);
+      /^(?:계좌(?:\s*번호)?|비밀번호|패스워드|암호|시크릿|비밀키)\b/.test(nextRest) ||
+      /^[);}\]|#]/.test(nextRest);
     if (!isClearNextBoundary) {
-      return true;
+      return "AMBIGUOUS_SECRET_BOUNDARY";
     }
   }
-  return false;
+  return null;
 }
 
 /**
- * 알려진 시크릿·토큰·계좌번호·URL query·URI userinfo·JWT·PEM 패턴을 마스킹한다.
+ * 알려진 시크릿·토큰·계좌번호·URL query·URI userinfo·JWT·PEM·Authorization·Cookie 패턴을 멱등적으로 마스킹한다.
  * @param {string} text
  * @returns {{ text: string, redacted: boolean }}
  */
@@ -6642,6 +7378,45 @@ function redactSensitiveText(text) {
     }
   }
   return { text: out, redacted };
+}
+
+/**
+ * 레닥션 후 Markdown 장식(`` ` ``, `**`, `*`, `|`, 따옴표)을 벗긴 사본에서 2차 검사를 수행해
+ * 잔존 민감값이나 미완전 마스킹이 남아 있으면 Fail-Closed 제외 사유를 반환한다.
+ * @param {string} safeText
+ * @returns {"AMBIGUOUS_AUTH_HEADER" | "RESIDUAL_SECRET_AFTER_MARKDOWN_STRIP" | null}
+ */
+function classifyPostRedactionSecretRisk(safeText) {
+  const s = String(safeText ?? "");
+  // Authorization / Cookie 키가 남아 있는데 직후 값이 `[REDACTED...]`가 아니면 Fail-Closed 제외
+  AUTH_OR_COOKIE_KEY_RE.lastIndex = 0;
+  let am;
+  while ((am = AUTH_OR_COOKIE_KEY_RE.exec(s)) !== null) {
+    const valStart = am.index + am[0].length;
+    if (
+      valStart < s.length &&
+      !s.startsWith("[REDACTED", valStart) &&
+      !s.startsWith('"[REDACTED', valStart) &&
+      !s.startsWith("'[REDACTED", valStart)
+    ) {
+      return "AMBIGUOUS_AUTH_HEADER";
+    }
+  }
+
+  // Markdown 장식(백틱·별표·표 구분선·따옴표)을 제거한 사본에서 2차 검사
+  const stripped = s
+    .replace(/[`*]+/g, "")
+    .replace(/\|/g, " : ")
+    .replace(/["']/g, " ")
+    .replace(/[ \t]+/g, " ");
+
+  if (classifyPreRedactionSecretRisk(stripped) !== null) {
+    return "RESIDUAL_SECRET_AFTER_MARKDOWN_STRIP";
+  }
+  if (redactSensitiveText(stripped).redacted) {
+    return "RESIDUAL_SECRET_AFTER_MARKDOWN_STRIP";
+  }
+  return null;
 }
 
 /**
@@ -6787,6 +7562,25 @@ export function exportLabelingQueue(options) {
   let excludedHashMismatchCount = 0;
   let excludedSecretRowCount = 0;
   let redactedRowCount = 0;
+  const excludedByReason = {
+    AMBIGUOUS_AUTH_HEADER: 0,
+    AMBIGUOUS_SECRET_BOUNDARY: 0,
+    AMBIGUOUS_URI_CREDENTIALS: 0,
+    HASH_MISMATCH: 0,
+    PRIVATE_KEY: 0,
+    RESIDUAL_SECRET_AFTER_MARKDOWN_STRIP: 0,
+    RESTRICTED_LAYER: 0,
+  };
+  const recordExcluded = (reason) => {
+    excludedByReason[reason] = (excludedByReason[reason] ?? 0) + 1;
+    if (reason === "RESTRICTED_LAYER") {
+      excludedRestrictedLayerCount += 1;
+    } else if (reason === "HASH_MISMATCH") {
+      excludedHashMismatchCount += 1;
+    } else {
+      excludedSecretRowCount += 1;
+    }
+  };
 
   /** @type {Array<{ kind: "finding" | "normal", sortKey: string, layer: string, path: string, line: number, endLine: number, fileSha256: string, lineSha256: string, candidate: { ruleId: string, classification: string } | null }>} */
   const findingCandidates = [];
@@ -6794,7 +7588,7 @@ export function exportLabelingQueue(options) {
 
   for (const f of report.findings || []) {
     if (!EXPORTABLE_LABEL_LAYERS.has(f.layer)) {
-      excludedRestrictedLayerCount += 1;
+      recordExcluded("RESTRICTED_LAYER");
       continue;
     }
     const locKey = `${f.source?.path}\0${f.source?.line}\0${f.source?.lineSha256}`;
@@ -6817,7 +7611,7 @@ export function exportLabelingQueue(options) {
   const normalCandidates = [];
   for (const u of report.units || []) {
     if (!EXPORTABLE_LABEL_LAYERS.has(u.layer)) {
-      excludedRestrictedLayerCount += 1;
+      recordExcluded("RESTRICTED_LAYER");
       continue;
     }
     if (u.hasFinding) continue;
@@ -6852,19 +7646,19 @@ export function exportLabelingQueue(options) {
       !SHA256_RE.test(String(item.fileSha256 || "")) ||
       !SHA256_RE.test(String(item.lineSha256 || ""))
     ) {
-      excludedHashMismatchCount += 1;
+      recordExcluded("HASH_MISMATCH");
       continue;
     }
 
     // 파일을 열기 전에 정규화된 실제 경로에서 레이어를 독립 재산정해 허용 레이어·보고서 layer와 모두 대조
     const absPath = resolveDisplayPathSafe(item.path, homeDir, repoRoot);
     if (!absPath) {
-      excludedRestrictedLayerCount += 1;
+      recordExcluded("RESTRICTED_LAYER");
       continue;
     }
     const derivedLayer = deriveExportableLayerFromRealPath(absPath, homeReal, repoReal);
     if (!derivedLayer || !EXPORTABLE_LABEL_LAYERS.has(derivedLayer) || derivedLayer !== item.layer) {
-      excludedRestrictedLayerCount += 1;
+      recordExcluded("RESTRICTED_LAYER");
       continue;
     }
 
@@ -6880,23 +7674,32 @@ export function exportLabelingQueue(options) {
     }
 
     if (!cached || "restricted" in cached || cached.sha256 !== item.fileSha256) {
-      excludedHashMismatchCount += 1;
+      recordExcluded("HASH_MISMATCH");
       continue;
     }
 
     const unitRaw = extractUnitRawText(cached.rawText, item.line, item.endLine);
     if (unitRaw === null || sha256Hex(unitRaw) !== item.lineSha256) {
-      excludedHashMismatchCount += 1;
+      recordExcluded("HASH_MISMATCH");
       continue;
     }
 
-    // 고위험 비밀 의심 행(`PRIVATE KEY` 등)은 마스킹 대신 내보내기에서 제외
-    if (isHighRiskSecretRow(unitRaw)) {
-      excludedSecretRowCount += 1;
+    // 1차 사전 검사: 개인키·비표준 URI·경계 모호 비밀값·모호 인증 헤더는 Fail-Closed로 행 전체 제외
+    const preReason = classifyPreRedactionSecretRisk(unitRaw);
+    if (preReason !== null) {
+      recordExcluded(preReason);
       continue;
     }
 
     const { text: safeText, redacted } = redactSensitiveText(unitRaw);
+
+    // 2차 사후 검사: Markdown 장식 제거 사본 재검사에서 미완전 마스킹이 의심되면 Fail-Closed로 행 전체 제외
+    const postReason = classifyPostRedactionSecretRisk(safeText);
+    if (postReason !== null) {
+      recordExcluded(postReason);
+      continue;
+    }
+
     if (redacted) redactedRowCount += 1;
 
     const record = {
@@ -6938,6 +7741,7 @@ export function exportLabelingQueue(options) {
     excludedHashMismatchCount,
     excludedRestrictedLayerCount,
     excludedSecretRowCount,
+    excludedByReason,
     redactedRowCount,
   };
 }

@@ -79,7 +79,7 @@ mkdir -p ~/orca/projects
 git clone https://github.com/krdn/gon-orca-bots.git ~/orca/projects/gon-orca-bots
 cd ~/orca/projects/gon-orca-bots
 
-# 1) 전체 단위·통합·보안·부트스트랩·문서 정합성 테스트 검증 (131종 전항목 PASS 확인)
+# 1) 전체 단위·통합·보안·부트스트랩·문서 정합성 테스트 검증 (136종 전항목 PASS 확인)
 npm test
 
 # 2) ~/.local/opt 런타임 모듈·심볼릭 링크 및 전역 스킬 자동 설치
