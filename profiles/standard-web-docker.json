@@ -58,7 +58,13 @@
       "^(?!.*\\.(?:[mM][dD][xX]?|[tT][xX][tT]|[rR][sS][tT])$)(?!(?:.*/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS|readme|changelog|contributing|license|notice|authors)(?:\\.[a-zA-Z0-9]+)?$)(?:src/pages|src/components|src/app|app|pages|components)/",
       "^(?!.*\\.(?:[mM][dD][xX]?|[tT][xX][tT]|[rR][sS][tT])$)(?!(?:.*/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS|readme|changelog|contributing|license|notice|authors)(?:\\.[a-zA-Z0-9]+)?$)(?:tests/browser|tests/e2e|e2e)/",
       "(^|/)index\\.html$",
-      "(^|/)playwright\\.config\\."
+      "(^|/)playwright\\.config\\.",
+      "^(?!.*\\.(?:[mM][dD][xX]?|[tT][xX][tT]|[rR][sS][tT])$)(?!(?:.*/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS|readme|changelog|contributing|license|notice|authors)(?:\\.[a-zA-Z0-9]+)?$)(?:web|client|frontend|ui)/(?:src|public|components|pages|app|views|layouts|styles)/",
+      "^(?!.*\\.(?:[mM][dD][xX]?|[tT][xX][tT]|[rR][sS][tT])$)(?!(?:.*/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS|readme|changelog|contributing|license|notice|authors)(?:\\.[a-zA-Z0-9]+)?$)apps/(?:web|client|frontend|ui|admin|portal|dashboard|mobile|storefront)/(?:src|public|components|pages|app|views|layouts|styles)/",
+      "^(?!.*\\.(?:[mM][dD][xX]?|[tT][xX][tT]|[rR][sS][tT])$)(?!(?:.*/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS|readme|changelog|contributing|license|notice|authors)(?:\\.[a-zA-Z0-9]+)?$)packages/(?:ui|web|client|frontend|design-system|components|icons|theme|[^/]+-(?:ui|web|frontend))/(?:src|public|components|pages|app|views|layouts|styles)/",
+      "^(?!.*\\.(?:[mM][dD][xX]?|[tT][xX][tT]|[rR][sS][tT])$)(?!(?:.*/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS|readme|changelog|contributing|license|notice|authors)(?:\\.[a-zA-Z0-9]+)?$)src/(?:pages|components|app|ui|views|layouts|hooks|styles)/",
+      "^(?!.*\\.(?:[mM][dD][xX]?|[tT][xX][tT]|[rR][sS][tT])$)(?!(?:.*/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS|readme|changelog|contributing|license|notice|authors)(?:\\.[a-zA-Z0-9]+)?$).*(?:^|/)(?:tests?/browser|tests?/e2e|e2e|playwright)/",
+      "^(?!.*\\.(?:[mM][dD][xX]?|[tT][xX][tT]|[rR][sS][tT])$)(?!(?:.*/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS|readme|changelog|contributing|license|notice|authors)(?:\\.[a-zA-Z0-9]+)?$).*\\.(?:tsx|jsx|vue|svelte|css|scss|sass|less)$"
     ],
     "designAudit": [
       "^prisma/schema\\.prisma$",
