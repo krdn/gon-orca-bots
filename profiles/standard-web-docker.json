@@ -23,15 +23,24 @@
   },
   "pathRules": {
     "critical": [
-      "(^|/)Dockerfile",
+      "^(?!.*\\.(?:[mM][dD][xX]?|[tT][xX][tT]|[rR][sS][tT])$)(?!(?:.*/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS|readme|changelog|contributing|license|notice|authors)(?:\\.[a-zA-Z0-9]+)?$).*(?:^|/)Dockerfile",
       "(^|/)docker-compose.*\\.ya?ml$",
-      "(^|/)\\.env",
+      "^(?!.*\\.(?:[mM][dD][xX]?|[tT][xX][tT]|[rR][sS][tT])$)(?!(?:.*/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS|readme|changelog|contributing|license|notice|authors)(?:\\.[a-zA-Z0-9]+)?$).*(?:^|/)\\.env",
       "(^|/)\\.secrets(/|$)",
-      "^(src|server|app|api)/(auth|security|payment|billing|db|database|migrations)/",
-      "^prisma/",
-      "^drizzle/",
+      "^(?!.*\\.(?:[mM][dD][xX]?|[tT][xX][tT]|[rR][sS][tT])$)(?!(?:.*/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS|readme|changelog|contributing|license|notice|authors)(?:\\.[a-zA-Z0-9]+)?$)(?:src|server|app|api)/(?:auth|security|payment|billing|db|database|migrations)/",
+      "^(?!.*\\.(?:[mM][dD][xX]?|[tT][xX][tT]|[rR][sS][tT])$)(?!(?:.*/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS|readme|changelog|contributing|license|notice|authors)(?:\\.[a-zA-Z0-9]+)?$)prisma/",
+      "^(?!.*\\.(?:[mM][dD][xX]?|[tT][xX][tT]|[rR][sS][tT])$)(?!(?:.*/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS|readme|changelog|contributing|license|notice|authors)(?:\\.[a-zA-Z0-9]+)?$)drizzle/",
       "(^|/)vite\\.config\\.",
-      "(^|/)next\\.config\\."
+      "(^|/)next\\.config\\.",
+      "(^|/)compose(?:[-.][^/]+)?\\.ya?ml$",
+      "^(?!.*\\.(?:[mM][dD][xX]?|[tT][xX][tT]|[rR][sS][tT])$)(?!(?:.*/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS|readme|changelog|contributing|license|notice|authors)(?:\\.[a-zA-Z0-9]+)?$).*(?:^|/)\\.sqlx/",
+      "^(?!.*\\.(?:[mM][dD][xX]?|[tT][xX][tT]|[rR][sS][tT])$)(?!(?:.*/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS|readme|changelog|contributing|license|notice|authors)(?:\\.[a-zA-Z0-9]+)?$).*(?:^|/)(?:prisma|drizzle)/",
+      "\\.prisma$",
+      "(^|/)build\\.rs$",
+      "(^|/)(?:\\.cargo/config\\.toml|rust-toolchain(?:\\.toml)?)$",
+      "^(?!.*\\.(?:[mM][dD][xX]?|[tT][xX][tT]|[rR][sS][tT])$)(?!(?:.*/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS|readme|changelog|contributing|license|notice|authors)(?:\\.[a-zA-Z0-9]+)?$).*(?:^|/)(?:auth|security|crypto|payment|billing|db|database|migrations)/",
+      "^(?!.*\\.(?:[mM][dD][xX]?|[tT][xX][tT]|[rR][sS][tT])$)(?!(?:.*/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS|readme|changelog|contributing|license|notice|authors)(?:\\.[a-zA-Z0-9]+)?$).*(?:^|/)(?:auth|security|crypto|payment|billing)\\.(?:[cm]?[jt]sx?|rs|py|go|sql)$",
+      "(^|/)middleware\\.(?:[cm]?[jt]s)$"
     ],
     "backend": [
       "^\\.github/workflows/",
@@ -50,7 +59,10 @@
       "^prisma/schema\\.prisma$",
       "^(src|server)/(db|database)/schema",
       "(^|/)docker-compose.*\\.ya?ml$",
-      "^docs/(plans|adr|architecture)/"
+      "^docs/(plans|adr|architecture)/",
+      "(^|/)compose(?:[-.][^/]+)?\\.ya?ml$",
+      "(^|/)migrations/.*\\.sql$",
+      "\\.prisma$"
     ]
   }
 }
