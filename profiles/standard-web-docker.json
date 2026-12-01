@@ -27,11 +27,21 @@
       "(^|/)docker-compose.*\\.ya?ml$",
       "(^|/)\\.env",
       "(^|/)\\.secrets(/|$)",
-      "^(src|server|app|api)/(auth|security|payment|billing|db|database|migrations)/",
-      "^prisma/",
-      "^drizzle/",
+      "^(?!(?:.*/)?(?:README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing|LICENSE|license|NOTICE|notice|AUTHORS|authors)(?:\\.(?:md|mdx|txt|rst))?$)(?!.*\\.(?:md|mdx|rst)$)(?:src|server|app|api)/(?:auth|security|payment|billing|db|database|migrations)/",
+      "^(?!(?!.*(?:^|/)prompts/).*\\.(?:md|mdx|rst)$)(?!(?:.*/)?(?:README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing|LICENSE|license|NOTICE|notice|AUTHORS|authors)(?:\\.(?:md|mdx|txt|rst))?$)prisma/",
+      "^(?!(?!.*(?:^|/)prompts/).*\\.(?:md|mdx|rst)$)(?!(?:.*/)?(?:README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing|LICENSE|license|NOTICE|notice|AUTHORS|authors)(?:\\.(?:md|mdx|txt|rst))?$)drizzle/",
       "(^|/)vite\\.config\\.",
-      "(^|/)next\\.config\\."
+      "(^|/)next\\.config\\.",
+      "(^|/)(?:docker-)?compose(?:\\.[^/]+)?\\.ya?ml$",
+      "(^|/)migrations/.*\\.sql$",
+      "(^|/)\\.sqlx/",
+      "\\.prisma$",
+      "\\.sql$",
+      "(^|/)build\\.rs$",
+      "^(?!(?!.*(?:^|/)prompts/).*\\.(?:md|mdx|rst)$)(?!(?:.*/)?(?:README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing|LICENSE|license|NOTICE|notice|AUTHORS|authors)(?:\\.(?:md|mdx|txt|rst))?$)(?:.*/)?(?:prisma|drizzle)/",
+      "^(?!(?:.*/)?(?:tests/(?:e2e|browser)|e2e|playwright)/)(?!(?:.*/)?components/.*\\.(?:[jt]sx|s?css|vue|svelte)$).*(?:^|/)(?:auth(?:-[a-z0-9]+)?|security|payments?|billing|rbac|permissions|session)/.*\\.(?:[cm]?[jt]sx?|rs|py|go|sql)$",
+      "^(?!(?:.*/)?(?:tests/(?:e2e|browser)|e2e|playwright)/).*(?:^|/)(?:db|database|migrations)/.*\\.(?:[cm]?[jt]sx?|rs|py|go|sql|json|ya?ml|toml)$",
+      "^(?!(?:.*/)?(?:tests/(?:e2e|browser)|e2e|playwright)/).*(?:^|/)(?:auth(?:[-.][a-z0-9]+)?|authentication|session|jwt|permissions|rbac)\\.(?:ts|js|mjs|cjs|rs|py|go)$"
     ],
     "backend": [
       "^\\.github/workflows/",
@@ -50,7 +60,10 @@
       "^prisma/schema\\.prisma$",
       "^(src|server)/(db|database)/schema",
       "(^|/)docker-compose.*\\.ya?ml$",
-      "^docs/(plans|adr|architecture)/"
+      "^docs/(plans|adr|architecture)/",
+      "(^|/)(?:docker-)?compose(?:\\.[^/]+)?\\.ya?ml$",
+      "(^|/)migrations/.*\\.sql$",
+      "\\.prisma$"
     ]
   }
 }
