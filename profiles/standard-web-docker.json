@@ -57,10 +57,16 @@
       "(^|/)tests/(?!browser/|e2e/).*\\.(?:test|spec)\\."
     ],
     "ui": [
-      "^(src/pages|src/components|src/app|app|pages|components)/",
-      "^(tests/browser|tests/e2e|e2e)/",
+      "^(src/pages|src/components|src/app|app|pages|components)/(?!.*\\.md$)",
+      "^(tests/browser|tests/e2e|e2e)/(?!.*\\.md$)",
       "(^|/)index\\.html$",
-      "(^|/)playwright\\.config\\."
+      "(^|/)playwright\\.config\\.",
+      "^(?:web|client|frontend|ui)/(?:src|public|components|pages|app|views|layouts|styles)/(?!.*\\.md$).+",
+      "^apps/(?!(?:api|backend|server|worker|cli|core)/)[^/]+/(?:src|public|components|pages|app|views|layouts|styles)/(?!.*\\.md$).+",
+      "^packages/(?:ui|web|client|frontend|design-system|components|icons|theme|[^/]+-(?:ui|web|frontend|components))/(?:src|public|components|pages|app|views|layouts|styles)/(?!.*\\.md$).+",
+      "(^|/)src/(?:pages|components|app|ui|views|layouts|hooks|styles|features)/(?!.*\\.md$).+",
+      "(^|/)(?:tests/browser|tests/e2e|e2e)/(?!.*\\.md$).+",
+      "\\.(?:tsx|jsx|vue|svelte|css|scss|sass|less)$"
     ],
     "designAudit": [
       "^prisma/schema\\.prisma$",
