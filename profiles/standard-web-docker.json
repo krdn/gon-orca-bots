@@ -31,50 +31,26 @@
       "^prisma/",
       "^drizzle/",
       "(^|/)vite\\.config\\.",
-      "(^|/)next\\.config\\.",
-      "(^|/)compose(?:[-.][^/]+)?\\.ya?ml$",
-      "(^|/)migrations/(?!.*\\.md$).+",
-      "(^|/)\\.sqlx/(?!.*\\.md$).+",
-      "(^|/)(?:prisma|drizzle)/(?!.*\\.md$).+",
-      "(^|/)build\\.rs$",
-      "(^|/)(?:\\.cargo/config\\.toml|rust-toolchain(?:\\.toml)?)$",
-      "(^|/)(?:src|server|app|api|lib)/(?:auth|security|crypto|payment|billing|db|database|ledger|migrations)/(?!.*\\.md$).+",
-      "(^|/)middleware\\.(?:[cm]?[jt]s)$"
+      "(^|/)next\\.config\\."
     ],
     "backend": [
       "^\\.github/workflows/",
       "(^|/)package(-lock)?\\.json$",
-      "^(server|api|shared|lib|scripts)/(?!.*\\.md$)",
+      "^(server|api|shared|lib|scripts)/",
       "^tests/(?!browser/|e2e/).*\\.(test|spec)\\.",
-      "(^|/)tsconfig.*\\.json$",
-      "^\\.github/actions/",
-      "(^|/)(?:pnpm-lock\\.ya?ml|pnpm-workspace\\.ya?ml|yarn\\.lock)$",
-      "(^|/)Cargo\\.(?:toml|lock)$",
-      "\\.rs$",
-      "^src/(?:api|server|services|routes|lib|shared|utils|controllers|handlers|workers|jobs|repositories|models)/(?!.*\\.md$).+",
-      "^(?:backend|services)/(?!.*\\.md$).+",
-      "^(?:apps|packages)/(?:backend|api|server|core|shared|worker|cli|common|domain|[^/]+-(?:api|server|backend|worker|core))/(?!.*\\.md$).+",
-      "(^|/)tests/(?!browser/|e2e/).*\\.(?:test|spec)\\."
+      "(^|/)tsconfig.*\\.json$"
     ],
     "ui": [
-      "^(src/pages|src/components|src/app|app|pages|components)/(?!.*\\.md$)",
-      "^(tests/browser|tests/e2e|e2e)/(?!.*\\.md$)",
+      "^(src/pages|src/components|src/app|app|pages|components)/",
+      "^(tests/browser|tests/e2e|e2e)/",
       "(^|/)index\\.html$",
-      "(^|/)playwright\\.config\\.",
-      "^(?:web|client|frontend|ui)/(?:src|public|components|pages|app|views|layouts|styles)/(?!.*\\.md$).+",
-      "^apps/(?!(?:api|backend|server|worker|cli|core)/)[^/]+/(?:src|public|components|pages|app|views|layouts|styles)/(?!.*\\.md$).+",
-      "^packages/(?:ui|web|client|frontend|design-system|components|icons|theme|[^/]+-(?:ui|web|frontend|components))/(?:src|public|components|pages|app|views|layouts|styles)/(?!.*\\.md$).+",
-      "(^|/)src/(?:pages|components|app|ui|views|layouts|hooks|styles|features)/(?!.*\\.md$).+",
-      "(^|/)(?:tests/browser|tests/e2e|e2e)/(?!.*\\.md$).+",
-      "\\.(?:tsx|jsx|vue|svelte|css|scss|sass|less)$"
+      "(^|/)playwright\\.config\\."
     ],
     "designAudit": [
       "^prisma/schema\\.prisma$",
       "^(src|server)/(db|database)/schema",
       "(^|/)docker-compose.*\\.ya?ml$",
-      "^docs/(plans|adr|architecture)/",
-      "(^|/)compose(?:[-.][^/]+)?\\.ya?ml$",
-      "(^|/)migrations/.*\\.sql$"
+      "^docs/(plans|adr|architecture)/"
     ]
   }
 }

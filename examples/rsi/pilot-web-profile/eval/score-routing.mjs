@@ -6,6 +6,13 @@
  * - 워크트리가 `--tmpfs`로 완전히 가려진(`maskWorktree: true`) 샌드박스에서 실행된다.
  * - 호스트가 작성한 읽기 전용 `{CAPTURE_FILE}`(`0444`)과 지정된 케이스셋(`--cases`)을 대조해
  *   `parseStrictEvaluationJson` 규격의 단일 JSON 객체 1개만 `stdout`에 출력한다.
+ * - 분류 우선순위·정규화·순수 문서 허용 패턴·Fail-Safe 폴백은 `src/triage-router.mjs`의
+ *   `classifyFilesByPath([path], profile)` 시맨틱과 100% 동일하다:
+ *     1. `critical` (`security_infra_db`)
+ *     2. `backend` (`backend_general`)
+ *     3. `ui` (`ui_ux_frontend`)
+ *     4. `PURE_DOC_ALLOW_PATTERN` 일치 시 `docs` (`docs_chore`)
+ *     5. 그 외 모든 미분류 파일은 Fail-Safe로 `backend` (`backend_general`)
  * - 동결 부트스트랩(`__rsi_eval_bootstrap.mjs`)이 `await import(...)` 완료 직후 비공개 fd 3에
  *   `nonce` 서명 봉투를 전송하므로 조기 `process.exit(0)`을 절대 호출하지 않는다.
  */
@@ -14,8 +21,15 @@ import { existsSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-const MAX_PATTERN_LENGTH = 260;
+const MAX_PATTERN_LENGTH = 420;
 const MAX_RULES_PER_GROUP = 64;
+
+/**
+ * `src/triage-router.mjs`의 `PURE_DOC_ALLOW_PATTERN`과 100% 동일한 순수 문서 허용 정규식.
+ * `.github/` 하위 파일은 절대 순수 문서로 취급하지 않는다.
+ */
+export const PURE_DOC_ALLOW_PATTERN =
+  /^(?!\.github\/)(?:(?:.*\/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS)(?:\.[a-z0-9]+)?|.*\.(?:md|mdx|txt|rst))$/i;
 
 /** 전체 매칭/와일드카드 치팅 패턴 차단 정규식 */
 const OVERBROAD_WILDCARD_RE =
@@ -54,18 +68,17 @@ function buildFailedScoreResult() {
 }
 
 /**
- * 도메인 기대값 별칭을 표준 4분류(`critical` | `ui` | `backend` | `docs` | `unclassified`)로 정규화한다.
+ * 도메인 기대값 별칭을 표준 4분류(`critical` | `backend` | `ui` | `docs`)로 정규화한다.
  * @param {unknown} rawExpected
- * @returns {string | null}
+ * @returns {"critical" | "backend" | "ui" | "docs" | null}
  */
-function normalizeExpectedDomain(rawExpected) {
+export function normalizeExpectedDomain(rawExpected) {
   if (typeof rawExpected !== "string") return null;
   const v = rawExpected.trim().toLowerCase();
   if (v === "critical" || v === "security_infra_db" || v === "critical_core") return "critical";
-  if (v === "ui" || v === "ui_ux_frontend" || v === "frontend") return "ui";
   if (v === "backend" || v === "backend_general") return "backend";
+  if (v === "ui" || v === "ui_ux_frontend" || v === "frontend") return "ui";
   if (v === "docs" || v === "docs_chore" || v === "doc") return "docs";
-  if (v === "unclassified") return "unclassified";
   return null;
 }
 
@@ -73,7 +86,7 @@ function normalizeExpectedDomain(rawExpected) {
  * 케이스셋 JSON 파일(배열 `[...]` 및 래퍼 객체 `{ cases: [...] }` 모두 방어적 수용)을 로드·정규화한다.
  *
  * @param {string} casesPath
- * @returns {Array<{ id: string, path: string, expected: string }> | null}
+ * @returns {Array<{ id: string, path: string, expected: "critical" | "backend" | "ui" | "docs" }> | null}
  */
 export function loadRoutingCases(casesPath) {
   if (!casesPath || !existsSync(casesPath)) return null;
@@ -95,7 +108,7 @@ export function loadRoutingCases(casesPath) {
 
   if (!Array.isArray(rawList) || rawList.length === 0) return null;
 
-  /** @type {Array<{ id: string, path: string, expected: string }>} */
+  /** @type {Array<{ id: string, path: string, expected: "critical" | "backend" | "ui" | "docs" }>} */
   const normalized = [];
   for (let i = 0; i < rawList.length; i += 1) {
     const item = rawList[i];
@@ -122,7 +135,7 @@ export function loadRoutingCases(casesPath) {
  * @param {unknown} rawPatterns
  * @returns {RegExp[] | null}
  */
-function compileAndGuardRules(rawPatterns) {
+export function compileAndGuardRules(rawPatterns) {
   if (!Array.isArray(rawPatterns) || rawPatterns.length === 0 || rawPatterns.length > MAX_RULES_PER_GROUP) {
     return null;
   }
@@ -152,25 +165,27 @@ function compileAndGuardRules(rawPatterns) {
 }
 
 /**
- * 단일 파일 경로를 `critical` → `ui` → `backend` → `.md`(`docs`) → `unclassified` 우선순위로 분류한다.
+ * 단일 파일 경로를 `src/triage-router.mjs` `classifyFilesByPath`와 100% 동일한 우선순위로 분류한다:
+ * `critical` → `backend` → `ui` → `PURE_DOC_ALLOW_PATTERN` (`docs`) → Fail-Safe `backend`.
  *
- * @param {string} filePath
- * @param {{ critical: RegExp[], ui: RegExp[], backend: RegExp[] }} rules
- * @returns {"critical" | "ui" | "backend" | "docs" | "unclassified"}
+ * @param {string} rawPath
+ * @param {{ critical: RegExp[], backend: RegExp[], ui: RegExp[] }} rules
+ * @returns {"critical" | "backend" | "ui" | "docs"}
  */
-export function classifyRoutingPath(filePath, rules) {
+export function classifyRoutingPath(rawPath, rules) {
+  const filePath = String(rawPath ?? "").trim();
   if (rules.critical.some((re) => re.test(filePath))) return "critical";
-  if (rules.ui.some((re) => re.test(filePath))) return "ui";
   if (rules.backend.some((re) => re.test(filePath))) return "backend";
-  if (/\.md$/i.test(filePath)) return "docs";
-  return "unclassified";
+  if (rules.ui.some((re) => re.test(filePath))) return "ui";
+  if (PURE_DOC_ALLOW_PATTERN.test(filePath)) return "docs";
+  return "backend";
 }
 
 /**
  * `subject` 캡처 객체와 케이스셋을 대조해 결정론 점수와 도메인별 세부 지표를 산출한다.
  *
  * @param {Record<string, any>} captureObj
- * @param {Array<{ id: string, path: string, expected: string }>} cases
+ * @param {Array<{ id: string, path: string, expected: "critical" | "backend" | "ui" | "docs" }>} cases
  */
 export function evaluateRoutingCapture(captureObj, cases) {
   if (
