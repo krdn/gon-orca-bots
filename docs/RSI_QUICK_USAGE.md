@@ -29,7 +29,7 @@
 ```
 
 1. **봉인 Holdout 분리**: 정답 평가셋은 Git 저장소와 워크트리 바깥의 `~/.local/state/gon-orca-bots/sealed/`에 물리 격리해 변이 에이전트와 `subject` 단계에서 절대 열람할 수 없게 차단합니다.
-2. **`orca-optimizer` `bwrap` 커널 격리 무인 등반 (`KEEP` / `REVERT`)**: 링크 자식 워크트리(`rsi/*` 브랜치)와 Linux `bubblewrap`(`bwrap`) 안에서 1회 1가설로 변이를 적용합니다. `Train` 개선(`>= budget.minImprovement`), 결정론 점수 순증(`evaluation.requireDeterministicGain: true` 기본값 · 계약에서 `false` 해제 가능), 그리고 계약 내 `evaluation.holdout` 구성 시 회차·누적 하락폭이 `budget.holdoutTolerance`·`budget.cumulativeHoldoutTolerance`(기본값 모두 `0`이므로 기본 설정 시 비회귀 강제, 양수 설정 시 해당 허용치 이내 하락 허용) 이내인 조건을 모두 충족한 변경만 전용 임시 인덱스 기반 단일 CAS 커밋으로 `KEEP`하고, 하나라도 미달하면 즉시 `safeSha`로 `REVERT`합니다. *(금융 도메인 `krdn/gon-stock03`은 프로파일 구성에 따라 통합 `dev-*` 군단이 직접 전담하거나 전용 `gon-stock03-*` 프로파일([`profiles/gon-stock03.json`](../profiles/gon-stock03.json))로 매핑할 수 있으며, 어느 구성이든 단일 KIS 잠금(`/tmp/gon-stock03-kis.lock`)과 실거래·`4303`/`4304`·SQLite 원장 Hard Gate를 동일하게 강제합니다.)*
+2. **`orca-optimizer` `bwrap` 커널 격리 무인 등반 (`KEEP` / `REVERT`)**: 링크 자식 워크트리(`rsi/*` 브랜치)와 Linux `bubblewrap`(`bwrap`) 안에서 1회 1가설로 변이를 적용합니다. `Train` 개선(`>= budget.minImprovement`), 결정론 점수 순증(`evaluation.requireDeterministicGain: true` 기본값 · 계약에서 `false` 해제 가능), 그리고 계약 내 `evaluation.holdout` 구성 시 회차·누적 하락폭이 `budget.holdoutTolerance`(기본값 `0`)·`budget.cumulativeHoldoutTolerance`(생략 시 `budget.holdoutTolerance` 상속 — 둘 다 생략 시 모두 `0`으로 비회귀 강제, 회차 허용치만 양수로 지정하면 누적 허용치도 해당 값을 따름) 이내인 조건을 모두 충족한 변경만 전용 임시 인덱스 기반 단일 CAS 커밋으로 `KEEP`하고, 하나라도 미달하면 즉시 `safeSha`로 `REVERT`합니다. *(금융 도메인 `krdn/gon-stock03`은 프로파일 구성에 따라 통합 `dev-*` 군단이 직접 전담하거나 전용 `gon-stock03-*` 프로파일([`profiles/gon-stock03.json`](../profiles/gon-stock03.json))로 매핑할 수 있으며, 어느 구성이든 단일 KIS 잠금(`/tmp/gon-stock03-kis.lock`)과 실거래·`4303`/`4304`·SQLite 원장 Hard Gate를 동일하게 강제합니다.)*
 3. **이종 가문 적대적 교차 감사 (`Codex Astra 6.2` · `Claude Opus 5.5`)**: 사후 `rsi-runner verify` 통과 결과를 초안(Draft) PR로 올린 뒤, 작성 가문과 다른 모델 가문(`Codex Astra 6.2` · `Claude Opus 5.5` 등)이 보상 해킹·경계 반례·회귀 여부를 블라인드로 교차 감사합니다.
 4. **최종 병합 직전에만 `Needs you` 승인 확인**: `rsi-runner` 내부는 원격 푸시·`master`/`main` 병합이 영구 차단되어 있으며, 모든 검증과 교차 감사가 끝난 뒤 병합 직전에만 소유자에게 `Needs you` 승인을 요청합니다.
 
@@ -51,7 +51,7 @@
 | **가변 허용 범위** | `scope.allowedPatterns` | 수정 허용 경로 정규식 배열(**`^` 시작 앵커 필수**, `^.*`·`^.+` 전면 금지) |
 | **금지·동결 경계** | `scope.extraForbiddenPatterns`, `frozen.repoPaths`, `frozen.externalPaths` | `RSI_HARD_FORBIDDEN` + 추가 금지 패턴 + 신뢰 커밋 Git blob 동결(`0444`/`0555`) 및 외부 Holdout 경로 지정 |
 | **비대화 억제** | `antiBloat.maxNetAddedLines`, `antiBloat.maxNetAddedBytes` | 단일 iteration 순증 줄·바이트 상한(초과 시 `ANTI_BLOAT_EXCEEDED`, 미적용 시 키 자체를 생략) |
-| **실행·회귀 예산** | `budget.{maxIterations, maxWallTimeMs, maxConsecutiveReverts, maxConsecutiveErrors, maxHoldoutQueries, minImprovement, holdoutTolerance, cumulativeHoldoutTolerance}` | 반복·시간·연속 기각/오류 서킷 브레이커, 최소 Train 상승폭(`minImprovement`), 단일·누적 Holdout 하락 허용폭(기본값 모두 `0` = 기본 비회귀 강제, 양수 설정 시 허용치 이내 하락 허용) |
+| **실행·회귀 예산** | `budget.{maxIterations, maxWallTimeMs, maxConsecutiveReverts, maxConsecutiveErrors, maxHoldoutQueries, minImprovement, holdoutTolerance, cumulativeHoldoutTolerance}` | 반복·시간·연속 기각/오류 서킷 브레이커, 최소 Train 상승폭(`minImprovement`), 단일·누적 Holdout 하락 허용폭(`holdoutTolerance` 기본값 `0`, `cumulativeHoldoutTolerance` 생략 시 `holdoutTolerance` 상속 — 둘 다 생략 시 비회귀 강제, 회차 허용치만 양수 지정 시 누적 허용치도 해당 값을 따름) |
 | **변이·평가 명세** | `mutation.{adapter, argv\|argvTemplate, timeoutMs, network, passEnv}`, `evaluation.{train, holdout, metricIds, requireDeterministicGain, noiseRuns}` | `patch-json` / `command` / `agent-cli` 선택, 2단계 분리 평가(`subject` + `scorer`) 강제, `requireDeterministicGain: true`(기본값 · 계약에서 `false` 해제 가능) |
 
 ### ② 2단계 분리 평가기 (`subject` + `scorer`)
@@ -127,14 +127,16 @@ RUN_JSON="$(node "$HOME/.local/opt/gon-orca-bots/rsi-runner.mjs" run \
   --holdout-dir "$HOLDOUT_DIR" \
   --compact)"
 RUN_DIR="$(printf '%s' "$RUN_JSON" | node -e 'const d = JSON.parse(require("node:fs").readFileSync(0, "utf8")); process.stdout.write(d.runDir || "");')"
+: "${RUN_DIR:?runDir 추출 실패}"
 ```
 
 ### ③ 사후 무결성 검증 (`verify`) · 3줄 성적표 (`digest`) · 중단 복구 판별 (`recover`)
 
 ```bash
 WT="$HOME/orca/workspaces/my-project/rsi-tune-example"
-# 위 2-B에서 획득한 RUN_DIR 사용 (새 터미널이라면 실행 출력의 runDir 경로를 지정)
-RUN_DIR="${RUN_DIR:-$HOME/.local/state/gon-orca-bots/rsi/rsi-20261201T1000-a1b2c3}"
+# 위 2-B에서 획득한 RUN_DIR이 비어 있으면 고정 경로로 폴백하지 않고 즉시 중단
+# (새 터미널에서 이어서 실행할 때는 먼저 RUN_DIR="$HOME/.local/state/gon-orca-bots/rsi/rsi-..."를 지정)
+: "${RUN_DIR:?RUN_DIR 미설정: 먼저 2-B의 run 출력에서 runDir을 지정하세요}"
 
 # 3) 잠금 해시·스냅샷 권한·원장 v2 전이·보존 패치 SHA-256 일괄 검증 (Draft PR 전 필수)
 node "$HOME/.local/opt/gon-orca-bots/rsi-runner.mjs" verify \

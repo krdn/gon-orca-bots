@@ -530,18 +530,31 @@ test("docs-rsi-6. docs/RSI_QUICK_USAGE.md의 모든 bash 코드블록이 bash -n
       matched.length > 0,
       `docs/RSI_QUICK_USAGE.md bash 블록에 '${spec.script} ${spec.sub}' 명령이 누락됨`
     );
-    const hasAllFlags = matched.some((cmd) =>
+    const allHaveFlags = matched.every((cmd) =>
       spec.requiredFlags.every((flag) => new RegExp(`(?:^|\\s)${flag}(?:\\s|$)`).test(cmd))
     );
     assert.equal(
-      hasAllFlags,
+      allHaveFlags,
       true,
-      `'${spec.script} ${spec.sub}' 명령에 필수 플래그(${spec.requiredFlags.join(", ")}) 결합이 누락됨: ${matched.join(" | ")}`
+      `'${spec.script} ${spec.sub}'의 모든 명령에 필수 플래그(${spec.requiredFlags.join(", ")}) 결합이 충족되어야 함: ${matched.join(" | ")}`
     );
   }
 
-  // run --dry-run 사전 점검 명령과 본 실행 명령(비 dry-run) 모두 존재 검증
+  // run --dry-run 사전 점검 명령과 본 실행 명령 2개 이상 각각에 필수 플래그 결합 검증
   const runCmds = findMatchingCommands("rsi-runner.mjs", "run");
+  assert.ok(
+    runCmds.length >= 2,
+    `rsi-runner.mjs run 명령은 --dry-run 및 본 실행 최소 2건 이상이어야 함(실제=${runCmds.length})`
+  );
+  assert.equal(
+    runCmds.every((cmd) =>
+      ["--worktree", "--program-ref", "--holdout-dir"].every((flag) =>
+        new RegExp(`(?:^|\\s)${flag}(?:\\s|$)`).test(cmd)
+      )
+    ),
+    true,
+    `모든 rsi-runner.mjs run 명령 각각에 --worktree/--program-ref/--holdout-dir 필수: ${runCmds.join(" | ")}`
+  );
   assert.ok(
     runCmds.some((cmd) => /\s--dry-run(?:\s|$)/.test(cmd)),
     "rsi-runner.mjs run --dry-run 사전 점검 명령이 누락됨"
@@ -551,7 +564,7 @@ test("docs-rsi-6. docs/RSI_QUICK_USAGE.md의 모든 bash 코드블록이 bash -n
     "rsi-runner.mjs run 본 실행 명령이 누락됨"
   );
 
-  // check-budget 안전 임시 파일(mktemp + trap) 사용 및 고정 /tmp/before-skill.md 미사용 검증
+  // check-budget 안전 임시 파일(mktemp + trap) 및 RUN_DIR 미설정 시 즉시 실패 가드 검증
   const allBashText = bashBlocks.join("\n");
   assert.equal(allBashText.includes("mktemp"), true, "check-budget 예제에 mktemp 사용 필요");
   assert.equal(allBashText.includes("trap "), true, "check-budget 예제에 trap 정리 구문 필요");
@@ -559,6 +572,16 @@ test("docs-rsi-6. docs/RSI_QUICK_USAGE.md의 모든 bash 코드블록이 bash -n
     allBashText.includes("/tmp/before-skill.md"),
     false,
     "고정 경로 /tmp/before-skill.md 덮어쓰기 패턴 금지"
+  );
+  assert.equal(
+    allBashText.includes("${RUN_DIR:?"),
+    true,
+    "RUN_DIR 추출 실패/미설정 시 즉시 중단하는 : \"${RUN_DIR:?...}\" 가드 필요"
+  );
+  assert.equal(
+    allBashText.includes("${RUN_DIR:-"),
+    false,
+    "RUN_DIR 누락 시 고정 예시 경로로 폴백(${RUN_DIR:-...})하는 패턴 금지"
   );
 
   // 3) 실제 rsi-program/1 스키마 필드명, 경로 일반화, 상호 링크 정합성 검증
