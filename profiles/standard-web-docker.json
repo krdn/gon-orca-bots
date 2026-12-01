@@ -67,10 +67,15 @@
       "^(?!(?:.*/)?(?:(?:README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing)(?:\\.(?:mdx?|txt|rst|MDX?|TXT|RST))?|(?:LICENSE|license|NOTICE|notice|AUTHORS|authors)(?:\\.(?:mdx?|rst|MDX?|RST))?)$)apps/(?:api|server|worker|workers|gateway|payments|billing)/"
     ],
     "ui": [
-      "^(src/pages|src/components|src/app|app|pages|components)/",
-      "^(tests/browser|tests/e2e|e2e)/",
+      "^(?!(?!(?:.*/)?[Pp]rompts/).*\\.(?:mdx?|rst|MDX?|RST)$)(?!(?:.*/)?(?:README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing|LICENSE|license|NOTICE|notice|AUTHORS|authors)(?:\\.txt|\\.TXT)?$)(?:src/)?(?:pages|components|app)/",
+      "^(?!(?!(?:.*/)?[Pp]rompts/).*\\.(?:mdx?|rst|MDX?|RST)$)(?!(?:.*/)?(?:README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing|LICENSE|license|NOTICE|notice|AUTHORS|authors)(?:\\.txt|\\.TXT)?$)(?:tests/(?:browser|e2e)|__e2e__|e2e)/",
       "(^|/)index\\.html$",
-      "(^|/)playwright\\.config\\."
+      "(^|/)playwright\\.config\\.",
+      "^(?:(?:apps|packages)/(?:web|frontend|client|ui|admin|dashboard|portal|storefront|console|design-[a-z0-9-]+|[a-z0-9-]+-(?:web|ui|frontend|portal))|web|frontend|client|ui)/(?:tests/(?:browser|e2e)|__e2e__|e2e)/.*\\.[cm]?[jt]sx?$",
+      "^(?!(?:backend|server|api|services|infra|deploy|\\.github|auth|security|payments?|billing|session|db)/)(?!(?:apps|packages)/(?:core|api|server|backend|worker|workers|gateway|payments|billing|auth(?:-[^/]+)?)/).*\\.(?:e2e|pw)\\.[cm]?[jt]sx?$",
+      "^(?:apps|packages)/(?:web|frontend|client|ui|admin|dashboard|portal|storefront|console)/(?:src/)?(?:components|pages|layouts|styles|hooks|widgets)/.*\\.(?:tsx|jsx|ts|js|mjs|css|scss|sass|less|vue|svelte|astro|html)$",
+      "^(?:(?:apps|packages)/(?:design-[a-z0-9-]+|[a-z0-9-]+-(?:web|ui|frontend|portal))|web|frontend|client|ui)/(?:src/)?(?:components|pages|layouts|styles|hooks|widgets)/.*\\.(?:tsx|jsx|ts|js|mjs|css|scss|sass|less|vue|svelte|astro|html)$",
+      "^(?!\\.)(?!(?:services|backend|server|api|infra|deploy|scripts)/)(?!(?:apps|packages)/(?:[a-z0-9-]+-(?:core|gateway|server|api|service)|(?:api|server|backend|worker|billing|payment|auth)[a-z0-9-]*)/).*\\.(?:tsx|jsx|css|scss|sass|less|vue|svelte|astro)$"
     ],
     "designAudit": [
       "^prisma/schema\\.prisma$",
