@@ -590,7 +590,7 @@ node ./src/context-hygiene.mjs mark-notified --report "$REPORT" --notified "$STA
 
 ---
 
-## 14. 전체 테스트 검증 (136종) 및 관련 문서
+## 14. 전체 테스트 검증 (142종) 및 관련 문서
 
 ```bash
 npm test
