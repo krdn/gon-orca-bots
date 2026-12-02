@@ -2,7 +2,7 @@
 
 Orca 다중 에이전트 환경을 위한 **멀티프로젝트 자율 오케스트레이션 · 이종 모델 가문 교차검증 · 다중 언어(TS/Rust/Docker) 스칼라 정량 평가 · 3계층 재귀적 자가 개선(RSI) 코어 프레임워크**입니다.
 
-- **핵심 스펙**: 외부 npm 의존성 **`0개`** · 순수 Node.js(`>=20.0.0`) 실행 모듈 **`18종`** (`package.json` CLI `bin` `16개`) · 단위/통합/적대적 보안/E2E 테스트 **`150종`** (`15개` 스위트) · 상시 유휴 토큰 **`0`**
+- **핵심 스펙**: 외부 npm 의존성 **`0개`** · 순수 Node.js(`>=20.0.0`) 실행 모듈 **`18종`** (`package.json` CLI `bin` `16개`) · 단위/통합/적대적 보안/E2E 테스트 **`152종`** (`15개` 스위트) · 상시 유휴 토큰 **`0`**
 - **이종 가문 교차 감사 · Q4 통합 개발 군단 · 원클릭 배포**: 총괄·구현·운영·분석은 `Antigravity`(`Google Gemini 4`), 독립 PR 교차 감사는 **로컬 Claude Code CLI**(`--agent claude`) 우선·쿼터 소진 시 Gemini 폴백(동일 가문 폴백 표기 및 Track A/소유자 확인 가드 유지)으로 Self-Review를 차단하며, 다중 계정(`$HOME`) 멱등 부트스트랩 설치·진단기([`scripts/install.mjs`](./scripts/install.mjs))로 어느 Linux·macOS 장비에서도 즉시 배포할 수 있습니다.
 
 ### 6대 핵심 기둥
@@ -78,7 +78,7 @@ flowchart LR
 | **공용 개발 4봇** | `dev-orchestrator` | **`Gemini 4 Neon (XHigh)`** 주력 / 초대형 `Carbon (High)` | `gon-stock03` 개발 포함 전 프로젝트 `--require-explicit-project` 트리아지, `--chat new` + `[<slug>]` 세션 분리 조율, `watch-pr <owner/repo>#n` 단일 감시 |
 | **공용 개발 4봇** | `dev-core` | 일반 **`Neon (High/XHigh)`** · 고위험 **`Carbon (High)`** · 초동 CI `Hydrogen (Medium)` | TS/Node·Rust(`Cargo`/Axum/SQLx)·Docker·KIS/원장 백엔드 구현, 설계 스펙(`docs/plans/*`)·문서·`gon-stock03` 주간 구조 점검(`ops` 개발 폴백) 겸임, `SQLX_OFFLINE=true` 오프라인 검증 |
 | **공용 개발 4봇** | `dev-ui` | **`Gemini 4 Neon (High)`** / 대형 `Neon (XHigh)` | `gon-stock03` 포함 전 웹 프로젝트 React/Next/Vite UI·접근성 구현, `127.0.0.1` 동적 빈 포트 E2E 및 Orca 내장 브라우저 4중 격리 실측 |
-| **공용 개발 4봇** | `dev-reviewer` | 기동 `Hydrogen (High)` + 일반 로컬 **`--agent claude --model claude-sonnet-5-5 --effort high`** · 고위험 **`claude-opus-5-5 --effort high`** *(쿼터 소진 시 Gemini `Neon XHigh`/`Carbon High` 폴백 · 동일 가문 폴백 표기 + Track A 가드 / Claude 작성물은 `Carbon/Neon XHigh` 반전)* | `-R <owner/repo>` 고정 읽기 전용 이종 가문 교차 감사(`gon-stock03` 포함), **원격 CI 미구축 저장소는 격리 오프라인 검증 1회 직접 수행**(무검증 PASS 차단) |
+| **공용 개발 4봇** | `dev-reviewer` | 기동 `Hydrogen (High)` + 일반 로컬 **`--agent claude --model claude-sonnet-5-5 --effort high`** · 고위험 **`claude-opus-5-5 --effort high`** *(쿼터 소진 시 서브모델 반전 `Carbon ↔ Neon` Gemini 폴백 · 동일 가문 폴백 표기 + Track A/소유자 확인 가드 / Claude 작성물은 `Carbon/Neon XHigh` 반전)* | `-R <owner/repo>` 고정 읽기 전용 이종 가문 교차 감사(`gon-stock03` 포함), **원격 CI 미구축 저장소는 격리 오프라인 검증 1회 직접 수행**(무검증 PASS 차단) |
 | **전 프로젝트 공용** | `orca-optimizer` | 일상 **`Hydrogen/Neon (High)`** · 등반 **`Neon (XHigh)` / `Carbon (High)`** | `universal-eval` 스칼라 채점, Compose 15종 정적 검증, 격리 링크 워크트리 `rsi-runner` 등반, `rsi-reflect`·`token-audit`·`context-hygiene` 주간/일일 위생 감사 |
 | **전 프로젝트 공용** | `decision-arbiter` | 본체 **`Hydrogen (High)`** + `Panelist A` `Carbon/Neon (XHigh)` × `Panelist B` `Claude Opus/Sonnet 5.5 (High)` *(Antigravity 패널 불변)* | `canonicalRepoKey` 네임스페이스 원장·멱등 캐시(`--ledger`) 기반 블라인드 2인 심사 (`TIER_0`·위임 `TIER_1` 자율 확정, `TIER_2` 영구 잠금) |
 | **전 프로젝트 공용** | `생성봇` | 설계 **`Carbon (High)` / `Neon (XHigh)`** · 조회 `Neon/Hydrogen (High)` | 신규 다중 봇 토폴로지 설계·생성 카드 발행 및 GitHub 자동화 저장소 ID 허용목록 온보딩 |
@@ -139,7 +139,7 @@ flowchart LR
 
 ---
 
-## 4. 디렉터리 및 18종 실행 모듈 · 10종 템플릿 · 150종 테스트 구조
+## 4. 디렉터리 및 18종 실행 모듈 · 10종 템플릿 · 152종 테스트 구조
 
 ```text
 gon-orca-bots/
@@ -202,7 +202,7 @@ gon-orca-bots/
 │   ├── multi-bot-factory.SKILL.md         # 다중 봇 팩토리 토폴로지 설계·온보딩 스킬
 │   ├── pr-review-checklist.SKILL.md       # 범용 TS/Rust/SQL/Docker PR 감사 체크리스트 스킬
 │   └── bug-reproduction.SKILL.md          # 최소 재현 테스트 선행 디버깅 스킬
-└── tests/                                 # 단위 · 통합 · 적대적 보안 · E2E 테스트 스위트 (15파일 · 총 150종)
+└── tests/                                 # 단위 · 통합 · 적대적 보안 · E2E 테스트 스위트 (15파일 · 총 152종)
     ├── install-bootstrap.test.mjs         # 임시 HOME 2회 멱등 설치 · bot.json 매핑 · ARBITER 폐포 검증 (4종)
     ├── v2-multi-project.test.mjs          # 4종 표기 · 슬러그 보안 · 복합 스택 · Q4 군단 매핑 · Compose 15종 검증 (9종)
     ├── triage-router.test.mjs             # 라우터 · 프로파일 · 미분류 Fail-Safe · 로컬 Claude CLI + Gemini 폴백 분기 (17종)
@@ -224,7 +224,7 @@ gon-orca-bots/
 
 ## 5. 빠른 시작 & 핵심 CLI 레시피 (Quick Start)
 
-### ① 부트스트랩 설치 · 상태 진단 · 전체 150종 테스트
+### ① 부트스트랩 설치 · 상태 진단 · 전체 152종 테스트
 
 ```bash
 # 로컬 런타임(~/.local/opt/gon-orca-bots, ~/.local/opt/decision-arbiter) 및 전역 스킬 멱등 설치
@@ -233,7 +233,7 @@ npm --prefix ~/orca/projects/gon-orca-bots run install:system
 # 읽기 전용 설치 정합성·심볼릭 링크·18종 모듈 해시·봇 상태 진단
 npm --prefix ~/orca/projects/gon-orca-bots run doctor
 
-# 전체 150종 단위·통합·적대적 보안·E2E 테스트 실행 (외부 npm 패키지 불필요)
+# 전체 152종 단위·통합·적대적 보안·E2E 테스트 실행 (외부 npm 패키지 불필요)
 npm --prefix ~/orca/projects/gon-orca-bots test
 ```
 

@@ -191,6 +191,21 @@ test("pilot-parity-2. train-cases.json 전수 케이스와 B1/M1/m1~m4 추가 �
         true,
         `비-문서 경로 '${tc.path}'의 fallbackReviewWorker.sameFamilyFallback === true 필수`
       );
+      assert.equal(
+        triaged.decision.fallbackReviewWorker?.requiresOwnerConfirmationOnFallback,
+        true,
+        `비-문서 경로 '${tc.path}'의 fallbackReviewWorker.requiresOwnerConfirmationOnFallback === true 필수`
+      );
+      assert.notEqual(
+        triaged.decision.fallbackReviewWorker?.model,
+        triaged.decision.primaryWorker?.model,
+        `비-문서 경로 '${tc.path}'의 폴백 모델은 primaryWorker와 서브모델 반전 필수`
+      );
+      assert.equal(
+        triaged.decision.fallbackReviewWorker?.requiresTrackAOnFallback,
+        tc.expected === "critical" || Boolean(triaged.decision.argonDesignAudit),
+        `비-문서 경로 '${tc.path}'의 requiresTrackAOnFallback 정합 필수`
+      );
     }
   }
 

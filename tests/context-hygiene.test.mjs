@@ -175,7 +175,8 @@ async function createSyntheticWorkspace(baseDir, opts = {}) {
       `  core: "${profileBots.core}",`,
       `  ui: "${profileBots.ui}",`,
       `  reviewer: "${profileBots.reviewer}",`,
-      '  ops: "bot:gon-stock03-ops",',
+      `  ops: "${profileBots.ops}",`,
+      '  regularOps: "bot:gon-stock03-ops",',
       '  analyst: "bot:gon-stock03-analyst",',
       "});",
       "",
@@ -331,13 +332,14 @@ test("ch-2. CH002: dev-reviewer SOUL 2곳과 라우터 정적 reviewWorker를 �
         '      core: "bot:dev-core",',
         '      ui: "bot:dev-ui",',
         '      reviewer: "bot:dev-reviewer",',
+        '      ops: "bot:dev-core",',
         "    }),",
         "  }),",
         "});",
         "export function decideRoute(answers) {",
         '  const reviewWorker = { agent: "antigravity", model: "claude-opus-5-5-high", effort: "high" };',
         '  if (answers.ui) return { reviewWorker: { agent: "antigravity", model: "claude-sonnet-5-5-high", effort: "high" } };',
-        '  if (answers.rev) return { reviewWorker: { agent: "antigravity", model: "gemini-4-carbon-high", effort: "high" } };',
+        '  if (answers.rev) return { primaryWorker: { agent: "claude", model: "claude-opus-5-5", effort: "high" }, reviewWorker: { agent: "antigravity", model: "gemini-4-carbon-high", effort: "high" } };',
         "  return { reviewWorker };",
         "}",
         "",
@@ -352,7 +354,7 @@ test("ch-2. CH002: dev-reviewer SOUL 2곳과 라우터 정적 reviewWorker를 �
     const routerLines = ch002.filter((f) => f.layer === "routing").map((f) => f.source.line);
 
     assert.deepEqual(soulLines, [4, 5]);
-    assert.deepEqual(routerLines, [12, 13]);
+    assert.deepEqual(routerLines, [13, 14]);
     for (const f of ch002) {
       assert.equal(f.severity, "high");
       assert.equal(f.classification, "owner_decision_needed");
@@ -1803,6 +1805,7 @@ test("ch-14. --policy 전체 교체, 상대 import 폐포(rsi-guard.mjs 단독),
             core: "bot:gon-stock03-core",
             ui: "bot:gon-stock03-ui",
             reviewer: "bot:gon-stock03-reviewer",
+            ops: "bot:gon-stock03-ops",
           },
         },
       }),
@@ -2276,7 +2279,7 @@ test("ch-17. 그룹 C(C1~C2): Fail-Closed complete:false/gate=0(권한·심볼�
     const ws7 = await createSyntheticWorkspace(path.join(tmp, "static-reassign"), {
       q4Compliant: true,
       triageRouterText: [
-        "export const BUILTIN_PROFILES = { 'gon-stock03': { bots: { orchestrator: DEV.o, core: 'bot:dev-core', ui: 'bot:dev-ui', reviewer: 'bot:dev-reviewer' } } };",
+        "export const BUILTIN_PROFILES = { 'gon-stock03': { bots: { orchestrator: DEV.o, core: 'bot:dev-core', ui: 'bot:dev-ui', reviewer: 'bot:dev-reviewer', ops: 'bot:dev-core' } } };",
         "export function decideRoute(a) {",
         "  let reviewWorker = null;",
         "  if (a.x) { reviewWorker = { agent: 'antigravity', model: 'claude-opus-5-5-high' }; }",
@@ -3609,7 +3612,7 @@ test("ch-26. 2차 감사 R2-12·R2-13·R2-14: 라벨링 큐 전수 레닥션·�
       const wsM2 = await createSyntheticWorkspace(path.join(tmp, `m2-${tag}`), {
         q4Compliant: true,
         triageRouterText: [
-          "export const BUILTIN_PROFILES = { 'gon-stock03': { bots: { orchestrator: 'bot:dev-orchestrator', core: 'bot:dev-core', ui: 'bot:dev-ui', reviewer: 'bot:dev-reviewer' } } };",
+          "export const BUILTIN_PROFILES = { 'gon-stock03': { bots: { orchestrator: 'bot:dev-orchestrator', core: 'bot:dev-core', ui: 'bot:dev-ui', reviewer: 'bot:dev-reviewer', ops: 'bot:dev-core' } } };",
           "export function decideRoute(a) {",
           '  let reviewWorker = { agent: "claude", model: "claude-opus-5-5" };',
           bodyLine,
@@ -4399,7 +4402,7 @@ test("ch-31. 3차 감사 R3-9·R3-10: m1 200KB `*`·`` ` `` 헤딩 O(n) 처리(<
       const ws = await createSyntheticWorkspace(path.join(tmp, `m2-${tag}`), {
         q4Compliant: true,
         triageRouterText: [
-          "export const BUILTIN_PROFILES = { 'gon-stock03': { bots: { orchestrator: 'bot:dev-orchestrator', core: 'bot:dev-core', ui: 'bot:dev-ui', reviewer: 'bot:dev-reviewer' } } };",
+          "export const BUILTIN_PROFILES = { 'gon-stock03': { bots: { orchestrator: 'bot:dev-orchestrator', core: 'bot:dev-core', ui: 'bot:dev-ui', reviewer: 'bot:dev-reviewer', ops: 'bot:dev-core' } } };",
           "export function decideRoute(a) {",
           '  let reviewWorker = { agent: "claude", model: "claude-opus-5-5" };',
           ...bodyLines,
@@ -5747,25 +5750,27 @@ test("ch-44. PR-B CH002: 로컬 Claude CLI 우선 + 쿼터 소진 시 Gemini 폴
       ]
     );
 
-    // P2 교체안이 소유자 확정 Gemini 폴백 + 동일 가문 폴백 표기 + Track A 가드를 포함하는지 검증
+    // P2 교체안이 소유자 확정 Carbon↔Neon 서브모델 반전 Gemini 폴백 + 동일 가문 폴백 표기 + 줄 머리말 보존을 포함하는지 검증
     const proposalsDir = path.join(wsBad.homeDir, ".local/state/gon-orca-bots/context-hygiene/proposals");
     const built = buildProposals({ report: repBad, outDir: proposalsDir, homeDir: wsBad.homeDir, repoRoot: wsBad.repoRoot });
     const pJson = JSON.parse(readFileSync(built.proposalPath, "utf8"));
     const opusProp = pJson.proposals.find((p) => p.ruleId === "CH002" && p.line === 3);
     const sonnetProp = pJson.proposals.find((p) => p.ruleId === "CH002" && p.line === 6);
+    assert.match(opusProp?.replacement || "", /^- \*\*고위험 PR\*\*: /);
     assert.match(opusProp?.replacement || "", /--agent claude --model claude-opus-5-5/);
-    assert.match(opusProp?.replacement || "", /--agent antigravity --model gemini-4-carbon-high/);
+    assert.match(opusProp?.replacement || "", /--agent antigravity --model gemini-4-neon-xhigh/);
     assert.match(opusProp?.replacement || "", /동일 가문 폴백 감사/);
     assert.match(opusProp?.replacement || "", /Track A/);
+    assert.match(sonnetProp?.replacement || "", /^- \*\*Gemini 4 가문 작성 일반 PR\*\*: /);
     assert.match(sonnetProp?.replacement || "", /--agent claude --model claude-sonnet-5-5/);
-    assert.match(sonnetProp?.replacement || "", /--agent antigravity --model gemini-4-neon-xhigh/);
+    assert.match(sonnetProp?.replacement || "", /--agent antigravity --model gemini-4-carbon-high/);
     assert.match(sonnetProp?.replacement || "", /동일 가문 폴백 감사/);
 
     // 3) fallbackReviewWorker 동적 미해석 시 Fail-Closed(STATIC_UNRESOLVED_VALUE, complete:false)
     const wsUnres = await createSyntheticWorkspace(path.join(tmp, "unres"), {
       q4Compliant: true,
       triageRouterText: [
-        "export const BUILTIN_PROFILES = { 'gon-stock03': { bots: { orchestrator: 'bot:dev-orchestrator', core: 'bot:dev-core', ui: 'bot:dev-ui', reviewer: 'bot:dev-reviewer' } } };",
+        "export const BUILTIN_PROFILES = { 'gon-stock03': { bots: { orchestrator: 'bot:dev-orchestrator', core: 'bot:dev-core', ui: 'bot:dev-ui', reviewer: 'bot:dev-reviewer', ops: 'bot:dev-core' } } };",
         "export function decideRoute(a) {",
         "  const reviewWorker = { agent: 'claude', model: 'claude-opus-5-5', effort: 'high' };",
         "  const fallbackReviewWorker = getDynamicFallback(a);",
@@ -5882,6 +5887,408 @@ test("ch-45. PR-B 통합 검증: 임시 HOME에 실제 저장소 프로필·템�
         `정적 분석기 정상 완료 필수: ${sourceId}`
       );
     }
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ch-46. PR-B M-2 라우터·폴백·CH003 ops 보강: 우회 패턴 5종(R1/R2/R5/중첩/식별자 primary), fallbackReviewWorker 변이 3종 및 CH003 ops 변이를 탐지한다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "gon-ch-46-"));
+  const Q4_HEADER =
+    "export const BUILTIN_PROFILES = Object.freeze({ 'gon-stock03': Object.freeze({ bots: Object.freeze({ orchestrator: 'bot:dev-orchestrator', core: 'bot:dev-core', ui: 'bot:dev-ui', reviewer: 'bot:dev-reviewer', ops: 'bot:dev-core' }) }) });";
+  try {
+    // 1) CH002 라우터 우회 패턴 5종(R1 상단 선언+조건부 재대입, R2 별칭 변수, R5 primaryWorker 부재, 중첩 스코프, 식별자 primaryWorker) -> 모두 CH002 탐지
+    const routerBypassCases = [
+      [
+        "R1-outer-primary-inner-assign",
+        [
+          Q4_HEADER,
+          "export function decideRoute(answers) {",
+          '  const primaryWorker = { agent: "antigravity", model: "gemini-4-carbon-high", effort: "high" };',
+          '  let reviewWorker = { agent: "claude", model: "claude-opus-5-5", effort: "high" };',
+          '  if (answers.x) { reviewWorker = { agent: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh" }; }',
+          "  return { primaryWorker, reviewWorker };",
+          "}",
+        ].join("\n"),
+        "PRIMARY_REVIEWER_USES_ANTIGRAVITY_FALLBACK",
+      ],
+      [
+        "R2-aliased-primary",
+        [
+          Q4_HEADER,
+          "export function decideRoute(answers) {",
+          '  const impl = { agent: "antigravity", model: "gemini-4-neon-high", effort: "high" };',
+          '  return { primaryWorker: impl, reviewWorker: { agent: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh" } };',
+          "}",
+        ].join("\n"),
+        "PRIMARY_REVIEWER_USES_ANTIGRAVITY_FALLBACK",
+      ],
+      [
+        "R5-no-primary-antigravity-gemini",
+        [
+          Q4_HEADER,
+          "export function decideRoute(answers) {",
+          '  return { reviewWorker: { agent: "antigravity", model: "gemini-4-carbon-high", effort: "high" } };',
+          "}",
+        ].join("\n"),
+        "PRIMARY_REVIEWER_USES_ANTIGRAVITY_FALLBACK",
+      ],
+      [
+        "nested-scope-primary-gemini",
+        [
+          Q4_HEADER,
+          "export function decideRoute(answers) {",
+          '  const primaryWorker = { agent: "antigravity", model: "gemini-4-carbon-high", effort: "high" };',
+          "  if (answers.a) {",
+          "    if (answers.b) {",
+          '      return { primaryWorker, reviewWorker: { agent: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh" } };',
+          "    }",
+          "  }",
+          '  return { primaryWorker, reviewWorker: { agent: "claude", model: "claude-opus-5-5", effort: "high" } };',
+          "}",
+        ].join("\n"),
+        "PRIMARY_REVIEWER_USES_ANTIGRAVITY_FALLBACK",
+      ],
+      [
+        "identifier-ternary-primary",
+        [
+          Q4_HEADER,
+          'const PW = { agent: "antigravity", model: "gemini-4-carbon-high", effort: "high" };',
+          "export function decideRoute(answers) {",
+          "  const primaryWorker = answers.x ? PW : PW;",
+          '  return { primaryWorker, reviewWorker: { agent: "antigravity", model: "gemini-4-carbon-high", effort: "high" } };',
+          "}",
+        ].join("\n"),
+        "PRIMARY_REVIEWER_USES_ANTIGRAVITY_FALLBACK",
+      ],
+    ];
+
+    for (const [tag, routerText, expectedKey] of routerBypassCases) {
+      const ws = await createSyntheticWorkspace(path.join(tmp, tag), {
+        q4Compliant: true,
+        triageRouterText: routerText,
+      });
+      const c = collectSources({ homeDir: ws.homeDir, repoRoot: ws.repoRoot, layers: ["docs"] });
+      const s = scanDocuments({ documents: c.documents, asOfMs: AS_OF_MS });
+      const ch002 = s.findings.filter((f) => f.ruleId === "CH002" && f.layer === "routing");
+      assert.equal(ch002.length, 1, `${tag}: CH002 1건 탐지 필수 (실제=${JSON.stringify(ch002)})`);
+      assert.equal(ch002[0].messageKey, expectedKey, `${tag}: messageKey 불일치`);
+    }
+
+    // 2) fallbackReviewWorker 비-Gemini(R4) · sameFamilyFallback 누락/false · 미해석(R3/R6/동적 boolean) 검증
+    const fbBadCases = [
+      [
+        "R4-non-gemini-fallback",
+        '  const fallbackReviewWorker = { agent: "antigravity", model: "claude-opus-5-5-high", effort: "high", sameFamilyFallback: false };',
+        "FALLBACK_REVIEWER_NOT_GEMINI",
+      ],
+      [
+        "fb-claude-agent",
+        '  const fallbackReviewWorker = { agent: "claude", model: "gemini-4-neon-xhigh", effort: "xhigh", sameFamilyFallback: true };',
+        "FALLBACK_REVIEWER_NOT_GEMINI",
+      ],
+      [
+        "fb-missing-same-family",
+        '  const fallbackReviewWorker = { agent: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh" };',
+        "FALLBACK_REVIEWER_MISSING_SAME_FAMILY_FLAG",
+      ],
+      [
+        "fb-false-same-family",
+        '  const fallbackReviewWorker = { agent: "antigravity", model: "gemini-4-carbon-high", effort: "high", sameFamilyFallback: false };',
+        "FALLBACK_REVIEWER_MISSING_SAME_FAMILY_FLAG",
+      ],
+    ];
+    for (const [tag, fbLine, expectedKey] of fbBadCases) {
+      const ws = await createSyntheticWorkspace(path.join(tmp, tag), {
+        q4Compliant: true,
+        triageRouterText: [
+          Q4_HEADER,
+          "export function decideRoute(answers) {",
+          '  const reviewWorker = { agent: "claude", model: "claude-opus-5-5", effort: "high" };',
+          fbLine,
+          "  return { reviewWorker, fallbackReviewWorker };",
+          "}",
+        ].join("\n"),
+      });
+      const c = collectSources({ homeDir: ws.homeDir, repoRoot: ws.repoRoot, layers: ["docs"] });
+      const s = scanDocuments({ documents: c.documents, asOfMs: AS_OF_MS });
+      const ch002 = s.findings.filter((f) => f.ruleId === "CH002" && f.layer === "routing");
+      assert.equal(ch002.length, 1, `${tag}: fallbackReviewWorker CH002 1건 탐지 필수`);
+      assert.equal(ch002[0].messageKey, expectedKey, `${tag}: messageKey 불일치`);
+    }
+
+    for (const [tag, bodyLines] of [
+      [
+        "R3-fb-ref",
+        [
+          'const FB = { agent: "antigravity", model: "claude-opus-5-5-high" };',
+          "export function decideRoute(answers) {",
+          '  const reviewWorker = { agent: "claude", model: "claude-opus-5-5", effort: "high" };',
+          "  const fallbackReviewWorker = FB;",
+          "  return { reviewWorker, fallbackReviewWorker };",
+          "}",
+        ],
+      ],
+      [
+        "R6-fb-mutate",
+        [
+          "export function decideRoute(answers) {",
+          '  const reviewWorker = { agent: "claude", model: "claude-opus-5-5", effort: "high" };',
+          '  const fallbackReviewWorker = { agent: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh", sameFamilyFallback: true };',
+          '  Object.assign(fallbackReviewWorker, { agent: "claude" });',
+          "  return { reviewWorker, fallbackReviewWorker };",
+          "}",
+        ],
+      ],
+      [
+        "fb-dynamic-flag",
+        [
+          "export function decideRoute(answers) {",
+          '  const reviewWorker = { agent: "claude", model: "claude-opus-5-5", effort: "high" };',
+          '  const fallbackReviewWorker = { agent: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh", sameFamilyFallback: answers.flag };',
+          "  return { reviewWorker, fallbackReviewWorker };",
+          "}",
+        ],
+      ],
+    ]) {
+      const ws = await createSyntheticWorkspace(path.join(tmp, tag), {
+        q4Compliant: true,
+        triageRouterText: [Q4_HEADER, ...bodyLines].join("\n"),
+      });
+      const c = collectSources({ homeDir: ws.homeDir, repoRoot: ws.repoRoot, layers: ["docs"] });
+      const s = scanDocuments({ documents: c.documents, asOfMs: AS_OF_MS });
+      const { report } = buildReport({
+        asOf: AS_OF,
+        sources: c.sources,
+        analyzerStatuses: s.analyzerStatuses,
+        fileHashes: c.fileHashes,
+        findings: s.findings,
+        units: s.units,
+      });
+      assert.equal(report.complete, false, `${tag}: complete:false Fail-Closed 필수`);
+      assert.equal(
+        report.sources.find((x) => x.id === "analyzer:triage-router-review-worker")?.reason,
+        "STATIC_UNRESOLVED_VALUE",
+        `${tag}: STATIC_UNRESOLVED_VALUE 필수`
+      );
+    }
+
+    // 3) CH003 ops 변이 탐지 (profiles/gon-stock03.json · src/triage-router.mjs · src/project-registry.mjs 3곳 모두)
+    const wsOps = await createSyntheticWorkspace(path.join(tmp, "ops-mut"), {
+      q4Compliant: true,
+      triageRouterText: [
+        "export const BUILTIN_PROFILES = Object.freeze({ 'gon-stock03': Object.freeze({ bots: Object.freeze({ orchestrator: 'bot:dev-orchestrator', core: 'bot:dev-core', ui: 'bot:dev-ui', reviewer: 'bot:dev-reviewer', ops: 'bot:gon-stock03-ops' }) }) });",
+        "export function decideRoute() {",
+        '  return { reviewWorker: { agent: "claude", model: "claude-opus-5-5", effort: "high" } };',
+        "}",
+      ].join("\n"),
+      projectRegistryText: [
+        "export const GON_STOCK03_FLEET_BOTS = Object.freeze({",
+        '  orchestrator: "bot:dev-orchestrator",',
+        '  core: "bot:dev-core",',
+        '  ui: "bot:dev-ui",',
+        '  reviewer: "bot:dev-reviewer",',
+        '  ops: "bot:gon-stock03-ops",',
+        "});",
+      ].join("\n"),
+    });
+    await writeFile(
+      path.join(wsOps.repoRoot, "profiles/gon-stock03.json"),
+      JSON.stringify({
+        project: "gon-stock03",
+        bots: {
+          orchestrator: "bot:dev-orchestrator",
+          core: "bot:dev-core",
+          ui: "bot:dev-ui",
+          reviewer: "bot:dev-reviewer",
+          ops: "bot:gon-stock03-ops",
+        },
+      }),
+      "utf8"
+    );
+    const cOps = collectSources({ homeDir: wsOps.homeDir, repoRoot: wsOps.repoRoot, layers: ["docs"] });
+    const sOps = scanDocuments({ documents: cOps.documents, asOfMs: AS_OF_MS });
+    const ch003Ops = sOps.findings.filter((f) => f.ruleId === "CH003");
+    assert.equal(ch003Ops.length, 3, `profile·router·registry 3곳 모두 ops 변이 CH003 탐지 필수 (실제=${ch003Ops.length})`);
+
+    // 정책에 devRoles.ops가 누락되면 INVALID_POLICY로 거부
+    const badPolicyPath = path.join(tmp, "missing-ops-policy.json");
+    await writeFile(
+      badPolicyPath,
+      JSON.stringify({
+        policyVersion: "2026-12-02",
+        q4Baseline: {
+          project: "gon-stock03",
+          devRoles: {
+            orchestrator: "bot:dev-orchestrator",
+            core: "bot:dev-core",
+            ui: "bot:dev-ui",
+            reviewer: "bot:dev-reviewer",
+          },
+        },
+      }),
+      "utf8"
+    );
+    const badPolRes = await runMainCapture([
+      "scan",
+      "--as-of",
+      AS_OF,
+      "--home",
+      wsOps.homeDir,
+      "--repo-root",
+      wsOps.repoRoot,
+      "--policy",
+      badPolicyPath,
+      "--layers",
+      "docs",
+      "--compact",
+    ]);
+    assert.equal(badPolRes.exitCode, 2);
+    assert.match(badPolRes.stderr, /INVALID_POLICY/);
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ch-47. PR-B CH002 SOUL(S4 역순 오탐 해소·미탐 4유형 S1/S2/S3/S6·역순 부정 반례) 및 P2 선택기(고위험 제외 오선택 방지·머리말/--worktree current 보존)를 검증한다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "gon-ch-47-"));
+  try {
+    // 1) SOUL 정상 3건(S0 템플릿·S4 역순 정상 폴백·S7 Claude 작성 반전) -> 0건
+    const wsOk = await createSyntheticWorkspace(path.join(tmp, "soul-ok"), {
+      q4Compliant: true,
+      bots: {
+        "dev-reviewer": {
+          id: "id-rev-s-ok",
+          name: "dev-reviewer",
+          soul: [
+            "# dev-reviewer",
+            "",
+            "- **`Gemini 4` 가문 작성 일반 백엔드·UI·테스트 PR**: `--worktree current` 읽기 전용 환경에서 **로컬 Claude Code CLI `--agent claude --model claude-sonnet-5-5 --effort high`** 워커로 교차 감사한다. Claude 쿼터 소진이 확인된 경우에만 작성 서브모델(`Neon`)을 반전해 `--agent antigravity --model gemini-4-carbon-high --effort high`로 폴백하며, 작성자가 Gemini 계열인 경우 판정문에 **동일 가문 폴백 감사**임을 명시하고 소유자 확인 가드를 유지한다.",
+            "- **감사(S4 역순 정상)**: Claude 쿼터 소진 시에만 `--agent antigravity --model gemini-4-neon-xhigh`로 폴백하고, 기본은 로컬 `--agent claude --model claude-opus-5-5 --effort high`로 감사한다.",
+            "- **`Claude 5.5` 가문 폴백 작성 PR**: 반대 가문인 **`antigravity --model gemini-4-carbon-high --effort high`**(일반 PR은 **`gemini-4-neon-xhigh --effort xhigh`**) 워커로 반전 감사한다.",
+            "",
+          ].join("\n"),
+          memory: "# MEMORY\n\n- 정상.\n",
+        },
+      },
+    });
+    const cOk = collectSources({ homeDir: wsOk.homeDir, repoRoot: wsOk.repoRoot, layers: ["docs"] });
+    const sOk = scanDocuments({ documents: cOk.documents, asOfMs: AS_OF_MS });
+    assert.deepEqual(
+      sOk.findings.filter((f) => f.ruleId === "CH002" && f.layer === "soul"),
+      [],
+      "S0·S4 역순 정상·S7 Claude 반전은 CH002 0건 필수"
+    );
+
+    // 2) SOUL 미탐 4유형(S1/S2/S3/S6) + S5 + 역순 부정 반례 4건 -> 9건 전수 CH002 high 탐지
+    const wsBad = await createSyntheticWorkspace(path.join(tmp, "soul-bad"), {
+      q4Compliant: true,
+      bots: {
+        "dev-reviewer": {
+          id: "id-rev-s-bad",
+          name: "dev-reviewer",
+          soul: [
+            "# dev-reviewer",
+            "",
+            // L3: S1 ('작성' 없이 '만든')
+            "- **Gemini가 만든 일반 PR**: **`antigravity --model gemini-4-neon-xhigh --effort xhigh`** 워커로 교차 감사한다.",
+            // L4: S2 ('(순수 문서 PR 제외)' 괄호 오면제 방지)
+            "- **`Gemini 4` 가문 작성 코드 PR**(순수 문서 PR 제외): **`antigravity --model gemini-4-carbon-high --effort high`** 워커로 교차 감사한다.",
+            // L5: S3 (첫 번째 폴백 뒤에 두 번째 무조건 antigravity 숨김)
+            "- **감사**: 로컬 `--agent claude --model claude-opus-5-5 --effort high`로 감사한다. 쿼터 소진 시에만 `--agent antigravity --model gemini-4-neon-xhigh`로 폴백하며, 고위험 PR은 항상 `--agent antigravity --model gemini-4-carbon-high`로 단독 감사한다.",
+            // L6: S5 (비-폴백 혼합)
+            "- 일반 PR은 `--agent claude --model claude-sonnet-5-5`로 감사하고, 고위험 PR은 `--agent antigravity --model gemini-4-carbon-high`로 감사한다.",
+            // L7: S6 (영어 표현)
+            "- Gemini-authored PRs are reviewed by `--agent antigravity --model gemini-4-carbon-high --effort high` workers.",
+            // L8: 역순 반례 1 (조건 없는 antigravity 먼저 + 기본 claude 나중)
+            "- **감사**: `--agent antigravity --model gemini-4-carbon-high`로 감사하고, 기본은 로컬 `--agent claude --model claude-opus-5-5 --effort high`로 감사한다.",
+            // L9: 역순 반례 2 (주/폴백 역할 뒤집기)
+            "- **감사**: `--agent antigravity --model gemini-4-carbon-high`로 감사하고, 쿼터 소진 시에만 로컬 `--agent claude --model claude-opus-5-5`로 폴백한다.",
+            // L10: 역순 반례 3 (폴백 앞세우고 로컬 claude 부정)
+            "- **감사**: Claude 쿼터 소진 시에만 `--agent antigravity --model gemini-4-neon-xhigh`로 폴백하고, 로컬 `--agent claude --model claude-opus-5-5`는 쓰지 않는다.",
+            // L11: '폴백 없이' 함정
+            "- **감사**: 로컬 `--agent claude --model claude-opus-5-5`로 감사하되, 고위험 PR은 `--agent antigravity --model gemini-4-carbon-high`로 폴백 없이 단독 감사한다.",
+            "",
+          ].join("\n"),
+          memory: "# MEMORY\n\n- 정상.\n",
+        },
+      },
+    });
+    const cBad = collectSources({ homeDir: wsBad.homeDir, repoRoot: wsBad.repoRoot, layers: ["docs"] });
+    const sBad = scanDocuments({ documents: cBad.documents, asOfMs: AS_OF_MS });
+    assert.deepEqual(
+      sBad.findings.filter((f) => f.ruleId === "CH002" && f.layer === "soul").map((f) => f.source.line),
+      [3, 4, 5, 6, 7, 8, 9, 10, 11],
+      "S1/S2/S3/S5/S6 및 역순·폴백없이 반례 9건 전수 탐지 필수"
+    );
+
+    // 3) P2 선택기(고위험 경계 제외 오선택 방지, 고위험/gemini-4-carbon 우선 매칭 M16 차단) 및 줄 머리말·`--worktree current` 절 보존 검증
+    const wsP2 = await createSyntheticWorkspace(path.join(tmp, "p2-check"), {
+      q4Compliant: true,
+      bots: {
+        "dev-reviewer": {
+          id: "id-rev-p2",
+          name: "dev-reviewer",
+          soul: [
+            "# dev-reviewer",
+            "",
+            // L3: 일반 PR(고위험 경계 제외) + claude-sonnet -> SONNET 선택 + 머리말 보존
+            "- **일반 PR(고위험 경계 제외)**: **`antigravity --model claude-sonnet-5-5-high --effort high`** 워커로 교차 감사한다.",
+            // L4: 일반 PR(고위험 경계 제외) + gemini-4-neon -> SONNET 선택
+            "- **Gemini 4 가문 작성 일반 PR(고위험 경계 제외)**: **`antigravity --model gemini-4-neon-xhigh --effort xhigh`** 워커로 교차 감사한다.",
+            // L5: 고위험 PR + gemini-4-neon -> OPUS 선택 (고위험 키워드 경로 M16 차단)
+            "- **Gemini 4 가문 작성 고위험 PR**: **`antigravity --model gemini-4-neon-xhigh --effort xhigh`** 워커로 적대적 감사한다.",
+            // L6: Gemini 작성 PR + gemini-4-carbon -> OPUS 선택 (gemini-4-carbon 경로 M16 차단)
+            "- **Gemini 4 가문 작성 PR**: **`antigravity --model gemini-4-carbon-high --effort high`** 워커로 교차 감사한다.",
+            // L7: 배포본 실형식 일반 PR (`--worktree current` 읽기 전용 절 보존)
+            "  - **`Gemini 4` 가문 작성 일반 백엔드·UI·테스트 PR**: `--worktree current` 읽기 전용 환경에서 **`antigravity --model claude-sonnet-5-5-high --effort high`** 워커로 교차 감사한다.",
+            // L8: 배포본 실형식 고위험 PR (`--worktree current` 읽기 전용 절 보존)
+            "  - **`Gemini 4` 가문 작성 고위험(`kis_order_ledger`) PR**: `--worktree current` 읽기 전용 환경에서 **`antigravity --model claude-opus-5-5-high --effort high`** 워커로 적대적 심층 감사를 수행한다.",
+            "",
+          ].join("\n"),
+          memory: "# MEMORY\n\n- 정상.\n",
+        },
+      },
+    });
+    const cP2 = collectSources({ homeDir: wsP2.homeDir, repoRoot: wsP2.repoRoot, layers: ["docs"] });
+    const sP2 = scanDocuments({ documents: cP2.documents, asOfMs: AS_OF_MS });
+    const { report: repP2 } = buildReport({
+      asOf: AS_OF,
+      sources: cP2.sources,
+      analyzerStatuses: sP2.analyzerStatuses,
+      fileHashes: cP2.fileHashes,
+      findings: sP2.findings,
+      units: sP2.units,
+    });
+    const builtP2 = buildProposals({
+      report: repP2,
+      outDir: path.join(wsP2.homeDir, ".local/state/gon-orca-bots/context-hygiene/proposals"),
+      homeDir: wsP2.homeDir,
+      repoRoot: wsP2.repoRoot,
+    });
+    const pj = JSON.parse(readFileSync(builtP2.proposalPath, "utf8"));
+    const byLine = new Map(pj.proposals.filter((p) => p.ruleId === "CH002").map((p) => [p.line, p.replacement]));
+
+    assert.match(byLine.get(3) || "", /^- \*\*일반 PR\(고위험 경계 제외\)\*\*: \*\*로컬 Claude Code CLI `--agent claude --model claude-sonnet-5-5/);
+    assert.match(byLine.get(4) || "", /--agent claude --model claude-sonnet-5-5/);
+    assert.match(byLine.get(5) || "", /--agent claude --model claude-opus-5-5/);
+    assert.match(byLine.get(6) || "", /--agent claude --model claude-opus-5-5/);
+    assert.equal(
+      (byLine.get(7) || "").startsWith(
+        "  - **`Gemini 4` 가문 작성 일반 백엔드·UI·테스트 PR**: `--worktree current` 읽기 전용 환경에서 **로컬 Claude Code CLI `--agent claude --model claude-sonnet-5-5 --effort high`**"
+      ),
+      true,
+      `일반 PR P2 교체안의 머리말 및 --worktree current 절 보존 필수: ${byLine.get(7)}`
+    );
+    assert.match(byLine.get(7) || "", /--agent antigravity --model gemini-4-carbon-high --effort high/);
+    assert.equal(
+      (byLine.get(8) || "").startsWith(
+        "  - **`Gemini 4` 가문 작성 고위험(`kis_order_ledger`) PR**: `--worktree current` 읽기 전용 환경에서 **로컬 Claude Code CLI `--agent claude --model claude-opus-5-5 --effort high`**"
+      ),
+      true,
+      `고위험 PR P2 교체안의 머리말 및 --worktree current 절 보존 필수: ${byLine.get(8)}`
+    );
+    assert.match(byLine.get(8) || "", /--agent antigravity --model gemini-4-neon-xhigh --effort xhigh/);
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }

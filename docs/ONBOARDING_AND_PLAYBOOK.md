@@ -125,7 +125,7 @@ orca automations create --bot billing-portal-ops \
    - 담당 봇은 메인 브랜치를 절대 건드리지 않고 `--worktree new-child`에서 테스트 통과 후 **초안(Draft) PR**을 엽니다.
    - PR 본문 최상단에 `Author-Agent: antigravity|gemini-4-neon-high` (고위험 시 `antigravity|gemini-4-carbon-high`) 및 `Orchestrator-Item: #12`를 기입하며, **수동 리뷰 요청 메시지는 보내지 않습니다.**
 3. **자동 이종 가문 반전 감사 (`reviewer`)**:
-   - `PR 오픈 감지` 자동화가 깨어나 `Gemini 4` 작성물은 일반 백엔드·UI `Claude Sonnet 5.5 (High)` · 고위험/대형 설계 `Claude Opus 5.5 (High)` · 순수 문서 `Gemini 4 Hydrogen (Medium)`이, `Claude 5.5` 폴백 작성물은 `Gemini 4 Carbon (High)` / `Neon (High)`이 교차 감사한 뒤 총괄 `--item 12`에 `PASS` / `REQUEST_CHANGES` 판정을 1회 남깁니다.
+   - `PR 오픈 감지` 자동화가 깨어나 `Gemini 4` 작성물은 일반 백엔드·UI 로컬 `Claude Sonnet 5.5 (High)` · 고위험/대형 설계 로컬 `Claude Opus 5.5 (High)` · 순수 문서 `Gemini 4 Hydrogen (Medium)`이, `Claude 5.5` 폴백 작성물은 `Gemini 4 Carbon (High)` / 일반 `Neon (XHigh)`이 교차 감사한 뒤 총괄 `--item 12`에 `PASS` / `REQUEST_CHANGES` 판정을 1회 남깁니다.
 4. **최종 승인 요청 (`orchestrator` → 소유자)**:
    - 일반 PR은 즉시 Orca `Needs you` 카드로 소유자 병합 승인을 요청하고, 고위험(`criticalDomainKey` · `argonDesignAudit` · CI/보안 설정 변경) PR은 **시나리오 B(`Track A`)**를 거친 뒤 올립니다.
 
@@ -249,7 +249,7 @@ node ~/.local/opt/gon-orca-bots/rsi-reflect.mjs summarize \
 
 | 한도 도달 버킷 | 대상 작업 | 안전한 폴백 전환 경로 | 금지 행위 |
 | --- | --- | --- | --- |
-| **로컬 `Claude Code CLI` 쿼터 소진** | PR 독립 교차 감사 (`dev-reviewer`) | **`--agent antigravity --model gemini-4-carbon-high --effort high`**(일반 PR **`gemini-4-neon-xhigh --effort xhigh`**) 폴백 — 작성자가 Gemini 계열이면 판정문에 **"동일 가문 폴백 감사"**를 명시하고 `Track A` / 소유자 확인 가드를 유지 | 폴백 표기·`Track A` 가드 없이 동일 가문 자가 `PASS` |
+| **로컬 `Claude Code CLI` 쿼터 소진** | PR 독립 교차 감사 (`dev-reviewer`) | 작성 서브모델 반전(`Carbon ↔ Neon`): 고위험 `Carbon` 작성 → **`--agent antigravity --model gemini-4-neon-xhigh --effort xhigh`**, 일반/대형 `Neon` 작성 → **`gemini-4-carbon-high --effort high`** 폴백 — 작성자가 Gemini 계열이면 판정문에 **"동일 가문 폴백 감사"**를 명시하고 `Track A` / 소유자 확인 가드(`requiresTrackAOnFallback`, `requiresOwnerConfirmationOnFallback`)를 유지 | 동일 모델 자가 감사 · 폴백 표기/가드 없이 동일 가문 자가 `PASS` |
 | **`Claude & GPT` 3P 버킷 (`5h`/`weekly`)** | `decision-arbiter` `Panelist B` | 1차 동일 3P 내 **`antigravity / claude-sonnet-5-5-high`** → 3P 완전 소진 시 한도 리셋 대기 또는 소유자 명시 승인 하에 `Track A` 강화 수동 검토 | `decision-gate.mjs` 패널 임의 변경·자가 `PASS` |
 | **`Gemini` 공유 버킷 (`5h`/`weekly`)** | 총괄 · 일반 구현 · UI | 1차 **`gemini-4-neon-high`** → **`gemini-4-hydrogen-high`** | `Orchestrator (...)` 이원화 모드 강등 |
 | **`Gemini` 공유 버킷 (`5h`/`weekly`)** | 고위험 백엔드·원장 구현 | 한도 해제 대기 또는 소유자 확인 후 3P 버킷 **`antigravity / claude-opus-5-5-high`** / **`claude-sonnet-5-5-high`** 대체 구현 → **감사는 반드시 `Gemini 4 Carbon/Neon XHigh` 반전** | 대체 구현 직후 `Claude 5.5` 가문이 자가 감사 |

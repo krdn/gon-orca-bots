@@ -1,7 +1,7 @@
 {
   "name": "gon-orca-bots",
   "version": "2.1.2",
-  "description": "Orca 멀티프로젝트 분리형 다중 봇(순수 Antigravity Gemini 4 ↔ Claude 5.5 · 범용 dev-* 4봇 + 금융 gon-stock03-* 6봇 + 공용 3봇) Zero-Config 스택 레지스트리, Jev 트리아지 라우터, 네임스페이스 의사결정 위원회, 계층형 Taste 원장, 범용 TS/Rust/Docker 스칼라 평가기, RSI Hill Climber, 0-토큰 감사 및 원클릭 부트스트랩 설치 도구",
+  "description": "Orca 멀티프로젝트 다중 봇(Q4 공용 개발 dev-* 4봇 + gon-stock03 정기 주식 2봇 + 공용 3봇 · Gemini 4 ↔ 로컬 Claude CLI 교차 감사) Zero-Config 스택 레지스트리, Jev 트리아지 라우터, 네임스페이스 의사결정 위원회, 계층형 Taste 원장, 범용 TS/Rust/Docker 스칼라 평가기, RSI Hill Climber, 0-토큰 감사 및 원클릭 부트스트랩 설치 도구",
   "type": "module",
   "license": "MIT",
   "bin": {

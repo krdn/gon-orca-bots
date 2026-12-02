@@ -277,10 +277,16 @@ test("v2-4. Rust Cargo 워크스페이스 + React/TS 서브패키지 + Docker �
     });
     assert.deepEqual(rustCritical.decision.fallbackReviewWorker, {
       agent: "antigravity",
-      model: "gemini-4-carbon-high",
-      effort: "high",
+      model: "gemini-4-neon-xhigh",
+      effort: "xhigh",
       sameFamilyFallback: true,
+      requiresTrackAOnFallback: true,
+      requiresOwnerConfirmationOnFallback: true,
     });
+    assert.notEqual(
+      rustCritical.decision.fallbackReviewWorker.model,
+      rustCritical.decision.primaryWorker?.model
+    );
     assert.equal(rustCritical.decision.singleKisSessionLock, false);
     assert.equal(rustCritical.decision.exclusiveResourceLock, true);
     assert.ok(rustCritical.decision.verifyCommands.length >= 4);
@@ -759,10 +765,16 @@ test("v2-9. Q4 역할 분담(dev-* 개발 라우팅 vs 정기 작업 전용 봇 
   });
   assert.deepEqual(stockPr.decision.fallbackReviewWorker, {
     agent: "antigravity",
-    model: "gemini-4-carbon-high",
-    effort: "high",
+    model: "gemini-4-neon-xhigh",
+    effort: "xhigh",
     sameFamilyFallback: true,
+    requiresTrackAOnFallback: true,
+    requiresOwnerConfirmationOnFallback: true,
   });
+  assert.notEqual(
+    stockPr.decision.fallbackReviewWorker.model,
+    stockPr.decision.primaryWorker.model
+  );
 
   const stockDocsPr = runTriage(
     { repo: "krdn/gon-stock03", event: "pr_opened", files: ["docs/STATE.md"] },

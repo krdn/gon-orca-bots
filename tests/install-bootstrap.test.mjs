@@ -156,10 +156,16 @@ test("install-3. 격리된 타 계정 HOME 환경변수 하위 프로세스에�
     });
     assert.deepEqual(stockJson.decision.fallbackReviewWorker, {
       agent: "antigravity",
-      model: "gemini-4-carbon-high",
-      effort: "high",
+      model: "gemini-4-neon-xhigh",
+      effort: "xhigh",
       sameFamilyFallback: true,
+      requiresTrackAOnFallback: true,
+      requiresOwnerConfirmationOnFallback: true,
     });
+    assert.notEqual(
+      stockJson.decision.fallbackReviewWorker.model,
+      stockJson.decision.primaryWorker.model
+    );
 
     // 2) 일반 저장소(orca-chat-tts) -> 공용 dev-* 4봇 귀속 및 KIS 잠금 비활성
     const devRes = spawnSync(
@@ -194,10 +200,30 @@ test("install-3. 격리된 타 계정 HOME 환경변수 하위 프로세스에�
     });
     assert.deepEqual(devJson.decision.fallbackReviewWorker, {
       agent: "antigravity",
-      model: "gemini-4-neon-xhigh",
-      effort: "xhigh",
+      model: "gemini-4-carbon-high",
+      effort: "high",
       sameFamilyFallback: true,
+      requiresTrackAOnFallback: false,
+      requiresOwnerConfirmationOnFallback: true,
     });
+    assert.notEqual(
+      devJson.decision.fallbackReviewWorker.model,
+      devJson.decision.primaryWorker.model
+    );
+
+    // 3) 배포된 dev-reviewer SOUL 템플릿이 소유자 확정 로컬 Claude CLI 우선 + Carbon↔Neon 서브모델 반전 Gemini 폴백을 고정하는지 검증(M14 차단)
+    const revSoulText = readFileSync(path.join(REPO_ROOT, "templates/dev-reviewer.SOUL.md"), "utf8");
+    assert.match(revSoulText, /--agent claude --model claude-sonnet-5-5 --effort high/);
+    assert.match(revSoulText, /--agent claude --model claude-opus-5-5 --effort high/);
+    assert.match(revSoulText, /--agent antigravity --model gemini-4-carbon-high --effort high/);
+    assert.match(revSoulText, /--agent antigravity --model gemini-4-neon-xhigh --effort xhigh/);
+    assert.match(revSoulText, /requiresTrackAOnFallback/);
+    assert.match(revSoulText, /requiresOwnerConfirmationOnFallback/);
+    assert.equal(
+      /antigravity\s+--model\s+claude-/i.test(revSoulText),
+      false,
+      "dev-reviewer SOUL 템플릿에 PR-A식 antigravity --model claude-* 회귀 금지"
+    );
   } finally {
     await rm(tmpHome, { recursive: true, force: true });
   }

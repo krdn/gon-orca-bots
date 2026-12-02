@@ -99,10 +99,13 @@ test("4. kis_order_ledger + needs_argon_design_audit >= 0.7 이면 Carbon 구현
   });
   assert.deepEqual(decision.fallbackReviewWorker, {
     agent: "antigravity",
-    model: "gemini-4-carbon-high",
-    effort: "high",
+    model: "gemini-4-neon-xhigh",
+    effort: "xhigh",
     sameFamilyFallback: true,
+    requiresTrackAOnFallback: true,
+    requiresOwnerConfirmationOnFallback: true,
   });
+  assert.notEqual(decision.fallbackReviewWorker.model, decision.primaryWorker.model);
   assert.equal(decision.argonDesignAudit, true);
   assert.equal(decision.singleKisSessionLock, true);
   assert.equal(decision.exclusiveLockPath, "/tmp/gon-stock03-kis.lock");
@@ -131,15 +134,18 @@ test("5. kis_order_ledger + planning_design 이면 Carbon 주 설계에 로컬 C
   });
   assert.deepEqual(decision.fallbackReviewWorker, {
     agent: "antigravity",
-    model: "gemini-4-carbon-high",
-    effort: "high",
+    model: "gemini-4-neon-xhigh",
+    effort: "xhigh",
     sameFamilyFallback: true,
+    requiresTrackAOnFallback: true,
+    requiresOwnerConfirmationOnFallback: true,
   });
+  assert.notEqual(decision.fallbackReviewWorker.model, decision.primaryWorker.model);
   assert.equal(decision.primaryWorker.model.includes("gemini"), true);
   assert.equal(decision.reviewWorker.model.includes("claude"), true);
 });
 
-test("6. ui_ux_frontend 이면 Neon 구현, 로컬 Claude Sonnet 5.5 이종 가문 교차 리뷰·Gemini 폴백, Orca 브라우저 사용을 활성화한다", () => {
+test("6. ui_ux_frontend 이면 Neon 구현, 로컬 Claude Sonnet 5.5 이종 가문 교차 리뷰·Carbon 서브모델 반전 폴백, Orca 브라우저 사용을 활성화한다", () => {
   const decision = decideRoute(
     makeAnswers({
       work_stage: { choice: "feature_impl" },
@@ -161,10 +167,13 @@ test("6. ui_ux_frontend 이면 Neon 구현, 로컬 Claude Sonnet 5.5 이종 가�
   });
   assert.deepEqual(decision.fallbackReviewWorker, {
     agent: "antigravity",
-    model: "gemini-4-neon-xhigh",
-    effort: "xhigh",
+    model: "gemini-4-carbon-high",
+    effort: "high",
     sameFamilyFallback: true,
+    requiresTrackAOnFallback: false,
+    requiresOwnerConfirmationOnFallback: true,
   });
+  assert.notEqual(decision.fallbackReviewWorker.model, decision.primaryWorker.model);
   assert.equal(
     decision.reason,
     "UI/UX 화면 작업으로 Neon 구현·Orca 브라우저 실측과 Claude Sonnet 5.5 이종 가문 교차 리뷰 배정"
@@ -211,9 +220,31 @@ test("8. runTriage에 존재하지 않는 바이너리를 넘기면 fail-closed 
   assert.equal(result.decision.requiresUserApproval, true);
 });
 
-test("9. resolveCrossReviewer는 로컬 Claude CLI 우선·Gemini 폴백과 Claude 작성물 Gemini 반전 감사를 대칭 반환하고 KIS 도메인은 CI 인프라 생략을 금지한다", () => {
-  const forGeminiHigh = resolveCrossReviewer("antigravity|gemini-4-neon-high");
-  assert.deepEqual(forGeminiHigh, {
+test("9. resolveCrossReviewer는 로컬 Claude CLI 우선·Carbon↔Neon 서브모델 반전 Gemini 폴백과 Claude 작성물 Gemini 반전 감사를 대칭 반환하고 KIS 도메인은 CI 인프라 생략을 금지한다", () => {
+  // 고위험 Carbon 작성물 -> 폴백은 Neon XHigh로 서브모델 반전 + Track A/소유자 확인 가드
+  const forGeminiCarbonHigh = resolveCrossReviewer("antigravity|gemini-4-carbon-high");
+  assert.deepEqual(forGeminiCarbonHigh, {
+    agent: "claude",
+    model: "claude-opus-5-5",
+    fallbackModel: "gemini-4-neon-xhigh",
+    effort: "high",
+    fallbackReviewWorker: {
+      agent: "antigravity",
+      model: "gemini-4-neon-xhigh",
+      effort: "xhigh",
+      sameFamilyFallback: true,
+      requiresTrackAOnFallback: true,
+      requiresOwnerConfirmationOnFallback: true,
+    },
+  });
+
+  // 고위험 서브모델 미특정 Gemini 작성물 -> Carbon 주구현 가정으로 Neon XHigh 반전
+  const forGeminiGenericHigh = resolveCrossReviewer("gemini");
+  assert.deepEqual(forGeminiGenericHigh, forGeminiCarbonHigh);
+
+  // 고위험 Neon 작성물(예: 대형 설계 Neon XHigh) -> 폴백은 Carbon High로 서브모델 반전 + Track A/소유자 확인 가드
+  const forGeminiNeonHigh = resolveCrossReviewer("antigravity|gemini-4-neon-high");
+  assert.deepEqual(forGeminiNeonHigh, {
     agent: "claude",
     model: "claude-opus-5-5",
     fallbackModel: "gemini-4-carbon-high",
@@ -223,21 +254,38 @@ test("9. resolveCrossReviewer는 로컬 Claude CLI 우선·Gemini 폴백과 Clau
       model: "gemini-4-carbon-high",
       effort: "high",
       sameFamilyFallback: true,
+      requiresTrackAOnFallback: true,
+      requiresOwnerConfirmationOnFallback: true,
     },
   });
 
+  // 일반 Neon/미특정 Gemini 작성물 -> 폴백은 Carbon High로 서브모델 반전 + requiresTrackAOnFallback: false + 소유자 확인 가드
   const forGeminiStandard = resolveCrossReviewer("gemini", { highRisk: false });
   assert.deepEqual(forGeminiStandard, {
     agent: "claude",
     model: "claude-sonnet-5-5",
-    fallbackModel: "gemini-4-neon-xhigh",
+    fallbackModel: "gemini-4-carbon-high",
     effort: "high",
     fallbackReviewWorker: {
       agent: "antigravity",
-      model: "gemini-4-neon-xhigh",
-      effort: "xhigh",
+      model: "gemini-4-carbon-high",
+      effort: "high",
       sameFamilyFallback: true,
+      requiresTrackAOnFallback: false,
+      requiresOwnerConfirmationOnFallback: true,
     },
+  });
+
+  const forGeminiCarbonStandard = resolveCrossReviewer("antigravity|gemini-4-carbon-high", {
+    highRisk: false,
+  });
+  assert.deepEqual(forGeminiCarbonStandard.fallbackReviewWorker, {
+    agent: "antigravity",
+    model: "gemini-4-neon-xhigh",
+    effort: "xhigh",
+    sameFamilyFallback: true,
+    requiresTrackAOnFallback: false,
+    requiresOwnerConfirmationOnFallback: true,
   });
 
   const forClaudeHigh = resolveCrossReviewer("antigravity|claude-opus-5-5-high");
@@ -286,9 +334,11 @@ test("9. resolveCrossReviewer는 로컬 Claude CLI 우선·Gemini 폴백과 Clau
   });
   assert.deepEqual(kisCi.fallbackReviewWorker, {
     agent: "antigravity",
-    model: "gemini-4-carbon-high",
-    effort: "high",
+    model: "gemini-4-neon-xhigh",
+    effort: "xhigh",
     sameFamilyFallback: true,
+    requiresTrackAOnFallback: true,
+    requiresOwnerConfirmationOnFallback: true,
   });
 });
 
@@ -312,9 +362,11 @@ test("10. PR 이벤트 경로 결정론 단락은 Jev 없이도 공급망·보�
   assert.equal(prSecurity.decision.reviewWorker?.model, "claude-opus-5-5");
   assert.deepEqual(prSecurity.decision.fallbackReviewWorker, {
     agent: "antigravity",
-    model: "gemini-4-carbon-high",
-    effort: "high",
+    model: "gemini-4-neon-xhigh",
+    effort: "xhigh",
     sameFamilyFallback: true,
+    requiresTrackAOnFallback: true,
+    requiresOwnerConfirmationOnFallback: true,
   });
 
   const prDocs = runTriage(
@@ -527,10 +579,13 @@ test("17. backend_general 일반 작업은 Neon 구현·로컬 Claude Sonnet 5.5
   });
   assert.deepEqual(standardBackend.fallbackReviewWorker, {
     agent: "antigravity",
-    model: "gemini-4-neon-xhigh",
-    effort: "xhigh",
+    model: "gemini-4-carbon-high",
+    effort: "high",
     sameFamilyFallback: true,
+    requiresTrackAOnFallback: false,
+    requiresOwnerConfirmationOnFallback: true,
   });
+  assert.notEqual(standardBackend.fallbackReviewWorker.model, standardBackend.primaryWorker.model);
   assert.equal(standardBackend.argonDesignAudit, false);
   assert.equal(
     standardBackend.reason,
@@ -559,7 +614,13 @@ test("17. backend_general 일반 작업은 Neon 구현·로컬 Claude Sonnet 5.5
     model: "gemini-4-carbon-high",
     effort: "high",
     sameFamilyFallback: true,
+    requiresTrackAOnFallback: true,
+    requiresOwnerConfirmationOnFallback: true,
   });
+  assert.notEqual(
+    backendWithDesignAudit.fallbackReviewWorker.model,
+    backendWithDesignAudit.primaryWorker.model
+  );
   assert.equal(backendWithDesignAudit.argonDesignAudit, true);
   assert.equal(
     backendWithDesignAudit.reason,
@@ -589,7 +650,13 @@ test("17. backend_general 일반 작업은 Neon 구현·로컬 Claude Sonnet 5.5
     model: "gemini-4-carbon-high",
     effort: "high",
     sameFamilyFallback: true,
+    requiresTrackAOnFallback: true,
+    requiresOwnerConfirmationOnFallback: true,
   });
+  assert.notEqual(
+    docsWithDesignAudit.fallbackReviewWorker.model,
+    docsWithDesignAudit.primaryWorker.model
+  );
   assert.equal(docsWithDesignAudit.argonDesignAudit, true);
   assert.equal(
     docsWithDesignAudit.reason,
