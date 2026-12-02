@@ -15,8 +15,8 @@
 
 | 설치 유형 | 대상 봇 수 | 구성 봇 목록 | 권장 대상 |
 | --- | :---: | --- | --- |
-| **표준 범용 설치 (기본 권장)** | **7개** | • **공용 3봇**: `생성봇`, `decision-arbiter`, `orca-optimizer`<br>• **범용 4봇**: `dev-orchestrator`, `dev-core`, `dev-ui`, `dev-reviewer` | 웹·백엔드·CLI·Rust·Docker 등 일반 소프트웨어 프로젝트를 개발하는 모든 신규 장비 |
-| **금융 도메인 통합 설치** | **13개** | 표준 7개 봇 +<br>• **금융 전용 6봇**: `gon-stock03-{orchestrator,core,ui,reviewer,ops,analyst}` | `krdn/gon-stock03`(KIS 모의투자·장전/장후 파이프라인)까지 동일 장비에서 함께 운영하는 경우 |
+| **표준 공용 설치 (기본 권장)** | **7개** | • **공용 3봇**: `생성봇`, `decision-arbiter`, `orca-optimizer`<br>• **공용 개발 4봇**: `dev-orchestrator`, `dev-core`, `dev-ui`, `dev-reviewer` | 웹·백엔드·CLI·Rust·Docker 및 `krdn/gon-stock03` 개발·PR·리뷰·주간 구조 점검까지 통합 운영하는 모든 신규 장비 |
+| **금융 정기 주식 작업 확장 설치** | **9개** | 표준 7개 봇 +<br>• **금융 정기 작업 전용 2봇**: `gon-stock03-ops`, `gon-stock03-analyst` | `krdn/gon-stock03`의 평일 장전 브리핑·점검(`08:15`/`08:30`)과 장후 시세 동기화·성과 평가(`15:40`/`15:45`)까지 함께 운영하는 경우 |
 
 ### 설치 후 디렉터리 배치 구조
 
@@ -79,7 +79,7 @@ mkdir -p ~/orca/projects
 git clone https://github.com/krdn/gon-orca-bots.git ~/orca/projects/gon-orca-bots
 cd ~/orca/projects/gon-orca-bots
 
-# 1) 전체 단위·통합·보안·부트스트랩·문서 정합성 테스트 검증 (148종 전항목 PASS 확인)
+# 1) 전체 단위·통합·보안·부트스트랩·문서 정합성 테스트 검증 (150종 전항목 PASS 확인)
 npm test
 
 # 2) ~/.local/opt 런타임 모듈·심볼릭 링크 및 전역 스킬 자동 설치
@@ -109,10 +109,10 @@ npm run install:system
    ```
    *(직접 개별 명령으로 띄우려면 아래 명령을 사용합니다)*
    ```bash
-   orca bot create --offer --name "dev-orchestrator" --purpose "비금융 전 프로젝트 총괄 트리아지·세션 격리·PR 감시 오케스트레이터"
-   orca bot create --offer --name "dev-core"         --purpose "비금융 범용 백엔드(TS/Rust/Docker)·설계 문서·CI 복구 구현 봇"
-   orca bot create --offer --name "dev-ui"           --purpose "비금융 범용 프론트엔드(React/Next/Vite)·접근성·브라우저 E2E 검증 봇"
-   orca bot create --offer --name "dev-reviewer"     --purpose "비금융 범용 PR·보안 이종 가문(Claude 5.5 ↔ Gemini 4) 독립 교차 감사 봇"
+   orca bot create --offer --name "dev-orchestrator" --purpose "전 프로젝트(gon-stock03 개발 포함) 총괄 트리아지·세션 격리·PR 감시 오케스트레이터"
+   orca bot create --offer --name "dev-core"         --purpose "전 프로젝트 공용 백엔드(TS/Rust/Docker·KIS/원장)·설계 문서·주간 구조 점검·CI 복구 구현 봇"
+   orca bot create --offer --name "dev-ui"           --purpose "전 프로젝트 공용 프론트엔드(React/Next/Vite)·접근성·브라우저 E2E 검증 봇"
+   orca bot create --offer --name "dev-reviewer"     --purpose "전 프로젝트 공용 PR·보안 이종 가문(로컬 Claude CLI 우선 · 쿼터 소진 시 Gemini 폴백) 독립 교차 감사 봇"
    orca bot create --offer --name "decision-arbiter" --purpose "네임스페이스 원장 기반 고위험 의사결정 2인 블라인드 심사 위원회 봇"
    orca bot create --offer --name "orca-optimizer"   --purpose "멀티프로젝트 스칼라 정량 채점·격리 RSI 등반·주간 토큰/위생 감사 봇"
    ```
@@ -137,7 +137,7 @@ npm run install:system
    | `dev-orchestrator` | `Antigravity` | **`Gemini 4 Neon (XHigh)`** | 프로젝트 자동 식별 트리아지, `[<slug>]` 세션 격리 조율 |
    | `dev-core` | `Antigravity` | **`Gemini 4 Neon (High)`** | 백엔드·Rust·Docker·문서 구현, 오프라인 검증 |
    | `dev-ui` | `Antigravity` | **`Gemini 4 Neon (High)`** | 프론트엔드 구현 및 동적 포트 브라우저 E2E 실측 |
-   | `dev-reviewer` | `Antigravity` | **`Gemini 4 Hydrogen (High)`** | 초동 분기 후 `Claude Sonnet/Opus 5.5` 워커로 반전 감사 |
+   | `dev-reviewer` | `Antigravity` *(감사 워커: 로컬 `claude` 우선)* | **`Gemini 4 Hydrogen (High)`** | 초동 분기 후 로컬 Claude CLI(`Sonnet/Opus 5.5`) 우선 감사 · 쿼터 소진 시 Gemini 폴백(동일 가문 폴백 표기 + Track A 가드) |
    | `decision-arbiter` | `Antigravity` | **`Gemini 4 Hydrogen (High)`** | `Gemini 4` × `Claude 5.5` 2인 블라인드 위원회 진행 |
    | `orca-optimizer` | `Antigravity` | **`Gemini 4 Hydrogen (High)`** | 스칼라 채점, Compose 검사, 격리 RSI, 주간 위생 감사 |
    | `생성봇` | `Antigravity` | **`Gemini 4 Neon (XHigh)`** | 신규 봇 설계·생성 카드 발행 및 자동화 허용목록 관리 |
@@ -153,7 +153,7 @@ npm run install:system
      --name "범용 프로젝트 PR 오픈 감지" \
      --on "github.pr_opened in=github:<설치ID>:<저장소ID>" \
      --agent antigravity --model gemini-4-hydrogen-high \
-     --prompt "열린 PR의 저장소(<owner/repo>), Author-Agent, 변경 파일을 확인해 동일 PR+head SHA 중복이면 NO_REPLY로 종료하고, 작성 가문 반대 모델(Gemini 작성->일반 Claude Sonnet 5.5 High / 고위험 Claude Opus 5.5 High, Claude 작성->Gemini 4 Carbon/Neon 반전)로 읽기 전용 교차 감사(원격 CI 미구축 저장소는 격리 오프라인 검증 1회 포함) 후 총괄 Item에 보고하라."
+     --prompt "열린 PR의 저장소(<owner/repo>), Author-Agent, 변경 파일을 확인해 동일 PR+head SHA 중복이면 NO_REPLY로 종료하고, 작성 가문 반대 모델(Gemini 작성->로컬 Claude Code CLI --agent claude 일반 claude-sonnet-5-5 / 고위험 claude-opus-5-5 --effort high 우선 · Claude 쿼터 소진 시 antigravity Gemini 폴백(동일 가문 폴백 감사 표기 및 Track A 가드 유지), Claude 작성->Gemini 4 Carbon/Neon XHigh 반전)로 읽기 전용 교차 감사(원격 CI 미구축 저장소는 격리 오프라인 검증 1회 포함) 후 총괄 Item에 보고하라."
 
    # 2) 범용 CI 실패 초동 감시 -> dev-core
    orca automations create --bot dev-core \
@@ -182,7 +182,7 @@ npm run install:system
    ```bash
    npm --prefix ~/orca/projects/gon-orca-bots run doctor
    ```
-   출력 JSON에서 `"ok": true`, `"symlinkOk": true`, `"deployedModulesCount": 17`, `"missingCoreBots": []`가 확인되면 모든 설치가 완벽히 끝난 것입니다!
+   출력 JSON에서 `"ok": true`, `"symlinkOk": true`, `"deployedModulesCount": 18`, `"missingCoreBots": []`가 확인되면 모든 설치가 완벽히 끝난 것입니다!
 
 ---
 

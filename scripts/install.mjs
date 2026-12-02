@@ -63,14 +63,14 @@ export const STANDARD_CORE_BOTS = Object.freeze([
   Object.freeze({
     name: "dev-orchestrator",
     offerByDefault: true,
-    purpose: "비금융 전 프로젝트 총괄 트리아지·세션 격리·PR 감시 오케스트레이터",
+    purpose: "전 프로젝트(gon-stock03 개발 포함) 총괄 트리아지·세션 격리·PR 감시 오케스트레이터",
     soulTemplate: "dev-orchestrator.SOUL.md",
     skills: Object.freeze([]),
   }),
   Object.freeze({
     name: "dev-core",
     offerByDefault: true,
-    purpose: "비금융 범용 백엔드(TS/Rust/Docker)·설계 문서·CI 복구 구현 봇",
+    purpose: "전 프로젝트 공용 백엔드(TS/Rust/Docker·KIS/원장)·설계 문서·주간 구조 점검·CI 복구 구현 봇",
     soulTemplate: "dev-core.SOUL.md",
     skills: Object.freeze([
       Object.freeze({ skillName: "bug-reproduction", template: "bug-reproduction.SKILL.md" }),
@@ -79,14 +79,14 @@ export const STANDARD_CORE_BOTS = Object.freeze([
   Object.freeze({
     name: "dev-ui",
     offerByDefault: true,
-    purpose: "비금융 범용 프론트엔드(React/Next/Vite)·접근성·브라우저 E2E 검증 봇",
+    purpose: "전 프로젝트 공용 프론트엔드(React/Next/Vite)·접근성·브라우저 E2E 검증 봇",
     soulTemplate: "dev-ui.SOUL.md",
     skills: Object.freeze([]),
   }),
   Object.freeze({
     name: "dev-reviewer",
     offerByDefault: true,
-    purpose: "비금융 범용 PR·보안 이종 가문(Claude 5.5 ↔ Gemini 4) 독립 교차 감사 봇",
+    purpose: "전 프로젝트 공용 PR·보안 이종 가문(로컬 Claude CLI 우선 · 쿼터 소진 시 Gemini 폴백) 독립 교차 감사 봇",
     soulTemplate: "dev-reviewer.SOUL.md",
     skills: Object.freeze([
       Object.freeze({ skillName: "pr-review-checklist", template: "pr-review-checklist.SKILL.md" }),

@@ -176,6 +176,21 @@ test("pilot-parity-2. train-cases.json 전수 케이스와 B1/M1/m1~m4 추가 �
         null,
         `비-문서 경로 '${tc.path}'의 reviewBot이 null로 누락됨`
       );
+      assert.equal(
+        triaged.decision.reviewWorker?.agent,
+        "claude",
+        `비-문서 경로 '${tc.path}'의 기본 reviewWorker.agent는 로컬 claude여야 함`
+      );
+      assert.equal(
+        triaged.decision.fallbackReviewWorker?.agent,
+        "antigravity",
+        `비-문서 경로 '${tc.path}'의 fallbackReviewWorker.agent는 antigravity(Gemini 폴백)여야 함`
+      );
+      assert.equal(
+        triaged.decision.fallbackReviewWorker?.sameFamilyFallback,
+        true,
+        `비-문서 경로 '${tc.path}'의 fallbackReviewWorker.sameFamilyFallback === true 필수`
+      );
     }
   }
 
@@ -194,6 +209,8 @@ test("pilot-parity-2. train-cases.json 전수 케이스와 B1/M1/m1~m4 추가 �
       );
       assert.equal(triaged.ok, true);
       assert.notEqual(triaged.decision.reviewBot, null, `reviewBot 누락: ${filePath}`);
+      assert.equal(triaged.decision.reviewWorker?.agent, "claude");
+      assert.equal(triaged.decision.fallbackReviewWorker?.sameFamilyFallback, true);
     }
   }
 });

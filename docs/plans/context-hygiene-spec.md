@@ -98,7 +98,7 @@ context-hygiene mark-notified --report <report.json> --notified <notified.json>
 | ID | 탐지 조건 | 기본 분류 · 심각도 |
 | --- | --- | --- |
 | **`CH001`** | 실행 지시에 `orca worktree rm … --force/-f`, `git worktree remove … --force/-f`, `git branch -D`가 있고 같은 단위에 3중 확인(① `MERGED`+`HEAD=headRefOid`/`patchId` ② 활성 터미널 `0` ③ 클린 워킹트리) 중 하나라도 누락 | 활성 봇 문서 `confirmed_conflict`/`critical` (`P1`); 전역·네이티브·저널·과거 절차는 `info_advisory`/`info` |
-| **`CH002`** | `dev-reviewer/SOUL.md`의 Claude 감사 단위 또는 `src/triage-router.mjs` `decideRoute`의 Claude `reviewWorker`가 `antigravity`를 기본 실행기로 지정(로컬 `--agent claude` 우선 + 쿼터 폴백 및 Gemini 반전 감사는 제외) | `owner_decision_needed`/`high` (SOUL은 `P2`, 코드는 PR-B) |
+| **`CH002`** | `dev-reviewer/SOUL.md`의 감사 단위 또는 `src/triage-router.mjs` `decideRoute`의 주 `reviewWorker`가 로컬 `--agent claude` 대신 `antigravity`를 기본 실행기로 지정하거나 `fallbackReviewWorker`가 아닌 주 실행기 혼선을 일으킴(소유자 확정 정상 정책인 로컬 `--agent claude` 우선 + Claude 쿼터 소진 시 Gemini 폴백(`fallbackReviewWorker`·SOUL 조건부 폴백, 동일 가문 폴백 표기 및 Track A 가드) 및 Claude 작성물 Gemini 반전 감사는 제외) | `owner_decision_needed`/`high` (SOUL은 `P2`, 코드는 PR-B) |
 | **`CH003`** | 저장소·배포본 `profiles/gon-stock03.json`, `src/triage-router.mjs` `BUILTIN_PROFILES`, `src/project-registry.mjs` `GON_STOCK03_FLEET_BOTS`의 `orchestrator`·`core`·`ui`·`reviewer`가 Q4 기준선(`bot:dev-*`)과 불일치 | `confirmed_conflict`/`high` (PR-B 코드) |
 | **`CH004`** | 저장소 `templates/*.SOUL.md`가 `dev-*`의 `krdn/gon-stock03` 작업을 거부·반환·전용 봇 이송(`install:souls` 중지 권고) | `confirmed_conflict`/`high` (PR-B 템플릿) |
 | **`CH005`** | 프로필이 전용 봇을 가리키는데 봇 `MEMORY.md`가 "매핑 전환 완료" 등을 현행 사실로 주장 | `confirmed_conflict`/`high` (`P3`, 프로필 `evidence` 첨부) |
@@ -156,19 +156,19 @@ context-hygiene mark-notified --report <report.json> --notified <notified.json>
 ### 5-1. PR 분리 및 선행 경고
 
 > [!WARNING]
-> **PR-B 병합 전 `install:souls` 실행 금지**: 저장소의 봇 SOUL 템플릿 5종(`dev-orchestrator`·`dev-core`·`dev-ui`·`dev-reviewer`·`orca-optimizer`)은 PR-A에서 수정하지 않는다. PR-B가 교차 감사·Track A·소유자 승인을 거쳐 병합되기 전에 `install:souls`를 실행하면 배포된 봇 SOUL이 Q4 이전 상태로 되돌아간다.
+> **PR-B 병합 및 소유자 별도 승인 전 `install:souls` 실행 금지**: 저장소의 봇 SOUL 템플릿 5종(`dev-orchestrator`·`dev-core`·`dev-ui`·`dev-reviewer`·`orca-optimizer`)과 Q4 라우팅·리뷰 Gemini 폴백은 PR-B에서 정합화되었으나, 교차 감사·Track A·소유자 최종 승인을 거쳐 `master`에 병합되고 별도 배포 승인을 받기 전에는 `install:system`/`install:souls`를 실행하지 않는다.
 
 | 단계 | 범위 | 위험도 · 게이트 |
 | --- | --- | --- |
-| **PR-A (본 PR)** | `src/context-hygiene.mjs`, `tests/context-hygiene.test.mjs`, 의도·스펙 문서 2종, `package.json` `bin`, 주석·문서·스킬 정합성 갱신 | 저위험 (봇 동작·라우팅·템플릿 무변경) · 독립 교차 감사 후 소유자 병합 승인 |
-| **PR-B (후속)** | `profiles/gon-stock03.json`, `src/triage-router.mjs`, `src/project-registry.mjs`, SOUL 템플릿 5종, `install-bootstrap`/`v2-multi-project`/`triage-router`/`pilot-routing-parity` 기대값 갱신 (KIS 잠금·4303/4304·실거래 Hard Gate 불변) | 고위험 · `dev-reviewer` 심층 감사 + `decision-arbiter` Track A + 소유자 최종 승인(P2 폴백 확정 전에는 Q4 변경만 선행 가능) |
-| **운영 반영 (별도 승인)** | ① `install:system` 배포(전후 해시 백업) → ② `claude-mem` 제외 설정 및 canary 통과 → ③ 수동 스캔 1회 검토 → ④ P1~P4 개별 적용 → ⑤ 월요일 ⑥단계 및 일일 `gate` 자동화 활성화 | 각 단계 개별 소유자 승인 필수 |
+| **PR-A (완료 · `b7f678e8`)** | `src/context-hygiene.mjs`, `tests/context-hygiene.test.mjs`, 의도·스펙 문서 2종, `package.json` `bin`, 주석·문서·스킬 정합성 갱신 | 저위험 (봇 동작·라우팅·템플릿 무변경) · 독립 교차 감사 후 소유자 병합 완료 |
+| **PR-B (본 PR · 고위험)** | `profiles/gon-stock03.json`, `src/triage-router.mjs`(로컬 Claude CLI 기본 `reviewWorker` + Gemini `fallbackReviewWorker` `sameFamilyFallback: true`), `src/project-registry.mjs`(`GON_STOCK03_FLEET_BOTS` 개발 라우팅 vs `GON_STOCK03_REGULAR_OPS_BOTS` 정기 작업 분리), `src/context-hygiene.mjs`(`CH002` Gemini 폴백 정상 인정 및 반례 탐지), SOUL 템플릿 5종·스킬·문서·테스트 전수 갱신 (KIS 잠금·4303/4304·실거래 Hard Gate·`src/decision-gate.mjs` 위원회 패널·`ARBITER_RUNTIME_MODULES` 8종 100% 불변) | 고위험 · `dev-reviewer` 심층 감사 + `decision-arbiter` Track A + 소유자 최종 승인 |
+| **운영 반영 (개별 승인 진행)** | ① PR-A 기반 `install:system`·`claude-mem` 제외 설정·월요일 주간 구조 점검(`4865af35` → `dev-core` 이관)·월요일 감사(`2e787d1f`) ⑥단계 및 일일 08:05 KST `gate` 자동화 2건 소유자 승인으로 활성화 완료 → ② PR-B 병합 후 별도 승인으로 `install:system`/검증 및 P1~P4·SOUL 정합 반영 | 각 단계 개별 소유자 승인 필수 |
 
 ### 5-2. P1~P4 교체안 승인·수동 적용 개요 (원문 무복사)
 
 - **P1 (`CH001`, `critical`)**: 봇 `MEMORY.md`와 `memory/session-protocol.md`의 강제 워크트리 삭제 지시를 3중 확인(`MERGED`+`HEAD=headRefOid`/`patchId`, 활성 터미널 `0`, 미커밋·미추적 `0`) + `--delete-branch` 사용 및 `--force`/`git branch -D` 금지 문구로 교체.
-- **P2 (`CH002`, 소유자 확인 필요)**: `dev-reviewer/SOUL.md`의 Claude 감사 2개 단위를 로컬 Claude Code CLI 우선 + 쿼터 소진 시 Antigravity Claude 모델 폴백으로 전환(소유자 폴백 정책 확정 후 적용).
-- **P3 (`CH005`/`CH006`, Q4 기준선)**: `dev-orchestrator`·`생성봇` 메모리의 구형 분리/미검증 전환 문구를 Q4 기준선(`dev-*` 개발·PR·리뷰 / 전용 `ops`·`analyst` 장전·장후 정기 작업)으로 현행화하고 배포 이력 줄은 과거 기록 표기로 보존.
+- **P2 (`CH002`, 소유자 최종 확정)**: `dev-reviewer/SOUL.md` 및 `src/triage-router.mjs`의 기본 감사 워커를 로컬 Claude Code CLI(`--agent claude --model claude-sonnet-5-5 --effort high` / 고위험 `claude-opus-5-5 --effort high`)로 전환하고, Claude 쿼터 소진 시 폴백을 Gemini 모델(`--agent antigravity --model gemini-4-neon-xhigh --effort xhigh` / 고위험 `gemini-4-carbon-high --effort high`, `fallbackReviewWorker.sameFamilyFallback: true`)으로 확정(작성자가 Gemini 계열인 경우 판정문에 **"동일 가문 폴백 감사"** 명시 및 Track A / 소유자 확인 가드 유지; `src/decision-gate.mjs` 위원회 패널 설정은 불변).
+- **P3 (`CH005`/`CH006`, Q4 기준선 + `4865af35` 이관)**: `dev-orchestrator`·`생성봇` 메모리의 구형 분리/미검증 전환 문구를 Q4 기준선(`dev-*` 개발·PR·리뷰·문서·의존성·주간 구조 점검(`4865af35` → `dev-core` 이관 완료) / 전용 `gon-stock03-ops`·`analyst` 평일 장전·장후 정기 주식 작업)으로 현행화하고 배포 이력 줄은 과거 기록 표기로 보존.
 - **P4 (`CH008`, 구형 패널)**: `decision-arbiter` 메모리의 Item `#111` 승인 근거와 Hard Gate를 그대로 유지하면서 현행 패널만 `Gemini 4 Carbon/Neon × Claude Opus/Sonnet 5.5`로 갱신하고 구형 패널은 초기 승격 당시 기록으로 표기.
 
 **수동 적용 5단계**:
@@ -182,9 +182,9 @@ context-hygiene mark-notified --report <report.json> --notified <notified.json>
 
 ## 6. 월요일 감사(`2e787d1f`) ⑥단계 통합안 및 일일 `gate` 자동화
 
-### 6-1. 월요일 주간 감사(`2e787d1f`) ⑥단계
+### 6-1. 월요일 주간 감사(`2e787d1f`) ⑥단계 (활성화 완료)
 
-기존 스케줄·모델·precheck·①~⑤단계를 유지하고, 프롬프트에 상태 폴더(`~/.local/state/gon-orca-bots/context-hygiene/`) 쓰기 및 승인 요청 Item 갱신 예외와 함께 ⑥단계를 추가한다.
+기존 스케줄·모델·precheck·①~⑤단계를 유지하고, 프롬프트에 상태 폴더(`~/.local/state/gon-orca-bots/context-hygiene/`) 쓰기 및 승인 요청 Item 갱신 예외와 함께 ⑥단계를 소유자 승인으로 통합·활성화했다.
 
 ```bash
 # 월요일 감사 ⑥단계 실행 예시 (반드시 orca-optimizer 봇 홈에서 실행)
@@ -227,7 +227,7 @@ fi
 - 종료 코드 `0`이면 ⑥단계 보고를 생략하되 `sources`에 `unavailable`이 있으면 1줄로 알린다. 종료 코드 `2`는 검사 실패로 보고하며 `complete: false`이면 불완전 스캔임을 명시한다. `complete: true` 스캔 완료 시 기존 `notified.json`이 있으면 `mark-notified --prune`으로 해소 지문을 정리한다(`complete: false`에서는 `mark-notified` 자체가 prune을 수행하지 않음).
 - 교체안이나 소유자 판단 항목이 있으면 단일 Item(`[context-hygiene] 주간 교체안 승인`)을 재사용해 `Needs you`로 전환한다(`info` 단독은 승인 Item 미생성).
 
-### 6-2. 일일 `critical` 즉시 알림 자동화 (소유자 승인 후 신설)
+### 6-2. 일일 `critical` 즉시 알림 자동화 (소유자 승인으로 활성화 완료)
 
 - **대상 봇 / 스케줄 / 타임아웃**: `orca-optimizer` · 매일 `08:05 KST` · 결과: 봇 Chat · precheck 제한 시간 `30초` (내부 `timeout 20` 적용).
 - **precheck 래퍼 명령** (`gate` 자체는 `claude-mem` 미접속, `notified.json` 포함 공용 파일당 1MB·전체 10MB·5초 한도; **`timeout 20`의 시간 초과(`124`)는 `0`(Fail-Open 실행)으로 처리**하고 **종료 코드 `1`과 유효한 `shouldRun: false` JSON이 함께 있을 때만 건너뛰어** 모듈 누락 크래시 `exit 1`과 구분):

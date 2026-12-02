@@ -10,7 +10,7 @@
 ## 목차
 
 0. **[v2.1 핵심 멀티프로젝트 모듈 요약 (`project-registry.mjs` · `universal-eval.mjs`)]**
-   - **`project-registry.mjs`**: `scan --repo <경로> [--base-ref <ref>] [--compact]` (Rust Cargo 워크스페이스·Node/TS 모노레포·Docker 무실행 스캔, `GENERIC_FLEET_BOTS: dev-*` vs `GON_STOCK03_FLEET_BOTS` 이원화 및 `verifyCommands`·`buildSafeExecEnv` 산출) / `resolve --state '<JSON>' [--require-explicit] [--compact]` (구조화 단서 정규화·충돌 검증)
+   - **`project-registry.mjs`**: `scan --repo <경로> [--base-ref <ref>] [--compact]` (Rust Cargo 워크스페이스·Node/TS 모노레포·Docker 무실행 스캔, `GENERIC_FLEET_BOTS`/`GON_STOCK03_FLEET_BOTS` Q4 공용 개발 라우팅(`dev-*`)과 `GON_STOCK03_REGULAR_OPS_BOTS` 장전·장후 정기 주식 작업 분리 및 `verifyCommands`·`buildSafeExecEnv` 산출) / `resolve --state '<JSON>' [--require-explicit] [--compact]` (구조화 단서 정규화·충돌 검증)
    - **`universal-eval.mjs`**: `compose-check --repo <경로> [--compact]` (`127.0.0.1`/`::1` 루프백 바인딩·DB `./data`·`./volumes` 볼륨·미해석 변수 Fail-Closed 정적 검증) / `score --file <report.json> [--taste-ledger <경로>] [--use-jev] [--compact]` (빈 증거·테스트 삭제·억제 주석 추가 차단 + `0~100` 연속 스칼라 채점)
 1. [`triage-router.mjs` — 범용 프로파일 기반 트리아지 라우터 (`--require-explicit-project` · `--base-ref` 지원)](#1-triage-routermjs--범용-프로파일-기반-트리아지-라우터)
 2. [`decision-gate.mjs` — 의사결정 위원회 Stage 1 게이트](#2-decision-gatemjs--의사결정-위원회-stage-1-게이트)
@@ -30,7 +30,7 @@
 
 ## 1. `triage-router.mjs` — 범용 프로파일 기반 트리아지 라우터
 
-요청 텍스트·이슈·CI 이벤트·PR 변경 파일 목록을 받아 위험 도메인을 분류하고, 담당 하위 봇(`targetBot`), 순수 `Antigravity` 구현 워커(`primaryWorker` — Google Gemini 4), 이종 모델 가문 교차 감사 워커(`reviewWorker` — Anthropic Claude 5.5), 승인 잠금 여부를 결정합니다.
+요청 텍스트·이슈·CI 이벤트·PR 변경 파일 목록을 받아 위험 도메인을 분류하고, 담당 하위 봇(`targetBot`), 구현 워커(`primaryWorker` — `Antigravity` Google Gemini 4), 기본 이종 모델 가문 교차 감사 워커(`reviewWorker` — 로컬 Claude Code CLI `--agent claude`), 쿼터 소진 시 폴백 워커(`fallbackReviewWorker` — Gemini 모델, `sameFamilyFallback: true`), 승인 잠금 여부를 결정합니다.
 
 ### 1.1 CLI 사용법
 
@@ -68,7 +68,7 @@ node ./src/triage-router.mjs \
 
 ### 1.2 출력 JSON 스키마 예시
 
-- **예시 A — 고위험 도메인 (`security_infra_db` / `argonDesignAudit: true` → `gemini-4-carbon-high` 구현 + `claude-opus-5-5-high` 이종 가문 감사)**:
+- **예시 A — 고위험 도메인 (`security_infra_db` / `argonDesignAudit: true` → `gemini-4-carbon-high` 구현 + 로컬 Claude CLI `claude-opus-5-5` 이종 가문 감사 + 쿼터 소진 시 `gemini-4-carbon-high` 폴백)**:
 
 ```json
 {
@@ -92,7 +92,8 @@ node ./src/triage-router.mjs \
     "requiresUserApproval": false,
     "worktreeMode": "new-child",
     "primaryWorker": { "agent": "antigravity", "model": "gemini-4-carbon-high", "effort": "high" },
-    "reviewWorker": { "agent": "antigravity", "model": "claude-opus-5-5-high", "effort": "high" },
+    "reviewWorker": { "agent": "claude", "model": "claude-opus-5-5", "effort": "high" },
+    "fallbackReviewWorker": { "agent": "antigravity", "model": "gemini-4-carbon-high", "effort": "high", "sameFamilyFallback": true },
     "argonDesignAudit": true,
     "singleKisSessionLock": false,
     "exclusiveResourceLock": true,
@@ -102,9 +103,10 @@ node ./src/triage-router.mjs \
 }
 ```
 
-- **예시 B — 일반 백엔드·테스트 (`backend_general` / `argonDesignAudit: false` → `gemini-4-neon-high` 구현 + `claude-sonnet-5-5-high` 고속 이종 가문 감사)**:
+- **예시 B — 일반 백엔드·테스트 (`backend_general` / `argonDesignAudit: false` → `gemini-4-neon-high` 구현 + 로컬 Claude CLI `claude-sonnet-5-5` 이종 가문 감사)**:
   - `primaryWorker`: `{ "agent": "antigravity", "model": "gemini-4-neon-high", "effort": "high" }`
-  - `reviewWorker`: `{ "agent": "antigravity", "model": "claude-sonnet-5-5-high", "effort": "high" }` (대형 설계 `needs_argon_design_audit >= 0.70`일 때는 `gemini-4-neon-xhigh` 구현 + `claude-opus-5-5-high` 감사로 승격; 상세 모델 선정 기준은 [`docs/MODEL_SELECTION_GUIDE.md`](./MODEL_SELECTION_GUIDE.md) 참조)
+  - `reviewWorker`: `{ "agent": "claude", "model": "claude-sonnet-5-5", "effort": "high" }` (대형 설계 `needs_argon_design_audit >= 0.70`일 때는 `gemini-4-neon-xhigh` 구현 + `claude / claude-opus-5-5` 감사로 승격)
+  - `fallbackReviewWorker`: `{ "agent": "antigravity", "model": "gemini-4-neon-xhigh", "effort": "xhigh", "sameFamilyFallback": true }` (대형 설계/고위험 시 `gemini-4-carbon-high`, `effort: "high"`; 작성자가 Gemini 계열이면 판정문에 **"동일 가문 폴백 감사"** 표기 및 `Track A` / 소유자 확인 가드 유지; 상세는 [`docs/MODEL_SELECTION_GUIDE.md`](./MODEL_SELECTION_GUIDE.md) 참조)
 
 ### 1.3 프로파일 JSON 작성 명세 (`profiles/<project>.json`)
 
@@ -122,13 +124,13 @@ node ./src/triage-router.mjs \
 - `runTriage(inputState, options?)`: 전체 트리아지 실행 (`options`: `{ profile, configPath, profilesDir, jevBin, timeoutMs }`)
 - `classifyFilesByPath(files, profile?)`: 변경 파일 경로 목록으로부터 결정론적 도메인과 설계 감사 필요 여부 계산
 - `decideRoute(answers, profile?)`: Jev 응답 객체를 라우팅 결정 객체로 변환
-- `resolveCrossReviewer(actualModelOrFamily, options?)`: 실제 구현을 수행한 모델 가문과 반대되는 이종 가문 감사 워커 스펙(`{ agent: "antigravity", model, fallbackModel, effort }`)을 대칭 반환
-  - `Claude` 가문 구현물(소문자 정규화 후 `"claude"` 포함, 예: `"claude"`, `"claude-opus-5-5-high"`, `"antigravity|claude-sonnet-5-5-high"`):
-    - 기본 고위험 안전값(`options.highRisk !== false`): `{ agent: "antigravity", model: "gemini-4-carbon-high", fallbackModel: "gemini-4-neon-xhigh", effort: "high" }`
-    - 일반 작업(`options.highRisk === false`): `{ agent: "antigravity", model: "gemini-4-neon-high", fallbackModel: "gemini-4-neon-xhigh", effort: "high" }`
+- `resolveCrossReviewer(actualModelOrFamily, options?)`: 실제 구현을 수행한 모델 가문과 반대되는 이종 가문 감사 워커 스펙(`{ agent, model, fallbackModel, effort, fallbackReviewWorker }`)을 대칭 반환
+  - `Claude` 가문 구현물(소문자 정규화 후 `"claude"` 포함, 예: `"claude"`, `"claude-opus-5-5"`, `"claude-opus-5-5-high"`, `"antigravity|claude-sonnet-5-5-high"`):
+    - 기본 고위험 안전값(`options.highRisk !== false`): `{ agent: "antigravity", model: "gemini-4-carbon-high", fallbackModel: "gemini-4-neon-xhigh", effort: "high", fallbackReviewWorker: { agent: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh", sameFamilyFallback: false } }`
+    - 일반 작업(`options.highRisk === false`): `{ agent: "antigravity", model: "gemini-4-neon-xhigh", fallbackModel: "gemini-4-neon-high", effort: "xhigh", fallbackReviewWorker: { agent: "antigravity", model: "gemini-4-neon-high", effort: "high", sameFamilyFallback: false } }`
   - 그 외 기본(`Gemini` 가문 구현물, 예: `"gemini"`, `"antigravity"`, `"antigravity|gemini-4-neon-high"`):
-    - 기본 고위험 안전값(`options.highRisk !== false`): `{ agent: "antigravity", model: "claude-opus-5-5-high", fallbackModel: "claude-sonnet-5-5-high", effort: "high" }`
-    - 일반 작업(`options.highRisk === false`): `{ agent: "antigravity", model: "claude-sonnet-5-5-high", fallbackModel: "gemini-4-carbon-high", effort: "high" }`
+    - 기본 고위험 안전값(`options.highRisk !== false`): `{ agent: "claude", model: "claude-opus-5-5", fallbackModel: "gemini-4-carbon-high", effort: "high", fallbackReviewWorker: { agent: "antigravity", model: "gemini-4-carbon-high", effort: "high", sameFamilyFallback: true } }`
+    - 일반 작업(`options.highRisk === false`): `{ agent: "claude", model: "claude-sonnet-5-5", fallbackModel: "gemini-4-neon-xhigh", effort: "high", fallbackReviewWorker: { agent: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh", sameFamilyFallback: true } }`
 - `loadProfile(profileOrOptions)`: 내장·외부 프로파일 로드 및 정규식 유효성 검증
 
 ---
@@ -590,7 +592,7 @@ node ./src/context-hygiene.mjs mark-notified --report "$REPORT" --notified "$STA
 
 ---
 
-## 14. 전체 테스트 검증 (148종) 및 관련 문서
+## 14. 전체 테스트 검증 (150종) 및 관련 문서
 
 ```bash
 npm test

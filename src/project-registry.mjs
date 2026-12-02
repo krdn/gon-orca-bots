@@ -51,20 +51,36 @@ const IGNORED_SCAN_DIRS = new Set([
   "coverage",
 ]);
 
-/** 금융 도메인 전용 `gon-stock03` 6봇 군단 주소 (`krdn/gon-stock03` 전용) */
-export const GON_STOCK03_FLEET_BOTS = Object.freeze({
-  orchestrator: "bot:gon-stock03-orchestrator",
-  core: "bot:gon-stock03-core",
-  ui: "bot:gon-stock03-ui",
-  reviewer: "bot:gon-stock03-reviewer",
+/**
+ * `krdn/gon-stock03` 장전·장후 정기 주식 작업 전용 봇 주소 (소유자 Q4 기준선 유지).
+ * - 평일 장전 브리핑·점검, 장후 시세 동기화·성과 평가 자동화는 이 전용 봇들이 유지한다.
+ * - 월요일 08:00 주간 구조 점검과 모든 개발·PR·리뷰·문서·의존성 작업은 공용 `dev-*` 군단이 전담한다.
+ */
+export const GON_STOCK03_REGULAR_OPS_BOTS = Object.freeze({
   ops: "bot:gon-stock03-ops",
+  analyst: "bot:gon-stock03-analyst",
+});
+
+/**
+ * `krdn/gon-stock03` 개발·PR·리뷰·문서·의존성 라우팅 봇 군단 주소 (소유자 Q4 기준선).
+ * - 개발·PR·리뷰·문서·의존성·주간 구조 점검은 공용 `dev-*` 군단(`ops` 개발 라우팅은 `bot:dev-core`)이 전담한다.
+ * - 장전·장후 정기 주식 작업 전용 봇(`gon-stock03-ops`, `gon-stock03-analyst`)은 `GON_STOCK03_REGULAR_OPS_BOTS` 및
+ *   `regularOps`·`analyst` 필드로 명확히 분리 보존한다(금융 KIS 잠금·Hard Gate 불변).
+ */
+export const GON_STOCK03_FLEET_BOTS = Object.freeze({
+  orchestrator: "bot:dev-orchestrator",
+  core: "bot:dev-core",
+  ui: "bot:dev-ui",
+  reviewer: "bot:dev-reviewer",
+  ops: "bot:dev-core",
+  regularOps: "bot:gon-stock03-ops",
   analyst: "bot:gon-stock03-analyst",
   optimizer: "bot:orca-optimizer",
   arbiter: "bot:decision-arbiter",
   factory: "bot:생성봇",
 });
 
-/** 비주식 모든 소프트웨어 프로젝트용 범용 중립 4봇 정예 군단 (`ops: null` → `dev-core` 자동 폴백) */
+/** 전 소프트웨어 프로젝트 공용 개발 4봇 정예 군단 (`ops: null` → `dev-core` 자동 폴백) */
 export const GENERIC_FLEET_BOTS = Object.freeze({
   orchestrator: "bot:dev-orchestrator",
   core: "bot:dev-core",

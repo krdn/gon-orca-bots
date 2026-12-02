@@ -18,22 +18,22 @@ description: 프로젝트별 역할 분담형 다중 봇(총괄·리뷰·CI/버�
 ```
 
 - 이미 동일 역할의 봇이 존재하면 중복 생성하지 않고 역할 조정이나 통합을 제안한다.
-  - **`gon-orca-bots v2.1.2` 범용 4봇 분리 원칙**: 금융 도메인(`gon-stock03-*` 6봇)과 비금융 범용 소프트웨어 군단(`dev-orchestrator · dev-core · dev-ui · dev-reviewer` 4봇, `ops: null → dev-core` 폴백)을 물리적으로 분리한다. 일반 웹·백엔드·CLI 프로젝트(TS/React, Rust/Cargo/Axum/SQLx, Docker)는 신규 봇을 중복 생성하지 않고 `dev-*` 범용 4봇 + `decision-arbiter` + `orca-optimizer`를 `--chat new` + `[<slug>]` 격리 세션으로 재사용하며, 신규 저장소 온보딩 시 공용 이벤트 자동화 3건의 저장소 ID 허용목록(`in=github:...`)에만 추가한다.
+  - **`gon-orca-bots v2.1.2` Q4 통합 개발 군단 원칙**: `krdn/gon-stock03`을 포함한 전 소프트웨어 프로젝트의 개발·PR·리뷰·문서·의존성·주간 구조 점검은 공용 개발 4봇(`dev-orchestrator · dev-core · dev-ui · dev-reviewer`, `ops` 개발 라우팅은 `dev-core`) + 공용 3봇(`decision-arbiter`, `orca-optimizer`, `생성봇`)으로 통합 운영한다(`krdn/gon-stock03`의 평일 장전·장후 정기 주식 작업만 전용 `gon-stock03-ops`·`gon-stock03-analyst`가 유지하며, `/tmp/gon-stock03-kis.lock` 및 실거래·4303/4304·SQLite 원장 Hard Gate를 불변 준수). 일반 웹·백엔드·CLI 프로젝트(TS/React, Rust/Cargo/Axum/SQLx, Docker)는 신규 봇을 중복 생성하지 않고 `dev-*` 공용 4봇을 `--chat new` + `[<slug>]` 격리 세션으로 재사용하며, 신규 저장소 온보딩 시 공용 이벤트 자동화 3건의 저장소 ID 허용목록(`in=github:...`)에 추가한다.
 - 대상 프로젝트의 `worktree` 식별자(`id:<repo-id>::<path>` 또는 `name:<displayName>`)를 확보한다.
   - 주의: 기존에 활성 에이전트가 열린 워크트리를 새 봇에 넘길 경우 소유자 의도를 확인한다.
 
-## 2단계: 역할별 다중 봇 토폴로지 및 순수 `Antigravity` (`Gemini 4 ↔ Claude 5.5` 이종 가문) 표준
+## 2단계: 역할별 다중 봇 토폴로지 및 `Gemini 4 ↔ Claude 5.5` 이종 가문 표준
 
-프로젝트 특성에 맞게 2-6개의 전문 봇 조합을 설계하고, 단일 런타임(`Antigravity`) 안에서 동일 모델 가문 자기 검증(Self-Review)과 단일 쿼터 풀 고갈을 동시에 막기 위해 **`Google Gemini 4` (공유 버킷) ↔ `Anthropic Claude 5.5` (독립 3P 버킷) 2원 가문 교차 체제**를 기본 적용한다.
+프로젝트 특성에 맞게 2-6개의 전문 봇 조합을 설계하고, 동일 모델 가문 자기 검증(Self-Review)과 단일 쿼터 풀 고갈을 동시에 막기 위해 총괄·구현·운영·분석은 **`Antigravity` `Google Gemini 4`**, 독립 교차 감사는 **로컬 Claude Code CLI (`--agent claude`)** 우선(Claude 쿼터 소진 시 Gemini 폴백 + 동일 가문 폴백 표기·Track A 가드 유지) 체제를 기본 적용한다.
 
 | 역할 | 권장 이름 예시 | 기본 에이전트 (`bot.json`) | 권장 모델 · 추론 수준 | 핵심 책임 및 교차 검증 규칙 |
 | --- | --- | --- | --- | --- |
 | 총괄 오케스트레이터 | `<proj>-orchestrator` | `Antigravity` | `Gemini 4 Neon (XHigh)` / 초대형 `Carbon (High)` / 평시 `Neon (High)` | Jev 1차 분류, 파일 소유권 조율, 고위험 PR `Track A` 회부 및 Hard Gate 관리 |
-| 코어 백엔드·CI | `<proj>-core` | `Antigravity` | 일반 `Neon (High/XHigh)` · 고위험 `Carbon (High)` · 초동 CI `Hydrogen (Medium)` | 백엔드·보안·원장 구현 및 CI 버그 수정 (`PR 오픈 감지`로 `Claude Sonnet/Opus 5.5`가 교차 감사) |
-| 프론트엔드·E2E | `<proj>-ui` | `Antigravity` | `Gemini 4 Neon (High)` / 대형 `Neon (XHigh)` / 단순 `Hydrogen (High)` | 화면·접근성 구현 및 브라우저 실측 (`Claude Sonnet/Opus 5.5`로 이종 가문 교차 감사) |
-| PR·보안 독립 감사 | `<proj>-reviewer` | `Antigravity` | 기동·문서 `Hydrogen (High)` + 일반 `Claude Sonnet 5.5 (High)` · 고위험 `Claude Opus 5.5 (High)` (`Claude` 작성물은 `Carbon/Neon` 반전) | **실제 작성 가문(`Gemini` ≠ `Claude`) 반전 원칙** 및 위험도 3단 분기 적용, `PR+head SHA` 중복 감사 억제 |
-| 운영·문서·드리프트 | `<proj>-ops` | `Antigravity` | 일상 `Hydrogen (Medium)` · 주간 `Hydrogen (High)` · 선행 설계 스펙 `Neon (XHigh)` / `Carbon (High)` | 장전·장후·주간 드리프트 점검, 문서 현행화, 이슈·의존성 트리아지 |
-| 도메인 분석·브리핑 | `<proj>-analyst` | `Antigravity` | 정기 `Gemini 4 Neon (High)` / 심층 `Neon (XHigh)` · `Carbon (High)` | 공식 데이터 원문 인용·반대 근거 대칭 분석 및 성과 리플레이 평가 |
+| 코어 백엔드·CI | `<proj>-core` | `Antigravity` | 일반 `Neon (High/XHigh)` · 고위험 `Carbon (High)` · 초동 CI `Hydrogen (Medium)` | 백엔드·보안·원장 구현, 문서·주간 구조 점검 및 CI 버그 수정 (`PR 오픈 감지`로 로컬 Claude CLI가 교차 감사) |
+| 프론트엔드·E2E | `<proj>-ui` | `Antigravity` | `Gemini 4 Neon (High)` / 대형 `Neon (XHigh)` / 단순 `Hydrogen (High)` | 화면·접근성 구현 및 브라우저 실측 (로컬 Claude CLI `Sonnet/Opus 5.5`로 이종 가문 교차 감사) |
+| PR·보안 독립 감사 | `<proj>-reviewer` | `Antigravity` (감사 워커: 로컬 `claude` 우선) | 기동·문서 `Hydrogen (High)` + 일반 로컬 `--agent claude --model claude-sonnet-5-5 --effort high` · 고위험 `claude-opus-5-5 --effort high` *(쿼터 소진 시 Gemini `Carbon/Neon XHigh` 폴백 · 동일 가문 폴백 표기 + Track A 가드 / `Claude` 작성물은 `Carbon/Neon XHigh` 반전)* | **실제 작성 가문(`Gemini` ≠ `Claude`) 반전 원칙** 및 위험도 3단 분기 적용, `PR+head SHA` 중복 감사 억제 |
+| 정기 운영 (특수 도메인) | `<proj>-ops` | `Antigravity` | 일상 `Hydrogen (Medium)` | 장전·장후 정기 주식 점검 및 결정론 시세 동기화 (`gon-stock03-ops` 유지) |
+| 도메인 분석·브리핑 | `<proj>-analyst` | `Antigravity` | 정기 `Gemini 4 Neon (High)` / 심층 `Neon (XHigh)` · `Carbon (High)` | 공식 데이터 원문 인용·반대 근거 대칭 분석 및 성과 리플레이 평가 (`gon-stock03-analyst` 유지) |
 
 - 모든 봇은 기본적으로 읽기·보고(`Never` 규칙)로 시작하며, 외부 변경(병합, 댓글 게시, 배포)은 소유자 승인 게이트를 명시하도록 안내한다.
 
