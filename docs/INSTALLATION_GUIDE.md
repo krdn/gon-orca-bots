@@ -9,7 +9,7 @@
 
 ## 1. 설치 아키텍처 및 설치 범위 선택
 
-`gon-orca-bots`는 외부 npm 패키지를 단 하나도 설치하지 않는(`dependencies: 0`) 순수 Node.js 표준 모듈 **17종**과 Orca 에이전트 설정 템플릿 10종으로 구성됩니다. 또한 모든 모듈과 설치 스크립트가 `os.homedir()`(`$HOME`)를 동적 인식하므로 계정명이 `gon`이 아닌 장비에서도 별도 수동 치환 없이 즉시 동작합니다.
+`gon-orca-bots`는 외부 npm 패키지를 단 하나도 설치하지 않는(`dependencies: 0`) 순수 Node.js 표준 모듈 **18종**과 Orca 에이전트 설정 템플릿 10종으로 구성됩니다. 또한 모든 모듈과 설치 스크립트가 `os.homedir()`(`$HOME`)를 동적 인식하므로 계정명이 `gon`이 아닌 장비에서도 별도 수동 치환 없이 즉시 동작합니다.
 
 ### 어떤 봇 세트를 설치해야 하나요?
 
@@ -25,7 +25,7 @@ flowchart TD
     Repo["~/orca/projects/gon-orca-bots\n(Git 원본 저장소 · scripts/install.mjs)"]
 
     subgraph LocalOpt["로컬 실행 런타임 (~/.local/opt)"]
-        StockOpt["~/.local/opt/gon-stock03-bot/\n(17종 .mjs 실행 모듈 + profiles/)"]
+        StockOpt["~/.local/opt/gon-stock03-bot/\n(18종 .mjs 실행 모듈 + profiles/)"]
         NeutralLink["~/.local/opt/gon-orca-bots\n(중립 심볼릭 링크 -> gon-stock03-bot)"]
         ArbiterOpt["~/.local/opt/decision-arbiter/\n(위원회 8종 .mjs 모듈 + SOUL.template.md)"]
     end
@@ -79,7 +79,7 @@ mkdir -p ~/orca/projects
 git clone https://github.com/krdn/gon-orca-bots.git ~/orca/projects/gon-orca-bots
 cd ~/orca/projects/gon-orca-bots
 
-# 1) 전체 단위·통합·보안·부트스트랩·문서 정합성 테스트 검증 (97종 전항목 PASS 확인)
+# 1) 전체 단위·통합·보안·부트스트랩·문서 정합성 테스트 검증 (148종 전항목 PASS 확인)
 npm test
 
 # 2) ~/.local/opt 런타임 모듈·심볼릭 링크 및 전역 스킬 자동 설치
@@ -87,7 +87,7 @@ npm run install:system
 ```
 
 실행 즉시 아래 항목이 현재 `$HOME` 경로에 맞춰 멱등(Idempotent)하게 구성됩니다:
-- `~/.local/opt/gon-stock03-bot/*.mjs` (17종 실행 권한 `755` 부여) 및 `profiles/*.json`
+- `~/.local/opt/gon-stock03-bot/*.mjs` (18종 실행 권한 `755` 부여) 및 `profiles/*.json`
 - `~/.local/opt/gon-orca-bots` → `~/.local/opt/gon-stock03-bot` 중립 심볼릭 링크
 - `~/.local/opt/decision-arbiter/*.mjs` (위원회 8종 모듈 + `SOUL.template.md`)
 - `~/.agents/skills/gon-orca-bots/SKILL.md` (`$HOME` 자동 치환본)

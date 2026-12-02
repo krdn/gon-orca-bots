@@ -1,6 +1,6 @@
 # CLI 및 프로그래밍 API 상세 레퍼런스 (`CLI_AND_API_REFERENCE.md`)
 
-`gon-orca-bots` (`v2.1.2`, 중립 배포 경로 `~/.local/opt/gon-orca-bots`)의 `src/` 디렉터리에 포함된 **17개 실행 모듈**은 모두 **독립 실행 가능한 CLI 도구(`package.json` `bin` 15종 + 보조 CLI/코어 라이브러리 3종 `rsi-guard`·`rsi-exec`·`rsi-program`, 심볼릭 링크 `realpathSync` 호환)**이자 **다른 스크립트에서 `import`하여 사용할 수 있는 표준 Node.js ESM 모듈**입니다.
+`gon-orca-bots` (`v2.1.2`, 중립 배포 경로 `~/.local/opt/gon-orca-bots`)의 `src/` 디렉터리에 포함된 **18개 실행 모듈**은 모두 **독립 실행 가능한 CLI 도구(`package.json` `bin` 16개 + 보조 CLI/코어 라이브러리 3종 `rsi-guard`·`rsi-exec`·`rsi-program`, 심볼릭 링크 `realpathSync` 호환)**이자 **다른 스크립트에서 `import`하여 사용할 수 있는 표준 Node.js ESM 모듈**입니다.
 
 - 요구 런타임: **Node.js `>= 20.0.0`** (외부 npm 패키지 의존성 **0개** — 순수 Node 내장 모듈만 사용)
 - 선택 런타임: TypeSafe Jev CLI (`~/.local/bin/jev`, 미설치 환경에서도 `project-registry`, PR 경로 결정론 분기, `universal-eval`, `advisoryOnly` 게이트·원장 캐시, `token-audit`, `post-close-sync`는 단독 동작)
@@ -24,6 +24,7 @@
 10. [`post-close-sync.mjs` — `gon-stock03` 장후 시세·마스터 결정론 동기화 헬퍼](#10-post-close-syncmjs--gon-stock03-장후-시세마스터-결정론-동기화-헬퍼)
 11. [`rsi-runner.mjs` (및 `rsi-guard` · `rsi-exec` · `rsi-program`) — 샌드박스 무인 RSI 드라이버 & 계통 원장 v2](#11-rsi-runnermjs--샌드박스-무인-rsi-드라이버--계통-원장-v2)
 12. [`rsi-reflect.mjs` — 0-토큰 실패 부검 클러스터링 · 격리 Holdout 대기열 · 압축 게이트](#12-rsi-reflectmjs--0-토큰-실패-부검-클러스터링--격리-holdout-대기열--압축-게이트)
+13. [`context-hygiene.mjs` — 0-토큰 컨텍스트 모순 탐지 · 로컬 교체안 · 라벨링 큐 · 일일 게이트](#13-context-hygienemjs--0-토큰-컨텍스트-모순-탐지--로컬-교체안--라벨링-큐--일일-게이트)
 
 ---
 
@@ -555,7 +556,41 @@ node ./src/rsi-reflect.mjs check-budget \
 
 ---
 
-## 13. 전체 테스트 검증 (97종) 및 관련 문서
+## 13. `context-hygiene.mjs` — 0-토큰 컨텍스트 모순 탐지 · 로컬 교체안 · 라벨링 큐 · 일일 게이트
+
+`SOUL.md`·`MEMORY.md`·`SKILL.md`·절차 노트·라우팅 프로필·정적 `.mjs` 기본값·템플릿·열린 Item·`claude-mem` SQLite를 읽기 전용으로 점검해 `CH001`~`CH009` 및 `CM001`~`CM003` 모순·오염을 탐지한다. 쓰기 출력은 `~/.local/state/gon-orca-bots/context-hygiene/` 감옥(`0700`/`0600`, 덮어쓰기·심볼릭 링크 거부)으로 엄격 제한하며 `apply`·`delete`·`forget`은 구현하지 않는다.
+
+### 13.1 CLI 사용법
+
+```bash
+STATE="$HOME/.local/state/gon-orca-bots/context-hygiene"
+AS_OF="$(date -Iseconds)"
+REPORT="$STATE/reports/scan-$(date +%Y%m%dT%H%M%S%z).json"
+
+# 1) 전체 스캔 (종료 코드: 0=정상/info, 1=warning/high, 2=오류/필수소스실패, 3=critical; --out 지정 시 stdout은 축약 요약)
+node ./src/context-hygiene.mjs scan --as-of "$AS_OF" --out "$REPORT" --compact
+
+# 2) 로컬 교체안 번들 생성 (originals/ · proposal.json · REVIEW.md, 원본 불변; 사용자 정책 사용 시 --policy 동일 지정)
+node ./src/context-hygiene.mjs propose --report "$REPORT" --out-dir "$STATE/proposals" --compact
+
+# 3) 라벨링 큐 JSONL 내보내기 (경로 독립 레이어 검증·전역/네이티브/claude-mem 차단·고위험 비밀 제외·시크릿 레닥션)
+node ./src/context-hygiene.mjs export-labeling-queue --report "$REPORT" --out "$STATE/queues/q.jsonl" --max 200 --compact
+
+# 4) 일일 Orca precheck 게이트 (0=새 critical/오류로 실행, 1=새 critical 없음 건너뜀)
+node ./src/context-hygiene.mjs gate --as-of "$AS_OF" --compact
+
+# 5) 알림 완료 기록 및 해소 항목 정리 (파일명 notified.json 고정, context-hygiene-notified/1)
+node ./src/context-hygiene.mjs mark-notified --report "$REPORT" --notified "$STATE/notified.json" --fingerprint "<critical-sha256>" --compact
+node ./src/context-hygiene.mjs mark-notified --report "$REPORT" --notified "$STATE/notified.json" --prune --compact
+```
+
+### 13.2 주요 Export
+- `DEFAULT_POLICY`, `REPORT_SCHEMA`, `PROPOSAL_SCHEMA`, `LABEL_SCHEMA`, `GATE_SCHEMA`, `NOTIFIED_SCHEMA`, `collectSources`, `scanDocuments`, `scanClaudeMem`, `buildReport`, `buildProposals`, `exportLabelingQueue`, `evaluateGate`, `markNotified`, `main`.
+- 상세 규칙·가드·경로 감옥·2단계 조건부 RSI 계약은 **[`docs/plans/context-hygiene-spec.md`](./plans/context-hygiene-spec.md)** 및 **[`docs/intent/context-hygiene.md`](./intent/context-hygiene.md)**를 참조하세요.
+
+---
+
+## 14. 전체 테스트 검증 (148종) 및 관련 문서
 
 ```bash
 npm test
