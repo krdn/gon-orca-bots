@@ -5,10 +5,10 @@
 > [!NOTE]
 > **새로운 PC·서버에 프레임워크와 7개 기본 봇을 처음부터 설치하려는 경우**에는 **[`docs/INSTALLATION_GUIDE.md`](./INSTALLATION_GUIDE.md)**의 **원클릭 자동 부트스트랩 설치 가이드**를 먼저 진행하세요.
 
-> **[v2.1 기본 권장: 범용 `dev-*` 4봇 군단 즉시 온보딩 (신규 봇·프로파일 생성 0개)]**
-> `v2.1`부터는 금융 전용 군단(`gon-stock03-*` 6봇)과 분리된 **비금융 전 프로젝트 전용 중립 4봇(`dev-orchestrator · dev-core · dev-ui · dev-reviewer`, `ops: null → dev-core` 폴백)** + 공용 3봇(`생성봇 · decision-arbiter · orca-optimizer`)이 상시 준비되어 있습니다.
+> **[v2.1.2 기본 권장: Q4 공용 `dev-*` 4봇 군단 즉시 온보딩 (신규 봇·프로파일 생성 0개)]**
+> `v2.1.2` Q4 기준선에 따라 `krdn/gon-stock03`의 개발·PR·리뷰·문서·의존성·주간 구조 점검까지 포함한 **전 소프트웨어 프로젝트 공용 개발 4봇(`dev-orchestrator · dev-core · dev-ui · dev-reviewer`, `ops` 개발 라우팅 → `dev-core`)** + 공용 3봇(`생성봇 · decision-arbiter · orca-optimizer`)이 상시 준비되어 있습니다(`gon-stock03` 평일 장전·장후 정기 주식 작업만 전용 `gon-stock03-ops`·`gon-stock03-analyst`가 유지).
 > 1. **즉시 개발 시작**: `orca repo list`에 저장소를 등록한 뒤 **`bot:dev-orchestrator`** 채팅에 프로젝트 이름(또는 저장소 경로)과 요구사항을 입력하면 `project-registry.mjs`가 TS/React·Rust(`Cargo`/Axum/SQLx)·Docker 매니페스트를 무실행 자동 스캔하고 `[<slug>]` 전용 세션과 격리 자식 워크트리로 분배합니다.
-> 2. **GitHub 자동화 연결 (선택, 10초)**: 원격 GitHub 저장소에서 PR 오픈·CI 실패·보안 경보 자동 감지를 켜려면 **`bot:생성봇`**에게 *"새 저장소 `<owner/repo>`를 범용 자동화 3건(`7a662075`, `e7f08ce9`, `2138179c`) 허용목록에 추가해줘"*라고 한 줄만 지시하면 `gon-stock03`과 이중 발화 없이 즉시 연동됩니다.
+> 2. **GitHub 자동화 연결 (선택, 10초)**: 원격 GitHub 저장소에서 PR 오픈·CI 실패·보안 경보 자동 감지를 켜려면 **`bot:생성봇`**에게 *"새 저장소 `<owner/repo>`를 범용 자동화 3건(`7a662075`, `e7f08ce9`, `2138179c`) 허용목록에 추가해줘"*라고 한 줄만 지시하면 이중 발화 없이 즉시 연동됩니다.
 
 ---
 
@@ -125,7 +125,7 @@ orca automations create --bot billing-portal-ops \
    - 담당 봇은 메인 브랜치를 절대 건드리지 않고 `--worktree new-child`에서 테스트 통과 후 **초안(Draft) PR**을 엽니다.
    - PR 본문 최상단에 `Author-Agent: antigravity|gemini-4-neon-high` (고위험 시 `antigravity|gemini-4-carbon-high`) 및 `Orchestrator-Item: #12`를 기입하며, **수동 리뷰 요청 메시지는 보내지 않습니다.**
 3. **자동 이종 가문 반전 감사 (`reviewer`)**:
-   - `PR 오픈 감지` 자동화가 깨어나 `Gemini 4` 작성물은 일반 백엔드·UI `Claude Sonnet 5.5 (High)` · 고위험/대형 설계 `Claude Opus 5.5 (High)` · 순수 문서 `Gemini 4 Hydrogen (Medium)`이, `Claude 5.5` 폴백 작성물은 `Gemini 4 Carbon (High)` / `Neon (High)`이 교차 감사한 뒤 총괄 `--item 12`에 `PASS` / `REQUEST_CHANGES` 판정을 1회 남깁니다.
+   - `PR 오픈 감지` 자동화가 깨어나 `Gemini 4` 작성물은 일반 백엔드·UI 로컬 `Claude Sonnet 5.5 (High)` · 고위험/대형 설계 로컬 `Claude Opus 5.5 (High)` · 순수 문서 `Gemini 4 Hydrogen (Medium)`이, `Claude 5.5` 폴백 작성물은 `Gemini 4 Carbon (High)` / 일반 `Neon (XHigh)`이 교차 감사한 뒤 총괄 `--item 12`에 `PASS` / `REQUEST_CHANGES` 판정을 1회 남깁니다.
 4. **최종 승인 요청 (`orchestrator` → 소유자)**:
    - 일반 PR은 즉시 Orca `Needs you` 카드로 소유자 병합 승인을 요청하고, 고위험(`criticalDomainKey` · `argonDesignAudit` · CI/보안 설정 변경) PR은 **시나리오 B(`Track A`)**를 거친 뒤 올립니다.
 
@@ -201,7 +201,7 @@ node ./src/taste-ledger.mjs export-jev \
 ```bash
 # 1) 반드시 메인 체크아웃이 아닌 링크된 격리 자식 워크트리(rsi/* 브랜치) 생성
 orca worktree create \
-  --repo name:<대상저장소명> \
+  --repo "name:<대상저장소명>" \
   --name rsi-tune-weights \
   --branch rsi/tune-weights \
   --base-branch origin/main \
@@ -209,19 +209,19 @@ orca worktree create \
 
 # 2) 신뢰 커밋의 program.md(rsi-program/1, subject+scorer 2단계 분리 필수)로 사전 점검 후 실행
 node ~/.local/opt/gon-orca-bots/rsi-runner.mjs run \
-  --worktree /home/gon/orca/workspaces/<대상저장소명>/rsi-tune-weights \
+  --worktree "$HOME/orca/workspaces/<대상저장소명>/rsi-tune-weights" \
   --program-ref HEAD:examples/rsi/program.example.md \
-  --holdout-dir ~/.local/state/gon-orca-bots/sealed/<프로젝트>-holdout \
+  --holdout-dir "$HOME/.local/state/gon-orca-bots/sealed/<프로젝트>-holdout" \
   --dry-run --compact
 
 # 3) 본 실행(--dry-run 제거) 완료 후 잠금·원장 v2·패치 무결성 검증 및 3줄 성적표 생성
-node ~/.local/opt/gon-orca-bots/rsi-runner.mjs verify --run-dir ~/.local/state/gon-orca-bots/rsi/<runId>
-node ~/.local/opt/gon-orca-bots/rsi-runner.mjs digest --run-dir ~/.local/state/gon-orca-bots/rsi/<runId>
+node ~/.local/opt/gon-orca-bots/rsi-runner.mjs verify --run-dir "$HOME/.local/state/gon-orca-bots/rsi/<runId>"
+node ~/.local/opt/gon-orca-bots/rsi-runner.mjs digest --run-dir "$HOME/.local/state/gon-orca-bots/rsi/<runId>"
 
 # 4) 주간 0-토큰 실패 부검 및 스킬 패치 압축 게이트(check-budget) 검증
 node ~/.local/opt/gon-orca-bots/rsi-reflect.mjs summarize \
   --as-of 2026-12-01T09:00:00+09:00 \
-  --project <owner/repo> \
+  --project "<owner/repo>" \
   --decisions-dir ~/.orca/bots/decision-arbiter/memory/decisions \
   --taste-ledger ~/.orca/bots/decision-arbiter/memory/taste-ledger.jsonl \
   --rsi-dir ~/.local/state/gon-orca-bots/rsi \
@@ -249,6 +249,7 @@ node ~/.local/opt/gon-orca-bots/rsi-reflect.mjs summarize \
 
 | 한도 도달 버킷 | 대상 작업 | 안전한 폴백 전환 경로 | 금지 행위 |
 | --- | --- | --- | --- |
-| **`Claude & GPT` 3P 버킷 (`5h`/`weekly`)** | 고위험 PR 감사 · `Panelist B` | 1차 동일 3P 내 **`antigravity / claude-sonnet-5-5-high`** → 3P 완전 소진 시 한도 리셋 대기 또는 소유자 명시 승인 하에 `Track A` 강화 수동 검토 | `Gemini 4` 작성 PR을 `Gemini 4`가 자가 `PASS` |
+| **로컬 `Claude Code CLI` 쿼터 소진** | PR 독립 교차 감사 (`dev-reviewer`) | 작성 서브모델 반전(`Carbon ↔ Neon`): 고위험 `Carbon` 작성 → **`--agent antigravity --model gemini-4-neon-xhigh --effort xhigh`**, 일반/대형 `Neon` 작성 → **`gemini-4-carbon-high --effort high`** 폴백 — 작성자가 Gemini 계열이면 판정문에 **"동일 가문 폴백 감사"**를 명시하고 `Track A` / 소유자 확인 가드(`requiresTrackAOnFallback`, `requiresOwnerConfirmationOnFallback`)를 유지 | 동일 모델 자가 감사 · 폴백 표기/가드 없이 동일 가문 자가 `PASS` |
+| **`Claude & GPT` 3P 버킷 (`5h`/`weekly`)** | `decision-arbiter` `Panelist B` | 1차 동일 3P 내 **`antigravity / claude-sonnet-5-5-high`** → 3P 완전 소진 시 한도 리셋 대기 또는 소유자 명시 승인 하에 `Track A` 강화 수동 검토 | `decision-gate.mjs` 패널 임의 변경·자가 `PASS` |
 | **`Gemini` 공유 버킷 (`5h`/`weekly`)** | 총괄 · 일반 구현 · UI | 1차 **`gemini-4-neon-high`** → **`gemini-4-hydrogen-high`** | `Orchestrator (...)` 이원화 모드 강등 |
-| **`Gemini` 공유 버킷 (`5h`/`weekly`)** | 고위험 백엔드·원장 구현 | 한도 해제 대기 또는 소유자 확인 후 3P 버킷 **`antigravity / claude-opus-5-5-high`** / **`claude-sonnet-5-5-high`** 대체 구현 → **감사는 반드시 `Gemini 4 Carbon/Neon` 반전** | 대체 구현 직후 `Claude 5.5` 가문이 자가 감사 |
+| **`Gemini` 공유 버킷 (`5h`/`weekly`)** | 고위험 백엔드·원장 구현 | 한도 해제 대기 또는 소유자 확인 후 3P 버킷 **`antigravity / claude-opus-5-5-high`** / **`claude-sonnet-5-5-high`** 대체 구현 → **감사는 반드시 `Gemini 4 Carbon/Neon XHigh` 반전** | 대체 구현 직후 `Claude 5.5` 가문이 자가 감사 |

@@ -12,13 +12,13 @@
 flowchart TB
     Owner["👤 소유자 (Human on the Loop)\n최종 main 병합 승인 · 패널 불일치(DISAGREE_2) 결정 · 5% Taste 피드백"]
 
-    subgraph Bots["🤖 gon-stock03 6봇 + 공용 위원회 생태계 (순수 Antigravity 단일 런타임)"]
-        Orch["bot:gon-stock03-orchestrator\n(Gemini 4 Neon XHigh 주력 / 초대형 Carbon High · 총괄 조율)"]
+    subgraph Bots["🤖 Q4 기준선: 공용 dev-* 4봇(개발·PR·리뷰·주간점검) + 금융 정기 2봇 + 공용 위원회"]
+        Orch["bot:dev-orchestrator\n(Gemini 4 Neon XHigh 주력 / 초대형 Carbon High · 총괄 조율)"]
         Arb["bot:decision-arbiter\n(Hydrogen High 본체 · Phase 3 Delegated · Gemini 4 Carbon/Neon XHigh × Claude Opus/Sonnet 5.5 블라인드 심사)"]
-        Core["bot:gon-stock03-core\n(Gemini 4 Neon High/XHigh · 고위험 Carbon High · 백엔드/KIS/원장/CI)"]
-        UI["bot:gon-stock03-ui\n(Gemini 4 Neon High · 16화면/E2E/브라우저 실측)"]
-        Rev["bot:gon-stock03-reviewer\n(기동·문서 Hydrogen · 일반 Claude Sonnet 5.5 · 고위험 Claude Opus 5.5 · 작성 가문 반전 정적 감사)"]
-        Ops["bot:gon-stock03-ops\n(Gemini 4 Hydrogen Medium/High · 장전 점검/post-close-sync/드리프트)"]
+        Core["bot:dev-core\n(Gemini 4 Neon High/XHigh · 고위험 Carbon High · 백엔드/KIS/원장/CI/월 08:00 주간 점검)"]
+        UI["bot:dev-ui\n(Gemini 4 Neon High · 16화면/E2E/브라우저 실측)"]
+        Rev["bot:dev-reviewer\n(기동·문서 Hydrogen · 로컬 Claude CLI Sonnet/Opus 5.5 우선 · 쿼터 소진 시 Gemini 폴백)"]
+        Ops["bot:gon-stock03-ops\n(Gemini 4 Hydrogen Medium · 08:30 장전 점검 / 15:40 post-close-sync)"]
         Ana["bot:gon-stock03-analyst\n(정기 Neon High · 심층 Neon XHigh/Carbon High · 08:15 장전 브리핑 / 15:45 장후 평가)"]
     end
 
@@ -45,40 +45,40 @@ flowchart TB
 | 영역 | 런타임 경로 / 대상 봇 | 핵심 역할 및 안전 경계 |
 | --- | --- | --- |
 | **트리아지 프로파일** | [`profiles/gon-stock03.json`](../profiles/gon-stock03.json) · [`src/triage-router.mjs`](../src/triage-router.mjs) | `kis_order_ledger` 고위험 경로 자동 감지·`singleKisSessionLock: true` 강제, `Dockerfile`/`.github/actions/*` 미분류 파일 `backend_general` Fail-Safe 격상, rename 전후 경로 검사, `planDocOnlyDesignAudit` 구분 및 `--compact` 출력 |
-| **읽기 전용 정적 감사** | `bot:gon-stock03-reviewer` | `--worktree current` 읽기 전용 환경에서 고정 OID diff·원문 조회와 GitHub CI 체크 대조만 수행(로컬 `npm ci`·빌드·전체 테스트·E2E 재실행 금지로 토큰·시간 절감) |
+| **읽기 전용 정적 감사** | `bot:dev-reviewer` | `--worktree current` 읽기 전용 환경에서 로컬 Claude Code CLI(`--agent claude`) 우선·쿼터 소진 시 Gemini 폴백(동일 가문 폴백 표기 및 Track A 가드)으로 고정 OID diff·원문 조회와 GitHub CI 체크 대조만 수행(로컬 중복 빌드·E2E 금지) |
 | **도메인 평가 어댑터** | [`src/gon-stock03-eval.mjs`](../src/gon-stock03-eval.mjs) | 장전 브리핑(`briefing`)과 `morning-replay.ts`(`replay`) 결과를 `0.00 ~ 100.00` 연속 스칼라 점수와 최약점(`lowestComponents`)으로 변환 |
 | **RSI 안전 울타리** | [`profiles/gon-stock03-rsi.json`](../profiles/gon-stock03-rsi.json) | 최대 6회·15분·연속 3회 미개선 중단(`Budget Fence`), **`server/kis.ts` · `paper.ts` · `store.ts` · `.secrets` · `tests/` 영구 수정 차단(`Scope Fence`)** |
 | **HOTL 자율 위임 & 멱등 캐시** | `bot:decision-arbiter` · [`src/decision-gate.mjs`](../src/decision-gate.mjs) · [`src/arbiter-eval.mjs`](../src/arbiter-eval.mjs) | • **`TIER_0`/`TIER_1`**: 만장일치 시 Draft PR·교차 감사까지 자율 주행 (`planDocOnlyDesignAudit` + 선행 원장 승인 시 중복 패널 생략)<br>• **`Track A`(`TIER_2`)**: `advisoryOnly` PR 식별자 필수 가드 + `--ledger` 기반 `patchId`/`headSha` 멱등 캐시(`CACHED_ADVISORY_LOCKED`), `arbiter-eval.mjs --append-log --compact`로 월별 원장 자동 기록 |
-| **정기 자동화 · 장후 동기화 · 0-토큰 감사** | `gon-stock03-analyst` (`08:15`/`15:45`)<br>`gon-stock03-ops` (`08:30`/`15:40`/월 `08:00`) | [`automation-precheck.mjs`](../src/automation-precheck.mjs)로 휴장일·무변경 스킵, `15:40` 장후 동기화는 [`post-close-sync.mjs`](../src/post-close-sync.mjs) 단일 호출로 압축(단발 `4304_DOWN` 비에스컬레이션, 연속 2거래일 이상만 총괄 보고), [`token-audit.mjs`](../src/token-audit.mjs)로 0-토큰 실효 비용·위생 상시 감사 |
+| **정기 자동화 · 장후 동기화 · 주간 구조 점검** | `gon-stock03-analyst` (`08:15`/`15:45`)<br>`gon-stock03-ops` (`08:30`/`15:40`)<br>`dev-core` (월 `08:00` 이관) | [`automation-precheck.mjs`](../src/automation-precheck.mjs)로 휴장일·무변경 스킵, `15:40` 장후 동기화는 [`post-close-sync.mjs`](../src/post-close-sync.mjs) 단일 호출로 압축(단발 `4304_DOWN` 비에스컬레이션, 연속 2거래일 이상만 총괄 보고), [`token-audit.mjs`](../src/token-audit.mjs)로 0-토큰 실효 비용·위생 상시 감사 |
 
-### 1.1 `gon-stock03` 6봇 + 공용 위원회 · 8개 자동화 최신 모델 운영 매트릭스
+### 1.1 `gon-stock03` Q4 역할 분담(공용 `dev-*` + 정기 전용 2봇) · 공용 위원회 · 8개 자동화 최신 모델 매트릭스
 
-순수 `Antigravity` 단일 런타임(`Google Gemini 4` ↔ `Anthropic Claude 5.5` 2원 가문 · 2원 독립 쿼터 풀) 기준으로 일원화한 운영 모델 구성표입니다(현역 19종 카탈로그·벤치마크·폴백 체인은 **[`docs/MODEL_SELECTION_GUIDE.md`](./MODEL_SELECTION_GUIDE.md)** 참조).
+소유자 Q4 확정 기준선에 따라 `krdn/gon-stock03`의 개발·PR·리뷰·문서·의존성·월요일 주간 구조 점검(`4865af35` → `dev-core` 이관 완료)은 공용 `dev-*` 군단이 전담하고, 평일 장전·장후 정기 주식 작업은 전용 `gon-stock03-ops`·`gon-stock03-analyst`가 유지합니다(단일 KIS 잠금 `/tmp/gon-stock03-kis.lock` 및 실거래/모의·4303/4304·SQLite 원장 Hard Gate 100% 불변; 상세는 **[`docs/MODEL_SELECTION_GUIDE.md`](./MODEL_SELECTION_GUIDE.md)** 참조).
 
-#### 전용 6봇 + 공용 `decision-arbiter` 모델 배치
+#### 공용 개발 4봇 + 금융 정기 2봇 + 공용 `decision-arbiter` 모델 배치
 
 | 봇 이름 | 기본 에이전트 | 주력 모델 · 추론 수준 | 상황별 승격 · 경량화 · 안전 폴백 |
 | --- | :---: | --- | --- |
-| `gon-stock03-orchestrator` | `Antigravity` | **`Gemini 4 Neon (XHigh)`** | 초대형 마이그레이션·복합 장애 `Carbon (High)` · 단순 트리아지 `Neon (High)` / `Hydrogen (High)` (단일 모델 유지) |
-| `gon-stock03-core` | `Antigravity` | 일반 **`Gemini 4 Neon (High)`** · 복합 **`Neon (XHigh)`** | 고위험 KIS·원장·보안 **`Carbon (High)`** · 초동 CI 판별 `Hydrogen (Medium)` · Gemini 한도 시 소유자 확인 후 `Claude Sonnet/Opus 5.5` 대체(감사는 `Carbon/Neon` 반전) |
-| `gon-stock03-ui` | `Antigravity` | **`Gemini 4 Neon (High)`** | 다중 화면 대형 리팩터링 `Neon (XHigh)` · 단순 문구/스타일 `Hydrogen (High)` |
-| `gon-stock03-reviewer` | `Antigravity` | 기동·문서 `Hydrogen (High/Medium)` + **이종 가문 3단 분기** | • `Gemini` 일반 백엔드·UI PR: **`Claude Sonnet 5.5 (High)`**<br>• `Gemini` 고위험 KIS·원장·보안·대형 설계 PR: **`Claude Opus 5.5 (High)`** *(3P 한도 시 `Sonnet 5.5 High`)*<br>• 순수 문서 PR: **`Gemini 4 Hydrogen (Medium)`**<br>• `Claude` 폴백 작성 PR: **`Gemini 4 Carbon (High)`** / 일반 **`Neon (High)`** 반전 감사 |
-| `gon-stock03-ops` | `Antigravity` | **`Gemini 4 Hydrogen (Medium)`** | 주간 구조 드리프트 `Hydrogen (High)` · 선행 설계 스펙(`docs/plans/*`) **`Neon (XHigh)`** / **`Carbon (High)`** |
-| `gon-stock03-analyst` | `Antigravity` | **`Gemini 4 Neon (High)`** | 거시·공시 심층·`morning-replay` `Neon (XHigh)` · 복합 수리/인과 추론 `Carbon (High)` |
-| `decision-arbiter` *(공용)* | `Antigravity` | 본체 **`Gemini 4 Hydrogen (High)`** | Panelist A (`Google` 공유 버킷): 고위험·`Track A` **`Carbon (High)`** / 표준 `TIER_1` **`Neon (XHigh)`**<br>Panelist B (`Anthropic` 3P 버킷): 고위험·`Track A` **`Claude Opus 5.5 (High)`** / 일반·폴백 **`Claude Sonnet 5.5 (High)`** |
+| `dev-orchestrator` | `Antigravity` | **`Gemini 4 Neon (XHigh)`** | 초대형 마이그레이션·복합 장애 `Carbon (High)` · 단순 트리아지 `Neon (High)` / `Hydrogen (High)` (`gon-stock03` 개발·PR·리뷰 총괄) |
+| `dev-core` | `Antigravity` | 일반 **`Gemini 4 Neon (High)`** · 복합 **`Neon (XHigh)`** | 고위험 KIS·원장·보안 **`Carbon (High)`** · 초동 CI `Hydrogen (Medium)` · 월 `08:00` 주간 구조 점검(`4865af35` 이관) · 단일 KIS 잠금(`/tmp/gon-stock03-kis.lock`) 준수 |
+| `dev-ui` | `Antigravity` | **`Gemini 4 Neon (High)`** | 다중 화면 대형 리팩터링 `Neon (XHigh)` · 단순 문구/스타일 `Hydrogen (High)` |
+| `dev-reviewer` | `Antigravity` *(감사 워커: 로컬 `claude` 우선)* | 기동·문서 `Hydrogen (High/Medium)` + **로컬 Claude CLI 3단 분기** | • `Gemini` 일반 백엔드·UI PR: 로컬 **`--agent claude --model claude-sonnet-5-5 --effort high`** *(쿼터 소진 시 서브모델 반전 `--agent antigravity --model gemini-4-carbon-high --effort high` 폴백 · 동일 가문 폴백 표기 + 소유자 확인 가드)*<br>• `Gemini` 고위험 KIS·원장·보안·대형 설계 PR: 로컬 **`--agent claude --model claude-opus-5-5 --effort high`** *(쿼터 소진 시 서브모델 반전 `--agent antigravity --model gemini-4-neon-xhigh --effort xhigh` [`Neon` 작성 대형 설계는 `gemini-4-carbon-high`] 폴백 · 동일 가문 폴백 표기 + Track A/소유자 확인 가드)*<br>• 순수 문서 PR: **`Gemini 4 Hydrogen (High/Medium)`**<br>• `Claude` 폴백 작성 PR: **`Gemini 4 Carbon (High)`** / 일반 **`Neon (XHigh)`** 반전 감사 |
+| `gon-stock03-ops` | `Antigravity` | **`Gemini 4 Hydrogen (Medium)`** | 평일 `08:30` 장전 점검 · `15:40` `post-close-sync` 장후 시세 동기화 전담 유지 |
+| `gon-stock03-analyst` | `Antigravity` | **`Gemini 4 Neon (High)`** | 평일 `08:15` 장전 브리핑 · `15:45` 장후 마감/성과 평가 · 거시·공시 심층·`morning-replay` `Neon (XHigh)` / `Carbon (High)` 유지 |
+| `decision-arbiter` *(공용)* | `Antigravity` | 본체 **`Gemini 4 Hydrogen (High)`** | Panelist A (`Google` 공유 버킷): 고위험·`Track A` **`Carbon (High)`** / 표준 `TIER_1` **`Neon (XHigh)`**<br>Panelist B (`Anthropic` 3P 버킷): 고위험·`Track A` **`Claude Opus 5.5 (High)`** / 일반·폴백 **`Claude Sonnet 5.5 (High)`** *(패널 불변)* |
 
 #### 8개 자동화(이벤트 3종 · 스케줄 5종) 런치 모델 및 `precheck` 현황
 
 | 자동화 이름 | 트리거 (이벤트 / KST 스케줄) | 대상 봇 | 런치 에이전트 · 모델 | `precheck` 사전 검사 |
 | --- | --- | --- | --- | --- |
-| `gon-stock03 PR 오픈 감지` | Event: `github.pr_opened` (owner) | `reviewer` | `antigravity` · `gemini-4-hydrogen-high` *(본체 분기 후 `Claude Sonnet/Opus 5.5` 워커 기동)* | 없음 *(유일한 최초 감사 트리거)* |
-| `gon-stock03 보안 경보 감시` | Event: `github.security_alert` | `reviewer` | `antigravity` · `gemini-4-hydrogen-high` | 없음 *(기존 Item 중복 시 `NO_REPLY`)* |
-| `gon-stock03 CI 실패 감시` | Event: `github.ci_failed` | `core` | `antigravity` · `gemini-4-hydrogen-medium` | 없음 *(`watch-pr` 중복 위임 차단)* |
-| `gon-stock03 주간 구조·산출물 점검` | 매주 월 `08:00` | `ops` | `antigravity` · `gemini-4-hydrogen-high` | `automation-precheck.mjs --mode weekly-ops-drift` *(15s)* |
-| `gon-stock03 평일 장전 시장·공시 브리핑` | 평일 `08:15` | `analyst` | `antigravity` · `gemini-4-neon-high` | `automation-precheck.mjs --mode krx-trading-day` *(15s)* |
-| `gon-stock03 평일 장전 점검` | 평일 `08:30` | `ops` | `antigravity` · `gemini-4-hydrogen-medium` | `automation-precheck.mjs --mode krx-trading-day` *(15s)* |
-| `gon-stock03 평일 장후 시세 동기화` | 평일 `15:40` | `ops` | `antigravity` · `gemini-4-hydrogen-medium` | `automation-precheck.mjs --mode krx-trading-day` *(60s)* |
-| `gon-stock03 평일 장후 마감·성과 평가` | 평일 `15:45` | `analyst` | `antigravity` · `gemini-4-neon-high` | `automation-precheck.mjs --mode krx-trading-day` *(15s)* |
+| `범용 프로젝트 PR 오픈 감지` (`gon-stock03` 포함) | Event: `github.pr_opened` | `dev-reviewer` | `antigravity` · `gemini-4-hydrogen-high` *(본체 분기 후 로컬 `claude` `Sonnet/Opus 5.5` 워커 기동 · 쿼터 소진 시 Gemini 폴백)* | 없음 *(유일한 최초 감사 트리거)* |
+| `범용 프로젝트 보안 경보 감시` (`gon-stock03` 포함) | Event: `github.security_alert` | `dev-reviewer` | `antigravity` · `gemini-4-hydrogen-high` | 없음 *(기존 Item 중복 시 `NO_REPLY`)* |
+| `범용 프로젝트 CI 실패 감시` (`gon-stock03` 포함) | Event: `github.ci_failed` | `dev-core` | `antigravity` · `gemini-4-hydrogen-medium` | 없음 *(`watch-pr` 중복 위임 차단)* |
+| `gon-stock03 주간 구조·산출물 점검` (`4865af35`) | 매주 월 `08:00` | `dev-core` *(이관 완료)* | `antigravity` · `gemini-4-hydrogen-high` | `automation-precheck.mjs --mode weekly-ops-drift` *(15s)* |
+| `gon-stock03 평일 장전 시장·공시 브리핑` | 평일 `08:15` | `gon-stock03-analyst` | `antigravity` · `gemini-4-neon-high` | `automation-precheck.mjs --mode krx-trading-day` *(15s)* |
+| `gon-stock03 평일 장전 점검` | 평일 `08:30` | `gon-stock03-ops` | `antigravity` · `gemini-4-hydrogen-medium` | `automation-precheck.mjs --mode krx-trading-day` *(15s)* |
+| `gon-stock03 평일 장후 시세 동기화` | 평일 `15:40` | `gon-stock03-ops` | `antigravity` · `gemini-4-hydrogen-medium` | `automation-precheck.mjs --mode krx-trading-day` *(60s)* |
+| `gon-stock03 평일 장후 마감·성과 평가` | 평일 `15:45` | `gon-stock03-analyst` | `antigravity` · `gemini-4-neon-high` | `automation-precheck.mjs --mode krx-trading-day` *(15s)* |
 
 ---
 
@@ -87,13 +87,13 @@ flowchart TB
 복잡한 CLI 옵션을 외울 필요 없이, 목적에 맞는 봇 채팅창에 한국어로 지시하면 내부 파이프라인이 자동 실행됩니다.
 
 ### 시나리오 A. 신규 전략·백엔드·UI 기능 개발 지시 (`HOTL` 자율 주행)
-- **대상 봇**: **`gon-stock03-orchestrator`**
+- **대상 봇**: **`dev-orchestrator`**
 - **입력 예시**:
   > *"전략 스튜디오 다음 단계 이슈의 설계 계약을 확정하고 백엔드와 UI 초안 PR 및 교차 감사까지 진행해 줘."*
 - **자동 실행 흐름**:
-  1. 총괄 봇이 `triage-router.mjs`로 작업 위험도와 담당 봇(`core`, `ui`)을 분류하고, 관련 코드·원장 스키마를 먼저 읽기 실측해 근거 공백을 없앱니다.
+  1. 총괄 봇이 `triage-router.mjs`로 작업 위험도와 담당 봇(`dev-core`, `dev-ui`)을 분류하고, 관련 코드·원장 스키마를 먼저 읽기 실측해 근거 공백을 없앱니다.
   2. 아키텍처·분할 방식 선택지를 `bot:decision-arbiter`(본체 `Hydrogen High`)에 보내 **Google Gemini 4 (`Carbon High` / `Neon XHigh`)**와 **Anthropic Claude 5.5 (`Opus 5.5 High` / `Sonnet 5.5 High`)**의 블라인드 2인 심사를 거칩니다.
-  3. 두 모델 가문이 **만장일치(`UNANIMOUS_2`)**하면 소유자를 중간에 깨우지 않고 격리 워크트리(`--worktree new-child`)에서 구현 → 단위·E2E 검증 → Draft PR 오픈 → 반대 가문 모델 감사(`PASS`)까지 논스톱으로 완주합니다.
+  3. 두 모델 가문이 **만장일치(`UNANIMOUS_2`)**하면 소유자를 중간에 깨우지 않고 격리 워크트리(`--worktree new-child`)에서 구현 → 단위·E2E 검증 → Draft PR 오픈 → 반대 가문 로컬 Claude CLI 감사(`PASS`)까지 논스톱으로 완주합니다.
   4. 모든 검증이 끝난 뒤 **최종 `main` 병합 승인 요청(`Needs you`) 딱 1번만** 소유자에게 올립니다.
 
 ### 시나리오 B. 장전 브리핑 품질 채점 및 전략 리플레이 비교 지시
@@ -104,10 +104,10 @@ flowchart TB
   > *"관측 데이터 `<JSON 경로>`에 대해 `gon-stock03-eval replay`로 `adaptive` 정책과 `fixed` 정책의 Train / Holdout 점수를 각각 비교해 줘."*
 - **자동 실행 흐름**:
   - `analyst`가 읽기 전용으로 리포트/관측 JSON을 조회해 `gon-stock03-eval.mjs`를 실행하고, `0~100점` 총점·Hard Gate 통과 여부·개선 1순위 항목(`lowestComponents[0]`)을 요약 보고합니다.
-  - 구조적 개선이 필요하면 수치 근거를 담아 `gon-stock03-orchestrator`에 개선 안건을 제안합니다.
+  - 구조적 개선이 필요하면 수치 근거를 담아 `dev-orchestrator`에 개선 안건을 제안합니다.
 
 ### 시나리오 C. 브리핑·전략 품질 자율 등반(`RSI Hill Climbing`) 지시
-- **대상 봇**: **`gon-stock03-orchestrator`**
+- **대상 봇**: **`dev-orchestrator`** (및 `orca-optimizer` 협업)
 - **입력 예시**:
   > *"`server/morning-analysis.ts`의 분석 프롬프트와 출처 선별 로직을 격리 워크트리에서 `gon-stock03-eval` 점수 기준으로 최대 5회 Hill Climbing 해서, 기준선보다 유의미하게 점수가 오르고 Holdout 퇴보가 없을 때만 Draft PR로 올려줘."*
 - **자동 실행 흐름**:

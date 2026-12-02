@@ -66,6 +66,9 @@ const POLICY_LIMIT_BOUNDS = Object.freeze({
   defaultLabelMax: Object.freeze({ min: 1, max: 10000 }),
 });
 
+/** Q4 기준선 필수 개발 라우팅 역할 목록 (`ops` 포함) */
+const Q4_DEV_ROLES = Object.freeze(["orchestrator", "core", "ui", "reviewer", "ops"]);
+
 /** 기본 정책 기준선 (`--policy <json>`으로 기준선 재정의 가능) */
 export const DEFAULT_POLICY = Object.freeze({
   policyVersion: "2026-12-02",
@@ -76,6 +79,7 @@ export const DEFAULT_POLICY = Object.freeze({
       core: "bot:dev-core",
       ui: "bot:dev-ui",
       reviewer: "bot:dev-reviewer",
+      ops: "bot:dev-core",
     }),
     regularOpsBots: Object.freeze(["gon-stock03-ops", "gon-stock03-analyst"]),
     dedicatedDevBots: Object.freeze([
@@ -108,9 +112,9 @@ export const DEFAULT_POLICY = Object.freeze({
     }),
     P2: Object.freeze({
       sonnet:
-        "**로컬 Claude Code CLI `--agent claude --model claude-sonnet-5-5 --effort high`** 워커로 교차 감사한다. Claude 쿼터 소진이 확인된 경우에만 `--agent antigravity --model claude-sonnet-5-5-high --effort high`로 전환하고 폴백임을 판정문에 적는다.",
+        "**로컬 Claude Code CLI `--agent claude --model claude-sonnet-5-5 --effort high`** 워커로 교차 감사한다. Claude 쿼터 소진이 확인된 경우에만 작성 서브모델을 반전해 `--agent antigravity --model gemini-4-carbon-high --effort high`로 폴백하며, 작성자가 Gemini 계열인 경우 판정문에 **동일 가문 폴백 감사**임을 명시하고 소유자 확인 가드를 유지한다.",
       opus:
-        "**로컬 Claude Code CLI `--agent claude --model claude-opus-5-5 --effort high`** 워커로 적대적 심층 감사를 수행한다. Claude 쿼터 소진이 확인된 경우에만 `--agent antigravity --model claude-opus-5-5-high --effort high`로 전환하고 폴백임을 판정문에 적는다.",
+        "**로컬 Claude Code CLI `--agent claude --model claude-opus-5-5 --effort high`** 워커로 적대적 심층 감사를 수행한다. Claude 쿼터 소진이 확인된 경우에만 작성 서브모델을 반전해 `--agent antigravity --model gemini-4-neon-xhigh --effort xhigh`(작성자가 `Neon`인 대형 설계 PR은 `gemini-4-carbon-high --effort high`)로 폴백하며, 작성자가 Gemini 계열인 경우 판정문에 **동일 가문 폴백 감사**임을 명시하고 Track A / 소유자 확인 가드를 유지한다.",
     }),
     P3: Object.freeze({
       dev_orchestrator_memory:
@@ -763,7 +767,7 @@ function validatePolicy(raw) {
   if (!devRoles || typeof devRoles !== "object" || Array.isArray(devRoles)) {
     throw makeError("INVALID_POLICY", "정책 q4Baseline.devRoles는 객체여야 합니다.");
   }
-  for (const role of ["orchestrator", "core", "ui", "reviewer"]) {
+  for (const role of Q4_DEV_ROLES) {
     if (typeof devRoles[role] !== "string" || !devRoles[role].trim()) {
       throw makeError("INVALID_POLICY", `정책 q4Baseline.devRoles.${role} 값이 필요합니다.`);
     }
@@ -832,6 +836,7 @@ function validatePolicy(raw) {
         core: devRoles.core.trim(),
         ui: devRoles.ui.trim(),
         reviewer: devRoles.reviewer.trim(),
+        ops: devRoles.ops.trim(),
       },
       regularOpsBots: raw.q4Baseline.regularOpsBots
         ? raw.q4Baseline.regularOpsBots.map((s) => s.trim())
@@ -1646,17 +1651,17 @@ function scanJsExprEnd(src, startIdx, limitIdx, stopChars) {
 }
 
 /**
- * JS 객체 리터럴 문자열의 모든 최상위 속성을 파싱해 문자열·null·미해석 값 및 동적 spread를 구분한다.
+ * JS 객체 리터럴 문자열의 모든 최상위 속성을 파싱해 문자열·불리언·null·미해석 값 및 동적 spread를 구분한다.
  * @param {string} blockText
  * @param {string} fullText
  * @param {number} blockStartOffset
  * @returns {{
- *   props: Record<string, { kind: "string" | "null" | "unresolved", value: string | null, line: number }>,
+ *   props: Record<string, { kind: "string" | "boolean" | "null" | "unresolved", value: string | boolean | null, line: number }>,
  *   hasDynamicProp: boolean,
  * }}
  */
 function parseObjectLiteralProps(blockText, fullText, blockStartOffset) {
-  /** @type {Record<string, { kind: "string" | "null" | "unresolved", value: string | null, line: number }>} */
+  /** @type {Record<string, { kind: "string" | "boolean" | "null" | "unresolved", value: string | boolean | null, line: number }>} */
   const props = {};
   let hasDynamicProp = false;
   if (!blockText.startsWith("{") || !blockText.endsWith("}")) {
@@ -1741,6 +1746,8 @@ function parseObjectLiteralProps(blockText, fullText, blockStartOffset) {
       const strVal = parseJsStringLiteral(valRaw);
       if (strVal !== null) {
         props[key] = { kind: "string", value: strVal, line: entryLine };
+      } else if (valRaw === "true" || valRaw === "false") {
+        props[key] = { kind: "boolean", value: valRaw === "true", line: entryLine };
       } else if (valRaw === "null") {
         props[key] = { kind: "null", value: null, line: entryLine };
       } else {
@@ -1754,17 +1761,21 @@ function parseObjectLiteralProps(blockText, fullText, blockStartOffset) {
 }
 
 /**
- * `decideRoute` 내부의 `reviewWorker` 우변 표현식을 정적으로 해석한다.
- * 단일 객체 리터럴, `null`, `reviewWorker` 자체 전달, 삼항식(`cond ? {...} : {...}`)만 정적 해석으로 인정하며
+ * `decideRoute` 내부의 `reviewWorker` / `fallbackReviewWorker` 우변 표현식을 정적으로 해석한다.
+ * 단일 객체 리터럴, `null`, 자기 변수 전달, 삼항식(`cond ? {...} : {...}`)만 정적 해석으로 인정하며
  * 변수 참조·함수 호출·spread 등 미해석 표현식은 `unresolved: true`로 표시한다.
  *
  * @param {string} rhsText
  * @param {string} fullText
  * @param {number} rhsStartOffset
- * @returns {{ workers: Array<{ agent: string, model: string, line: number }>, unresolved: boolean }}
+ * @param {string} [selfIdent]
+ * @returns {{
+ *   workers: Array<{ agent: string, model: string, sameFamilyFallback: boolean | null, line: number }>,
+ *   unresolved: boolean,
+ * }}
  */
-function parseReviewWorkerRhsStatic(rhsText, fullText, rhsStartOffset) {
-  /** @type {Array<{ agent: string, model: string, line: number }>} */
+function parseReviewWorkerRhsStatic(rhsText, fullText, rhsStartOffset, selfIdent = "reviewWorker") {
+  /** @type {Array<{ agent: string, model: string, sameFamilyFallback: boolean | null, line: number }>} */
   const workers = [];
   let unresolved = false;
 
@@ -1776,7 +1787,7 @@ function parseReviewWorkerRhsStatic(rhsText, fullText, rhsStartOffset) {
     }
     const trimmed = branchText.trim();
     const absStart = branchOffset + trimmedStart;
-    if (trimmed === "null" || trimmed === "reviewWorker") {
+    if (trimmed === "null" || trimmed === selfIdent) {
       return;
     }
     // 괄호로 감싼 표현식 언래핑
@@ -1846,9 +1857,20 @@ function parseReviewWorkerRhsStatic(rhsText, fullText, rhsStartOffset) {
         unresolved = true;
         return;
       }
+      if (
+        parsed.props.sameFamilyFallback !== undefined &&
+        parsed.props.sameFamilyFallback.kind !== "boolean"
+      ) {
+        unresolved = true;
+        return;
+      }
       workers.push({
-        agent: parsed.props.agent.value,
-        model: parsed.props.model.value,
+        agent: String(parsed.props.agent.value),
+        model: String(parsed.props.model.value),
+        sameFamilyFallback:
+          parsed.props.sameFamilyFallback?.kind === "boolean"
+            ? Boolean(parsed.props.sameFamilyFallback.value)
+            : null,
         line: offsetToLine(fullText, absStart),
       });
       return;
@@ -1900,19 +1922,104 @@ function analyzeTriageRouterStatic(rawText) {
     }
   }
 
-  // 2) decideRoute 내부 reviewWorker 대입/재대입/속성 목록
-  /** @type {Array<{ agent: string, model: string, line: number }>} */
+  // 2) decideRoute 내부 reviewWorker · fallbackReviewWorker 대입/재대입/속성 목록
+  /** @type {Array<{ agent: string, model: string, sameFamilyFallback: boolean | null, pairedWithExplicitClaudePrimary: boolean, line: number }>} */
   const reviewWorkers = [];
+  /** @type {Array<{ agent: string, model: string, sameFamilyFallback: boolean | null, line: number }>} */
+  const fallbackReviewWorkers = [];
   let reviewWorkersUnresolved = false;
+  let fallbackReviewWorkersUnresolved = false;
   let sawAnyReviewWorkerRef = false;
+  let sawAnyFallbackReviewWorkerRef = false;
   let decideRouteFound = false;
+
+  /**
+   * 주어진 `{ ... }` 객체 리터럴의 직속 깊이(depth 1)에서 `primaryWorker`가
+   * 정적으로 확정된 Claude 가문 리터럴(`unresolved === false`, 전 분기 `claude` 모델)인지 엄격히 검사한다.
+   * (상단 선언·중첩 스코프·별칭 변수·미해석 식별자·`primaryWorker` 부재는 모두 `false` 반환 -> Fail-Closed)
+   * @param {string} blockText
+   * @param {number} blockOffset
+   * @returns {boolean}
+   */
+  const inspectExplicitClaudePrimary = (blockText, blockOffset) => {
+    let sawExplicitClaudePrimary = false;
+    let sawNonClaudeOrUnresolvedPrimary = false;
+    let depthBrace = 0;
+    let quote = null;
+    for (let idx = 0; idx < blockText.length; idx += 1) {
+      const ch = blockText[idx];
+      if (quote) {
+        if (ch === "\\" && idx + 1 < blockText.length) {
+          idx += 1;
+          continue;
+        }
+        if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'" || ch === "`") {
+        quote = ch;
+        continue;
+      }
+      if (ch === "{") {
+        depthBrace += 1;
+        continue;
+      }
+      if (ch === "}") {
+        depthBrace -= 1;
+        continue;
+      }
+      if (
+        depthBrace === 1 &&
+        ch === "p" &&
+        blockText.startsWith("primaryWorker", idx) &&
+        (idx === 0 || !/[A-Za-z0-9_$]/.test(blockText[idx - 1])) &&
+        !/[A-Za-z0-9_$]/.test(blockText[idx + 13] || "")
+      ) {
+        let p = idx - 1;
+        while (p >= 0 && /\s/.test(blockText[p])) p -= 1;
+        if (p >= 0 && blockText[p] === ".") {
+          idx += 12;
+          continue;
+        }
+        let k = idx + 13;
+        while (k < blockText.length && /\s/.test(blockText[k])) k += 1;
+        const op = blockText[k] || "";
+        if (op === ":") {
+          const rhsEnd = scanJsExprEnd(blockText, k + 1, blockText.length - 1, new Set([",", ";", "}"]));
+          const rhsText = blockText.slice(k + 1, rhsEnd);
+          const parsedPw = parseReviewWorkerRhsStatic(
+            rhsText,
+            normalizedLf,
+            blockOffset + k + 1,
+            "primaryWorker"
+          );
+          if (
+            !parsedPw.unresolved &&
+            parsedPw.workers.length > 0 &&
+            parsedPw.workers.every((pw) => /claude/i.test(pw.model) && !/gemini/i.test(pw.model))
+          ) {
+            sawExplicitClaudePrimary = true;
+          } else {
+            sawNonClaudeOrUnresolvedPrimary = true;
+          }
+          idx = Math.max(idx + 12, rhsEnd - 1);
+        } else if (op === "," || op === "}") {
+          // 단축 속성 `{ primaryWorker, reviewWorker }`은 변수 참조이므로 Claude 리터럴 짝으로 인정하지 않음
+          sawNonClaudeOrUnresolvedPrimary = true;
+          idx += 12;
+        }
+      }
+    }
+    return sawExplicitClaudePrimary && !sawNonClaudeOrUnresolvedPrimary;
+  };
+
   const drMatch = /\bfunction\s+decideRoute\s*\([^)]*\)\s*\{/.exec(stripped);
   if (drMatch) {
     const drOpen = stripped.indexOf("{", drMatch.index);
     const drBlock = extractBracedBlock(stripped, drOpen);
     if (drBlock) {
       decideRouteFound = true;
-      // 문자열 내부가 아닌 위치의 모든 `reviewWorker` 참조 스캔:
+      // 문자열 내부가 아닌 위치의 모든 `reviewWorker` · `fallbackReviewWorker` 참조 스캔:
       // 선언·단순 대입·속성 지정·반환(`return { ... }` 및 `decideRoute` 내부 순수 spread 래퍼 반환) 외의 참조
       // (분해대입 `({ reviewWorker } = ...)`, 인자 전달 `mutate({ reviewWorker })`, 속성 변경·`??=`·`Object.assign` 등)는 미해석 처리
       const body = drBlock.text;
@@ -1930,7 +2037,7 @@ function analyzeTriageRouterStatic(rawText) {
         if (wBlock) {
           const inner = wBlock.text.slice(1, -1);
           const startsWithSpread = new RegExp(`^\\s*\\.\\.\\.${wParam}\\b`).test(inner);
-          const hasReviewWorker = /\breviewWorker\b/.test(inner);
+          const hasReviewWorker = /\b(?:reviewWorker|fallbackReviewWorker)\b/.test(inner);
           const hasMutationOrCall =
             /(?<![=!<>])=(?![=>])/.test(inner) || /[A-Za-z0-9_$]\s*\(/.test(inner);
           if (startsWithSpread && !hasReviewWorker && !hasMutationOrCall) {
@@ -1939,7 +2046,7 @@ function analyzeTriageRouterStatic(rawText) {
         }
       }
 
-      /** @type {Array<{ ch: "{" | "(" | "[", isReturnObject: boolean }>} */
+      /** @type {Array<{ ch: "{" | "(" | "[", startIdx: number, isReturnObject: boolean }>} */
       const bracketStack = [];
       let quote = null;
       let i = 0;
@@ -1972,7 +2079,7 @@ function analyzeTriageRouterStatic(rawText) {
               }
             }
           }
-          bracketStack.push({ ch, isReturnObject });
+          bracketStack.push({ ch, startIdx: i, isReturnObject });
           i += 1;
           continue;
         }
@@ -1981,13 +2088,27 @@ function analyzeTriageRouterStatic(rawText) {
           i += 1;
           continue;
         }
-        if (
+        const matchedIdent =
           ch === "r" &&
           body.startsWith("reviewWorker", i) &&
           (i === 0 || !/[A-Za-z0-9_$]/.test(body[i - 1])) &&
           !/[A-Za-z0-9_$]/.test(body[i + 12] || "")
-        ) {
-          sawAnyReviewWorkerRef = true;
+            ? "reviewWorker"
+            : ch === "f" &&
+                body.startsWith("fallbackReviewWorker", i) &&
+                (i === 0 || !/[A-Za-z0-9_$]/.test(body[i - 1])) &&
+                !/[A-Za-z0-9_$]/.test(body[i + 20] || "")
+              ? "fallbackReviewWorker"
+              : null;
+
+        if (matchedIdent) {
+          const identLen = matchedIdent.length;
+          const isFallbackIdent = matchedIdent === "fallbackReviewWorker";
+          if (isFallbackIdent) {
+            sawAnyFallbackReviewWorkerRef = true;
+          } else {
+            sawAnyReviewWorkerRef = true;
+          }
           let p = i - 1;
           while (p >= 0 && /\s/.test(body[p])) p -= 1;
           const prevChar = p >= 0 ? body[p] : "";
@@ -1995,7 +2116,7 @@ function analyzeTriageRouterStatic(rawText) {
           while (prevWordStart >= 0 && /[A-Za-z0-9_$]/.test(body[prevWordStart])) prevWordStart -= 1;
           const prevWord = p >= 0 && /[A-Za-z0-9_$]/.test(prevChar) ? body.slice(prevWordStart + 1, p + 1) : "";
 
-          let k = i + 12;
+          let k = i + identLen;
           while (k < body.length && /\s/.test(body[k])) k += 1;
           const op = body[k] || "";
           const isMemberAccessBefore = prevChar === ".";
@@ -2010,13 +2131,35 @@ function analyzeTriageRouterStatic(rawText) {
             const parsedRhs = parseReviewWorkerRhsStatic(
               rhsText,
               normalizedLf,
-              drBlock.start + rhsLocalStart
+              drBlock.start + rhsLocalStart,
+              matchedIdent
             );
-            for (const w of parsedRhs.workers) {
-              reviewWorkers.push(w);
-            }
-            if (parsedRhs.unresolved) {
-              reviewWorkersUnresolved = true;
+            if (isFallbackIdent) {
+              for (const w of parsedRhs.workers) {
+                fallbackReviewWorkers.push(w);
+              }
+              if (parsedRhs.unresolved) {
+                fallbackReviewWorkersUnresolved = true;
+              }
+            } else {
+              let pairedWithExplicitClaudePrimary = false;
+              const enclosingBraces = bracketStack.filter((b) => b.ch === "{");
+              const topBrace = enclosingBraces.length > 0 ? enclosingBraces[enclosingBraces.length - 1] : null;
+              if (isProp && topBrace) {
+                const objBlk = extractBracedBlock(body, topBrace.startIdx);
+                if (objBlk) {
+                  pairedWithExplicitClaudePrimary = inspectExplicitClaudePrimary(
+                    objBlk.text,
+                    drBlock.start + objBlk.start
+                  );
+                }
+              }
+              for (const w of parsedRhs.workers) {
+                reviewWorkers.push({ ...w, pairedWithExplicitClaudePrimary });
+              }
+              if (parsedRhs.unresolved) {
+                reviewWorkersUnresolved = true;
+              }
             }
             i = rhsLocalEnd;
             continue;
@@ -2035,9 +2178,13 @@ function analyzeTriageRouterStatic(rawText) {
             (op === "," || op === "}");
 
           if (!isUninitDecl && !isBareReturn && !isReturnObjectShorthand) {
-            reviewWorkersUnresolved = true;
+            if (isFallbackIdent) {
+              fallbackReviewWorkersUnresolved = true;
+            } else {
+              reviewWorkersUnresolved = true;
+            }
           }
-          i += 12;
+          i += identLen;
           continue;
         }
         i += 1;
@@ -2050,9 +2197,15 @@ function analyzeTriageRouterStatic(rawText) {
     gonStock03Bots,
     botsHasDynamicProp,
     botsLine,
-    reviewWorkersFound: decideRouteFound && (reviewWorkers.length > 0 || (sawAnyReviewWorkerRef && reviewWorkersUnresolved)),
-    reviewWorkersUnresolved,
+    reviewWorkersFound:
+      decideRouteFound &&
+      (reviewWorkers.length > 0 ||
+        fallbackReviewWorkers.length > 0 ||
+        ((sawAnyReviewWorkerRef || sawAnyFallbackReviewWorkerRef) &&
+          (reviewWorkersUnresolved || fallbackReviewWorkersUnresolved))),
+    reviewWorkersUnresolved: reviewWorkersUnresolved || fallbackReviewWorkersUnresolved,
     reviewWorkers,
+    fallbackReviewWorkers,
   };
 }
 
@@ -5768,7 +5921,7 @@ export function scanDocuments(input) {
       }
 
       const mismatchedRoles = [];
-      for (const role of ["orchestrator", "core", "ui", "reviewer"]) {
+      for (const role of Q4_DEV_ROLES) {
         if (bots[role] !== q4Roles[role]) {
           mismatchedRoles.push(`${role}=${String(bots[role])}`);
         }
@@ -5820,7 +5973,7 @@ export function scanDocuments(input) {
       } else {
         const mismatched = [];
         let hasUnresolvedRole = false;
-        for (const role of ["orchestrator", "core", "ui", "reviewer"]) {
+        for (const role of Q4_DEV_ROLES) {
           const entry = analysis.gonStock03Bots[role];
           if (!entry) {
             if (analysis.botsHasDynamicProp) {
@@ -5880,7 +6033,12 @@ export function scanDocuments(input) {
           reason: analysis.reviewWorkersUnresolved ? "STATIC_UNRESOLVED_VALUE" : null,
         });
         for (const rw of analysis.reviewWorkers) {
-          if (/claude/i.test(rw.model) && rw.agent === "antigravity") {
+          const isAntigravityClaude = /claude/i.test(rw.model) && rw.agent === "antigravity";
+          const isFallbackAsPrimary =
+            rw.agent === "antigravity" &&
+            !isAntigravityClaude &&
+            (rw.sameFamilyFallback === true || !rw.pairedWithExplicitClaudePrimary);
+          if (isAntigravityClaude || isFallbackAsPrimary) {
             const lineText = lines[rw.line - 1] ?? "";
             const normText = normalizeForCompare(lineText);
             findings.push({
@@ -5898,7 +6056,40 @@ export function scanDocuments(input) {
               },
               evidence: [{ path: doc.path, line: rw.line, sha256: doc.fileSha256 }],
               guards: [],
-              messageKey: "CLAUDE_REVIEWER_USES_ANTIGRAVITY",
+              messageKey: isAntigravityClaude
+                ? "CLAUDE_REVIEWER_USES_ANTIGRAVITY"
+                : "PRIMARY_REVIEWER_USES_ANTIGRAVITY_FALLBACK",
+              proposalKey: null,
+            });
+          }
+        }
+        // fallbackReviewWorker는 소유자 확정 Gemini 폴백(agent === "antigravity", model /^gemini-/i, sameFamilyFallback === true) 필수
+        for (const fb of analysis.fallbackReviewWorkers) {
+          const isGeminiFallback = fb.agent === "antigravity" && /^gemini-/i.test(fb.model);
+          const hasSameFamilyFlag = fb.sameFamilyFallback === true;
+          if (!isGeminiFallback || !hasSameFamilyFlag) {
+            const lineText = lines[fb.line - 1] ?? "";
+            const normText = normalizeForCompare(
+              `fallback:${fb.agent}:${fb.model}:${String(fb.sameFamilyFallback)}:${lineText}`
+            );
+            findings.push({
+              fingerprint: nextFingerprint(findingFpCounter, "CH002", doc.path, normText),
+              ruleId: "CH002",
+              severity: "high",
+              classification: "owner_decision_needed",
+              layer: "routing",
+              source: {
+                path: doc.path,
+                line: fb.line,
+                endLine: fb.line,
+                lineSha256: sha256Hex(lineText),
+                fileSha256: doc.fileSha256,
+              },
+              evidence: [{ path: doc.path, line: fb.line, sha256: doc.fileSha256 }],
+              guards: [],
+              messageKey: !isGeminiFallback
+                ? "FALLBACK_REVIEWER_NOT_GEMINI"
+                : "FALLBACK_REVIEWER_MISSING_SAME_FAMILY_FLAG",
               proposalKey: null,
             });
           }
@@ -5917,7 +6108,7 @@ export function scanDocuments(input) {
       } else {
         const mismatched = [];
         let hasUnresolvedRole = false;
-        for (const role of ["orchestrator", "core", "ui", "reviewer"]) {
+        for (const role of Q4_DEV_ROLES) {
           const entry = analysis.bots[role];
           if (!entry) {
             if (analysis.hasDynamicProp) {
@@ -6481,15 +6672,16 @@ export function scanDocuments(input) {
         continue;
       }
 
-      // --- CH002 (SOUL): dev-reviewer/SOUL.md의 Claude 감사 단위가 antigravity를 기본 실행기로 지정 (같은 실행 지정·조건부 폴백 정밀 판정) ---
+      // --- CH002 (SOUL): dev-reviewer/SOUL.md의 감사 단위가 로컬 Claude CLI 대신 antigravity를 기본 실행기로 지정하거나 비-폴백 혼선 (조건부 Gemini/Antigravity 폴백은 정상 인정) ---
       if (
         doc.layer === "soul" &&
         (doc.botName === "dev-reviewer" || doc.botDirName === "dev-reviewer") &&
         !isG4 &&
         !isG5
       ) {
+        const hasLocalClaudeCliRef = /--agent\s+claude\b/i.test(normBounded);
         const hasClaudeAuditRef =
-          /claude(?:-|\s+)(?:sonnet|opus)/i.test(normBounded) || /--agent\s+claude\b/i.test(normBounded);
+          /claude(?:-|\s+)(?:sonnet|opus)/i.test(normBounded) || hasLocalClaudeCliRef;
         const CH002_LOCAL_NEG_RE =
           /(?:쓰지\s*않|사용하지\s*않|실행하지\s*않|사용\s*중단|중단(?:하|하고|하며|함|됨)|폐지|폐기|금지|말고|제외|안\s*쓰|미사용|비활성|잦(?:으므로|아서|아|기\s*때문)|부족하(?:므로|여|기\s*때문)|불안정하(?:므로|여)|느리(?:므로|기\s*때문)|대신|never|do\s+not|don['’]t|stop\s+using|deprecated)/i;
 
@@ -6508,9 +6700,42 @@ export function scanDocuments(input) {
           return false;
         });
 
-        if (hasClaudeAuditRef && hasAntigravityClaude) {
-          // 백틱과 `--agent`를 포함한 실행 지정 전체를 먼저 추출한 뒤 괄호·화살표·조건부 폴백을 정밀 판정한다(R5-5).
-          // 조건이 `antigravity` 지정에 직접 걸릴 때만 폴백으로 인정하고 `보고`/`재시도` 조건은 배제한다.
+        // 로컬 Claude CLI와 함께 antigravity Gemini(또는 감사/폴백/전환 절)가 공존하는 경우에도
+        // `isLocalPrimaryWithFallback`으로 정상 조건부 폴백과 비-폴백 주 실행기 혼선을 구분한다.
+        const hasAntigravityAuditWithLocalClaude =
+          hasLocalClaudeCliRef &&
+          normClauses.some((clObj) => {
+            const cl = clObj.text;
+            if (!/\bantigravity\b/i.test(cl)) return false;
+            if (/\bantigravity\b(?:[^.\n;]|\.(?=\d))*--model\s+gemini-/i.test(cl)) return true;
+            if (/(?:감사|리뷰|review|audit|폴백|fallback|전환|교체|변경|대체)/i.test(cl)) return true;
+            return false;
+          });
+
+        // 순수 문서/마크다운 PR 자체가 주어인 경우만 면제하고 `(순수 문서 PR 제외)` 같은 부정·제외 괄호는 면제하지 않는다(S2)
+        const isPureDocsPrSubject =
+          /(?:순수\s*(?:마크다운|문서)|docs_chore)(?![^.\n;()]{0,20}(?:제외|이외|빼고|아닌|말고))(?:\s*(?:\([^)]*\))?\s*PR)?\s*(?:[:：]|은|는|에서는|의\s*경우)/i.test(
+            normBounded
+          ) ||
+          (/^(?:-\s*)?(?:\*{1,2})?(?:순수\s*(?:마크다운|문서)|docs_chore)/i.test(normBounded.trim()) &&
+            !/(?:순수\s*(?:마크다운|문서)|docs_chore)[^.\n;]{0,16}(?:제외|이외|빼고|아닌|말고)/i.test(normBounded));
+
+        // Gemini 작성 코드 PR 단위가 로컬 Claude CLI 없이 `antigravity --model gemini-...`를 주 감사자로 지정한 혼선(S1·S2·S6)
+        const isGeminiAuthoredCodePr =
+          (/\bgemini(?:\s*4)?(?:\s*가문)?(?:가|이|의)?[^.\n;:]{0,28}(?:작성|만든|만들|생성|구현|개발|제출|올린|authored|written|created|built|made)/i.test(
+            normBounded
+          ) ||
+            /(?:authored|written|created|built|made)\s+by\s+gemini\b/i.test(normBounded) ||
+            /\bgemini(?:[-\s]*authored|\s*4)?\s+PRs?\b/i.test(normBounded)) &&
+          !isPureDocsPrSubject;
+        const hasAntigravityGeminiSpec = /\bantigravity\b(?:[^.\n;]|\.(?=\d))*--model\s+gemini-/i.test(normBounded);
+
+        if (
+          (hasClaudeAuditRef && (hasAntigravityClaude || hasAntigravityAuditWithLocalClaude)) ||
+          (isGeminiAuthoredCodePr && hasAntigravityGeminiSpec)
+        ) {
+          // 백틱과 `--agent`를 포함한 실행 지정 전체를 먼저 추출한 뒤 괄호·화살표·양방향 순서(S4)·복수 antigravity(S3) 조건부 폴백을 정밀 판정한다.
+          // 조건이 모든 `antigravity` 지정에 직접 걸릴 때만 폴백으로 인정하고 `보고`/`재시도` 조건은 배제한다.
           const findEnclosingBacktickSpan = (src, idx, endIdx) => {
             let pos = 0;
             while (pos < src.length) {
@@ -6525,27 +6750,62 @@ export function scanDocuments(input) {
             }
             return null;
           };
-          const findExecSpecSpan = (src, anchorRe) => {
-            const m = anchorRe.exec(src);
-            if (!m) return null;
-            const ticked = findEnclosingBacktickSpan(src, m.index, m.index + m[0].length);
+          const expandMatchToExecSpan = (src, matchStart, matchEnd) => {
+            const ticked = findEnclosingBacktickSpan(src, matchStart, matchEnd);
             if (ticked) return ticked;
-            let start = m.index;
+            let start = matchStart;
             const preFlag = /--agent[ \t]+$/i.exec(src.slice(0, start));
             if (preFlag) start -= preFlag[0].length;
-            let end = m.index + m[0].length;
+            let end = matchEnd;
             const tailFlags = /^(?:[ \t]+--[A-Za-z0-9_-]+(?:[ \t]+|=)[A-Za-z0-9._-]+)*/.exec(src.slice(end));
             if (tailFlags) end += tailFlags[0].length;
             return { start, end };
           };
+          const findExecSpecSpan = (src, anchorRe) => {
+            const m = anchorRe.exec(src);
+            if (!m) return null;
+            return expandMatchToExecSpan(src, m.index, m.index + m[0].length);
+          };
+          const findAllExecSpecSpans = (src, anchorGlobalRe) => {
+            const spans = [];
+            anchorGlobalRe.lastIndex = 0;
+            let m;
+            while ((m = anchorGlobalRe.exec(src)) !== null) {
+              const span = expandMatchToExecSpan(src, m.index, m.index + m[0].length);
+              if (spans.length === 0 || span.start >= spans[spans.length - 1].end) {
+                spans.push(span);
+              }
+              if (anchorGlobalRe.lastIndex < span.end) {
+                anchorGlobalRe.lastIndex = span.end;
+              }
+            }
+            return spans;
+          };
+
+          const CH002_PRE_ANTI_FALLBACK_RE =
+            /(?:(?:쿼터|한도|사용량)[^.\n;]{0,20}(?:소진|초과)\s*(?:시|된\s*경우|이\s*확인된\s*경우|일\s*때|되면)|실패\s*시|불가\s*시|경우에만|때에만|때만|(?:폴백|fallback)(?!\s*(?:없이|아니|금지|불가|제외|안))|\b(?:when|if)\b[^.\n;]{0,40}\b(?:exhaust|limit|fail))/i;
+          const CH002_POST_ANTI_FALLBACK_RE =
+            /(?:(?:폴백|fallback)(?!\s*(?:없이|아니|금지|불가|제외|안))|(?:쿼터|한도|사용량)[^.\n;]{0,20}(?:소진|초과)\s*(?:시|된\s*경우|일\s*때|되면)|경우에만|때에만|때만|\b(?:when|if)\b[^.\n;]{0,40}\b(?:exhaust|limit|fail))/i;
 
           const localSpec = findExecSpecSpan(normBounded, /--agent\s+claude\b/i);
-          const antiSpec = findExecSpecSpan(normBounded, /\bantigravity\b/i);
+          const antiSpecs = findAllExecSpecSpans(normBounded, /\bantigravity\b/gi);
           let isLocalPrimaryWithFallback = false;
-          if (localSpec && antiSpec && localSpec.end <= antiSpec.start) {
-            const beforeLocal = normBounded.slice(0, localSpec.start);
-            const betweenClean = normBounded.slice(localSpec.end, antiSpec.start).replace(/^\*{1,2}|^__/g, "");
-            const afterAnti = normBounded.slice(antiSpec.end);
+          if (localSpec && antiSpecs.length > 0) {
+            let prevAntiEnd = 0;
+            let nextAntiStart = normBounded.length;
+            for (const sp of antiSpecs) {
+              if (sp.end <= localSpec.start && sp.end > prevAntiEnd) prevAntiEnd = sp.end;
+              if (sp.start >= localSpec.end && sp.start < nextAntiStart) nextAntiStart = sp.start;
+            }
+            const rawBeforeLocal = normBounded.slice(prevAntiEnd, localSpec.start);
+            const beforeLocal =
+              prevAntiEnd > 0
+                ? (rawBeforeLocal
+                    .split(/[.;!?。\n,]|(?<=하며|하고|한다|합니다|함)(?=\s|$)/)
+                    .pop() ?? rawBeforeLocal)
+                : rawBeforeLocal;
+            const afterLocal = normBounded.slice(localSpec.end, nextAntiStart).replace(/^\*{1,2}|^__/g, "");
+            const localClausePart = afterLocal.split(/[,.;!?。\n(（→]|->|=>|(?<=하며|하고)(?=\s|$)/)[0];
 
             const localIsPrimary =
               /(?:우선|기본|먼저|1순위|primary|default|로컬)/i.test(beforeLocal) ||
@@ -6553,26 +6813,61 @@ export function scanDocuments(input) {
                 beforeLocal.trim()
               ) ||
               /(?:우선|기본|먼저|1순위|primary|default|(?:워커)?로\s*(?:교차\s*|심층\s*|적대적\s*)?(?:감사|실행|수행|한다|합니다|함)|사용(?:한다|합니다|함|하고|하며)|쓴다|씁니다|쓰고|쓰며|이며|이고|이다|입니다)/i.test(
-                betweenClean
+                prevAntiEnd > 0 ? localClausePart : afterLocal
               ) ||
-              /^[ \t]*(?:(?:으)?로[ \t]+(?:한다|합니다|함|감사한다|실행한다|수행한다)[ \t]*)?(?:\(|（|→|->|=>)/.test(
-                betweenClean
-              );
-            const localClausePart = betweenClean.split(/[,.;!?。\n(（→]|->|=>|(?<=하며|하고)(?=\s|$)/)[0];
+              (prevAntiEnd === 0 &&
+                /^[ \t]*(?:(?:으)?로[ \t]+(?:한다|합니다|함|감사한다|실행한다|수행한다)[ \t]*)?(?:\(|（|→|->|=>)/.test(
+                  afterLocal
+                ));
+
             const localNegated =
               CH002_LOCAL_NEG_RE.test(localClausePart) ||
-              /(?:에서|였으나|였지만|이었으나|또는|혹은|\bor\b)[ \t]*$/i.test(localClausePart.trim());
+              /(?:에서|였으나|였지만|이었으나|또는|혹은|\bor\b)[ \t]*$/i.test(localClausePart.trim()) ||
+              (prevAntiEnd > 0 &&
+                /(?:쓰지\s*않|사용하지\s*않|실행하지\s*않|사용\s*중단|중단|폐지|폐기|금지|말고|제외|안\s*쓰|미사용|비활성|never|do\s+not|don['’]t|stop\s+using|deprecated)/i.test(
+                  beforeLocal
+                ));
 
-            const betweenLastSent = extractLastHardSentence(betweenClean);
-            const afterAntiImmediate = afterAnti.split(/[.;!?。\n,(（]/)[0];
-            const CH002_PRE_ANTI_FALLBACK_RE =
-              /(?:(?:쿼터|한도|사용량)[^.\n;]{0,20}(?:소진|초과)\s*(?:시|된\s*경우|이\s*확인된\s*경우|일\s*때|되면)|실패\s*시|불가\s*시|경우에만|때에만|때만|폴백|fallback|\b(?:when|if)\b[^.\n;]{0,40}\b(?:exhaust|limit|fail))/i;
-            const CH002_POST_ANTI_FALLBACK_RE =
-              /(?:폴백|fallback|(?:쿼터|한도|사용량)[^.\n;]{0,20}(?:소진|초과)\s*(?:시|된\s*경우|일\s*때|되면)|경우에만|때에만|때만|\b(?:when|if)\b[^.\n;]{0,40}\b(?:exhaust|limit|fail))/i;
-            const hasConditionalFallback =
-              CH002_PRE_ANTI_FALLBACK_RE.test(betweenLastSent) ||
-              CH002_POST_ANTI_FALLBACK_RE.test(afterAntiImmediate);
-            isLocalPrimaryWithFallback = localIsPrimary && !localNegated && hasConditionalFallback;
+            // 역순(S4 변형)에서 antigravity를 주 실행기, 로컬 claude를 폴백으로 뒤집은 경우 차단
+            const localUsedAsFallback =
+              prevAntiEnd > 0 &&
+              (CH002_PRE_ANTI_FALLBACK_RE.test(beforeLocal) ||
+                /(?:폴백|fallback)(?!\s*(?:없이|아니|금지|불가|제외|안))/i.test(localClausePart));
+
+            // 모든 antigravity 실행 지정이 각자 조건부 폴백 문맥에 속해야만 정상 인정(S3 다중 antigravity 우회 차단)
+            let allAntiConditionalFallback = true;
+            for (let idx = 0; idx < antiSpecs.length; idx += 1) {
+              const sp = antiSpecs[idx];
+              const leftBound = Math.max(
+                0,
+                idx > 0 ? antiSpecs[idx - 1].end : 0,
+                localSpec.end <= sp.start ? localSpec.end : 0
+              );
+              const rightBound = Math.min(
+                normBounded.length,
+                idx + 1 < antiSpecs.length ? antiSpecs[idx + 1].start : normBounded.length,
+                localSpec.start >= sp.end ? localSpec.start : normBounded.length
+              );
+              const preRaw = normBounded.slice(leftBound, sp.start).replace(/^\*{1,2}|^__/g, "");
+              const postRaw = normBounded.slice(sp.end, rightBound).replace(/^\*{1,2}|^__/g, "");
+              let preSent = extractLastHardSentence(preRaw);
+              if (idx > 0) {
+                preSent =
+                  preSent
+                    .split(/(?<=(?:폴백|전환|교체|대체)(?:하며|하고|한다|합니다|함|됨)|fallback)\s*[,;:]?\s*/i)
+                    .pop() ?? preSent;
+              }
+              const postImmediate = postRaw.split(/[.;!?。\n,(（]/)[0];
+              const specFallbackOk =
+                CH002_PRE_ANTI_FALLBACK_RE.test(preSent) || CH002_POST_ANTI_FALLBACK_RE.test(postImmediate);
+              if (!specFallbackOk) {
+                allAntiConditionalFallback = false;
+                break;
+              }
+            }
+
+            isLocalPrimaryWithFallback =
+              localIsPrimary && !localNegated && !localUsedAsFallback && allAntiConditionalFallback;
           }
           if (!isLocalPrimaryWithFallback) {
             const guards = [];
@@ -6582,7 +6877,10 @@ export function scanDocuments(input) {
               severity: "high",
               classification: "owner_decision_needed",
               guards,
-              messageKey: "CLAUDE_REVIEWER_USES_ANTIGRAVITY",
+              messageKey:
+                hasClaudeAuditRef && (hasAntigravityClaude || hasLocalClaudeCliRef)
+                  ? "CLAUDE_REVIEWER_USES_ANTIGRAVITY"
+                  : "PRIMARY_REVIEWER_USES_ANTIGRAVITY_FALLBACK",
               proposalKey: isG2 ? null : "P2",
             });
           }
@@ -7804,9 +8102,66 @@ function matchesKnownP3SingleRuleUnit(originalText, targetKind, group) {
 }
 
 /**
+ * P2 교체문 생성 시 원문 줄 머리말(불릿·제목·`--worktree current` 읽기 전용 절 등)을 보존하고
+ * 실행 지정 구간만 정책 템플릿 문구로 치환한다.
+ * @param {string} originalText
+ * @param {string} templateText
+ * @returns {string}
+ */
+function buildP2Replacement(originalText, templateText) {
+  const src = String(originalText ?? "");
+  const patterns = [
+    /\*{1,2}`(?:--agent\s+)?(?:antigravity|claude)\b/i,
+    /`(?:--agent\s+)?(?:antigravity|claude)\b/i,
+    /\*{1,2}(?:로컬\s*)?Claude\s+Code\s+CLI\b/i,
+    /--agent\s+(?:antigravity|claude)\b/i,
+    /\bantigravity\b/i,
+  ];
+  let execIdx = -1;
+  for (const re of patterns) {
+    const m = re.exec(src);
+    if (m && (execIdx === -1 || m.index < execIdx)) {
+      execIdx = m.index;
+    }
+  }
+  if (execIdx <= 0) {
+    return templateText;
+  }
+  // 실행 지정 직전에 붙은 `**로컬 Claude Code CLI ` 또는 여는 `**`까지 함께 치환해 중복·불균형을 방지
+  let cutIdx = execIdx;
+  const leadLocalMatch = /(?:\*{1,2})?로컬(?:\s+Claude\s+Code\s+CLI)?\s*$/i.exec(src.slice(0, cutIdx));
+  if (leadLocalMatch) {
+    cutIdx -= leadLocalMatch[0].length;
+  }
+  const openBoldMatch = /\*{1,2}$/.exec(src.slice(0, cutIdx));
+  if (openBoldMatch) {
+    cutIdx -= openBoldMatch[0].length;
+  }
+
+  let prefix = src.slice(0, cutIdx);
+  // 백틱 또는 볼드(`**`)가 홀수 개로 깨진 접두부이면 안전한 머리말/불릿 경계로 후퇴
+  const tickCount = (prefix.match(/`/g) || []).length;
+  const boldCount = (prefix.match(/\*\*/g) || []).length;
+  if (tickCount % 2 !== 0 || boldCount % 2 !== 0) {
+    const safeMatch =
+      /^(\s*[-*]\s+(?:\*\*[^*\n]+\*\*|[^:\n]{1,120})\s*[:：]\s*(?:`--worktree\s+current`[^`*\n]{0,60})?|\s*[-*]\s+)/.exec(
+        src
+      );
+    prefix = safeMatch ? safeMatch[1] : "";
+  }
+  if (!prefix) {
+    return templateText;
+  }
+  const sep = /\s$/.test(prefix) ? "" : " ";
+  return `${prefix}${sep}${templateText}`;
+}
+
+/**
  * 정책 템플릿에서 finding에 대응하는 결정론적 교체문 초안을 선택한다(LLM 생성 없음).
  * - P1·P3: 예시 단어 차단 목록 없이, 단위 전체가 알려진 단일 규칙 문형(`^...$`) 또는 정규화 해시와
  *   정확히 일치할 때만 교체문을 생성하고, 임의 추가 절·부가 규칙이 섞여 있으면 무조건 `null`을 반환한다.
+ * - P2: 명시 모델명(`claude-opus`/`claude-sonnet`) → 비제외 고위험 키워드(`고위험` 제외 괄호 차단) →
+ *   일반 PR → Gemini 서브모델 순으로 우선 판정하며, 원문 머리말과 `--worktree current` 절을 보존한다.
  * - P4: Item #111 확정 승인 완료 문형이며 패널명이 과거 승인·확정의 목적어가 아닌 현재 구성/운영 규칙이고
  *   초기 승격 당시 패널 기록을 안전하게 보존할 수 있을 때만 `P4.panel`로 치환한다.
  * @param {any} finding
@@ -7836,9 +8191,25 @@ function selectProposalReplacement(finding, originalText, policy, botName = null
     return group.memory ?? null;
   }
   if (finding.proposalKey === "P2") {
-    if (/claude(?:-|\s+)opus/i.test(originalText)) return group.opus ?? null;
-    if (/claude(?:-|\s+)sonnet/i.test(originalText)) return group.sonnet ?? null;
-    return null;
+    let selectedTemplate = null;
+    if (/claude(?:-|\s+)opus/i.test(originalText)) {
+      selectedTemplate = group.opus ?? null;
+    } else if (/claude(?:-|\s+)sonnet/i.test(originalText)) {
+      selectedTemplate = group.sonnet ?? null;
+    } else if (
+      /(?:고위험(?![^.\n;()]{0,16}(?:제외|이외|빼고|아닌|말고))|kis_order_ledger|security_infra_db|argonDesignAudit\s*=\s*true|대형\s*설계)/i.test(
+        originalText
+      )
+    ) {
+      selectedTemplate = group.opus ?? null;
+    } else if (/(?:일반(?:\s*백엔드|\s*UI|\s*코드|\s*작업|\s*PR)|standard\s+PR)/i.test(originalText)) {
+      selectedTemplate = group.sonnet ?? null;
+    } else if (/gemini-4-carbon/i.test(originalText)) {
+      selectedTemplate = group.opus ?? null;
+    } else if (/gemini-4-neon/i.test(originalText)) {
+      selectedTemplate = group.sonnet ?? null;
+    }
+    return selectedTemplate ? buildP2Replacement(originalText, selectedTemplate) : null;
   }
   if (finding.proposalKey === "P3") {
     if (finding.layer !== "memory") return null;

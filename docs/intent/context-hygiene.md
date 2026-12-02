@@ -2,7 +2,7 @@
 
 - **관련 안건**: Orca Orchestrator Item `#313`
 - **확정 일자**: 2026-12-02 (KST)
-- **대상 저장소**: `krdn/gon-orca-bots` (1단계 PR-A: 결정론 린터 · 문서 · 테스트)
+- **대상 저장소**: `krdn/gon-orca-bots` (1단계 PR-A 결정론 린터 완료 · PR-B 고위험 Q4 라우팅·리뷰 Gemini 폴백·SOUL 템플릿 5종 반영)
 - **상세 설계서**: [context-hygiene-spec.md](../plans/context-hygiene-spec.md)
 
 ---
@@ -38,19 +38,20 @@
 ### Out of scope / Non-goals (비목표)
 - **자율 수정·자동 `forget`**: 린터나 자동화 에이전트가 소유자 승인 없이 봇 `MEMORY.md`·`SOUL.md`·`SKILL.md` 또는 `claude-mem.db`를 직접 수정·삭제하지 않는다.
 - **범용 LLM 의미 모순 탐지**: 1단계는 정책에 등록된 결정론 규칙만 확정하며, 미등록 자유 문장의 일반 의미 모순까지 전수 탐지한다고 주장하지 않는다.
-- **PR-A 내 라우팅·템플릿·운영 환경 변경**: `profiles/gon-stock03.json`, `src/triage-router.mjs`, `src/project-registry.mjs`, 봇 SOUL 템플릿 5종, 실제 `$HOME` 런타임 및 자동화 설정 수정은 PR-A 범위에서 제외한다.
+- **PR-A와 PR-B의 승인 경계 분리**: PR-A에서는 린터·문서·테스트만 도입했고, 고위험 동작 변경(`profiles/gon-stock03.json`, `src/triage-router.mjs`, `src/project-registry.mjs`, SOUL 템플릿 5종)은 본 PR-B에서 별도 교차 감사·Track A·소유자 최종 승인을 거쳐 반영한다. 실제 `$HOME` 런타임 배포(`install:system`/`install:souls`)는 PR-B 병합 후 별도 승인 절차로 유지한다.
 - **1단계 내 무인 RSI 등반 실행**: 1단계는 라벨링 큐 내보내기 계약(`context-hygiene-label/1`)과 Holdout 봉인 설계까지만 준비하며, 2단계 조건부 RSI는 7대 진입 조건 충족과 소유자 별도 승인 전까지 개시하지 않는다.
 - **토큰·크기 중복 감사**: 토큰 사용량, 결정 원장 중복, `MEMORY.md`/`SKILL.md` 크기·압축 예산은 기존 `token-audit.mjs`와 `rsi-reflect.mjs`가 계속 전담한다.
 
 ---
 
-## 2. Q2~Q4 소유자 인터뷰 확정 기준선 (Item `#313`)
+## 2. Q2~Q4 및 P2 소유자 확정 기준선 (Item `#313`)
 
 | 항목 | 확정 내용 | 적용 경계 |
 | --- | --- | --- |
 | **Q2 (적용 방식)** | 1단계는 **읽기 전용 탐지 + 로컬 교체안(`propose`) + 승인 후 담당 봇 수동 1건씩 적용**만 허용한다. | `apply`·`delete`·`forget` CLI 미구현, 자동 수정 금지 |
-| **Q3 (알림·감사 주기)** | 월요일 주간 감사(`2e787d1f`) ⑥단계로 주간 교체안을 보고하고, `critical` 즉시 알림을 위해 매일 08:05 KST `gate` 사전 검사 자동화를 별도 승인으로 추가한다. | `info` 단독은 승인 Item 미생성, `complete:false`에서는 알림 기록 삭제 금지 |
-| **Q4 (봇 역할 분담 기준선)** | `krdn/gon-stock03`의 **개발·PR·리뷰는 `dev-*` 범용 4봇**(`dev-orchestrator`·`dev-core`·`dev-ui`·`dev-reviewer`)이 맡고, **장전·장후 정기 작업은 전용 봇**(`gon-stock03-ops`·`gon-stock03-analyst`)이 유지한다. | KIS 단일 잠금(`/tmp/gon-stock03-kis.lock`)·실거래·4303/4304·SQLite 원장 Hard Gate 불변, 전용 봇 임의 삭제·비활성화 금지 |
+| **Q3 (알림·감사 주기 · 자동화 2건 활성화)** | 월요일 주간 감사(`2e787d1f`) ⑥단계 및 매일 08:05 KST `critical` 즉시 알림 `gate` 자동화 **2건 모두 소유자 승인으로 활성화 완료**되었다. | `info` 단독은 승인 Item 미생성, `complete:false`에서는 알림 기록 삭제 금지 |
+| **Q4 (봇 역할 분담 + 주간 구조 점검 이관)** | `krdn/gon-stock03`의 **개발·PR·리뷰·문서·의존성 및 월요일 08:00 주간 구조 점검(`4865af35` → `dev-core` 이관 완료)**은 공용 `dev-*` 군단(`dev-orchestrator`·`dev-core`·`dev-ui`·`dev-reviewer`, `ops: "bot:dev-core"`)이 전담하고, **평일 장전·장후 정기 주식 작업은 전용 봇**(`gon-stock03-ops`·`gon-stock03-analyst`)이 유지한다. | KIS 단일 잠금(`/tmp/gon-stock03-kis.lock`)·실거래/모의 주문·정정·취소·전략 기동·4303/4304·SQLite 원장 Hard Gate 100% 불변, 전용 봇 임의 삭제·비활성화 금지 |
+| **P2 (리뷰 실행기 및 쿼터 소진 폴백 확정)** | 기본 이종 가문 감사 워커는 **로컬 Claude Code CLI**(`--agent claude --model claude-sonnet-5-5 --effort high`, 고위험/적대적 심층 감사 `claude-opus-5-5 --effort high`)를 우선 사용한다. Claude 쿼터 소진 시 폴백은 구현 서브모델을 교차 반전(`Carbon ↔ Neon`)한 **Gemini 모델**(고위험 `Carbon` 작성 → `--agent antigravity --model gemini-4-neon-xhigh --effort xhigh`, 일반/대형 `Neon` 작성 → `gemini-4-carbon-high --effort high`)을 사용한다. | 작성자가 Gemini 계열인 경우 `fallbackReviewWorker`에 `sameFamilyFallback: true`, `requiresTrackAOnFallback`(`true`/`false`), `requiresOwnerConfirmationOnFallback: true`를 명시하고 판정문에 **"동일 가문 폴백 감사"** 및 `Track A`/소유자 확인 가드를 유지한다. `src/decision-gate.mjs` 위원회 패널 설정은 절대 변경하지 않는다. |
 
 ---
 

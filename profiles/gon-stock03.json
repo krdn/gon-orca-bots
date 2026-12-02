@@ -3,11 +3,11 @@
   "criticalDomainKey": "kis_order_ledger",
   "exclusiveLockKey": "singleKisSessionLock",
   "bots": {
-    "orchestrator": "bot:gon-stock03-orchestrator",
-    "core": "bot:gon-stock03-core",
-    "ui": "bot:gon-stock03-ui",
-    "reviewer": "bot:gon-stock03-reviewer",
-    "ops": "bot:gon-stock03-ops"
+    "orchestrator": "bot:dev-orchestrator",
+    "core": "bot:dev-core",
+    "ui": "bot:dev-ui",
+    "reviewer": "bot:dev-reviewer",
+    "ops": "bot:dev-core"
   },
   "descriptions": {
     "criticalDomain": "KIS 주문·정정·취소, 전략 기동, SQLite 원장, Infisical 인증·비밀정보(scripts/infisical*, .secrets), vite.config.ts(server.fs.deny), 4303/4304 운영 서버 경계",

@@ -52,11 +52,11 @@ export const BUILTIN_PROFILES = Object.freeze({
     criticalDomainKey: "kis_order_ledger",
     exclusiveLockKey: "singleKisSessionLock",
     bots: Object.freeze({
-      orchestrator: "bot:gon-stock03-orchestrator",
-      core: "bot:gon-stock03-core",
-      ui: "bot:gon-stock03-ui",
-      reviewer: "bot:gon-stock03-reviewer",
-      ops: "bot:gon-stock03-ops",
+      orchestrator: "bot:dev-orchestrator",
+      core: "bot:dev-core",
+      ui: "bot:dev-ui",
+      reviewer: "bot:dev-reviewer",
+      ops: "bot:dev-core",
     }),
     descriptions: Object.freeze({
       criticalDomain:
@@ -774,31 +774,72 @@ function readChoiceValue(answers, key, validSet) {
 }
 
 /**
- * 실제 구현을 수행한 모델 가문과 반대되는 이종 모델 가문 감사 워커를 반환한다(순수 Antigravity 단일 런타임 내 Self-Review 원천 차단).
- * - `Claude` 가문 구현물(`"claude"`, `"claude-opus-5-5-high"`, `"antigravity|claude-sonnet-5-5-high"` 등) → 반대 가문 `Google Gemini 4` 반환:
- *   기본 고위험 안전값 `gemini-4-carbon-high`, `options.highRisk === false`인 일반 작업은 `gemini-4-neon-high` (폴백 `gemini-4-neon-xhigh`)
- * - 그 외 기본(`Gemini` 가문 구현물: `"gemini"`, `"antigravity"`, `"antigravity|gemini-4-neon-high"` 등) → 반대 가문 `Anthropic Claude 5.5`(독립 3P 버킷) 반환:
- *   기본 고위험 안전값 `claude-opus-5-5-high` (폴백 `claude-sonnet-5-5-high`), `options.highRisk === false`인 일반 작업은 `claude-sonnet-5-5-high` (폴백 `gemini-4-carbon-high`)
+ * 실제 구현을 수행한 모델 가문과 반대되는 이종 모델 가문 감사 워커를 반환한다(Self-Review 원천 차단).
+ * - `Claude` 가문 구현물(`"claude"`, `"claude-opus-5-5"`, `"claude-opus-5-5-high"`, `"antigravity|claude-sonnet-5-5-high"` 등) → 반대 가문 `Google Gemini 4` 반환:
+ *   기본 고위험 안전값 `antigravity / gemini-4-carbon-high` (`effort: "high"`), `options.highRisk === false`인 일반 작업은 `antigravity / gemini-4-neon-xhigh` (`effort: "xhigh"`).
+ * - 그 외 기본(`Gemini` 가문 구현물: `"gemini"`, `"antigravity"`, `"antigravity|gemini-4-neon-high"` 등) → 반대 가문 **로컬 Claude Code CLI**(`agent: "claude"`) 우선 반환:
+ *   기본 고위험 안전값 `claude / claude-opus-5-5` (`effort: "high"`), `options.highRisk === false`인 일반 작업은 `claude / claude-sonnet-5-5` (`effort: "high"`).
+ *   Claude 쿼터 소진 시 폴백은 구현 서브모델을 교차 반전(`Carbon ↔ Neon`)한 Gemini 모델(`gemini-4-neon-xhigh` / `gemini-4-carbon-high`, `sameFamilyFallback: true`)과
+ *   코드 계약 가드(`requiresTrackAOnFallback`, `requiresOwnerConfirmationOnFallback: true`)를 명시하며,
+ *   작성자가 Gemini 계열인 경우 판정문에 **"동일 가문 폴백 감사"**임을 명시하고 Track A / 소유자 확인 가드를 유지한다.
  * @param {string} actualModelOrFamily
  * @param {{ highRisk?: boolean }} [options]
- * @returns {{ agent: string, model: string, fallbackModel?: string, effort: string }}
+ * @returns {{
+ *   agent: string,
+ *   model: string,
+ *   fallbackModel?: string,
+ *   effort: string,
+ *   fallbackReviewWorker: {
+ *     agent: string,
+ *     model: string,
+ *     effort: string,
+ *     sameFamilyFallback: boolean,
+ *     requiresTrackAOnFallback?: boolean,
+ *     requiresOwnerConfirmationOnFallback?: boolean,
+ *   },
+ * }}
  */
 export function resolveCrossReviewer(actualModelOrFamily, options = {}) {
   const normalized = String(actualModelOrFamily ?? "").toLowerCase();
   if (normalized.includes("claude")) {
+    const isStandard = options?.highRisk === false;
     return {
       agent: "antigravity",
-      model: options?.highRisk === false ? "gemini-4-neon-high" : "gemini-4-carbon-high",
-      fallbackModel: "gemini-4-neon-xhigh",
-      effort: "high",
+      model: isStandard ? "gemini-4-neon-xhigh" : "gemini-4-carbon-high",
+      fallbackModel: isStandard ? "gemini-4-neon-high" : "gemini-4-neon-xhigh",
+      effort: isStandard ? "xhigh" : "high",
+      fallbackReviewWorker: isStandard
+        ? { agent: "antigravity", model: "gemini-4-neon-high", effort: "high", sameFamilyFallback: false }
+        : { agent: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh", sameFamilyFallback: false },
     };
   }
+  const isStandard = options?.highRisk === false;
+  const isHighRisk = !isStandard;
+  // 동일 가문 폴백에서도 구현 서브모델과 동일 모델이 되지 않도록 Carbon ↔ Neon 교차 반전
+  const invertToNeon = normalized.includes("carbon") || (!normalized.includes("neon") && isHighRisk);
+  const fallbackReviewWorker = invertToNeon
+    ? {
+        agent: "antigravity",
+        model: "gemini-4-neon-xhigh",
+        effort: "xhigh",
+        sameFamilyFallback: true,
+        requiresTrackAOnFallback: isHighRisk,
+        requiresOwnerConfirmationOnFallback: true,
+      }
+    : {
+        agent: "antigravity",
+        model: "gemini-4-carbon-high",
+        effort: "high",
+        sameFamilyFallback: true,
+        requiresTrackAOnFallback: isHighRisk,
+        requiresOwnerConfirmationOnFallback: true,
+      };
   return {
-    agent: "antigravity",
-    model: options?.highRisk === false ? "claude-sonnet-5-5-high" : "claude-opus-5-5-high",
-    fallbackModel:
-      options?.highRisk === false ? "gemini-4-carbon-high" : "claude-sonnet-5-5-high",
+    agent: "claude",
+    model: isStandard ? "claude-sonnet-5-5" : "claude-opus-5-5",
+    fallbackModel: fallbackReviewWorker.model,
     effort: "high",
+    fallbackReviewWorker,
   };
 }
 
@@ -817,6 +858,14 @@ export function resolveCrossReviewer(actualModelOrFamily, options = {}) {
  *   worktreeMode: "none" | "new-child",
  *   primaryWorker: { agent: string, model: string, effort: string } | null,
  *   reviewWorker: { agent: string, model: string, effort: string } | null,
+ *   fallbackReviewWorker: {
+ *     agent: string,
+ *     model: string,
+ *     effort: string,
+ *     sameFamilyFallback: boolean,
+ *     requiresTrackAOnFallback: boolean,
+ *     requiresOwnerConfirmationOnFallback: boolean,
+ *   } | null,
  *   argonDesignAudit: boolean,
  *   singleKisSessionLock: boolean,
  *   exclusiveResourceLock: boolean,
@@ -888,6 +937,7 @@ export function decideRoute(answers, profileInput) {
       worktreeMode: "none",
       primaryWorker: null,
       reviewWorker: null,
+      fallbackReviewWorker: null,
       argonDesignAudit: false,
       singleKisSessionLock,
       exclusiveResourceLock,
@@ -906,6 +956,7 @@ export function decideRoute(answers, profileInput) {
       worktreeMode: "none",
       primaryWorker: null,
       reviewWorker: null,
+      fallbackReviewWorker: null,
       argonDesignAudit: false,
       singleKisSessionLock,
       exclusiveResourceLock,
@@ -931,6 +982,7 @@ export function decideRoute(answers, profileInput) {
       worktreeMode: "none",
       primaryWorker: { agent: "antigravity", model: "gemini-4-hydrogen-medium", effort: "medium" },
       reviewWorker: null,
+      fallbackReviewWorker: null,
       argonDesignAudit: false,
       singleKisSessionLock: false,
       exclusiveResourceLock: false,
@@ -939,11 +991,20 @@ export function decideRoute(answers, profileInput) {
     });
   }
 
-  // 규칙 3: 핵심 보안·인프라·원장·DB 경계 (Gemini 4 Carbon 설계·구현 ↔ Claude Opus 5.5 이종 가문 교차 검증)
+  // 규칙 3: 핵심 보안·인프라·원장·DB 경계 (Gemini 4 Carbon 설계·구현 ↔ 로컬 Claude Code CLI Opus 5.5 이종 가문 교차 검증 + 쿼터 소진 시 서브모델 반전 Gemini Neon XHigh 폴백)
   if (isCriticalDomain) {
     const primaryWorker = { agent: "antigravity", model: "gemini-4-carbon-high", effort: "high" };
-    // 동일 모델 가문 자기 리뷰 금지 — 반대 가문(Anthropic Claude 5.5 독립 3P 버킷) 최상위 감사 배정
-    const reviewWorker = { agent: "antigravity", model: "claude-opus-5-5-high", effort: "high" };
+    // 동일 모델 가문 자기 리뷰 금지 — 반대 가문 로컬 Claude Code CLI 최상위 감사 배정
+    const reviewWorker = { agent: "claude", model: "claude-opus-5-5", effort: "high" };
+    // 쿼터 소진 시 Gemini 폴백도 구현 모델(Carbon)과 서브모델을 반전(Neon XHigh)하고 Track A·소유자 확인 가드를 코드 계약으로 명시
+    const fallbackReviewWorker = {
+      agent: "antigravity",
+      model: "gemini-4-neon-xhigh",
+      effort: "xhigh",
+      sameFamilyFallback: true,
+      requiresTrackAOnFallback: true,
+      requiresOwnerConfirmationOnFallback: true,
+    };
 
     return withMeta({
       action: "DISPATCH_ISOLATED_WORKER",
@@ -958,6 +1019,7 @@ export function decideRoute(answers, profileInput) {
       worktreeMode: "new-child",
       primaryWorker,
       reviewWorker,
+      fallbackReviewWorker,
       argonDesignAudit,
       singleKisSessionLock,
       exclusiveResourceLock,
@@ -966,7 +1028,7 @@ export function decideRoute(answers, profileInput) {
     });
   }
 
-  // 규칙 4: UI/UX 프론트엔드 화면·접근성 영역 (Gemini 4 Neon 구현 ↔ Claude Sonnet 5.5 이종 가문 교차 감사)
+  // 규칙 4: UI/UX 프론트엔드 화면·접근성 영역 (Gemini 4 Neon 구현 ↔ 로컬 Claude Code CLI Sonnet 5.5 이종 가문 교차 감사 + 쿼터 소진 시 서브모델 반전 Gemini Carbon 폴백)
   if (riskDomain === "ui_ux_frontend") {
     return withMeta({
       action: "DISPATCH_ISOLATED_WORKER",
@@ -977,7 +1039,15 @@ export function decideRoute(answers, profileInput) {
       requiresUserApproval: false,
       worktreeMode: "new-child",
       primaryWorker: { agent: "antigravity", model: "gemini-4-neon-high", effort: "high" },
-      reviewWorker: { agent: "antigravity", model: "claude-sonnet-5-5-high", effort: "high" },
+      reviewWorker: { agent: "claude", model: "claude-sonnet-5-5", effort: "high" },
+      fallbackReviewWorker: {
+        agent: "antigravity",
+        model: "gemini-4-carbon-high",
+        effort: "high",
+        sameFamilyFallback: true,
+        requiresTrackAOnFallback: false,
+        requiresOwnerConfirmationOnFallback: true,
+      },
       argonDesignAudit,
       singleKisSessionLock: false,
       exclusiveResourceLock: false,
@@ -992,8 +1062,25 @@ export function decideRoute(answers, profileInput) {
       ? { agent: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh" }
       : { agent: "antigravity", model: "gemini-4-neon-high", effort: "high" };
     const reviewWorker = argonDesignAudit
-      ? { agent: "antigravity", model: "claude-opus-5-5-high", effort: "high" }
-      : { agent: "antigravity", model: "claude-sonnet-5-5-high", effort: "high" };
+      ? { agent: "claude", model: "claude-opus-5-5", effort: "high" }
+      : { agent: "claude", model: "claude-sonnet-5-5", effort: "high" };
+    const fallbackReviewWorker = argonDesignAudit
+      ? {
+          agent: "antigravity",
+          model: "gemini-4-carbon-high",
+          effort: "high",
+          sameFamilyFallback: true,
+          requiresTrackAOnFallback: true,
+          requiresOwnerConfirmationOnFallback: true,
+        }
+      : {
+          agent: "antigravity",
+          model: "gemini-4-carbon-high",
+          effort: "high",
+          sameFamilyFallback: true,
+          requiresTrackAOnFallback: false,
+          requiresOwnerConfirmationOnFallback: true,
+        };
     const reason = argonDesignAudit
       ? riskDomain === "docs_chore"
         ? "대형 설계·마이그레이션 감사가 포함되어 Neon XHigh 정밀 작성과 Claude Opus 5.5 이종 가문 교차 리뷰로 승격 배정"
@@ -1010,6 +1097,7 @@ export function decideRoute(answers, profileInput) {
       worktreeMode: "new-child",
       primaryWorker,
       reviewWorker,
+      fallbackReviewWorker,
       argonDesignAudit,
       singleKisSessionLock: false,
       exclusiveResourceLock: false,
@@ -1029,6 +1117,7 @@ export function decideRoute(answers, profileInput) {
     worktreeMode: "new-child",
     primaryWorker: { agent: "antigravity", model: "gemini-4-hydrogen-medium", effort: "medium" },
     reviewWorker: null,
+    fallbackReviewWorker: null,
     argonDesignAudit: false,
     singleKisSessionLock: false,
     exclusiveResourceLock: false,
@@ -1059,6 +1148,7 @@ function buildFailClosedResult(errorMessage, profileName = DEFAULT_PROFILE_NAME)
       worktreeMode: "none",
       primaryWorker: null,
       reviewWorker: null,
+      fallbackReviewWorker: null,
       argonDesignAudit: false,
       singleKisSessionLock: false,
       exclusiveResourceLock: false,
@@ -1133,6 +1223,7 @@ export function runTriage(inputState, options = {}) {
               worktreeMode: "none",
               primaryWorker: null,
               reviewWorker: null,
+              fallbackReviewWorker: null,
               argonDesignAudit: false,
               singleKisSessionLock: false,
               exclusiveResourceLock: false,

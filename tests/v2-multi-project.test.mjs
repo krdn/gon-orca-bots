@@ -11,6 +11,7 @@ import {
   GENERIC_FLEET_BOTS,
   GON_STOCK03_FLEET_BOTS,
   GON_STOCK03_KIS_LOCK_PATH,
+  GON_STOCK03_REGULAR_OPS_BOTS,
   SHARED_FLEET_BOTS,
   buildSafeExecEnv,
   resolveProjectContext,
@@ -255,7 +256,7 @@ test("v2-4. Rust Cargo 워크스페이스 + React/TS 서브패키지 + Docker �
     assert.equal("INFISICAL_TOKEN" in safeEnv, false);
     assert.equal("KIS_APP_SECRET" in safeEnv, false);
 
-    // runTriage 동적 라우팅: Rust build.rs 및 서브크레이트 auth 경로 -> 고위험(Carbon + Opus 5.5), KIS 잠금은 false
+    // runTriage 동적 라우팅: Rust build.rs 및 서브크레이트 auth 경로 -> 고위험(Carbon + 로컬 Claude Opus 5.5 + Gemini 폴백), KIS 잠금은 false
     const rustCritical = runTriage(
       {
         repoPath: repoDir,
@@ -269,7 +270,23 @@ test("v2-4. Rust Cargo 워크스페이스 + React/TS 서브패키지 + Docker �
     assert.equal(rustCritical.decision.targetBot, "bot:dev-core");
     assert.equal(rustCritical.decision.reviewBot, "bot:dev-reviewer");
     assert.equal(rustCritical.decision.primaryWorker?.model, "gemini-4-carbon-high");
-    assert.equal(rustCritical.decision.reviewWorker?.model, "claude-opus-5-5-high");
+    assert.deepEqual(rustCritical.decision.reviewWorker, {
+      agent: "claude",
+      model: "claude-opus-5-5",
+      effort: "high",
+    });
+    assert.deepEqual(rustCritical.decision.fallbackReviewWorker, {
+      agent: "antigravity",
+      model: "gemini-4-neon-xhigh",
+      effort: "xhigh",
+      sameFamilyFallback: true,
+      requiresTrackAOnFallback: true,
+      requiresOwnerConfirmationOnFallback: true,
+    });
+    assert.notEqual(
+      rustCritical.decision.fallbackReviewWorker.model,
+      rustCritical.decision.primaryWorker?.model
+    );
     assert.equal(rustCritical.decision.singleKisSessionLock, false);
     assert.equal(rustCritical.decision.exclusiveResourceLock, true);
     assert.ok(rustCritical.decision.verifyCommands.length >= 4);
@@ -719,17 +736,56 @@ test("v2-8. rsi-climber는 더러운 워킹트리 시작, 확장 금지 패턴(.
   }
 });
 
-test("v2-9. v2.1 군단 이원화: 동명 타 조직 저장소 우회 차단, ops=null->dev-core 폴백, 부분 bots 보완 및 token-audit dev-* 우선 귀속을 보장한다", () => {
-  // 1) 정식 krdn/gon-stock03은 금융 전용 군단 + 고정 KIS 잠금으로 귀속
+test("v2-9. Q4 역할 분담(dev-* 개발 라우팅 vs 정기 작업 전용 봇 분리): KIS 잠금 불변·동명 타 조직 우회 차단·ops 폴백·부분 bots 보완 및 token-audit 귀속을 보장한다", () => {
+  // 1) 정식 krdn/gon-stock03: 개발·PR·리뷰·문서는 공용 dev-* 라우팅 + 고정 KIS 잠금 불변, 장전·장후 정기 작업은 전용 2봇 분리 보존
+  assert.equal(GON_STOCK03_FLEET_BOTS.orchestrator, "bot:dev-orchestrator");
+  assert.equal(GON_STOCK03_FLEET_BOTS.core, "bot:dev-core");
+  assert.equal(GON_STOCK03_FLEET_BOTS.ui, "bot:dev-ui");
+  assert.equal(GON_STOCK03_FLEET_BOTS.reviewer, "bot:dev-reviewer");
+  assert.equal(GON_STOCK03_FLEET_BOTS.ops, "bot:dev-core");
+  assert.equal(GON_STOCK03_FLEET_BOTS.regularOps, "bot:gon-stock03-ops");
+  assert.equal(GON_STOCK03_FLEET_BOTS.analyst, "bot:gon-stock03-analyst");
+  assert.deepEqual(GON_STOCK03_REGULAR_OPS_BOTS, {
+    ops: "bot:gon-stock03-ops",
+    analyst: "bot:gon-stock03-analyst",
+  });
+
   const stockPr = runTriage(
     { repo: "krdn/gon-stock03", event: "pr_opened", files: ["server/kis.ts"] },
     { jevBin: "/nonexistent/jev" }
   );
-  assert.equal(stockPr.decision.targetBot, GON_STOCK03_FLEET_BOTS.core);
-  assert.equal(stockPr.decision.reviewBot, GON_STOCK03_FLEET_BOTS.reviewer);
+  assert.equal(stockPr.decision.targetBot, "bot:dev-core");
+  assert.equal(stockPr.decision.reviewBot, "bot:dev-reviewer");
+  assert.equal(stockPr.decision.singleKisSessionLock, true);
   assert.equal(stockPr.decision.exclusiveLockPath, GON_STOCK03_KIS_LOCK_PATH);
+  assert.deepEqual(stockPr.decision.reviewWorker, {
+    agent: "claude",
+    model: "claude-opus-5-5",
+    effort: "high",
+  });
+  assert.deepEqual(stockPr.decision.fallbackReviewWorker, {
+    agent: "antigravity",
+    model: "gemini-4-neon-xhigh",
+    effort: "xhigh",
+    sameFamilyFallback: true,
+    requiresTrackAOnFallback: true,
+    requiresOwnerConfirmationOnFallback: true,
+  });
+  assert.notEqual(
+    stockPr.decision.fallbackReviewWorker.model,
+    stockPr.decision.primaryWorker.model
+  );
 
-  // 2) 동명 타 조직 저장소(other-org/gon-stock03)는 절대 금융 프로파일·KIS 잠금으로 빠지지 않고 범용 dev-* 군단으로 격리됨
+  const stockDocsPr = runTriage(
+    { repo: "krdn/gon-stock03", event: "pr_opened", files: ["docs/STATE.md"] },
+    { jevBin: "/nonexistent/jev" }
+  );
+  assert.equal(stockDocsPr.decision.action, "DISPATCH_LIGHTWEIGHT");
+  assert.equal(stockDocsPr.decision.targetBot, "bot:dev-core");
+  assert.equal(stockDocsPr.decision.reviewWorker, null);
+  assert.equal(stockDocsPr.decision.fallbackReviewWorker, null);
+
+  // 2) 동명 타 조직 저장소(other-org/gon-stock03)는 절대 금융 프로파일·KIS 잠금으로 빠지지 않고 공용 dev-* 군단으로 격리됨
   const foreignSameSlug = runTriage(
     { repo: "other-org/gon-stock03", event: "pr_opened", files: ["Dockerfile"] },
     { jevBin: "/nonexistent/jev" }
@@ -742,7 +798,7 @@ test("v2-9. v2.1 군단 이원화: 동명 타 조직 저장소 우회 차단, op
   assert.notEqual(foreignSameSlug.decision.exclusiveLockPath, GON_STOCK03_KIS_LOCK_PATH);
   assert.equal(JSON.stringify(foreignSameSlug.decision).includes("bot:gon-stock03-"), false);
 
-  // 3) 비주식 프로젝트 문서 변경(docs_chore) 시 ops=null -> bot:dev-core 자동 폴백 & gon-stock03 문자열 0건
+  // 3) 일반 프로젝트 문서 변경(docs_chore) 시 ops=null -> bot:dev-core 자동 폴백 & gon-stock03 문자열 0건
   const ttsDocs = runTriage(
     { repo: "krdn/orca-chat-tts", event: "pr_opened", files: ["README.md"] },
     { jevBin: "/nonexistent/jev" }

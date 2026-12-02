@@ -550,7 +550,7 @@ rm -f /tmp/before-skill.md
 ### 4.2 도메인 보호 경계 및 아키텍처 불변식
 
 - **`krdn/gon-stock03` 금융 도메인 실거래 보호 경계**:
-  - `bot:orca-optimizer`는 `krdn/gon-stock03`에 대해 **읽기 전용 토큰·위생 감사**만 수행하며, 금융 전략 코드·파라미터 RSI 등반 권한은 기존대로 `bot:gon-stock03-orchestrator`와 `bot:gon-stock03-analyst`에 귀속됩니다.
+  - `bot:orca-optimizer`는 `krdn/gon-stock03`에 대해 **읽기 전용 토큰·위생 감사**만 수행하며, 금융 전략 코드·파라미터 RSI 등반 권한은 Q4 기준선에 따라 `bot:dev-orchestrator`와 `bot:gon-stock03-analyst`에 귀속됩니다.
   - 민감 환경변수(`KIS_*`, `DATABASE_URL`, `INFISICAL_*`, `*_TOKEN` 등) 차단은 [`src/rsi-exec.mjs`](../src/rsi-exec.mjs)의 환경변수 정화(`buildMutationEnv` · `buildSafeExecEnv` · `FORBIDDEN_MUTATION_ENV_RE`)가 모든 프로젝트에 자동 강제합니다.
   - 반면 금융 전용 금지 파일 경로(`server/kis.ts`, `paper.ts`, `store.ts`, `realtime.ts`, `http.ts`, `shared/morning.ts`, `server/morning-replay.ts` 등)는 `rsi-runner`가 [`profiles/gon-stock03-rsi.json`](../profiles/gon-stock03-rsi.json)을 자동 병합하지 않으므로, 해당 프로젝트의 `program.md` 내 **`scope.extraForbiddenPatterns`에 반드시 명시**해 강제해야 합니다.
 - **`ARBITER_RUNTIME_MODULES` (8종) 단독 복사 불변식**:

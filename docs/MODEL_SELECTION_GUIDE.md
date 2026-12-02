@@ -1,7 +1,7 @@
 # Orca 다중 봇 모델 정밀 분석 및 최적 선택 가이드 (`MODEL_SELECTION_GUIDE.md`)
 
-> **작성 기준일**: `2026-11-30` (`v2.1.1` 현행화)  
-> **적용 범위**: `krdn/gon-orca-bots` 공용 라우터(`triage-router.mjs` · `decision-gate.mjs`), 13개 Orca 다중 봇(범용 `dev-*` 4봇 · 금융 `gon-stock03-*` 6봇 · 공용 3봇), 10개 이벤트·스케줄 자동화 및 Home Chat 운용 표준 (순수 `Antigravity` 단일 런타임 일원화)
+> **작성 기준일**: `2026-12-02` (`v2.1.2` Q4 · 리뷰 실행기 현행화)
+> **적용 범위**: `krdn/gon-orca-bots` 공용 라우터(`triage-router.mjs` · `decision-gate.mjs`), 공용 개발 4봇(`dev-*`) · 금융 정기 작업 2봇(`gon-stock03-ops`, `gon-stock03-analyst`) · 공용 3봇, 이벤트·스케줄 자동화 및 Home Chat 운용 표준 (총괄·구현·운영·분석·위원회 패널 `Antigravity` · PR 교차 감사 워커 로컬 Claude Code CLI 우선 + 쿼터 소진 시 Gemini 폴백)
 
 ---
 
@@ -163,7 +163,7 @@ flowchart TD
 
     Q2 -->|"예: Claude 폴백 작성물 반전 감사\n또는 Panelist A"| Q4{"고위험 도메인 또는\nTrack A 심사인가?"}
     Q4 -->|"예"| M_CARBON["Gemini 4 Carbon (High)\nGoogle 가문 최상위 추론"]
-    Q4 -->|"아니오"| M_NEON_REV["Gemini 4 Neon\n(일반 High / 표준 패널 XHigh)"]
+    Q4 -->|"아니오"| M_NEON_REV["Gemini 4 Neon\n(반전 감사 · 표준 패널 XHigh)"]
 
     Q2 -->|"아니오: 총괄·구현·UI·분석"| Q5{"고위험 KIS/원장/보안 경계 또는\n초대형 마이그레이션인가?"}
     Q5 -->|"예"| M_CARBON
@@ -179,7 +179,7 @@ flowchart TD
 | **`<proj>-orchestrator`** | `Antigravity` | **`Gemini 4 Neon (XHigh)`** | 초대형 마이그레이션·복합 장애 **`Carbon (High)`** · 단순 트리아지 `Neon (High)` / `Hydrogen (High)` | 중위 3.0s 속도와 AAII 61점 지능의 최적 균형, 단일 모델 유지로 Hard Gate·CLI 플래그 정확도 보장 |
 | **`<proj>-core`** | `Antigravity` | 일반 **`Gemini 4 Neon (High)`** · 대형 설계 **`Neon (XHigh)`** | 고위험 KIS·원장·보안 **`Carbon (High)`** · 초동 CI **`Hydrogen (Medium)`** · Gemini 한도 시 소유자 확인 후 `Claude Sonnet/Opus 5.5` 대체 | Coding Agent Index #1(58.6)·512K 컨텍스트·32% 비용 절감 주력, 고위험 경계만 `Carbon` 집중 투입 |
 | **`<proj>-ui`** | `Antigravity` | **`Gemini 4 Neon (High)`** | 다중 화면 대형 리팩터링 **`Neon (XHigh)`** · 단순 문구/스타일 **`Hydrogen (High)`** | 512K 컨텍스트·최저 환각률로 다중 컴포넌트 구현 및 Orca 브라우저 실측 최적화 |
-| **`<proj>-reviewer`** | `Antigravity` | 본체 기동 **`Gemini 4 Hydrogen (High)`** + 일반 PR **`Claude Sonnet 5.5 (High)`** | 고위험·대형 설계 **`Claude Opus 5.5 (High)`** *(폴백 `Sonnet 5.5 High`)* · 순수 문서 **`Hydrogen (Medium)`** · `Claude` 작성 PR은 **`Carbon (High)`** / **`Neon (High)`** 반전 | 본체 기동 비용 최소화 + 독립 3P 버킷 분기로 Gemini 공유 풀 병목 해소 및 이종 가문 Self-Review 원천 차단 |
+| **`<proj>-reviewer`** | `Antigravity` *(감사 워커: 로컬 `claude` 우선)* | 본체 기동 **`Gemini 4 Hydrogen (High)`** + 일반 PR 로컬 **`Claude Sonnet 5.5 (High)`** | 고위험·대형 설계 로컬 **`Claude Opus 5.5 (High)`** *(쿼터 소진 시 서브모델 반전 `Carbon ↔ Neon` Gemini 폴백 + 동일 가문 표기·가드)* · 순수 문서 **`Hydrogen (Medium)`** · `Claude` 작성 PR은 **`Carbon (High)`** / **`Neon (XHigh)`** 반전 | 본체 기동 비용 최소화 + 로컬 Claude CLI 이종 가문 교차 감사로 Self-Review 원천 차단 및 폴백 서브모델 교차 반전 보장 |
 | **`<proj>-ops`** | `Antigravity` | 일상 **`Gemini 4 Hydrogen (Medium)`** | 주간 구조 점검 **`Hydrogen (High)`** · 선행 설계 스펙(`docs/plans/*`) **`Neon (XHigh)`** / **`Carbon (High)`** | 결정론 스크립트(`post-close-sync.mjs`) 실행·문서 현행화 초저비용 유지, 설계 스펙만 정밀 모델 승격 |
 | **`<proj>-analyst`** | `Antigravity` | 정기 **`Gemini 4 Neon (High)`** | 거시·공시 심층·`morning-replay` **`Neon (XHigh)`** · 복합 수리/인과 추론 **`Carbon (High)`** | 원문 직접 인용(`quote`) 환각 최소화 및 정형 08:15/15:45 자동화 비용 최적화 |
 | **`decision-arbiter`** *(공용)* | `Antigravity` | 본체 **`Gemini 4 Hydrogen (High)`** *(또는 `Neon Medium`)* | Panelist A (`Google` 공유 버킷): 고위험·`Track A` **`Carbon (High)`** / 표준 `TIER_1` **`Neon (XHigh)`**<br>Panelist B (`Anthropic` 3P 버킷): 고위험·`Track A` **`Claude Opus 5.5 (High)`** / 일반·폴백 **`Claude Sonnet 5.5 (High)`** | 본체는 패킷 정제·워커 기동·결정론 집계만 수행해 쿼터 절약, 핵심 추론은 `Google` × `Anthropic` 블라인드 2인 패널에 집중 |
@@ -202,18 +202,18 @@ flowchart TD
 모델 선택은 프롬프트 기억에만 의존하지 않고 `src/triage-router.mjs`와 `src/decision-gate.mjs` 코드 진리표로 결정론적 강제됩니다.
 
 1. **`triage-router.mjs` (`decideRoute` & `resolveCrossReviewer`)**:
-   - **인프라·플래키 CI 실패** (`bug_ci_debug` & `ci_is_infra >= 0.70`, 비핵심/비설계): `primaryWorker = antigravity / gemini-4-hydrogen-medium`, `reviewWorker = null`.
+   - **인프라·플래키 CI 실패** (`bug_ci_debug` & `ci_is_infra >= 0.70`, 비핵심/비설계): `primaryWorker = antigravity / gemini-4-hydrogen-medium`, `reviewWorker = null`, `fallbackReviewWorker = null`.
    - **핵심 고위험 경계** (`criticalDomainKey` — KIS·원장·인증·보안·Docker/DB, 설계·구현 공통):
-     - `primaryWorker = antigravity / gemini-4-carbon-high` ↔ `reviewWorker = antigravity / claude-opus-5-5-high`
-   - **UI/UX 프론트엔드** (`ui_ux_frontend`): `primaryWorker = antigravity / gemini-4-neon-high` ↔ `reviewWorker = antigravity / claude-sonnet-5-5-high` (`useOrcaBrowser: true`).
+     - `primaryWorker = antigravity / gemini-4-carbon-high` ↔ `reviewWorker = claude / claude-opus-5-5` (`effort: "high"`) · `fallbackReviewWorker = antigravity / gemini-4-neon-xhigh` (`effort: "xhigh"`, `sameFamilyFallback: true`, `requiresTrackAOnFallback: true`, `requiresOwnerConfirmationOnFallback: true`)
+   - **UI/UX 프론트엔드** (`ui_ux_frontend`): `primaryWorker = antigravity / gemini-4-neon-high` ↔ `reviewWorker = claude / claude-sonnet-5-5` (`effort: "high"`) · `fallbackReviewWorker = antigravity / gemini-4-carbon-high` (`effort: "high"`, `sameFamilyFallback: true`, `requiresTrackAOnFallback: false`, `requiresOwnerConfirmationOnFallback: true`, `useOrcaBrowser: true`).
    - **일반 백엔드 vs 대형 설계 감사 분기** (`backend_general` 또는 `argonDesignAudit === true`):
-     - **`argonDesignAudit === false` (일반 백엔드·테스트)**: `primaryWorker = antigravity / gemini-4-neon-high` ↔ `reviewWorker = antigravity / claude-sonnet-5-5-high`
-     - **`argonDesignAudit === true` (스키마·매매계약·설계 감사 승격)**: `primaryWorker = antigravity / gemini-4-neon-xhigh` (`effort: "xhigh"`) ↔ `reviewWorker = antigravity / claude-opus-5-5-high`
-   - **저위험 문서·유지보수** (`docs_chore`, 설계 감사 없음): `primaryWorker = antigravity / gemini-4-hydrogen-medium`, `reviewWorker = null`.
+     - **`argonDesignAudit === false` (일반 백엔드·테스트)**: `primaryWorker = antigravity / gemini-4-neon-high` ↔ `reviewWorker = claude / claude-sonnet-5-5` (`effort: "high"`) · `fallbackReviewWorker = antigravity / gemini-4-carbon-high` (`effort: "high"`, `sameFamilyFallback: true`, `requiresTrackAOnFallback: false`, `requiresOwnerConfirmationOnFallback: true`)
+     - **`argonDesignAudit === true` (스키마·매매계약·설계 감사 승격)**: `primaryWorker = antigravity / gemini-4-neon-xhigh` (`effort: "xhigh"`) ↔ `reviewWorker = claude / claude-opus-5-5` (`effort: "high"`) · `fallbackReviewWorker = antigravity / gemini-4-carbon-high` (`effort: "high"`, `sameFamilyFallback: true`, `requiresTrackAOnFallback: true`, `requiresOwnerConfirmationOnFallback: true`)
+   - **저위험 문서·유지보수** (`docs_chore`, 설계 감사 없음): `primaryWorker = antigravity / gemini-4-hydrogen-medium`, `reviewWorker = null`, `fallbackReviewWorker = null`.
    - **이종 가문 교차 리뷰어 헬퍼 (`resolveCrossReviewer(actualModelOrFamily, { highRisk })`)**:
-     - `Claude` 가문 입력(`"claude"`, `"claude-opus-5-5-high"`, `"antigravity|claude-sonnet-5-5-high"` 등) → 기본 고위험 `antigravity / gemini-4-carbon-high`, 일반(`highRisk === false`) `gemini-4-neon-high` (폴백 `gemini-4-neon-xhigh`).
-     - 그 외 기본(`Gemini` 가문 입력: `"gemini"`, `"antigravity"`, `"antigravity|gemini-4-neon-high"` 등) → 기본 고위험 `antigravity / claude-opus-5-5-high` (폴백 `claude-sonnet-5-5-high`), 일반(`highRisk === false`) `claude-sonnet-5-5-high` (폴백 `gemini-4-carbon-high`).
-2. **`decision-gate.mjs` (`PANEL_PROFILES` — 순수 `Antigravity` 내 2인 이종 가문 블라인드 대결)**:
+     - `Claude` 가문 입력(`"claude"`, `"claude-opus-5-5"`, `"claude-opus-5-5-high"`, `"antigravity|claude-sonnet-5-5-high"` 등) → 기본 고위험 `antigravity / gemini-4-carbon-high` (`effort: "high"`, 폴백 `gemini-4-neon-xhigh`), 일반(`highRisk === false`) `antigravity / gemini-4-neon-xhigh` (`effort: "xhigh"`, 폴백 `gemini-4-neon-high`, `sameFamilyFallback: false`).
+     - 그 외 기본(`Gemini` 가문 입력: `"gemini"`, `"antigravity"`, `"antigravity|gemini-4-carbon-high"`, `"antigravity|gemini-4-neon-high"` 등) → 기본 고위험 로컬 `claude / claude-opus-5-5` (`effort: "high"`), 일반(`highRisk === false`) 로컬 `claude / claude-sonnet-5-5` (`effort: "high"`). 폴백은 작성 서브모델을 반전(`Carbon → gemini-4-neon-xhigh`, `Neon → gemini-4-carbon-high`)하며 `sameFamilyFallback: true`, `requiresTrackAOnFallback` (`true`/`false`), `requiresOwnerConfirmationOnFallback: true`를 반환한다.
+2. **`decision-gate.mjs` (`PANEL_PROFILES` — 순수 `Antigravity` 내 2인 이종 가문 블라인드 대결, 패널 설정 불변)**:
    - **`Panelist A` (`id: "carbon-4"`, `아키텍처·정책 일관성·시스템 리스크`)**:
      - 고위험 `TIER_1` · `Track A` 기본: `antigravity / gemini-4-carbon-high` (`effort: "high"`)
      - 일반 `TIER_1` 표준 설계 (`standardModel`): `antigravity / gemini-4-neon-xhigh`
@@ -248,8 +248,9 @@ Orca 앱에서 각 봇의 기본 Home Chat을 열어둘 때 모델 셀렉터에 
 
 | 장애 / 한도 상황 | 1차 안전 폴백 | 2차 안전 폴백 | 절대 금지 행위 |
 | --- | --- | --- | --- |
-| **`Claude & GPT` 3P 버킷 한도 압박** *(고위험 PR 감사 · `Panelist B`)* | `antigravity / claude-sonnet-5-5-high` *(동일 3P 버킷 내 경량화)* | 3P 완전 소진 시 한도 리셋 대기 또는 소유자 명시 승인 하에 `Track A` 강화 수동 검토 | `Gemini 4` 작성 PR을 `Gemini 4`가 자가 `PASS` 판정하는 행위 |
-| **`Gemini` 공유 버킷 한도 압박** *(고위험 구현 · 총괄 · `Panelist A`)* | 총괄·구현: `gemini-4-neon-xhigh` → `gemini-4-neon-high` → `gemini-4-hydrogen-high` | 소유자 확인 후 `antigravity / claude-sonnet-5-5-high` 또는 `claude-opus-5-5-high` 대체 구현 → **감사는 반드시 `Gemini 4 Carbon/Neon` 반전** | 대체 구현 직후 `Claude 5.5` 가문이 자가 리뷰하거나, `Orchestrator (...)` 이원화 모드로 코디네이터 강등 |
+| **로컬 `Claude Code CLI` 쿼터 소진** *(PR 독립 교차 감사)* | 작성 서브모델 반전(`Carbon ↔ Neon`): 고위험 `Carbon` 작성 → **`--agent antigravity --model gemini-4-neon-xhigh --effort xhigh`**, 일반/대형 `Neon` 작성 → **`gemini-4-carbon-high --effort high`** 폴백 전환 | 작성자가 Gemini 계열인 경우 판정문에 **"동일 가문 폴백 감사"**를 명시하고 코드 계약 가드(`requiresTrackAOnFallback`, `requiresOwnerConfirmationOnFallback: true`)를 유지 | 동일 모델 자가 감사 · 폴백 사실 미표기 · `Track A`/소유자 확인 가드 우회 `PASS` |
+| **`Claude & GPT` 3P 버킷 한도 압박** *(`decision-arbiter` `Panelist B`)* | `antigravity / claude-sonnet-5-5-high` *(동일 3P 버킷 내 경량화)* | 3P 완전 소진 시 한도 리셋 대기 또는 소유자 명시 승인 하에 `Track A` 강화 수동 검토 | `decision-gate.mjs` 패널 임의 변경 · `Gemini 4` 자가 `PASS` |
+| **`Gemini` 공유 버킷 한도 압박** *(고위험 구현 · 총괄 · `Panelist A`)* | 총괄·구현: `gemini-4-neon-xhigh` → `gemini-4-neon-high` → `gemini-4-hydrogen-high` | 소유자 확인 후 `antigravity / claude-sonnet-5-5-high` 또는 `claude-opus-5-5-high` 대체 구현 → **감사는 반드시 `Gemini 4 Carbon/Neon XHigh` 반전** | 대체 구현 직후 `Claude 5.5` 가문이 자가 리뷰하거나, `Orchestrator (...)` 이원화 모드로 코디네이터 강등 |
 
 ### 6.3 `token-audit.mjs` 기반 주간 모델 비용·코디네이터 비대화 점검 절차
 

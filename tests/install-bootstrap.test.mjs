@@ -123,7 +123,7 @@ test("install-3. 격리된 타 계정 HOME 환경변수 하위 프로세스에�
     installSystem({ homeDir: tmpHome, repoRoot: DEFAULT_REPO_ROOT });
     const deployedRouter = path.join(tmpHome, ".local/opt/gon-orca-bots/triage-router.mjs");
 
-    // 1) 타 계정 홈 하위 gon-stock03 워크스페이스 경로 -> 금융 6봇 및 고정 KIS 잠금 귀속
+    // 1) 타 계정 홈 하위 gon-stock03 워크스페이스 경로 -> Q4 공용 dev-* 개발 라우팅 + 고정 KIS 잠금 불변
     const stockRes = spawnSync(
       process.execPath,
       [
@@ -145,11 +145,29 @@ test("install-3. 격리된 타 계정 HOME 환경변수 하위 프로세스에�
     const stockJson = JSON.parse(stockRes.stdout.trim());
     assert.equal(stockJson.ok, true);
     assert.equal(stockJson.canonicalRepoKey, "krdn/gon-stock03");
-    assert.equal(stockJson.decision.targetBot, "bot:gon-stock03-core");
-    assert.equal(stockJson.decision.reviewBot, "bot:gon-stock03-reviewer");
+    assert.equal(stockJson.decision.targetBot, "bot:dev-core");
+    assert.equal(stockJson.decision.reviewBot, "bot:dev-reviewer");
+    assert.equal(stockJson.decision.singleKisSessionLock, true);
     assert.equal(stockJson.decision.exclusiveLockPath, "/tmp/gon-stock03-kis.lock");
+    assert.deepEqual(stockJson.decision.reviewWorker, {
+      agent: "claude",
+      model: "claude-opus-5-5",
+      effort: "high",
+    });
+    assert.deepEqual(stockJson.decision.fallbackReviewWorker, {
+      agent: "antigravity",
+      model: "gemini-4-neon-xhigh",
+      effort: "xhigh",
+      sameFamilyFallback: true,
+      requiresTrackAOnFallback: true,
+      requiresOwnerConfirmationOnFallback: true,
+    });
+    assert.notEqual(
+      stockJson.decision.fallbackReviewWorker.model,
+      stockJson.decision.primaryWorker.model
+    );
 
-    // 2) 비금융 저장소(orca-chat-tts) -> 범용 dev-* 4봇 귀속
+    // 2) 일반 저장소(orca-chat-tts) -> 공용 dev-* 4봇 귀속 및 KIS 잠금 비활성
     const devRes = spawnSync(
       process.execPath,
       [
@@ -175,6 +193,37 @@ test("install-3. 격리된 타 계정 HOME 환경변수 하위 프로세스에�
     assert.equal(devJson.decision.targetBot, "bot:dev-core");
     assert.equal(devJson.decision.reviewBot, "bot:dev-reviewer");
     assert.equal(devJson.decision.singleKisSessionLock, false);
+    assert.deepEqual(devJson.decision.reviewWorker, {
+      agent: "claude",
+      model: "claude-sonnet-5-5",
+      effort: "high",
+    });
+    assert.deepEqual(devJson.decision.fallbackReviewWorker, {
+      agent: "antigravity",
+      model: "gemini-4-carbon-high",
+      effort: "high",
+      sameFamilyFallback: true,
+      requiresTrackAOnFallback: false,
+      requiresOwnerConfirmationOnFallback: true,
+    });
+    assert.notEqual(
+      devJson.decision.fallbackReviewWorker.model,
+      devJson.decision.primaryWorker.model
+    );
+
+    // 3) 배포된 dev-reviewer SOUL 템플릿이 소유자 확정 로컬 Claude CLI 우선 + Carbon↔Neon 서브모델 반전 Gemini 폴백을 고정하는지 검증(M14 차단)
+    const revSoulText = readFileSync(path.join(REPO_ROOT, "templates/dev-reviewer.SOUL.md"), "utf8");
+    assert.match(revSoulText, /--agent claude --model claude-sonnet-5-5 --effort high/);
+    assert.match(revSoulText, /--agent claude --model claude-opus-5-5 --effort high/);
+    assert.match(revSoulText, /--agent antigravity --model gemini-4-carbon-high --effort high/);
+    assert.match(revSoulText, /--agent antigravity --model gemini-4-neon-xhigh --effort xhigh/);
+    assert.match(revSoulText, /requiresTrackAOnFallback/);
+    assert.match(revSoulText, /requiresOwnerConfirmationOnFallback/);
+    assert.equal(
+      /antigravity\s+--model\s+claude-/i.test(revSoulText),
+      false,
+      "dev-reviewer SOUL 템플릿에 PR-A식 antigravity --model claude-* 회귀 금지"
+    );
   } finally {
     await rm(tmpHome, { recursive: true, force: true });
   }
