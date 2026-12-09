@@ -6293,3 +6293,159 @@ test("ch-47. PR-B CH002 SOUL(S4 역순 오탐 해소·미탐 4유형 S1/S2/S3/S6
     await rm(tmp, { recursive: true, force: true });
   }
 });
+
+test("ch-48. 3단계 리뷰 체인(secondaryReviewWorker 정상 1·위반 3·미해석 1 및 CH002-SOUL 3단계 조건부 정상 1·무조건 지정 위반 1)을 검증한다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "gon-ch-48-"));
+  const Q4_HEADER =
+    "export const BUILTIN_PROFILES = Object.freeze({ 'gon-stock03': Object.freeze({ bots: Object.freeze({ orchestrator: 'bot:dev-orchestrator', core: 'bot:dev-core', ui: 'bot:dev-ui', reviewer: 'bot:dev-reviewer', ops: 'bot:dev-core' }) }) });";
+  try {
+    // 1) secondaryReviewWorker 정상 1건(Opus/Sonnet/null) + SOUL 3단계 조건부 문구 정상 1건 -> CH002 0건 & complete:true
+    const wsOk = await createSyntheticWorkspace(path.join(tmp, "ok"), {
+      q4Compliant: true,
+      bots: {
+        "dev-reviewer": {
+          id: "id-rev-3tier-ok",
+          name: "dev-reviewer",
+          soul: [
+            "# dev-reviewer",
+            "",
+            "- **`Gemini 4` 가문 작성 고위험 PR**: `--worktree current` 읽기 전용 환경에서 1순위로 **로컬 Claude Code CLI `--agent claude --model claude-opus-5-5 --effort high`** 워커로 적대적 심층 감사를 수행한다. 1순위 실패 또는 Claude 쿼터 소진이 확인된 경우에만 2순위로 `3p-weekly > 0` 및 `3p-5h` 잔여를 확인해 `--agent antigravity --model claude-opus-5-5-high --effort high`로 폴백(판정문에 \"Antigravity 3P 경유\" 표기)하며, 3P도 소진(0%)된 경우에만 3순위로 작성 서브모델을 반전해 `--agent antigravity --model gemini-4-neon-xhigh --effort xhigh`로 폴백하고 판정문에 **동일 가문 폴백 감사**임을 명시한다.",
+            "",
+          ].join("\n"),
+          memory: "# MEMORY\n\n- 정상.\n",
+        },
+      },
+      triageRouterText: [
+        Q4_HEADER,
+        "export function decideRoute(answers) {",
+        "  if (answers.critical) {",
+        '    const reviewWorker = { agent: "claude", model: "claude-opus-5-5", effort: "high" };',
+        '    const secondaryReviewWorker = { agent: "antigravity", model: "claude-opus-5-5-high", effort: "high", sameFamilyFallback: false, quotaBucket: "3p-weekly" };',
+        '    const fallbackReviewWorker = { agent: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh", sameFamilyFallback: true };',
+        "    return { reviewWorker, secondaryReviewWorker, fallbackReviewWorker };",
+        "  }",
+        "  if (answers.ui) {",
+        "    return {",
+        '      reviewWorker: { agent: "claude", model: "claude-sonnet-5-5", effort: "high" },',
+        '      secondaryReviewWorker: { agent: "antigravity", model: "claude-sonnet-5-5-high", effort: "high", sameFamilyFallback: false, quotaBucket: "3p-weekly" },',
+        '      fallbackReviewWorker: { agent: "antigravity", model: "gemini-4-carbon-high", effort: "high", sameFamilyFallback: true },',
+        "    };",
+        "  }",
+        "  return { reviewWorker: null, secondaryReviewWorker: null, fallbackReviewWorker: null };",
+        "}",
+        "",
+      ].join("\n"),
+    });
+    const cOk = collectSources({ homeDir: wsOk.homeDir, repoRoot: wsOk.repoRoot, layers: ["docs"] });
+    const sOk = scanDocuments({ documents: cOk.documents, asOfMs: AS_OF_MS });
+    const { report: repOk } = buildReport({
+      asOf: AS_OF,
+      sources: cOk.sources,
+      analyzerStatuses: sOk.analyzerStatuses,
+      fileHashes: cOk.fileHashes,
+      findings: sOk.findings,
+      units: sOk.units,
+    });
+    assert.equal(repOk.ok, true);
+    assert.equal(repOk.complete, true);
+    assert.equal(
+      repOk.sources.find((x) => x.id === "analyzer:triage-router-review-worker")?.status,
+      "ok"
+    );
+    assert.deepEqual(
+      repOk.findings.filter((f) => f.ruleId === "CH002"),
+      [],
+      "정상 3단계 secondaryReviewWorker 및 SOUL 조건부 폴백 문구는 CH002 0건 필수"
+    );
+
+    // 2) secondaryReviewWorker 위반 3건(agent claude, model gemini-*, sameFamilyFallback: true) -> 모두 CH002 SECONDARY_REVIEWER_NOT_ANTIGRAVITY_CLAUDE
+    const badSecondaryCases = [
+      [
+        "sec-agent-claude",
+        '  const secondaryReviewWorker = { agent: "claude", model: "claude-opus-5-5-high", effort: "high", sameFamilyFallback: false, quotaBucket: "3p-weekly" };',
+      ],
+      [
+        "sec-model-gemini",
+        '  const secondaryReviewWorker = { agent: "antigravity", model: "gemini-4-carbon-high", effort: "high", sameFamilyFallback: false, quotaBucket: "3p-weekly" };',
+      ],
+      [
+        "sec-same-family-true",
+        '  const secondaryReviewWorker = { agent: "antigravity", model: "claude-opus-5-5-high", effort: "high", sameFamilyFallback: true, quotaBucket: "3p-weekly" };',
+      ],
+    ];
+    for (const [tag, secLine] of badSecondaryCases) {
+      const ws = await createSyntheticWorkspace(path.join(tmp, tag), {
+        q4Compliant: true,
+        triageRouterText: [
+          Q4_HEADER,
+          "export function decideRoute(answers) {",
+          '  const reviewWorker = { agent: "claude", model: "claude-opus-5-5", effort: "high" };',
+          secLine,
+          '  const fallbackReviewWorker = { agent: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh", sameFamilyFallback: true };',
+          "  return { reviewWorker, secondaryReviewWorker, fallbackReviewWorker };",
+          "}",
+        ].join("\n"),
+      });
+      const c = collectSources({ homeDir: ws.homeDir, repoRoot: ws.repoRoot, layers: ["docs"] });
+      const s = scanDocuments({ documents: c.documents, asOfMs: AS_OF_MS });
+      const ch002 = s.findings.filter((f) => f.ruleId === "CH002" && f.layer === "routing");
+      assert.equal(ch002.length, 1, `${tag}: secondaryReviewWorker CH002 1건 탐지 필수`);
+      assert.equal(ch002[0].messageKey, "SECONDARY_REVIEWER_NOT_ANTIGRAVITY_CLAUDE", `${tag}: messageKey 불일치`);
+    }
+
+    // 3) secondaryReviewWorker 미해석 1건 -> Fail-Closed (complete: false, STATIC_UNRESOLVED_VALUE)
+    const wsUnres = await createSyntheticWorkspace(path.join(tmp, "sec-unres"), {
+      q4Compliant: true,
+      triageRouterText: [
+        Q4_HEADER,
+        "export function decideRoute(answers) {",
+        '  const reviewWorker = { agent: "claude", model: "claude-opus-5-5", effort: "high" };',
+        "  const secondaryReviewWorker = resolveDynamicSecondary(answers);",
+        '  const fallbackReviewWorker = { agent: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh", sameFamilyFallback: true };',
+        "  return { reviewWorker, secondaryReviewWorker, fallbackReviewWorker };",
+        "}",
+      ].join("\n"),
+    });
+    const cUnres = collectSources({ homeDir: wsUnres.homeDir, repoRoot: wsUnres.repoRoot, layers: ["docs"] });
+    const sUnres = scanDocuments({ documents: cUnres.documents, asOfMs: AS_OF_MS });
+    const { report: repUnres } = buildReport({
+      asOf: AS_OF,
+      sources: cUnres.sources,
+      analyzerStatuses: sUnres.analyzerStatuses,
+      fileHashes: cUnres.fileHashes,
+      findings: sUnres.findings,
+      units: sUnres.units,
+    });
+    assert.equal(repUnres.complete, false, "secondaryReviewWorker 미해석 시 complete:false 필수");
+    assert.equal(
+      repUnres.sources.find((x) => x.id === "analyzer:triage-router-review-worker")?.reason,
+      "STATIC_UNRESOLVED_VALUE"
+    );
+
+    // 4) SOUL 3단계 문구에서 1순위 무조건 지정 위반 1건 -> CH002 high 차단
+    const wsBadSoul = await createSyntheticWorkspace(path.join(tmp, "soul-bad-3tier"), {
+      q4Compliant: true,
+      bots: {
+        "dev-reviewer": {
+          id: "id-rev-3tier-bad",
+          name: "dev-reviewer",
+          soul: [
+            "# dev-reviewer",
+            "",
+            "- **`Gemini 4` 가문 작성 고위험 PR**: 1순위로 `--agent antigravity --model claude-opus-5-5-high --effort high` 워커로 감사하고, 2순위로 로컬 `--agent claude --model claude-opus-5-5 --effort high`를 사용한다.",
+            "",
+          ].join("\n"),
+          memory: "# MEMORY\n\n- 정상.\n",
+        },
+      },
+    });
+    const cBadSoul = collectSources({ homeDir: wsBadSoul.homeDir, repoRoot: wsBadSoul.repoRoot, layers: ["docs"] });
+    const sBadSoul = scanDocuments({ documents: cBadSoul.documents, asOfMs: AS_OF_MS });
+    const badSoulCh002 = sBadSoul.findings.filter((f) => f.ruleId === "CH002" && f.layer === "soul");
+    assert.equal(badSoulCh002.length, 1, "1순위 무조건 antigravity claude 지정은 CH002 high 탐지 필수");
+    assert.equal(badSoulCh002[0].severity, "high");
+    assert.equal(badSoulCh002[0].messageKey, "CLAUDE_REVIEWER_USES_ANTIGRAVITY");
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});

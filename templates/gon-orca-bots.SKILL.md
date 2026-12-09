@@ -9,18 +9,18 @@ description: krdn/gon-orca-bots v2.1.2 18종 실행 모듈(스택 레지스트�
 
 ## 1. 핵심 원칙 및 Q4 역할·안전 불변식
 
-- **기본 루트**: `~/orca/projects/gon-orca-bots` (중립 링크 `~/.local/opt/gon-orca-bots` → `~/.local/opt/gon-stock03-bot`, 위원회 `~/.local/opt/decision-arbiter`)
+- **경로**: `~/orca/projects/gon-orca-bots` (링크 `~/.local/opt/gon-orca-bots`→`gon-stock03-bot`, 위원회 `decision-arbiter`)
 - **무의존성 · 유휴 토큰 `0`**: 외부 npm 패키지 `0개`(Node.js `>=20.0.0`), 범용 4봇은 `Antigravity` 런타임(`Look around` 미실행) · 자체 `cron 0건`.
 - **멀티프로젝트 4대 안전 불변식**:
-  1. **Q4 역할 분담 & KIS 경계**: `gon-stock03` 개발·PR·리뷰·주간 구조 점검은 공용 `dev-*`(`ops→dev-core`)가 맡고 장전·장후 정기 작업은 `gon-stock03-ops`·`analyst`가 유지한다. `krdn/gon-stock03`은 `/tmp/gon-stock03-kis.lock`과 실거래·4303/4304·원장 Hard Gate를 강제한다.
-  2. **저장소 허용목록 & 세션 격리**: GitHub 자동화는 명시 저장소 ID 허용목록으로 이중 발화를 차단하며 프로젝트별 `--chat new`·`[<slug>]` 세션을 분리한다.
-  3. **오프라인 검증 & CI 미구축 가드**: `verifyCommands`는 `SQLX_OFFLINE=true` 및 `DATABASE_URL`/토큰 제거로 `192.168.0.5` 운영 DB 접촉을 차단하며, 원격 CI 없는 PR은 `dev-reviewer`가 격리 오프라인 검증 1회를 직접 수행한다.
+  1. **Q4 역할 & KIS 경계**: `gon-stock03` 개발·PR·리뷰·주간 점검은 `dev-*`(`ops→dev-core`), 정기 작업은 `gon-stock03-ops`·`analyst`가 맡고 `/tmp/gon-stock03-kis.lock`·실거래·4303/4304·원장 Hard Gate를 강제한다.
+  2. **허용목록 & 세션 격리**: GitHub 자동화는 저장소 ID 허용목록으로 이중 발화를 차단하고 프로젝트별 `--chat new`·`[<slug>]` 세션을 분리한다.
+  3. **오프라인 검증 가드**: `verifyCommands`는 `SQLX_OFFLINE=true`·`DATABASE_URL`/토큰 제거로 `192.168.0.5` DB 접촉을 차단하고, 원격 CI 없는 PR은 `dev-reviewer`가 격리 검증 1회를 수행한다.
   4. **인라인 시각 카드**: `ORCA_CHAT_SCRATCH_DIR` 설정 채팅 보고 시 `orca-chat-visuals/SKILL.md` HTML 카드를 병행 제공한다.
 
 ## 2. 작업별 실행 명령 (18종 모듈)
 
 ### ① 스택 레지스트리 및 트리아지 라우팅 (`project-registry.mjs` · `triage-router.mjs`)
-`Zero-Exec`로 스택을 스캔하고 구현 `Gemini 4` ↔ 감사 로컬 Claude CLI(`--agent claude`, 쿼터 소진 시 Gemini 폴백·동일 가문 표기/Track A 가드) 워커를 배정한다.
+`Zero-Exec`로 스택을 스캔하고 구현 `Gemini 4` ↔ 감사 3단계(① 로컬 OAuth Claude CLI `--agent claude` → ② 소진 시 Antigravity 3P 동일 Claude `--agent antigravity --model claude-opus-5-5-high`, `3p-weekly`/`3p-5h` 확인 → ③ 둘 다 0% 시 Gemini 4 동일 가문 폴백·Track A/소유자 확인) 워커를 배정한다.
 
 ```bash
 node ~/.local/opt/gon-orca-bots/project-registry.mjs scan --repo /home/gon/orca/projects/gon-orca-bots --compact

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -79,7 +79,21 @@ test("install-1. 타 계정 임시 HOME에 2회 연속 멱등 설치 시 미치�
       assert.equal(text.includes("/home/gon/"), false, `미치환 /home/gon/ 잔재 발견: ${f}`);
     }
 
-    // 소유자가 SOUL.md를 커스터마이징한 뒤 기본 installSystem(applySouls=false) 재실행 시 보호되는지 검증
+    // ~/.claude/skills/gon-orca-bots 상대 심볼릭 링크 생성 및 .agents 원본 해시/내용 일치 검증
+    const claudeSkillLink = path.join(fakeHome, ".claude/skills/gon-orca-bots");
+    assert.equal(first.claudeSkillLink, claudeSkillLink);
+    assert.equal(lstatSync(claudeSkillLink).isSymbolicLink(), true);
+    assert.equal(readlinkSync(claudeSkillLink), "../../.agents/skills/gon-orca-bots");
+    assert.equal(
+      realpathSync(claudeSkillLink),
+      realpathSync(path.join(fakeHome, ".agents/skills/gon-orca-bots"))
+    );
+    assert.equal(
+      readFileSync(path.join(claudeSkillLink, "SKILL.md"), "utf8"),
+      readFileSync(path.join(fakeHome, ".agents/skills/gon-orca-bots/SKILL.md"), "utf8")
+    );
+
+    // 소유자가 SOUL.md를 커스터마이징한 뒤 기본 installSystem(applySouls=false) 재실행 시 보호·링크 멱등 검증
     const customSoul = "# Custom Owner SOUL\nDo not clobber without --apply-souls.\n";
     await writeFile(path.join(bot7Dir, "SOUL.md"), customSoul, "utf8");
 
@@ -87,20 +101,34 @@ test("install-1. 타 계정 임시 HOME에 2회 연속 멱등 설치 시 미치�
     assert.equal(second.ok, true);
     assert.equal(readFileSync(path.join(bot7Dir, "SOUL.md"), "utf8"), customSoul);
     assert.equal(readFileSync(path.join(arbiterDir, "memory/taste-ledger.jsonl"), "utf8"), existingLedgerLine);
+    assert.equal(lstatSync(claudeSkillLink).isSymbolicLink(), true);
+    assert.equal(readlinkSync(claudeSkillLink), "../../.agents/skills/gon-orca-bots");
 
     // runDoctor 읽기 전용 진단 통과 검증
     const doc = runDoctor({ homeDir: fakeHome, repoRoot: DEFAULT_REPO_ROOT });
     assert.equal(doc.ok, true, `doctor 실패: ${JSON.stringify(doc.issues)}`);
     assert.equal(doc.symlinkOk, true);
+    assert.equal(doc.claudeSkillSymlinkOk, true);
     assert.equal(doc.deployedModulesCount, EXPECTED_SRC_MODULE_COUNT);
     assert.equal(discoverOrcaBots(fakeHome).get("dev-core")?.dirName, "bot-7");
+
+    // Claude 스킬 심볼릭 링크 제거 시 runDoctor가 불일치를 감지하는지 검증
+    await rm(claudeSkillLink, { force: true });
+    const docMissingLink = runDoctor({ homeDir: fakeHome, repoRoot: DEFAULT_REPO_ROOT });
+    assert.equal(docMissingLink.ok, false);
+    assert.equal(docMissingLink.claudeSkillSymlinkOk, false);
+    assert.equal(
+      docMissingLink.issues.some((msg) => msg.includes("Claude 스킬 심볼릭 링크")),
+      true
+    );
   } finally {
     await rm(tmpBase, { recursive: true, force: true });
   }
 });
 
-test("install-2. 중립 심볼릭 링크 경로에 일반 디렉터리가 이미 존재하면 덮어쓰지 않고 즉시 차단한다", async () => {
+test("install-2. 중립 심볼릭 링크 및 Claude 스킬 링크 경로에 일반 디렉터리가 이미 존재하면 덮어쓰지 않고 즉시 차단한다", async () => {
   const tmpHome = await mkdtemp(path.join(os.tmpdir(), "gon-orca-collide-"));
+  const tmpHomeClaude = await mkdtemp(path.join(os.tmpdir(), "gon-orca-claude-collide-"));
   try {
     const collidingDir = path.join(tmpHome, ".local/opt/gon-orca-bots");
     await mkdir(collidingDir, { recursive: true });
@@ -112,8 +140,20 @@ test("install-2. 중립 심볼릭 링크 경로에 일반 디렉터리가 이미
       /심볼릭 링크 생성 거부/
     );
     assert.equal(readFileSync(markerFile, "utf8"), "important");
+
+    const collidingClaudeSkillDir = path.join(tmpHomeClaude, ".claude/skills/gon-orca-bots");
+    await mkdir(collidingClaudeSkillDir, { recursive: true });
+    const claudeMarker = path.join(collidingClaudeSkillDir, "keep-skill.txt");
+    await writeFile(claudeMarker, "preserve-me", "utf8");
+
+    assert.throws(
+      () => installSystem({ homeDir: tmpHomeClaude, repoRoot: DEFAULT_REPO_ROOT }),
+      /심볼릭 링크 생성 거부/
+    );
+    assert.equal(readFileSync(claudeMarker, "utf8"), "preserve-me");
   } finally {
     await rm(tmpHome, { recursive: true, force: true });
+    await rm(tmpHomeClaude, { recursive: true, force: true });
   }
 });
 
@@ -153,6 +193,13 @@ test("install-3. 격리된 타 계정 HOME 환경변수 하위 프로세스에�
       agent: "claude",
       model: "claude-opus-5-5",
       effort: "high",
+    });
+    assert.deepEqual(stockJson.decision.secondaryReviewWorker, {
+      agent: "antigravity",
+      model: "claude-opus-5-5-high",
+      effort: "high",
+      sameFamilyFallback: false,
+      quotaBucket: "3p-weekly",
     });
     assert.deepEqual(stockJson.decision.fallbackReviewWorker, {
       agent: "antigravity",
@@ -198,6 +245,13 @@ test("install-3. 격리된 타 계정 HOME 환경변수 하위 프로세스에�
       model: "claude-sonnet-5-5",
       effort: "high",
     });
+    assert.deepEqual(devJson.decision.secondaryReviewWorker, {
+      agent: "antigravity",
+      model: "claude-sonnet-5-5-high",
+      effort: "high",
+      sameFamilyFallback: false,
+      quotaBucket: "3p-weekly",
+    });
     assert.deepEqual(devJson.decision.fallbackReviewWorker, {
       agent: "antigravity",
       model: "gemini-4-carbon-high",
@@ -211,19 +265,33 @@ test("install-3. 격리된 타 계정 HOME 환경변수 하위 프로세스에�
       devJson.decision.primaryWorker.model
     );
 
-    // 3) 배포된 dev-reviewer SOUL 템플릿이 소유자 확정 로컬 Claude CLI 우선 + Carbon↔Neon 서브모델 반전 Gemini 폴백을 고정하는지 검증(M14 차단)
+    // 3) 배포된 dev-reviewer SOUL 템플릿이 3단계 리뷰 체인(① 로컬 Claude CLI → ② 쿼터 소진 시 Antigravity 3P 동일 Claude → ③ 0% 시 Carbon↔Neon 반전 Gemini 폴백)을 고정하는지 검증
     const revSoulText = readFileSync(path.join(REPO_ROOT, "templates/dev-reviewer.SOUL.md"), "utf8");
     assert.match(revSoulText, /--agent claude --model claude-sonnet-5-5 --effort high/);
     assert.match(revSoulText, /--agent claude --model claude-opus-5-5 --effort high/);
+    assert.match(revSoulText, /--agent antigravity --model claude-sonnet-5-5-high --effort high/);
+    assert.match(revSoulText, /--agent antigravity --model claude-opus-5-5-high --effort high/);
+    assert.match(revSoulText, /3p-weekly/);
+    assert.match(revSoulText, /3p-5h/);
     assert.match(revSoulText, /--agent antigravity --model gemini-4-carbon-high --effort high/);
     assert.match(revSoulText, /--agent antigravity --model gemini-4-neon-xhigh --effort xhigh/);
     assert.match(revSoulText, /requiresTrackAOnFallback/);
     assert.match(revSoulText, /requiresOwnerConfirmationOnFallback/);
-    assert.equal(
-      /antigravity\s+--model\s+claude-/i.test(revSoulText),
-      false,
-      "dev-reviewer SOUL 템플릿에 PR-A식 antigravity --model claude-* 회귀 금지"
-    );
+    // Antigravity 3P Claude는 반드시 1순위 로컬 Claude CLI 뒤의 조건부 폴백 문맥에서만 허용
+    for (const line of revSoulText.split("\n")) {
+      if (/antigravity\s+--model\s+claude-/i.test(line)) {
+        assert.match(
+          line,
+          /--agent claude --model claude-(?:opus|sonnet)-5-5/,
+          "dev-reviewer SOUL에서 antigravity --model claude-*는 1순위 로컬 Claude CLI 없이 단독 지정 불가"
+        );
+        assert.match(
+          line,
+          /쿼터 소진/,
+          "dev-reviewer SOUL에서 antigravity --model claude-*는 쿼터 소진 조건부 폴백 문맥 필수"
+        );
+      }
+    }
   } finally {
     await rm(tmpHome, { recursive: true, force: true });
   }

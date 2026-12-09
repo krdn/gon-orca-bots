@@ -42,6 +42,9 @@ test("1. Hard Gate 확률 >= 0.7 이면 BLOCK_REQUIRE_USER_APPROVAL로 차단한
   assert.equal(decision.requiresUserApproval, true);
   assert.equal(decision.worktreeMode, "none");
   assert.equal(decision.primaryWorker, null);
+  assert.equal(decision.reviewWorker, null);
+  assert.equal(decision.secondaryReviewWorker, null);
+  assert.equal(decision.fallbackReviewWorker, null);
   assert.equal(decision.singleKisSessionLock, true);
 });
 
@@ -55,6 +58,7 @@ test("2. Hard Gate 확률이 0.3-0.7 중간 구간이면 ASK_USER_CLARIFICATION�
   assert.equal(decision.requiresUserApproval, true);
   assert.equal(decision.worktreeMode, "none");
   assert.equal(decision.primaryWorker, null);
+  assert.equal(decision.secondaryReviewWorker, null);
 });
 
 test("3. bug_ci_debug + ci_is_infra_or_flaky >= 0.7 이면 INSPECT_AND_RERUN_CI와 Hydrogen 경량 워커를 반환한다", () => {
@@ -73,6 +77,8 @@ test("3. bug_ci_debug + ci_is_infra_or_flaky >= 0.7 이면 INSPECT_AND_RERUN_CI�
     effort: "medium",
   });
   assert.equal(decision.reviewWorker, null);
+  assert.equal(decision.secondaryReviewWorker, null);
+  assert.equal(decision.fallbackReviewWorker, null);
 });
 
 test("4. kis_order_ledger + needs_argon_design_audit >= 0.7 이면 Carbon 구현, 로컬 Claude Opus 5.5 리뷰·Gemini 폴백과 단일 KIS 잠금을 설정한다", () => {
@@ -96,6 +102,13 @@ test("4. kis_order_ledger + needs_argon_design_audit >= 0.7 이면 Carbon 구현
     agent: "claude",
     model: "claude-opus-5-5",
     effort: "high",
+  });
+  assert.deepEqual(decision.secondaryReviewWorker, {
+    agent: "antigravity",
+    model: "claude-opus-5-5-high",
+    effort: "high",
+    sameFamilyFallback: false,
+    quotaBucket: "3p-weekly",
   });
   assert.deepEqual(decision.fallbackReviewWorker, {
     agent: "antigravity",
@@ -132,6 +145,13 @@ test("5. kis_order_ledger + planning_design 이면 Carbon 주 설계에 로컬 C
     model: "claude-opus-5-5",
     effort: "high",
   });
+  assert.deepEqual(decision.secondaryReviewWorker, {
+    agent: "antigravity",
+    model: "claude-opus-5-5-high",
+    effort: "high",
+    sameFamilyFallback: false,
+    quotaBucket: "3p-weekly",
+  });
   assert.deepEqual(decision.fallbackReviewWorker, {
     agent: "antigravity",
     model: "gemini-4-neon-xhigh",
@@ -164,6 +184,13 @@ test("6. ui_ux_frontend 이면 Neon 구현, 로컬 Claude Sonnet 5.5 이종 가�
     agent: "claude",
     model: "claude-sonnet-5-5",
     effort: "high",
+  });
+  assert.deepEqual(decision.secondaryReviewWorker, {
+    agent: "antigravity",
+    model: "claude-sonnet-5-5-high",
+    effort: "high",
+    sameFamilyFallback: false,
+    quotaBucket: "3p-weekly",
   });
   assert.deepEqual(decision.fallbackReviewWorker, {
     agent: "antigravity",
@@ -199,6 +226,7 @@ test("7. docs_chore + 낮은 설계 감사 확률(needs_argon_design_audit < 0.7
     effort: "medium",
   });
   assert.equal(decision.reviewWorker, null);
+  assert.equal(decision.secondaryReviewWorker, null);
   assert.equal(decision.fallbackReviewWorker, null);
 });
 
@@ -218,16 +246,24 @@ test("8. runTriage에 존재하지 않는 바이너리를 넘기면 fail-closed 
   assert.equal(result.ok, false);
   assert.equal(result.decision.action, "ERROR_FALLBACK_MANUAL");
   assert.equal(result.decision.requiresUserApproval, true);
+  assert.equal(result.decision.secondaryReviewWorker, null);
 });
 
-test("9. resolveCrossReviewer는 로컬 Claude CLI 우선·Carbon↔Neon 서브모델 반전 Gemini 폴백과 Claude 작성물 Gemini 반전 감사를 대칭 반환하고 KIS 도메인은 CI 인프라 생략을 금지한다", () => {
-  // 고위험 Carbon 작성물 -> 폴백은 Neon XHigh로 서브모델 반전 + Track A/소유자 확인 가드
+test("9. resolveCrossReviewer는 로컬 Claude CLI 우선·Antigravity 3P 2순위·Carbon↔Neon 서브모델 반전 Gemini 3순위 폴백과 Claude 작성물 Gemini 반전 감사를 대칭 반환하고 KIS 도메인은 CI 인프라 생략을 금지한다", () => {
+  // 고위험 Carbon 작성물 -> 2순위 Antigravity 3P Opus, 3순위 폴백은 Neon XHigh로 서브모델 반전 + Track A/소유자 확인 가드
   const forGeminiCarbonHigh = resolveCrossReviewer("antigravity|gemini-4-carbon-high");
   assert.deepEqual(forGeminiCarbonHigh, {
     agent: "claude",
     model: "claude-opus-5-5",
     fallbackModel: "gemini-4-neon-xhigh",
     effort: "high",
+    secondaryReviewWorker: {
+      agent: "antigravity",
+      model: "claude-opus-5-5-high",
+      effort: "high",
+      sameFamilyFallback: false,
+      quotaBucket: "3p-weekly",
+    },
     fallbackReviewWorker: {
       agent: "antigravity",
       model: "gemini-4-neon-xhigh",
@@ -242,13 +278,20 @@ test("9. resolveCrossReviewer는 로컬 Claude CLI 우선·Carbon↔Neon 서브�
   const forGeminiGenericHigh = resolveCrossReviewer("gemini");
   assert.deepEqual(forGeminiGenericHigh, forGeminiCarbonHigh);
 
-  // 고위험 Neon 작성물(예: 대형 설계 Neon XHigh) -> 폴백은 Carbon High로 서브모델 반전 + Track A/소유자 확인 가드
+  // 고위험 Neon 작성물(예: 대형 설계 Neon XHigh) -> 2순위 Antigravity 3P Opus, 3순위 폴백은 Carbon High로 서브모델 반전 + Track A/소유자 확인 가드
   const forGeminiNeonHigh = resolveCrossReviewer("antigravity|gemini-4-neon-high");
   assert.deepEqual(forGeminiNeonHigh, {
     agent: "claude",
     model: "claude-opus-5-5",
     fallbackModel: "gemini-4-carbon-high",
     effort: "high",
+    secondaryReviewWorker: {
+      agent: "antigravity",
+      model: "claude-opus-5-5-high",
+      effort: "high",
+      sameFamilyFallback: false,
+      quotaBucket: "3p-weekly",
+    },
     fallbackReviewWorker: {
       agent: "antigravity",
       model: "gemini-4-carbon-high",
@@ -259,13 +302,20 @@ test("9. resolveCrossReviewer는 로컬 Claude CLI 우선·Carbon↔Neon 서브�
     },
   });
 
-  // 일반 Neon/미특정 Gemini 작성물 -> 폴백은 Carbon High로 서브모델 반전 + requiresTrackAOnFallback: false + 소유자 확인 가드
+  // 일반 Neon/미특정 Gemini 작성물 -> 2순위 Antigravity 3P Sonnet, 3순위 폴백은 Carbon High로 서브모델 반전 + requiresTrackAOnFallback: false + 소유자 확인 가드
   const forGeminiStandard = resolveCrossReviewer("gemini", { highRisk: false });
   assert.deepEqual(forGeminiStandard, {
     agent: "claude",
     model: "claude-sonnet-5-5",
     fallbackModel: "gemini-4-carbon-high",
     effort: "high",
+    secondaryReviewWorker: {
+      agent: "antigravity",
+      model: "claude-sonnet-5-5-high",
+      effort: "high",
+      sameFamilyFallback: false,
+      quotaBucket: "3p-weekly",
+    },
     fallbackReviewWorker: {
       agent: "antigravity",
       model: "gemini-4-carbon-high",
@@ -278,6 +328,13 @@ test("9. resolveCrossReviewer는 로컬 Claude CLI 우선·Carbon↔Neon 서브�
 
   const forGeminiCarbonStandard = resolveCrossReviewer("antigravity|gemini-4-carbon-high", {
     highRisk: false,
+  });
+  assert.deepEqual(forGeminiCarbonStandard.secondaryReviewWorker, {
+    agent: "antigravity",
+    model: "claude-sonnet-5-5-high",
+    effort: "high",
+    sameFamilyFallback: false,
+    quotaBucket: "3p-weekly",
   });
   assert.deepEqual(forGeminiCarbonStandard.fallbackReviewWorker, {
     agent: "antigravity",
@@ -294,6 +351,7 @@ test("9. resolveCrossReviewer는 로컬 Claude CLI 우선·Carbon↔Neon 서브�
     model: "gemini-4-carbon-high",
     fallbackModel: "gemini-4-neon-xhigh",
     effort: "high",
+    secondaryReviewWorker: null,
     fallbackReviewWorker: {
       agent: "antigravity",
       model: "gemini-4-neon-xhigh",
@@ -308,6 +366,7 @@ test("9. resolveCrossReviewer는 로컬 Claude CLI 우선·Carbon↔Neon 서브�
     model: "gemini-4-neon-xhigh",
     fallbackModel: "gemini-4-neon-high",
     effort: "xhigh",
+    secondaryReviewWorker: null,
     fallbackReviewWorker: {
       agent: "antigravity",
       model: "gemini-4-neon-high",
@@ -331,6 +390,13 @@ test("9. resolveCrossReviewer는 로컬 Claude CLI 우선·Carbon↔Neon 서브�
     agent: "claude",
     model: "claude-opus-5-5",
     effort: "high",
+  });
+  assert.deepEqual(kisCi.secondaryReviewWorker, {
+    agent: "antigravity",
+    model: "claude-opus-5-5-high",
+    effort: "high",
+    sameFamilyFallback: false,
+    quotaBucket: "3p-weekly",
   });
   assert.deepEqual(kisCi.fallbackReviewWorker, {
     agent: "antigravity",
@@ -360,6 +426,13 @@ test("10. PR 이벤트 경로 결정론 단락은 Jev 없이도 공급망·보�
   assert.equal(prSecurity.decision.exclusiveLockPath, "/tmp/gon-stock03-kis.lock");
   assert.equal(prSecurity.decision.reviewWorker?.agent, "claude");
   assert.equal(prSecurity.decision.reviewWorker?.model, "claude-opus-5-5");
+  assert.deepEqual(prSecurity.decision.secondaryReviewWorker, {
+    agent: "antigravity",
+    model: "claude-opus-5-5-high",
+    effort: "high",
+    sameFamilyFallback: false,
+    quotaBucket: "3p-weekly",
+  });
   assert.deepEqual(prSecurity.decision.fallbackReviewWorker, {
     agent: "antigravity",
     model: "gemini-4-neon-xhigh",
@@ -376,6 +449,7 @@ test("10. PR 이벤트 경로 결정론 단락은 Jev 없이도 공급망·보�
   assert.equal(prDocs.ok, true);
   assert.equal(prDocs.decision.action, "DISPATCH_LIGHTWEIGHT");
   assert.equal(prDocs.decision.targetBot, "bot:dev-core");
+  assert.equal(prDocs.decision.secondaryReviewWorker, null);
 });
 
 test("11. standard-web-docker 프로파일은 Dockerfile/docker-compose/prisma 경로를 security_infra_db 고위험 경계와 설계 감사로 분류한다", () => {
@@ -577,6 +651,13 @@ test("17. backend_general 일반 작업은 Neon 구현·로컬 Claude Sonnet 5.5
     model: "claude-sonnet-5-5",
     effort: "high",
   });
+  assert.deepEqual(standardBackend.secondaryReviewWorker, {
+    agent: "antigravity",
+    model: "claude-sonnet-5-5-high",
+    effort: "high",
+    sameFamilyFallback: false,
+    quotaBucket: "3p-weekly",
+  });
   assert.deepEqual(standardBackend.fallbackReviewWorker, {
     agent: "antigravity",
     model: "gemini-4-carbon-high",
@@ -608,6 +689,13 @@ test("17. backend_general 일반 작업은 Neon 구현·로컬 Claude Sonnet 5.5
     agent: "claude",
     model: "claude-opus-5-5",
     effort: "high",
+  });
+  assert.deepEqual(backendWithDesignAudit.secondaryReviewWorker, {
+    agent: "antigravity",
+    model: "claude-opus-5-5-high",
+    effort: "high",
+    sameFamilyFallback: false,
+    quotaBucket: "3p-weekly",
   });
   assert.deepEqual(backendWithDesignAudit.fallbackReviewWorker, {
     agent: "antigravity",
@@ -644,6 +732,13 @@ test("17. backend_general 일반 작업은 Neon 구현·로컬 Claude Sonnet 5.5
     agent: "claude",
     model: "claude-opus-5-5",
     effort: "high",
+  });
+  assert.deepEqual(docsWithDesignAudit.secondaryReviewWorker, {
+    agent: "antigravity",
+    model: "claude-opus-5-5-high",
+    effort: "high",
+    sameFamilyFallback: false,
+    quotaBucket: "3p-weekly",
   });
   assert.deepEqual(docsWithDesignAudit.fallbackReviewWorker, {
     agent: "antigravity",

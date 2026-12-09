@@ -23,7 +23,7 @@
 
 - **`bot:dev-core`** (`ops` 개발·문서·주간 구조 점검 폴백 통합): TS/Node 및 Rust(`Cargo`/Axum/SQLx) 백엔드·CLI·스크립트·KIS/원장 계약·단위 테스트 구현, CI 실패 디버깅, 선행 설계 스펙(`docs/plans/*.md`)·문서(`STATE.md`·`README.md`·`.project-map`)·의존성 수정 및 주간 구조 점검 전담 (`Gemini 4 Neon High/XHigh`, 보안·DB·Docker·`kis_order_ledger` 고위험 경계는 `Gemini 4 Carbon High`).
 - **`bot:dev-ui`**: React/Next/Vite 프론트엔드 화면·접근성 구현, 동적 가용 포트(`listen(0)`) 기반 Playwright E2E 및 Orca 내장 브라우저 4중 격리 실측 전담 (`Gemini 4 Neon High/XHigh`). UI가 없는 저장소는 `triage-router`가 자동으로 `dev-core`에 폴백 배정한다.
-- **`bot:dev-reviewer`**: 전 허용 저장소(`krdn/gon-stock03` 포함)의 열린 PR(`범용 프로젝트 PR 오픈 감지` 자동화 단일 경로; 자동화 미등록 신규 저장소 PR에 한해 총괄이 1회 감사 위임) 및 보안·Dependabot 경보 독립 교차 감사 (`Gemini 4` 작성물은 로컬 Claude Code CLI `--agent claude` `Claude Sonnet/Opus 5.5` 우선·Claude 쿼터 소진 시 Gemini 폴백(동일 가문 폴백 표기 및 Track A/소유자 확인 가드 유지), `Claude 5.5` 폴백 작성물은 `Gemini 4 Carbon/Neon` 반전 정적 감사).
+- **`bot:dev-reviewer`**: 전 허용 저장소(`krdn/gon-stock03` 포함)의 열린 PR(`범용 프로젝트 PR 오픈 감지` 자동화 단일 경로; 자동화 미등록 신규 저장소 PR에 한해 총괄이 1회 감사 위임) 및 보안·Dependabot 경보 독립 교차 감사 (`Gemini 4` 작성물은 ① 로컬 OAuth Claude CLI `--agent claude` `Claude Sonnet/Opus 5.5` → ② 쿼터 소진 시 Antigravity 3P 동일 Claude(`--agent antigravity --model claude-opus-5-5-high`/`claude-sonnet-5-5-high`, `3p-weekly`/`3p-5h` 잔여 확인) → ③ 둘 다 0% 시 Gemini 4 동일 가문 폴백(동일 가문 표기 및 Track A/소유자 확인 가드 유지), `Claude 5.5` 폴백 작성물은 `Gemini 4 Carbon/Neon` 반전 정적 감사).
 - **`bot:orca-optimizer`**: 범용 스칼라 채점(`universal-eval.mjs`), Docker Compose 루프백(`127.0.0.1`)·DB 호스트 볼륨(`./data`, `./volumes`) 정적 검증, 격리 자식 워크트리 RSI 등반, 주간 드리프트·토큰·원장·컨텍스트 정화 위생 감사 전담.
 
 ## Safe Git, GitHub & Cleanup Rules

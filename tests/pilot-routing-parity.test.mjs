@@ -181,6 +181,20 @@ test("pilot-parity-2. train-cases.json 전수 케이스와 B1/M1/m1~m4 추가 �
         "claude",
         `비-문서 경로 '${tc.path}'의 기본 reviewWorker.agent는 로컬 claude여야 함`
       );
+      assert.deepEqual(
+        triaged.decision.secondaryReviewWorker,
+        {
+          agent: "antigravity",
+          model:
+            triaged.decision.reviewWorker?.model === "claude-opus-5-5"
+              ? "claude-opus-5-5-high"
+              : "claude-sonnet-5-5-high",
+          effort: "high",
+          sameFamilyFallback: false,
+          quotaBucket: "3p-weekly",
+        },
+        `비-문서 경로 '${tc.path}'의 secondaryReviewWorker 3단계 계약 정합 필수`
+      );
       assert.equal(
         triaged.decision.fallbackReviewWorker?.agent,
         "antigravity",
@@ -225,7 +239,25 @@ test("pilot-parity-2. train-cases.json 전수 케이스와 B1/M1/m1~m4 추가 �
       assert.equal(triaged.ok, true);
       assert.notEqual(triaged.decision.reviewBot, null, `reviewBot 누락: ${filePath}`);
       assert.equal(triaged.decision.reviewWorker?.agent, "claude");
+      assert.deepEqual(triaged.decision.secondaryReviewWorker, {
+        agent: "antigravity",
+        model:
+          triaged.decision.reviewWorker?.model === "claude-opus-5-5"
+            ? "claude-opus-5-5-high"
+            : "claude-sonnet-5-5-high",
+        effort: "high",
+        sameFamilyFallback: false,
+        quotaBucket: "3p-weekly",
+      });
       assert.equal(triaged.decision.fallbackReviewWorker?.sameFamilyFallback, true);
+    } else {
+      const triagedDocs = runTriage(
+        { event: "pr_opened", files: [filePath] },
+        { profile: "standard-web-docker", jevBin: "/nonexistent/jev" }
+      );
+      if (triagedDocs.decision.reviewWorker === null) {
+        assert.equal(triagedDocs.decision.secondaryReviewWorker, null);
+      }
     }
   }
 });

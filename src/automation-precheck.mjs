@@ -32,32 +32,131 @@ export function getSeoulIsoDate(now = new Date()) {
 }
 
 /**
- * `shared/krx-calendar.ts` 소스에서 스냅샷 기준 연도와 MMDD 휴장일 집합을 추출한다.
- * 파싱할 수 없으면 null을 반환해 호출측이 Fail-Open 처리하게 한다.
- *
- * @param {string} sourceText
- * @returns {{ snapshotYear: number, holidays: Set<string> } | null}
+ * 4자리 `MMDD` 토큰이 유효한 월(01~12)·일(01~31) 범위인지 검증한다.
+ * @param {string} token
+ * @returns {boolean}
  */
-export function parseKrxCalendarSnapshot(sourceText) {
-  if (typeof sourceText !== "string" || !sourceText) return null;
+function isValidMmdd(token) {
+  if (typeof token !== "string" || !/^\d{4}$/.test(token)) return false;
+  const month = Number(token.slice(0, 2));
+  const day = Number(token.slice(2, 4));
+  return month >= 1 && month <= 12 && day >= 1 && day <= 31;
+}
+
+/**
+ * 구형 단일 파일 `shared/krx-calendar.ts` 형식에서 단일 연도 휴장일 맵을 추출한다.
+ * @param {string} sourceText
+ * @returns {{ years: Map<number, Set<string>> } | null}
+ */
+function parseLegacyKrxCalendarSnapshot(sourceText) {
   const yearMatch = sourceText.match(/isCalendarSnapshotFresh\s*=\s*\([^)]*\)\s*=>\s*\w+\s*===\s*(\d{4})/);
   const holidayMatch = sourceText.match(/holidays\s*=\s*new\s+Set\(\s*['"]([0-9\s]+)['"]\.split/);
   if (!yearMatch || !holidayMatch) return null;
 
   const snapshotYear = Number(yearMatch[1]);
-  const tokens = holidayMatch[1]
-    .trim()
-    .split(/\s+/)
-    .filter((tok) => /^\d{4}$/.test(tok));
-  if (!Number.isFinite(snapshotYear) || tokens.length === 0) return null;
+  const tokens = holidayMatch[1].trim().split(/\s+/).filter(Boolean);
+  if (!Number.isInteger(snapshotYear) || tokens.length === 0 || !tokens.every(isValidMmdd)) {
+    return null;
+  }
 
-  return { snapshotYear, holidays: new Set(tokens) };
+  return { years: new Map([[snapshotYear, new Set(tokens)]]) };
+}
+
+/**
+ * 신형 `shared/quant/krx-holidays-data.ts` 소스에서 연도별 `Object.freeze([...])` 휴장일(MMDD) 집합을 추출한다.
+ * 빈 배열이거나 MMDD 범위(월 01-12, 일 01-31)를 벗어난 토큰이 포함된 연도는 해당 연도만 제외해 Fail-Open 처리한다.
+ *
+ * @param {string} holidaysSourceText
+ * @returns {Map<number, Set<string>>}
+ */
+export function parseKrxHolidaysData(holidaysSourceText) {
+  /** @type {Map<number, Set<string>>} */
+  const byYear = new Map();
+  if (typeof holidaysSourceText !== "string" || !holidaysSourceText) return byYear;
+
+  const blockRe = /(\d{4})\s*:\s*Object\.freeze\(\s*\[([^\]]*)\]/g;
+  let match;
+  while ((match = blockRe.exec(holidaysSourceText)) !== null) {
+    const year = Number(match[1]);
+    if (!Number.isInteger(year)) continue;
+
+    const cleanedBody = match[2]
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/\/\/[^\n]*/g, "");
+    const rawItems = cleanedBody
+      .split(",")
+      .map((item) => item.trim())
+      .filter(Boolean);
+    if (rawItems.length === 0) continue;
+
+    /** @type {Set<string>} */
+    const mmddSet = new Set();
+    let validYear = true;
+    for (const item of rawItems) {
+      const tokMatch = /^['"](\d{4})['"]$/.exec(item);
+      if (!tokMatch || !isValidMmdd(tokMatch[1])) {
+        validYear = false;
+        break;
+      }
+      mmddSet.add(tokMatch[1]);
+    }
+
+    if (validYear && mmddSet.size > 0) {
+      byYear.set(year, mmddSet);
+    }
+  }
+
+  return byYear;
+}
+
+/**
+ * `shared/krx-calendar.ts`(및 신형 2파일 구조의 `quant/krx-holidays-data.ts`) 소스에서
+ * 운영 연도별 MMDD 휴장일 맵을 정적 정규식으로 추출한다(코드 실행·동적 import 금지).
+ * 파싱 순서는 ① 구형 단일 파일(하위 호환) → ② 신형 2파일(`KRX_OPERATIONAL_YEARS` ∩ 데이터 연도)이며,
+ * 파싱할 수 없으면 null을 반환해 호출측이 Fail-Open 처리하게 한다.
+ *
+ * @param {string} sourceText
+ * @param {string} [holidaysSourceText]
+ * @returns {{ years: Map<number, Set<string>> } | null}
+ */
+export function parseKrxCalendarSnapshot(sourceText, holidaysSourceText) {
+  if (typeof sourceText !== "string" || !sourceText) return null;
+
+  const legacy = parseLegacyKrxCalendarSnapshot(sourceText);
+  if (legacy) return legacy;
+
+  const opYearsMatch = sourceText.match(/KRX_OPERATIONAL_YEARS\s*=\s*\[([\d,\s]+)\]/);
+  if (!opYearsMatch) return null;
+
+  const rawYears = opYearsMatch[1]
+    .split(",")
+    .map((y) => y.trim())
+    .filter(Boolean);
+  if (rawYears.length === 0 || !rawYears.every((y) => /^\d{4}$/.test(y))) {
+    return null;
+  }
+  const operationalYears = rawYears.map((y) => Number(y));
+
+  if (typeof holidaysSourceText !== "string" || !holidaysSourceText) return null;
+  const dataByYear = parseKrxHolidaysData(holidaysSourceText);
+
+  /** @type {Map<number, Set<string>>} */
+  const years = new Map();
+  for (const year of operationalYears) {
+    const holidaySet = dataByYear.get(year);
+    if (holidaySet && holidaySet.size > 0) {
+      years.set(year, holidaySet);
+    }
+  }
+  if (years.size === 0) return null;
+
+  return { years };
 }
 
 /**
  * 주어진 날짜(`YYYY-MM-DD`)가 KRX 확정 휴장일이어서 평일 자동화를 건너뛰어도 안전한지 판정한다.
  *
- * @param {{ isoDate?: string, calendarPath?: string }} [options]
+ * @param {{ isoDate?: string, calendarPath?: string, holidaysPath?: string }} [options]
  * @returns {{ shouldSkip: boolean, reason: string }}
  */
 export function evaluateKrxTradingDayPrecheck(options = {}) {
@@ -74,21 +173,29 @@ export function evaluateKrxTradingDayPrecheck(options = {}) {
 
     const calendarPath = options.calendarPath ?? DEFAULT_CALENDAR_PATH;
     const content = readFileSync(calendarPath, "utf8");
-    const parsed = parseKrxCalendarSnapshot(content);
+    let parsed = parseKrxCalendarSnapshot(content);
+    if (!parsed) {
+      const holidaysPath =
+        options.holidaysPath ?? path.join(path.dirname(calendarPath), "quant/krx-holidays-data.ts");
+      const holidaysContent = readFileSync(holidaysPath, "utf8");
+      parsed = parseKrxCalendarSnapshot(content, holidaysContent);
+    }
     if (!parsed) {
       return { shouldSkip: false, reason: "KRX 달력 스냅샷 파싱 불가 — Fail-Open 실행" };
     }
 
     const year = Number(isoDate.slice(0, 4));
-    if (year !== parsed.snapshotYear) {
+    const holidays = parsed.years.get(year);
+    if (!holidays) {
+      const coveredYears = [...parsed.years.keys()].sort((a, b) => a - b).join(",");
       return {
         shouldSkip: false,
-        reason: `KRX 달력 스냅샷 연도 만료(대상=${year}, 스냅샷=${parsed.snapshotYear}) — Fail-Open 실행`,
+        reason: `KRX 달력 스냅샷 연도 만료(대상=${year}, 스냅샷=${coveredYears}) — Fail-Open 실행`,
       };
     }
 
     const mmdd = isoDate.slice(5).replace("-", "");
-    if (parsed.holidays.has(mmdd)) {
+    if (holidays.has(mmdd)) {
       return { shouldSkip: true, reason: `SKIP: KRX 확정 공휴일·휴장일(${isoDate})` };
     }
 
@@ -157,6 +264,7 @@ function main() {
   let isoDate;
   let repoPath;
   let calendarPath;
+  let holidaysPath;
 
   for (let i = 0; i < args.length; i += 1) {
     const a = args[i];
@@ -164,11 +272,12 @@ function main() {
     else if (a === "--date") isoDate = args[++i];
     else if (a === "--repo") repoPath = args[++i];
     else if (a === "--calendar-file") calendarPath = args[++i];
+    else if (a === "--holidays-file") holidaysPath = args[++i];
   }
 
   let res;
   if (mode === "krx-trading-day") {
-    res = evaluateKrxTradingDayPrecheck({ isoDate, calendarPath });
+    res = evaluateKrxTradingDayPrecheck({ isoDate, calendarPath, holidaysPath });
   } else if (mode === "weekly-ops-drift") {
     res = evaluateWeeklyOpsPrecheck({ repoPath });
   } else {
