@@ -49,7 +49,7 @@ flowchart TB
 | **도메인 평가 어댑터** | [`src/gon-stock03-eval.mjs`](../src/gon-stock03-eval.mjs) | 장전 브리핑(`briefing`)과 `morning-replay.ts`(`replay`) 결과를 `0.00 ~ 100.00` 연속 스칼라 점수와 최약점(`lowestComponents`)으로 변환 |
 | **RSI 안전 울타리** | [`profiles/gon-stock03-rsi.json`](../profiles/gon-stock03-rsi.json) | 최대 6회·15분·연속 3회 미개선 중단(`Budget Fence`), **`server/kis.ts` · `paper.ts` · `store.ts` · `.secrets` · `tests/` 영구 수정 차단(`Scope Fence`)** |
 | **HOTL 자율 위임 & 멱등 캐시** | `bot:decision-arbiter` · [`src/decision-gate.mjs`](../src/decision-gate.mjs) · [`src/arbiter-eval.mjs`](../src/arbiter-eval.mjs) | • **`TIER_0`/`TIER_1`**: 만장일치 시 Draft PR·교차 감사까지 자율 주행 (`planDocOnlyDesignAudit` + 선행 원장 승인 시 중복 패널 생략)<br>• **`Track A`(`TIER_2`)**: `advisoryOnly` PR 식별자 필수 가드 + `--ledger` 기반 `patchId`/`headSha` 멱등 캐시(`CACHED_ADVISORY_LOCKED`), `arbiter-eval.mjs --append-log --compact`로 월별 원장 자동 기록 |
-| **정기 자동화 · 장후 동기화 · 주간 구조 점검** | `gon-stock03-analyst` (`08:15`/`15:45`)<br>`gon-stock03-ops` (`08:30`/`15:40`)<br>`dev-core` (월 `08:00` 이관) | [`automation-precheck.mjs`](../src/automation-precheck.mjs)로 휴장일·무변경 스킵, `15:40` 장후 동기화는 [`post-close-sync.mjs`](../src/post-close-sync.mjs) 단일 호출로 압축(단발 `4304_DOWN` 비에스컬레이션, 연속 2거래일 이상만 총괄 보고), [`token-audit.mjs`](../src/token-audit.mjs)로 0-토큰 실효 비용·위생 상시 감사 |
+| **정기 자동화 · 장후 동기화 · 주간 구조 점검** | `gon-stock03-analyst` (`08:15`/`15:45`)<br>`gon-stock03-ops` (`08:30`/`15:40`)<br>`dev-core` (월 `08:00` 이관) | [`automation-precheck.mjs`](../src/automation-precheck.mjs)로 휴장일·무변경 스킵, 평일 `08:30~08:55` 장전 점검 시 `POST /api/kis/check`(기준잔고 관측 → `Autopilot` `baselineUnverified` 동시 해소) 및 관찰용 `POST /api/morning/generate`(승인 `approve` 금지) 정렬, `15:40` 장후 동기화는 [`post-close-sync.mjs`](../src/post-close-sync.mjs) 단일 호출로 시세·마스터 동기화 직후 `GET /api/morning`→조건부 1회 `POST /api/morning/close`까지 압축(단발 `4304_DOWN` 비에스컬레이션, 연속 2거래일 이상·실패 시만 총괄 보고), `15:45` 장후 평가는 `/api/morning` 마감 지표와 `autopilot.dailyClose`를 교차 점검, [`token-audit.mjs`](../src/token-audit.mjs)로 0-토큰 실효 비용·위생 상시 감사 |
 
 ### 1.1 `gon-stock03` Q4 역할 분담(공용 `dev-*` + 정기 전용 2봇) · 공용 위원회 · 8개 자동화 최신 모델 매트릭스
 
@@ -63,8 +63,8 @@ flowchart TB
 | `dev-core` | `Antigravity` | 일반 **`Gemini 4 Neon (High)`** · 복합 **`Neon (XHigh)`** | 고위험 KIS·원장·보안 **`Carbon (High)`** · 초동 CI `Hydrogen (Medium)` · 월 `08:00` 주간 구조 점검(`4865af35` 이관) · 단일 KIS 잠금(`/tmp/gon-stock03-kis.lock`) 준수 |
 | `dev-ui` | `Antigravity` | **`Gemini 4 Neon (High)`** | 다중 화면 대형 리팩터링 `Neon (XHigh)` · 단순 문구/스타일 `Hydrogen (High)` |
 | `dev-reviewer` | `Antigravity` *(감사 워커: 로컬 `claude` 우선)* | 기동·문서 `Hydrogen (High/Medium)` + **로컬 Claude CLI 3단 분기** | • `Gemini` 일반 백엔드·UI PR: 로컬 **`--agent claude --model claude-sonnet-5-5 --effort high`** *(쿼터 소진 시 서브모델 반전 `--agent antigravity --model gemini-4-carbon-high --effort high` 폴백 · 동일 가문 폴백 표기 + 소유자 확인 가드)*<br>• `Gemini` 고위험 KIS·원장·보안·대형 설계 PR: 로컬 **`--agent claude --model claude-opus-5-5 --effort high`** *(쿼터 소진 시 서브모델 반전 `--agent antigravity --model gemini-4-neon-xhigh --effort xhigh` [`Neon` 작성 대형 설계는 `gemini-4-carbon-high`] 폴백 · 동일 가문 폴백 표기 + Track A/소유자 확인 가드)*<br>• 순수 문서 PR: **`Gemini 4 Hydrogen (High/Medium)`**<br>• `Claude` 폴백 작성 PR: **`Gemini 4 Carbon (High)`** / 일반 **`Neon (XHigh)`** 반전 감사 |
-| `gon-stock03-ops` | `Antigravity` | **`Gemini 4 Hydrogen (Medium)`** | 평일 `08:30` 장전 점검 · `15:40` `post-close-sync` 장후 시세 동기화 전담 유지 |
-| `gon-stock03-analyst` | `Antigravity` | **`Gemini 4 Neon (High)`** | 평일 `08:15` 장전 브리핑 · `15:45` 장후 마감/성과 평가 · 거시·공시 심층·`morning-replay` `Neon (XHigh)` / `Carbon (High)` 유지 |
+| `gon-stock03-ops` | `Antigravity` | **`Gemini 4 Hydrogen (Medium)`** | 평일 `08:30` 장전 점검(`POST /api/kis/check` 기준잔고 관측·관찰용 `POST /api/morning/generate`, `approve` 금지) · `15:40` `post-close-sync`(장후 시세 동기화 + 조건부 1회 `POST /api/morning/close`) 전담 유지 |
+| `gon-stock03-analyst` | `Antigravity` | **`Gemini 4 Neon (High)`** | 평일 `08:15` 장전 브리핑 · `15:45` 장후 마감/성과 평가(`/api/morning` 마감 지표·`autopilot.dailyClose` 교차 점검) · 거시·공시 심층·`morning-replay` `Neon (XHigh)` / `Carbon (High)` 유지 |
 | `decision-arbiter` *(공용)* | `Antigravity` | 본체 **`Gemini 4 Hydrogen (High)`** | Panelist A (`Google` 공유 버킷): 고위험·`Track A` **`Carbon (High)`** / 표준 `TIER_1` **`Neon (XHigh)`**<br>Panelist B (`Anthropic` 3P 버킷): 고위험·`Track A` **`Claude Opus 5.5 (High)`** / 일반·폴백 **`Claude Sonnet 5.5 (High)`** *(패널 불변)* |
 
 #### 8개 자동화(이벤트 3종 · 스케줄 5종) 런치 모델 및 `precheck` 현황
@@ -226,11 +226,13 @@ node ~/.local/opt/decision-arbiter/taste-ledger.mjs export-jev \
 node ~/.local/opt/gon-stock03-bot/token-audit.mjs --days 7 --compact
 ```
 
-### 3.5 장후 시세·마스터 결정론 동기화 (`post-close-sync.mjs`)
+### 3.5 장후 시세·마스터 결정론 동기화 및 마감 지표 기록 (`post-close-sync.mjs`)
 
 ```bash
 # 4304 상태 확인 → 미캐시 시 /api/kis/check 1회(잔고 미노출) → POST /api/data/sync → 완료 폴링
-# 단발 4304_DOWN은 총괄 비에스컬레이션, 연속 2거래일 이상이면 escalateToOrchestrator=true 반환
+# → sync 성공(또는 ALREADY_SYNCED) 직후 당일 GET /api/morning 조회 → report !== null && close === null일 때만 POST /api/morning/close 1회 호출
+# (이미 마감 시 already_closed 멱등 스킵, report === null 시 morning_report_missing 기록, 승인/주문/무장 호출 영구 금지)
+# 단발 4304_DOWN은 총괄 비에스컬레이션, 연속 2거래일 이상 또는 동기화·장후 마감 실패 시 escalateToOrchestrator=true 반환
 node ~/.local/opt/gon-stock03-bot/post-close-sync.mjs --base-url http://127.0.0.1:4304 --limit 30
 ```
 
