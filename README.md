@@ -2,7 +2,7 @@
 
 Orca 다중 에이전트 환경을 위한 **멀티프로젝트 자율 오케스트레이션 · 이종 모델 가문 교차검증 · 다중 언어(TS/Rust/Docker) 스칼라 정량 평가 · 3계층 재귀적 자가 개선(RSI) 코어 프레임워크**입니다.
 
-- **핵심 스펙**: 외부 npm 의존성 **`0개`** · 순수 Node.js(`>=20.0.0`) 실행 모듈 **`18종`** (`package.json` CLI `bin` `16개`) · 단위/통합/적대적 보안/E2E 테스트 **`152종`** (`15개` 스위트) · 상시 유휴 토큰 **`0`**
+- **핵심 스펙**: 외부 npm 의존성 **`0개`** · 순수 Node.js(`>=20.0.0`) 실행 모듈 **`18종`** (`package.json` CLI `bin` `16개`) · 단위/통합/적대적 보안/E2E 테스트 **`162종`** (`15개` 스위트) · 상시 유휴 토큰 **`0`**
 - **이종 가문 교차 감사 · Q4 통합 개발 군단 · 원클릭 배포**: 총괄·구현·운영·분석은 `Antigravity`(`Google Gemini 4`), 독립 PR 교차 감사는 **로컬 Claude Code CLI**(`--agent claude`) 우선·쿼터 소진 시 Gemini 폴백(동일 가문 폴백 표기 및 Track A/소유자 확인 가드 유지)으로 Self-Review를 차단하며, 다중 계정(`$HOME`) 멱등 부트스트랩 설치·진단기([`scripts/install.mjs`](./scripts/install.mjs))로 어느 Linux·macOS 장비에서도 즉시 배포할 수 있습니다.
 
 ### 6대 핵심 기둥
@@ -139,7 +139,7 @@ flowchart LR
 
 ---
 
-## 4. 디렉터리 및 18종 실행 모듈 · 10종 템플릿 · 152종 테스트 구조
+## 4. 디렉터리 및 18종 실행 모듈 · 10종 템플릿 · 162종 테스트 구조
 
 ```text
 gon-orca-bots/
@@ -190,7 +190,7 @@ gon-orca-bots/
 │   ├── gon-stock03-eval.mjs               # gon-stock03 장전 브리핑 & morning-replay 스칼라 평가 어댑터
 │   ├── token-audit.mjs                    # 실시간 0-토큰 실효 비용 · MEMORY.md 3KB · 결정 원장 중복 위생 감사기
 │   ├── context-hygiene.mjs                # 0-토큰 컨텍스트 모순 탐지 · 로컬 교체안 · 라벨링 큐 · 일일 gate CLI
-│   └── post-close-sync.mjs                # gon-stock03 장후 시세·마스터 결정론 동기화 헬퍼
+│   └── post-close-sync.mjs                # gon-stock03 장후 시세·마스터 동기화 및 조건부 장후 마감 기록 헬퍼
 ├── templates/                             # 표준 봇 SOUL(6종) 및 운영·감사 SKILL(4종) 템플릿 (총 10종)
 │   ├── dev-orchestrator.SOUL.md           # 범용 총괄 봇 표준 지침
 │   ├── dev-core.SOUL.md                   # 범용 백엔드·Rust·Docker·문서 구현 봇 표준 지침
@@ -202,7 +202,7 @@ gon-orca-bots/
 │   ├── multi-bot-factory.SKILL.md         # 다중 봇 팩토리 토폴로지 설계·온보딩 스킬
 │   ├── pr-review-checklist.SKILL.md       # 범용 TS/Rust/SQL/Docker PR 감사 체크리스트 스킬
 │   └── bug-reproduction.SKILL.md          # 최소 재현 테스트 선행 디버깅 스킬
-└── tests/                                 # 단위 · 통합 · 적대적 보안 · E2E 테스트 스위트 (15파일 · 총 152종)
+└── tests/                                 # 단위 · 통합 · 적대적 보안 · E2E 테스트 스위트 (15파일 · 총 162종)
     ├── install-bootstrap.test.mjs         # 임시 HOME 2회 멱등 설치 · bot.json 매핑 · ARBITER 폐포 검증 (4종)
     ├── v2-multi-project.test.mjs          # 4종 표기 · 슬러그 보안 · 복합 스택 · Q4 군단 매핑 · Compose 15종 검증 (9종)
     ├── triage-router.test.mjs             # 라우터 · 프로파일 · 미분류 Fail-Safe · 로컬 Claude CLI + Gemini 폴백 분기 (17종)
@@ -215,7 +215,7 @@ gon-orca-bots/
     ├── pilot-routing-parity.test.mjs      # standard-web-docker 실전 RSI 등반 채점기·라우터 동치 및 경계 반례 검증 (7종)
     ├── automation-precheck.test.mjs       # KRX 휴장일 & 주간 드리프트 Fail-Open 사전 검사 (4종)
     ├── gon-stock03-eval.test.mjs          # gon-stock03 브리핑 · 리플레이 · RSI 통합 (3종)
-    ├── post-close-sync.test.mjs           # 장후 결정론 동기화 상태 · 에스컬레이션 (3종)
+    ├── post-close-sync.test.mjs           # 장후 결정론 동기화 · 조건부 morning/close · 미완성 재마감 · SYNC_TIMEOUT · 상태 상한 (11종)
     ├── token-audit.test.mjs               # 세션 파서 및 MEMORY · 원장 위생 감사 (3종)
     └── context-hygiene.test.mjs           # CH001~CH009·CM001~CM003·G1~G7·Gemini 폴백·PR-B 통합 해소 검증 (45종)
 ```
@@ -224,7 +224,7 @@ gon-orca-bots/
 
 ## 5. 빠른 시작 & 핵심 CLI 레시피 (Quick Start)
 
-### ① 부트스트랩 설치 · 상태 진단 · 전체 152종 테스트
+### ① 부트스트랩 설치 · 상태 진단 · 전체 162종 테스트
 
 ```bash
 # 로컬 런타임(~/.local/opt/gon-orca-bots, ~/.local/opt/decision-arbiter) 및 전역 스킬 멱등 설치
@@ -233,7 +233,7 @@ npm --prefix ~/orca/projects/gon-orca-bots run install:system
 # 읽기 전용 설치 정합성·심볼릭 링크·18종 모듈 해시·봇 상태 진단
 npm --prefix ~/orca/projects/gon-orca-bots run doctor
 
-# 전체 152종 단위·통합·적대적 보안·E2E 테스트 실행 (외부 npm 패키지 불필요)
+# 전체 162종 단위·통합·적대적 보안·E2E 테스트 실행 (외부 npm 패키지 불필요)
 npm --prefix ~/orca/projects/gon-orca-bots test
 ```
 

@@ -193,9 +193,9 @@ flowchart TD
 | **CI 실패 감시** | Event: `github.ci_failed` | `core` | `antigravity` · **`gemini-4-hydrogen-medium`** | 없음 *(`watch-pr` 중복 위임 방지)* | 초동 로그 판별·인프라 플래키 분류를 초저비용으로 처리하고 실코드 결함 시에만 `Neon`/`Carbon` 구현 위임 |
 | **주간 구조·산출물 점검** | Schedule: 매주 월 `08:00` | `ops` | `antigravity` · **`gemini-4-hydrogen-high`** | `automation-precheck.mjs --mode weekly-ops-drift` *(15s)* | 최근 7일 병합 커밋이 0건이면 LLM 기동 없이 0토큰 스킵, 변경 시 `high` 추론으로 드리프트 점검 |
 | **평일 장전 시장·공시 브리핑** | Schedule: 평일 `08:15` | `analyst` | `antigravity` · **`gemini-4-neon-high`** | `automation-precheck.mjs --mode krx-trading-day` *(15s)* | KRX 휴장일 0토큰 스킵, 최저 환각률 `Neon (High)`로 공식 피드 원문 인용 브리핑 생성 |
-| **평일 장전 점검** | Schedule: 평일 `08:30` | `ops` | `antigravity` · **`gemini-4-hydrogen-medium`** | `automation-precheck.mjs --mode krx-trading-day` *(15s)* | KRX 휴장일 스킵, `STATE.md`·미커밋·CI·포트 읽기 전용 10줄 요약 |
-| **평일 장후 시세 동기화** | Schedule: 평일 `15:40` | `ops` | `antigravity` · **`gemini-4-hydrogen-medium`** | `automation-precheck.mjs --mode krx-trading-day` *(60s)* | `post-close-sync.mjs` 결정론 단일 스크립트 실행으로 다중 도구 턴 제거(단발 미기동 비에스컬레이션) |
-| **평일 장후 마감·성과 평가** | Schedule: 평일 `15:45` | `analyst` | `antigravity` · **`gemini-4-neon-high`** | `automation-precheck.mjs --mode krx-trading-day` *(15s)* | KRX 휴장일 스킵, 당일 마감 요약·보유 유지 대비 순기여 평가 자동화 |
+| **평일 장전 점검** | Schedule: 평일 `08:30` | `ops` | `antigravity` · **`gemini-4-hydrogen-medium`** | `automation-precheck.mjs --mode krx-trading-day` *(15s)* | KRX 휴장일 스킵, `STATE.md`·미커밋·CI·포트 읽기 점검 + `POST /api/kis/check`(기준잔고 관측·`baselineUnverified` 해소) 및 관찰용 `POST /api/morning/generate`(`approve`·주문·무장 금지) |
+| **평일 장후 시세 동기화** | Schedule: 평일 `15:40` | `ops` | `antigravity` · **`gemini-4-hydrogen-medium`** | `automation-precheck.mjs --mode krx-trading-day` *(60s)* | `post-close-sync.mjs` 결정론 단일 스크립트 실행으로 시세·마스터 동기화 직후 조건부 1회 `POST /api/morning/close`까지 압축(단발 미기동 비에스컬레이션) |
+| **평일 장후 마감·성과 평가** | Schedule: 평일 `15:45` | `analyst` | `antigravity` · **`gemini-4-neon-high`** | `automation-precheck.mjs --mode krx-trading-day` *(15s)* | KRX 휴장일 스킵, `/api/morning` 장후 마감 3대 지표·보유 유지 대비 순기여와 `autopilot.dailyClose` 교차 점검 자동화 |
 
 ### 5.4 `triage-router.mjs` · `decision-gate.mjs` 코드 레벨 라우팅 규칙 요약
 
