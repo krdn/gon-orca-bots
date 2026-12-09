@@ -278,6 +278,12 @@ export function installSystem(options = {}) {
   const globalSkillPath = path.join(globalSkillDir, "SKILL.md");
   writeFileSync(globalSkillPath, renderedGlobalSkill, "utf8");
 
+  // 3b. Claude Code 전역 스킬 상대 심볼릭 링크 (~/.claude/skills/gon-orca-bots -> ../../.agents/skills/gon-orca-bots)
+  const claudeSkillsDir = path.join(homeDir, ".claude/skills");
+  const claudeSkillLink = path.join(claudeSkillsDir, "gon-orca-bots");
+  mkdirSync(claudeSkillsDir, { recursive: true });
+  ensureSafeSymlink("../../.agents/skills/gon-orca-bots", claudeSkillLink);
+
   // 4. 생성된 Orca 봇 탐색 및 스킬·원장·SOUL.md 반영
   const botMap = discoverOrcaBots(homeDir);
   const configuredBots = [];
@@ -354,6 +360,7 @@ export function installSystem(options = {}) {
     neutralLink,
     arbiterOptDir,
     globalSkillPath,
+    claudeSkillLink,
     deployedModulesCount: srcModules.length,
     deployedProfilesCount: profileFiles.length,
     configuredBots,
@@ -387,7 +394,10 @@ export function runDoctor(options = {}) {
   const runtimeDir = path.join(homeDir, ".local/opt/gon-stock03-bot");
   const neutralLink = path.join(homeDir, ".local/opt/gon-orca-bots");
   const arbiterOptDir = path.join(homeDir, ".local/opt/decision-arbiter");
-  const globalSkillPath = path.join(homeDir, ".agents/skills/gon-orca-bots/SKILL.md");
+  const globalSkillDir = path.join(homeDir, ".agents/skills/gon-orca-bots");
+  const globalSkillPath = path.join(globalSkillDir, "SKILL.md");
+  const claudeSkillLink = path.join(homeDir, ".claude/skills/gon-orca-bots");
+  const claudeSkillPath = path.join(claudeSkillLink, "SKILL.md");
   const jevPath = process.env.JEV_BIN || path.join(homeDir, ".local/bin/jev");
 
   const issues = [];
@@ -445,6 +455,25 @@ export function runDoctor(options = {}) {
     }
   }
 
+  // 4b. Claude Code 스킬 심볼릭 링크 해석 및 SKILL.md 해시 일치 점검
+  let claudeSkillSymlinkOk = false;
+  try {
+    const st = lstatSync(claudeSkillLink);
+    claudeSkillSymlinkOk =
+      st.isSymbolicLink() &&
+      realpathSync(claudeSkillLink) === realpathSync(globalSkillDir) &&
+      existsSync(globalSkillPath) &&
+      existsSync(claudeSkillPath) &&
+      sha256File(claudeSkillPath) === sha256File(globalSkillPath);
+  } catch {
+    claudeSkillSymlinkOk = false;
+  }
+  if (!claudeSkillSymlinkOk) {
+    issues.push(
+      `Claude 스킬 심볼릭 링크 미구성 또는 SKILL.md 해시 불일치: ${claudeSkillLink} -> ../../.agents/skills/gon-orca-bots`
+    );
+  }
+
   // 5. Orca 7개 기본 봇 탐색
   const botMap = discoverOrcaBots(homeDir);
   const presentCoreBots = [];
@@ -468,6 +497,7 @@ export function runDoctor(options = {}) {
       jevOptional: existsSync(jevPath),
     },
     symlinkOk,
+    claudeSkillSymlinkOk,
     deployedModulesCount: srcModules.length - mismatchedModules.length,
     expectedModulesCount: srcModules.length,
     presentCoreBots,

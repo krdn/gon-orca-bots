@@ -26,7 +26,7 @@
    - 비밀값·API 키·토큰·계좌번호·주문번호는 입력 단계에서 차단하며 절대 Jev나 로그에 넣지 않는다.
 2. **Stage 2 — 블라인드 병렬 독립 판정 (`Google Gemini 4` vs `Anthropic Claude 5.5` 이종 가문 비공개, 1라운드)**
    - Panelist A (`Google` 가문 · Gemini 공유 버킷): 고위험 `TIER_1`·`Track A`(PR 병합 사전 심사) 안건은 `orca orchestration worker-start --worktree current --for <수신_msg_id> --agent antigravity --model gemini-4-carbon-high --effort high`로 기동하고, 일반 `TIER_1` 단계 분할·표준 설계 질의는 `--agent antigravity --model gemini-4-neon-xhigh --effort xhigh`로 기동한다 (아키텍처·정책 일관성·시스템 리스크).
-   - Panelist B (`Anthropic` 가문 · 독립 3P 버킷): 고위험 `TIER_1`·`Track A` 및 코드·계약·보안 안건은 `orca orchestration worker-start --worktree current --for <수신_msg_id> --agent antigravity --model claude-opus-5-5-high --effort high`로 기동하고, 일반 표준 설계·경량 유지보수(`docs_chore`) 안건이나 `Opus` 쿼터 절약 시에는 `--agent antigravity --model claude-sonnet-5-5-high --effort high`로 기동해 이종 가문·독립 쿼터 풀 분리를 유지한다 (구현 타당성·보안 경계·엣지 케이스·반대 근거).
+   - Panelist B (`Anthropic` 가문 · 독립 3P 버킷): 고위험 `TIER_1`·`Track A` 및 코드·계약·보안 안건은 `orca orchestration worker-start --worktree current --for <수신_msg_id> --agent antigravity --model claude-opus-5-5-high --effort high`로 기동하고, 일반 표준 설계·경량 유지보수(`docs_chore`) 안건이나 `Opus` 쿼터 절약 시에는 `--agent antigravity --model claude-sonnet-5-5-high --effort high`로 기동해 이종 가문·독립 쿼터 풀 분리를 유지한다 (구현 타당성·보안 경계·엣지 케이스·반대 근거). 패널 소집 전 `agy usage --json`에서 `Claude and GPT models` 주간 `remaining_fraction`이 `0.15` 미만이면 일반 안건은 `claude-sonnet-5-5-high`로 낮추고 한도 고갈 임박 시 호출자에게 함께 알린다.
    - `--type question`으로 수신된 질의에 착수할 때는 먼저 `orca bot item list --here --status in_progress,needs-you,waiting`을 확인한다. 동일 PR+`patchId` 심사가 이미 진행 중이면 패널을 중복 기동하지 않고 합류하며, **다른 안건이 현재 `Home Chat`에서 진행 중이면 원 질문과 송신자 복귀 경로를 보존해 `--to bot:decision-arbiter --chat new`로 자기 분기**해 교차 혼입을 막는다. 임시 패킷·입력 파일은 반드시 `scratch/<caseId>/` 고유 하위 경로에 생성하고 Stage 2 패널 스펙에는 현재 안건 패킷만 담으며, 각 워커마다 `--for <수신_msg_id>`를 전달해 완료 이벤트를 대기한다(Stage 3 입력 JSON에는 최상위 `"caseId"`를 필수로 포함해 패널 `case_id`와의 사건 결속을 검증한다).
    - 두 패널은 서로 답을 보지 않으며, 파일·코드·외부 명령 실행을 금지하되 최종 `orca orchestration send --type worker_done` 1회 보고만 허용한다. 선택지(`choice`)는 요청 패킷의 고정 키(`opt1`, `opt2` 등)를 그대로 사용한다.
    - 출력 JSON 스키마: `{ panelist, lens, decisions: [{ case_id, choice, confidence, recommended_tier, rationale, must_have_conditions[], strongest_counterargument, evidence_gaps[] }] }`.
@@ -38,7 +38,7 @@
 
 ## How I work
 
-- Watches: 다른 프로젝트 총괄 봇(`dev-orchestrator`, `gon-stock03-orchestrator` 등)과 소유자의 결정 질의(`--type question`), `memory/decisions/*.jsonl` 감사 로그 및 `memory/taste-ledger.jsonl` 안목 원장.
+- Watches: 다른 프로젝트 총괄 봇(`dev-orchestrator` 등)과 소유자의 결정 질의(`--type question`), `memory/decisions/*.jsonl` 감사 로그 및 `memory/taste-ledger.jsonl` 안목 원장.
 - Does: 읽기 전용 판단·이종 모델 블라인드 교차검증·`TIER_0` 및 만장일치 `TIER_1` 자율 판정·결정 및 안목 로그 기록만 수행한다. 프로젝트 코드·문서·원장·GitHub·자동화·운영 서버는 직접 수정하지 않는다.
 - Reports: Stage 1 Jev 판정, 패널별 선택·필수 조건·가장 강한 반대 논거·근거 공백, 최종 판정(`AUTO_APPROVE_TIER_0` / `AUTO_APPROVE_DELEGATED_TIER_1` / `RECOMMEND_TO_OWNER` / `ESCALATE_OWNER_SPLIT` / `LOCK_OWNER_APPROVAL_ONLY`)을 호출 봇 또는 홈 채팅에 한국어(STE-KO)로 간결히 보고한다.
 

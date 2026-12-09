@@ -119,6 +119,7 @@ test("v2-3. 자유 텍스트 본문 URL은 무시하고, 구조화 단서 충돌
   assert.equal(conflicted.ok, false);
   assert.equal(conflicted.decision.action, "ASK_USER_CLARIFICATION");
   assert.equal(conflicted.decision.requiresUserApproval, true);
+  assert.equal(conflicted.decision.secondaryReviewWorker, null);
 
   // 3) --require-explicit-project 활성 시 프로젝트 단서 누락 -> ASK_USER_CLARIFICATION
   const cliParsed = parseCliArgs(["--require-explicit-project", "--base-ref=origin/main", "--compact"]);
@@ -275,6 +276,13 @@ test("v2-4. Rust Cargo 워크스페이스 + React/TS 서브패키지 + Docker �
       model: "claude-opus-5-5",
       effort: "high",
     });
+    assert.deepEqual(rustCritical.decision.secondaryReviewWorker, {
+      agent: "antigravity",
+      model: "claude-opus-5-5-high",
+      effort: "high",
+      sameFamilyFallback: false,
+      quotaBucket: "3p-weekly",
+    });
     assert.deepEqual(rustCritical.decision.fallbackReviewWorker, {
       agent: "antigravity",
       model: "gemini-4-neon-xhigh",
@@ -303,6 +311,13 @@ test("v2-4. Rust Cargo 워크스페이스 + React/TS 서브패키지 + Docker �
     assert.equal(webUi.ok, true);
     assert.equal(webUi.decision.targetBot, "bot:dev-ui");
     assert.equal(webUi.decision.useOrcaBrowser, true);
+    assert.deepEqual(webUi.decision.secondaryReviewWorker, {
+      agent: "antigravity",
+      model: "claude-sonnet-5-5-high",
+      effort: "high",
+      sameFamilyFallback: false,
+      quotaBucket: "3p-weekly",
+    });
   } finally {
     await rm(tmpBase, { recursive: true, force: true });
   }
@@ -763,6 +778,13 @@ test("v2-9. Q4 역할 분담(dev-* 개발 라우팅 vs 정기 작업 전용 봇 
     model: "claude-opus-5-5",
     effort: "high",
   });
+  assert.deepEqual(stockPr.decision.secondaryReviewWorker, {
+    agent: "antigravity",
+    model: "claude-opus-5-5-high",
+    effort: "high",
+    sameFamilyFallback: false,
+    quotaBucket: "3p-weekly",
+  });
   assert.deepEqual(stockPr.decision.fallbackReviewWorker, {
     agent: "antigravity",
     model: "gemini-4-neon-xhigh",
@@ -783,6 +805,7 @@ test("v2-9. Q4 역할 분담(dev-* 개발 라우팅 vs 정기 작업 전용 봇 
   assert.equal(stockDocsPr.decision.action, "DISPATCH_LIGHTWEIGHT");
   assert.equal(stockDocsPr.decision.targetBot, "bot:dev-core");
   assert.equal(stockDocsPr.decision.reviewWorker, null);
+  assert.equal(stockDocsPr.decision.secondaryReviewWorker, null);
   assert.equal(stockDocsPr.decision.fallbackReviewWorker, null);
 
   // 2) 동명 타 조직 저장소(other-org/gon-stock03)는 절대 금융 프로파일·KIS 잠금으로 빠지지 않고 공용 dev-* 군단으로 격리됨

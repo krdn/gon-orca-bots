@@ -1922,14 +1922,18 @@ function analyzeTriageRouterStatic(rawText) {
     }
   }
 
-  // 2) decideRoute 내부 reviewWorker · fallbackReviewWorker 대입/재대입/속성 목록
+  // 2) decideRoute 내부 reviewWorker · secondaryReviewWorker · fallbackReviewWorker 대입/재대입/속성 목록
   /** @type {Array<{ agent: string, model: string, sameFamilyFallback: boolean | null, pairedWithExplicitClaudePrimary: boolean, line: number }>} */
   const reviewWorkers = [];
   /** @type {Array<{ agent: string, model: string, sameFamilyFallback: boolean | null, line: number }>} */
+  const secondaryReviewWorkers = [];
+  /** @type {Array<{ agent: string, model: string, sameFamilyFallback: boolean | null, line: number }>} */
   const fallbackReviewWorkers = [];
   let reviewWorkersUnresolved = false;
+  let secondaryReviewWorkersUnresolved = false;
   let fallbackReviewWorkersUnresolved = false;
   let sawAnyReviewWorkerRef = false;
+  let sawAnySecondaryReviewWorkerRef = false;
   let sawAnyFallbackReviewWorkerRef = false;
   let decideRouteFound = false;
 
@@ -2037,7 +2041,7 @@ function analyzeTriageRouterStatic(rawText) {
         if (wBlock) {
           const inner = wBlock.text.slice(1, -1);
           const startsWithSpread = new RegExp(`^\\s*\\.\\.\\.${wParam}\\b`).test(inner);
-          const hasReviewWorker = /\b(?:reviewWorker|fallbackReviewWorker)\b/.test(inner);
+          const hasReviewWorker = /\b(?:reviewWorker|secondaryReviewWorker|fallbackReviewWorker)\b/.test(inner);
           const hasMutationOrCall =
             /(?<![=!<>])=(?![=>])/.test(inner) || /[A-Za-z0-9_$]\s*\(/.test(inner);
           if (startsWithSpread && !hasReviewWorker && !hasMutationOrCall) {
@@ -2094,18 +2098,26 @@ function analyzeTriageRouterStatic(rawText) {
           (i === 0 || !/[A-Za-z0-9_$]/.test(body[i - 1])) &&
           !/[A-Za-z0-9_$]/.test(body[i + 12] || "")
             ? "reviewWorker"
-            : ch === "f" &&
-                body.startsWith("fallbackReviewWorker", i) &&
+            : ch === "s" &&
+                body.startsWith("secondaryReviewWorker", i) &&
                 (i === 0 || !/[A-Za-z0-9_$]/.test(body[i - 1])) &&
-                !/[A-Za-z0-9_$]/.test(body[i + 20] || "")
-              ? "fallbackReviewWorker"
-              : null;
+                !/[A-Za-z0-9_$]/.test(body[i + 21] || "")
+              ? "secondaryReviewWorker"
+              : ch === "f" &&
+                  body.startsWith("fallbackReviewWorker", i) &&
+                  (i === 0 || !/[A-Za-z0-9_$]/.test(body[i - 1])) &&
+                  !/[A-Za-z0-9_$]/.test(body[i + 20] || "")
+                ? "fallbackReviewWorker"
+                : null;
 
         if (matchedIdent) {
           const identLen = matchedIdent.length;
+          const isSecondaryIdent = matchedIdent === "secondaryReviewWorker";
           const isFallbackIdent = matchedIdent === "fallbackReviewWorker";
           if (isFallbackIdent) {
             sawAnyFallbackReviewWorkerRef = true;
+          } else if (isSecondaryIdent) {
+            sawAnySecondaryReviewWorkerRef = true;
           } else {
             sawAnyReviewWorkerRef = true;
           }
@@ -2140,6 +2152,13 @@ function analyzeTriageRouterStatic(rawText) {
               }
               if (parsedRhs.unresolved) {
                 fallbackReviewWorkersUnresolved = true;
+              }
+            } else if (isSecondaryIdent) {
+              for (const w of parsedRhs.workers) {
+                secondaryReviewWorkers.push(w);
+              }
+              if (parsedRhs.unresolved) {
+                secondaryReviewWorkersUnresolved = true;
               }
             } else {
               let pairedWithExplicitClaudePrimary = false;
@@ -2180,6 +2199,8 @@ function analyzeTriageRouterStatic(rawText) {
           if (!isUninitDecl && !isBareReturn && !isReturnObjectShorthand) {
             if (isFallbackIdent) {
               fallbackReviewWorkersUnresolved = true;
+            } else if (isSecondaryIdent) {
+              secondaryReviewWorkersUnresolved = true;
             } else {
               reviewWorkersUnresolved = true;
             }
@@ -2200,11 +2221,16 @@ function analyzeTriageRouterStatic(rawText) {
     reviewWorkersFound:
       decideRouteFound &&
       (reviewWorkers.length > 0 ||
+        secondaryReviewWorkers.length > 0 ||
         fallbackReviewWorkers.length > 0 ||
-        ((sawAnyReviewWorkerRef || sawAnyFallbackReviewWorkerRef) &&
-          (reviewWorkersUnresolved || fallbackReviewWorkersUnresolved))),
-    reviewWorkersUnresolved: reviewWorkersUnresolved || fallbackReviewWorkersUnresolved,
+        ((sawAnyReviewWorkerRef || sawAnySecondaryReviewWorkerRef || sawAnyFallbackReviewWorkerRef) &&
+          (reviewWorkersUnresolved ||
+            secondaryReviewWorkersUnresolved ||
+            fallbackReviewWorkersUnresolved))),
+    reviewWorkersUnresolved:
+      reviewWorkersUnresolved || secondaryReviewWorkersUnresolved || fallbackReviewWorkersUnresolved,
     reviewWorkers,
+    secondaryReviewWorkers,
     fallbackReviewWorkers,
   };
 }
@@ -6063,6 +6089,37 @@ export function scanDocuments(input) {
             });
           }
         }
+        // secondaryReviewWorker는 Antigravity 3P 동일 Claude 모델(agent === "antigravity", model /^claude-(opus|sonnet)-5-5-high$/i, sameFamilyFallback !== true) 필수
+        for (const sw of analysis.secondaryReviewWorkers) {
+          const isValidSecondary =
+            sw.agent === "antigravity" &&
+            /^claude-(opus|sonnet)-5-5-high$/i.test(sw.model) &&
+            sw.sameFamilyFallback !== true;
+          if (!isValidSecondary) {
+            const lineText = lines[sw.line - 1] ?? "";
+            const normText = normalizeForCompare(
+              `secondary:${sw.agent}:${sw.model}:${String(sw.sameFamilyFallback)}:${lineText}`
+            );
+            findings.push({
+              fingerprint: nextFingerprint(findingFpCounter, "CH002", doc.path, normText),
+              ruleId: "CH002",
+              severity: "high",
+              classification: "owner_decision_needed",
+              layer: "routing",
+              source: {
+                path: doc.path,
+                line: sw.line,
+                endLine: sw.line,
+                lineSha256: sha256Hex(lineText),
+                fileSha256: doc.fileSha256,
+              },
+              evidence: [{ path: doc.path, line: sw.line, sha256: doc.fileSha256 }],
+              guards: [],
+              messageKey: "SECONDARY_REVIEWER_NOT_ANTIGRAVITY_CLAUDE",
+              proposalKey: null,
+            });
+          }
+        }
         // fallbackReviewWorker는 소유자 확정 Gemini 폴백(agent === "antigravity", model /^gemini-/i, sameFamilyFallback === true) 필수
         for (const fb of analysis.fallbackReviewWorkers) {
           const isGeminiFallback = fb.agent === "antigravity" && /^gemini-/i.test(fb.model);
@@ -6783,12 +6840,18 @@ export function scanDocuments(input) {
           };
 
           const CH002_PRE_ANTI_FALLBACK_RE =
-            /(?:(?:쿼터|한도|사용량)[^.\n;]{0,20}(?:소진|초과)\s*(?:시|된\s*경우|이\s*확인된\s*경우|일\s*때|되면)|실패\s*시|불가\s*시|경우에만|때에만|때만|(?:폴백|fallback)(?!\s*(?:없이|아니|금지|불가|제외|안))|\b(?:when|if)\b[^.\n;]{0,40}\b(?:exhaust|limit|fail))/i;
+            /(?:(?:쿼터|한도|사용량|3P)[^.\n;]{0,24}(?:소진|초과|0%|고갈)(?:\s*\([^)]*\))?\s*(?:시|된\s*경우|이\s*확인된\s*경우|일\s*때|되면)|둘\s*다\s*0%\s*(?:시|인\s*경우|일\s*때|되면)|실패\s*시|불가\s*시|경우에만|때에만|때만|(?:폴백|fallback)(?!\s*(?:없이|아니|금지|불가|제외|안))|\b(?:when|if)\b[^.\n;]{0,40}\b(?:exhaust|limit|fail))/i;
           const CH002_POST_ANTI_FALLBACK_RE =
-            /(?:(?:폴백|fallback)(?!\s*(?:없이|아니|금지|불가|제외|안))|(?:쿼터|한도|사용량)[^.\n;]{0,20}(?:소진|초과)\s*(?:시|된\s*경우|일\s*때|되면)|경우에만|때에만|때만|\b(?:when|if)\b[^.\n;]{0,40}\b(?:exhaust|limit|fail))/i;
+            /(?:(?:폴백|fallback)(?!\s*(?:없이|아니|금지|불가|제외|안))|(?:쿼터|한도|사용량|3P)[^.\n;]{0,24}(?:소진|초과|0%|고갈)(?:\s*\([^)]*\))?\s*(?:시|된\s*경우|일\s*때|되면)|경우에만|때에만|때만|\b(?:when|if)\b[^.\n;]{0,40}\b(?:exhaust|limit|fail))/i;
 
           const localSpec = findExecSpecSpan(normBounded, /--agent\s+claude\b/i);
-          const antiSpecs = findAllExecSpecSpans(normBounded, /\bantigravity\b/gi);
+          // 판정문 표기 문구(`"Antigravity 3P 경유" 표기/명시`)처럼 실행 지정이 아닌 단순 표기 문자열은 제외한다.
+          const antiSpecs = findAllExecSpecSpans(normBounded, /\bantigravity\b/gi).filter((sp) => {
+            const rawSpan = normBounded.slice(sp.start, sp.end).trim();
+            if (!/^antigravity$/i.test(rawSpan)) return true;
+            const afterSpan = normBounded.slice(sp.end, Math.min(normBounded.length, sp.end + 32));
+            return !/^\s+3P\s*경유["'”’]?\s*(?:만\s*)?(?:표기|명시)/i.test(afterSpan);
+          });
           let isLocalPrimaryWithFallback = false;
           if (localSpec && antiSpecs.length > 0) {
             let prevAntiEnd = 0;
