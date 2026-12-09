@@ -492,8 +492,8 @@ node ./src/token-audit.mjs --days 3 --compact
 # 기본 로컬 4304 서버 대상 장후 시세·마스터 동기화 및 조건부 장후 마감 지표 기록 (상위 30종목)
 node ./src/post-close-sync.mjs --base-url http://127.0.0.1:4304 --limit 30
 
-# 선택 옵션: KRX 비거래일 내부 사전 가드·대상 일자·타임아웃·상태 파일 지정
-node ./src/post-close-sync.mjs --base-url http://127.0.0.1:4304 --limit 30 --check-krx-day --morning-timeout-ms 15000
+# 선택 옵션: KRX 비거래일 내부 사전 가드·대상 일자·타임아웃(기본 60000ms)·상태 파일 지정
+node ./src/post-close-sync.mjs --base-url http://127.0.0.1:4304 --limit 30 --check-krx-day --morning-timeout-ms 60000
 ```
 
 ### 10.2 실행 시퀀스 및 안전·오류 처리 규약
@@ -502,14 +502,16 @@ node ./src/post-close-sync.mjs --base-url http://127.0.0.1:4304 --limit 30 --che
 2. `GET /api/state`로 로컬 4304 서버 기동 여부 및 `connection.configured`·`balance` 캐시 존재 확인 (미기동 시 자동 기동·DB 직접 접근 금지).
 3. `4304_DOWN` 발생 시 상태 파일(`post-close-sync-state.json`)에 날짜만 기록하고 **단발(1거래일)은 `escalateToOrchestrator: false`**, **연속 2거래일 이상일 때만 `escalateToOrchestrator: true`** 반환.
 4. `configured === true`이고 `balance`가 비어 있을 때만 `POST /api/kis/check`를 1회 호출(`X-Workbench: local`, 계좌번호·잔고 금액은 절대 출력·저장하지 않음).
-5. `POST /api/data/sync` (`{ trigger: "post_close", limit, includeMaster: true }`) 호출 후 `GET /api/data/sync?limit=5`를 `active === null`까지 폴링해 최종 동기화 상태(`succeeded`/`partial`/`failed`/`skipped`)를 확정.
-6. **장후 마감 지표 조건부 1회 정렬 (`krdn/gon-stock03#416`)**: `data/sync`가 `succeeded`(또는 당일 재실행 `ALREADY_SYNCED`)로 완료된 직후에만 당일 `GET /api/morning?day=<YYYY-MM-DD>`를 조회한다.
-   - `report !== null && close === null`: `X-Workbench: local` + `Content-Type: application/json` 헤더로 `POST /api/morning/close` (`{ "id": report.id }`)를 **정확히 1회** 호출(`morningClose.status: "closed"`).
-   - `report !== null && close !== null`: 중복 호출 없이 멱등 스킵(`morningClose.status: "already_closed"`, `ok: true`, 종료 코드 `0`).
+5. `POST /api/data/sync` (`{ trigger: "post_close", limit, includeMaster: true }`) 호출 후 `GET /api/data/sync?limit=5`를 `active === null` 및 비-`running` 종료 상태까지 폴링해 최종 동기화 상태(`succeeded`/`skipped`/`partial`/`failed`)를 확정한다. 제한 시간(`maxWaitMs`) 초과 시 `SYNC_TIMEOUT`(`ok: false`, `escalateToOrchestrator: true`, CLI 종료 코드 `1`)으로 실패 처리한다.
+6. **장후 마감 지표 조건부 1회 정렬 (`krdn/gon-stock03#416`)**: `data/sync`가 `succeeded`로 완료된 직후, 대상 일자가 당일 KST(`isoDate === todayKst`)일 때만 `GET /api/morning?day=<YYYY-MM-DD>`를 조회한다(당일 외 `--iso-date` 지정 시 `skipped_non_today`로 생략, 응답 크기 상한 `1 MiB`).
+   - `report !== null && (close === null || close.hold == null)`이고 `closeWarning?.canClose !== false`: `X-Workbench: local` + `Content-Type: application/json` 헤더로 `POST /api/morning/close` (`{ "id": report.id }`)를 **정확히 1회** 호출(`morningClose.status: "closed"`, 기본 타임아웃 `60_000ms`). 미완성 마감(`close.hold == null`)도 서버 정책과 동일하게 1회 재마감을 허용한다.
+   - `report !== null && close !== null && close.hold != null`: 중복 호출 없이 멱등 스킵(`morningClose.status: "already_closed"`, `ok: true`, 종료 코드 `0`).
    - `report === null`: 호출 없이 누락 사유를 구조화 기록(`morningClose.status: "morning_report_missing"`, `ok: true`, 종료 코드 `0`).
-   - `GET /api/morning` 또는 `POST /api/morning/close` 4xx/5xx·타임아웃 실패 시: `syncOk: true` 및 기존 `syncStatus`를 보존한 채 `ok: false`, `status: "MORNING_CLOSE_FAILED"`, `escalateToOrchestrator: true`, 시크릿 마스킹(`sanitizeErrorText`)이 적용된 `morningClose` 구조화 진단(`status`, `httpStatus`, `reasonCode`, `reason`)을 반환하고 CLI 종료 코드 `1`로 종료.
+   - `closeWarning?.canClose === false`: 무의미한 400 실패·반복 에스컬레이션을 막기 위해 사전 스킵(`morningClose.status: "morning_close_blocked"`, `reasonCode` 기록, `ok: true`, 종료 코드 `0`; 미승인 관찰 리포트 등 `closeWarning == null`은 정상 진행).
+   - `report.day !== isoDate`: 리포트 일자 불일치 시 안전 스킵(`morningClose.status: "morning_report_date_mismatch"`, `ok: true`).
+   - `GET /api/morning` 또는 `POST /api/morning/close` 4xx/5xx·타임아웃·응답 상한 초과 실패 시: `syncOk: true` 및 기존 `syncStatus`를 보존한 채 `ok: false`, `status: "MORNING_CLOSE_FAILED"`, `escalateToOrchestrator: true`, 시크릿 마스킹(`sanitizeErrorText`)이 적용된 `morningClose` 구조화 진단(`status`, `httpStatus`, `reasonCode`, `reason`)을 반환하고 CLI 종료 코드 `1`로 종료.
    - 주문 승인(`/api/morning/approve`), 주문 발주, 이월 감시 기동, 전략 무장(`/api/autopilot/arm`) 경로는 절대 호출하지 않음.
-7. **주요 Export**: `runPostCloseSync(options?)`, `runMorningCloseCheck(params)`, `updateDownStreakState(stateFile, isoDate, isDown)`, `sanitizeErrorText(raw)`.
+7. **주요 Export**: `runPostCloseSync(options?)`, `runMorningCloseCheck(params)`, `updateDownStreakState(stateFile, isoDate, isDown)`, `sanitizeErrorText(raw)`, `DEFAULT_MORNING_TIMEOUT_MS`, `MAX_RESPONSE_BYTES`.
 
 ---
 
@@ -612,7 +614,7 @@ node ./src/context-hygiene.mjs mark-notified --report "$REPORT" --notified "$STA
 
 ---
 
-## 14. 전체 테스트 검증 (159종) 및 관련 문서
+## 14. 전체 테스트 검증 (161종) 및 관련 문서
 
 ```bash
 npm test

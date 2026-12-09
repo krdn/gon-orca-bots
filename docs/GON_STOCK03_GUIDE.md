@@ -229,9 +229,9 @@ node ~/.local/opt/gon-stock03-bot/token-audit.mjs --days 7 --compact
 ### 3.5 장후 시세·마스터 결정론 동기화 및 마감 지표 기록 (`post-close-sync.mjs`)
 
 ```bash
-# 4304 상태 확인 → 미캐시 시 /api/kis/check 1회(잔고 미노출) → POST /api/data/sync → 완료 폴링
-# → sync 성공(또는 ALREADY_SYNCED) 직후 당일 GET /api/morning 조회 → report !== null && close === null일 때만 POST /api/morning/close 1회 호출
-# (이미 마감 시 already_closed 멱등 스킵, report === null 시 morning_report_missing 기록, 승인/주문/무장 호출 영구 금지)
+# 4304 상태 확인 → 미캐시 시 /api/kis/check 1회(잔고 미노출) → POST /api/data/sync → 완료 폴링(시간 초과 시 SYNC_TIMEOUT)
+# → sync 성공 직후 당일(KST) GET /api/morning 조회 → report !== null && (close === null || close.hold == null)이고 closeWarning?.canClose !== false일 때만 POST /api/morning/close 1회 호출(기본 타임아웃 60s)
+# (완성 마감 시 already_closed, report === null 시 morning_report_missing, closeWarning.canClose === false 시 morning_close_blocked, 당일 외 --iso-date 시 skipped_non_today, 승인/주문/무장 호출 영구 금지)
 # 단발 4304_DOWN은 총괄 비에스컬레이션, 연속 2거래일 이상 또는 동기화·장후 마감 실패 시 escalateToOrchestrator=true 반환
 node ~/.local/opt/gon-stock03-bot/post-close-sync.mjs --base-url http://127.0.0.1:4304 --limit 30
 ```

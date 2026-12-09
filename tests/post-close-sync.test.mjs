@@ -6,7 +6,12 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { runPostCloseSync, sanitizeErrorText } from "../src/post-close-sync.mjs";
+import {
+  DEFAULT_MORNING_TIMEOUT_MS,
+  MAX_RESPONSE_BYTES,
+  runPostCloseSync,
+  sanitizeErrorText,
+} from "../src/post-close-sync.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -23,11 +28,57 @@ const FORBIDDEN_PATH_PREFIXES = [
 ];
 
 /**
+ * 실제 `gon-stock03` `GET /api/morning` 응답 스키마와 일치하는 mock 페이로드를 생성한다.
+ * (`MorningClose`에는 `id` 필드가 존재하지 않음)
+ *
+ * @param {{
+ *   report?: { id: string, day: string, approvedAt?: string | null, cash?: number | null, equity?: number | null, holdings?: unknown[], candidates?: unknown[] } | null,
+ *   close?: { at?: string, equity?: number, change?: number, hold: number | null, difference?: number | null, contribution?: unknown, positions?: unknown[], predictions?: unknown[] } | null,
+ *   closeWarning?: { missing: true, reason: "missing" | "incomplete", canClose: boolean, reasonCode: string, reasons: string[] } | null,
+ *   approval?: { allowed: boolean, reasons: string[] },
+ * }} [fields]
+ */
+function buildMorningPayload(fields = {}) {
+  const report = fields.report ?? null;
+  const close = fields.close ?? null;
+  return {
+    run: null,
+    pendingCarry: null,
+    carry: [],
+    days: report ? [report.day] : [],
+    close,
+    closeWarning: fields.closeWarning ?? null,
+    scan: { status: "idle" },
+    approval: fields.approval ?? { allowed: false, reasons: [] },
+    report,
+    additions: [],
+    signals: [],
+  };
+}
+
+/**
+ * 실제 `MorningClose` 객체(id 필드 없음)를 생성한다.
+ * @param {number | null} hold
+ */
+function buildMorningCloseRecord(hold = 10200000) {
+  return {
+    contribution: null,
+    positions: [],
+    at: "2026-12-09T06:40:00.000Z",
+    equity: 10300000,
+    change: 100000,
+    hold,
+    difference: hold === null ? null : 10300000 - hold,
+    predictions: [],
+  };
+}
+
+/**
  * 로컬 루프백(`127.0.0.1`, 동적 포트 `0`) mock gon-stock03 HTTP 서버를 기동한다.
  * 모든 요청 경로·헤더·본문을 기록하며 금지 경로 접촉 여부를 추적한다.
  *
  * @param {{
- *   morningGet?: (req: any, url: URL) => Promise<{ status: number, body: unknown, delayMs?: number }> | { status: number, body: unknown, delayMs?: number },
+ *   morningGet?: (req: any, url: URL) => Promise<{ status: number, body: unknown, delayMs?: number, rawString?: string }> | { status: number, body: unknown, delayMs?: number, rawString?: string },
  *   morningClosePost?: (req: any, parsedBody: any) => Promise<{ status: number, body: unknown, delayMs?: number }> | { status: number, body: unknown, delayMs?: number },
  *   syncPost?: (req: any, parsedBody: any) => { status: number, body: unknown },
  *   syncPollGet?: (pollCount: number) => { status: number, body: unknown },
@@ -122,12 +173,12 @@ async function startMockStock03Server(handlers = {}) {
     if (req.method === "GET" && url.pathname === "/api/morning") {
       const out = handlers.morningGet
         ? await handlers.morningGet(req, url)
-        : { status: 200, body: { report: null, close: null } };
+        : { status: 200, body: buildMorningPayload() };
       if (out.delayMs) {
         await new Promise((r) => setTimeout(r, out.delayMs));
       }
       if (!res.writableEnded) {
-        sendJson(out.status, out.body);
+        sendJson(out.status, out.rawString !== undefined ? out.rawString : out.body);
       }
       return;
     }
@@ -179,6 +230,7 @@ test("1. 4304 미기동 시 단발(1일차)은 escalateToOrchestrator=false, 연
     const day1 = await runPostCloseSync({
       stateFile,
       isoDate: "2026-11-27",
+      now: new Date("2026-11-27T15:40:00+09:00"),
       fetchImpl: failingFetch,
     });
     assert.equal(day1.status, "4304_DOWN");
@@ -190,6 +242,7 @@ test("1. 4304 미기동 시 단발(1일차)은 escalateToOrchestrator=false, 연
     const day2 = await runPostCloseSync({
       stateFile,
       isoDate: "2026-11-30",
+      now: new Date("2026-11-30T15:40:00+09:00"),
       fetchImpl: failingFetch,
     });
     assert.equal(day2.status, "4304_DOWN");
@@ -256,7 +309,7 @@ test("2. balance 비어 있을 때 kis/check 선행 호출 후 sync 완료 폴�
         );
       }
       if (u.includes("/api/morning")) {
-        return new Response(JSON.stringify({ report: null, close: null }), { status: 200 });
+        return new Response(JSON.stringify(buildMorningPayload()), { status: 200 });
       }
       return new Response("not found", { status: 404 });
     };
@@ -264,6 +317,7 @@ test("2. balance 비어 있을 때 kis/check 선행 호출 후 sync 완료 폴�
     const res = await runPostCloseSync({
       stateFile,
       isoDate: "2026-11-28",
+      now: new Date("2026-11-28T15:40:00+09:00"),
       pollIntervalMs: 10,
       fetchImpl: mockFetch,
     });
@@ -325,7 +379,7 @@ test("3. startedRunId가 존재할 때 다른 이전 runs[0]을 오채택하지 
         );
       }
       if (u.includes("/api/morning")) {
-        return new Response(JSON.stringify({ report: null, close: null }), { status: 200 });
+        return new Response(JSON.stringify(buildMorningPayload()), { status: 200 });
       }
       return new Response("not found", { status: 404 });
     };
@@ -333,6 +387,7 @@ test("3. startedRunId가 존재할 때 다른 이전 runs[0]을 오채택하지 
     const res = await runPostCloseSync({
       stateFile,
       isoDate: "2026-11-30",
+      now: new Date("2026-11-30T15:40:00+09:00"),
       pollIntervalMs: 10,
       fetchImpl: mockFetch,
     });
@@ -351,10 +406,20 @@ test("4. [시나리오 1] 로컬 mock 서버에서 report !== null && close === 
   const server = await startMockStock03Server({
     morningGet: () => ({
       status: 200,
-      body: {
-        report: { id: reportId, day: "2026-12-09", cash: 77777777, equity: 88888888 },
+      body: buildMorningPayload({
+        report: {
+          id: reportId,
+          day: "2026-12-09",
+          approvedAt: null,
+          cash: 77777777,
+          equity: 88888888,
+          holdings: [],
+          candidates: [],
+        },
         close: null,
-      },
+        closeWarning: null,
+        approval: { allowed: false, reasons: [] },
+      }),
     }),
     morningClosePost: (_req, body) => {
       assert.deepEqual(body, { id: reportId });
@@ -371,6 +436,7 @@ test("4. [시나리오 1] 로컬 mock 서버에서 report !== null && close === 
       baseUrl: server.baseUrl,
       stateFile,
       isoDate: "2026-12-09",
+      now: new Date("2026-12-09T15:40:00+09:00"),
       pollIntervalMs: 10,
     });
 
@@ -409,16 +475,25 @@ test("4. [시나리오 1] 로컬 mock 서버에서 report !== null && close === 
   }
 });
 
-test("5. [시나리오 2] report !== null && close !== null이면 POST /api/morning/close를 0회 호출한다 (멱등 already_closed)", async () => {
+test("5. [시나리오 2] report !== null && close !== null (hold 확정)이면 POST /api/morning/close를 0회 호출한다 (멱등 already_closed)", async () => {
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), "post-close-sync-s2-"));
   const reportId = "550e8400-e29b-41d4-a716-446655440002";
   const server = await startMockStock03Server({
     morningGet: () => ({
       status: 200,
-      body: {
-        report: { id: reportId, day: "2026-12-09" },
-        close: { id: reportId, hold: 10200000, equity: 10300000 },
-      },
+      body: buildMorningPayload({
+        report: {
+          id: reportId,
+          day: "2026-12-09",
+          approvedAt: null,
+          cash: 5000000,
+          equity: 10200000,
+          holdings: [],
+          candidates: [],
+        },
+        close: buildMorningCloseRecord(10200000),
+        closeWarning: null,
+      }),
     }),
   });
 
@@ -428,6 +503,7 @@ test("5. [시나리오 2] report !== null && close !== null이면 POST /api/morn
       baseUrl: server.baseUrl,
       stateFile,
       isoDate: "2026-12-09",
+      now: new Date("2026-12-09T15:40:00+09:00"),
       pollIntervalMs: 10,
     });
 
@@ -455,7 +531,7 @@ test("6. [시나리오 3] report === null이면 POST /api/morning/close를 0회 
   const server = await startMockStock03Server({
     morningGet: () => ({
       status: 200,
-      body: { report: null, close: null },
+      body: buildMorningPayload({ report: null, close: null }),
     }),
   });
 
@@ -465,6 +541,7 @@ test("6. [시나리오 3] report === null이면 POST /api/morning/close를 0회 
       baseUrl: server.baseUrl,
       stateFile,
       isoDate: "2026-12-09",
+      now: new Date("2026-12-09T15:40:00+09:00"),
       pollIntervalMs: 10,
     });
 
@@ -491,6 +568,7 @@ test("6. [시나리오 3] report === null이면 POST /api/morning/close를 0회 
 test("7. [시나리오 4] POST /api/morning/close 4xx·5xx·타임아웃 및 GET /api/morning 실패 시 안전 실패·시크릿 마스킹·종료코드 1 계약을 보장한다", async () => {
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), "post-close-sync-s4-"));
   const reportId = "550e8400-e29b-41d4-a716-446655440004";
+  const todayKst = new Date(Date.now() + 9 * 60 * 60 * 1000).toISOString().slice(0, 10);
   const secretToken = "ghp_SuperSecretTokenValue1234567890";
   const secretJwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJraXMifQ.sigSecret999";
   const secretAppKey = "PSkIsAppKeySecret98765";
@@ -498,10 +576,16 @@ test("7. [시나리오 4] POST /api/morning/close 4xx·5xx·타임아웃 및 GET
 
   // 4-a) POST /api/morning/close HTTP 500 + 시크릿 포함 오류 응답 + CLI 종료코드 1 검증
   const server500 = await startMockStock03Server({
-    morningGet: () => ({
-      status: 200,
-      body: { report: { id: reportId, day: "2026-12-09" }, close: null },
-    }),
+    morningGet: (_req, url) => {
+      const reqDay = url.searchParams.get("day") || todayKst;
+      return {
+        status: 200,
+        body: buildMorningPayload({
+          report: { id: reportId, day: reqDay, approvedAt: null, cash: 1000000, equity: 1000000 },
+          close: null,
+        }),
+      };
+    },
     morningClosePost: () => ({
       status: 500,
       body: {
@@ -515,7 +599,10 @@ test("7. [시나리오 4] POST /api/morning/close 4xx·5xx·타임아웃 및 GET
   const server400 = await startMockStock03Server({
     morningGet: () => ({
       status: 200,
-      body: { report: { id: reportId, day: "2026-12-09" }, close: null },
+      body: buildMorningPayload({
+        report: { id: reportId, day: "2026-12-09", approvedAt: null, cash: 1000000, equity: 1000000 },
+        close: null,
+      }),
     }),
     morningClosePost: () => ({
       status: 400,
@@ -527,7 +614,10 @@ test("7. [시나리오 4] POST /api/morning/close 4xx·5xx·타임아웃 및 GET
   const serverTimeout = await startMockStock03Server({
     morningGet: () => ({
       status: 200,
-      body: { report: { id: reportId, day: "2026-12-09" }, close: null },
+      body: buildMorningPayload({
+        report: { id: reportId, day: "2026-12-09", approvedAt: null, cash: 1000000, equity: 1000000 },
+        close: null,
+      }),
     }),
     morningClosePost: () => ({
       status: 200,
@@ -552,6 +642,7 @@ test("7. [시나리오 4] POST /api/morning/close 4xx·5xx·타임아웃 및 GET
       baseUrl: server500.baseUrl,
       stateFile,
       isoDate: "2026-12-09",
+      now: new Date("2026-12-09T15:40:00+09:00"),
       pollIntervalMs: 10,
     });
     assert.equal(res500.ok, false);
@@ -573,7 +664,7 @@ test("7. [시나리오 4] POST /api/morning/close 4xx·5xx·타임아웃 및 GET
     assert.equal(out500.includes("[REDACTED]"), true);
     server500.assertNoForbiddenCalls();
 
-    // 4-a CLI 하위 프로세스 종료코드 1 및 격리 stateFile 검증 (부모 이벤트 루프의 mock 서버 응답을 위해 비동기 spawn 사용)
+    // 4-a CLI 하위 프로세스 종료코드 1 및 격리 stateFile 검증 (당일 KST 기준)
     const cliProc = await new Promise((resolve, reject) => {
       const child = spawn(
         process.execPath,
@@ -582,7 +673,7 @@ test("7. [시나리오 4] POST /api/morning/close 4xx·5xx·타임아웃 및 GET
           "--base-url",
           server500.baseUrl,
           "--iso-date",
-          "2026-12-09",
+          todayKst,
           "--state-file",
           path.join(tmpDir, "cli-state.json"),
           "--poll-interval-ms",
@@ -616,6 +707,7 @@ test("7. [시나리오 4] POST /api/morning/close 4xx·5xx·타임아웃 및 GET
       baseUrl: server400.baseUrl,
       stateFile,
       isoDate: "2026-12-09",
+      now: new Date("2026-12-09T15:40:00+09:00"),
       pollIntervalMs: 10,
     });
     assert.equal(res400.ok, false);
@@ -630,6 +722,7 @@ test("7. [시나리오 4] POST /api/morning/close 4xx·5xx·타임아웃 및 GET
       baseUrl: serverTimeout.baseUrl,
       stateFile,
       isoDate: "2026-12-09",
+      now: new Date("2026-12-09T15:40:00+09:00"),
       pollIntervalMs: 10,
       morningTimeoutMs: 60,
     });
@@ -649,6 +742,7 @@ test("7. [시나리오 4] POST /api/morning/close 4xx·5xx·타임아웃 및 GET
       baseUrl: serverGetFail.baseUrl,
       stateFile,
       isoDate: "2026-12-09",
+      now: new Date("2026-12-09T15:40:00+09:00"),
       pollIntervalMs: 10,
     });
     assert.equal(resGetFail.ok, false);
@@ -670,7 +764,7 @@ test("7. [시나리오 4] POST /api/morning/close 4xx·5xx·타임아웃 및 GET
   }
 });
 
-test("8. [시나리오 5] 승인·주문·무장 호출 0건, KRX 휴장일·스킵 가드, ALREADY_SYNCED 멱등 마감 및 sanitizeErrorText 단위 검증", async () => {
+test("8. [시나리오 5 · Major 1] 승인·주문·무장 0건, KRX 휴장일·스킵 가드, 실제 동일일 재실행(새 run → already_closed) 및 409 COLLECTION_ACTIVE 실패를 검증한다", async () => {
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), "post-close-sync-s5-"));
   const reportId = "550e8400-e29b-41d4-a716-446655440005";
 
@@ -697,15 +791,52 @@ test("8. [시나리오 5] 승인·주문·무장 호출 0건, KRX 휴장일·스
     }),
   });
 
-  // 3) ALREADY_SYNCED(409) 재실행 시 누락된 morning/close만 1회 보완하는 mock 서버
-  const serverAlreadySynced = await startMockStock03Server({
-    syncPost: () => ({
-      status: 409,
-      body: { reasonCode: "ALREADY_SYNCED" },
+  // 3) 실제 동일일 재실행 경로(1차: 새 run succeeded → closed, 2차: 새 run succeeded → already_closed)
+  let rerunSeq = 0;
+  let storedClose = null;
+  const serverRerun = await startMockStock03Server({
+    syncPost: () => {
+      rerunSeq += 1;
+      return { status: 202, body: { runId: `run_rerun_${rerunSeq}` } };
+    },
+    syncPollGet: () => ({
+      status: 200,
+      body: {
+        active: null,
+        runs: [
+          {
+            runId: `run_rerun_${rerunSeq}`,
+            status: "succeeded",
+            targetDate: "2026-12-09",
+            masterRefreshed: true,
+            calendarVerified: true,
+            totalSymbols: 10,
+            succeededSymbols: 10,
+            failedSymbols: 0,
+            reasonCode: null,
+          },
+        ],
+      },
     }),
     morningGet: () => ({
       status: 200,
-      body: { report: { id: reportId, day: "2026-12-09" }, close: null },
+      body: buildMorningPayload({
+        report: { id: reportId, day: "2026-12-09", approvedAt: null, cash: 5000000, equity: 10200000 },
+        close: storedClose,
+        closeWarning: null,
+      }),
+    }),
+    morningClosePost: () => {
+      storedClose = buildMorningCloseRecord(10200000);
+      return { status: 200, body: { message: "장후 계좌와 보유 유지 결과를 기록했습니다." } };
+    },
+  });
+
+  // 4) 실제 409 COLLECTION_ACTIVE 응답은 하드 실패(ok: false, 에스컬레이션)로 처리
+  const serverConflict = await startMockStock03Server({
+    syncPost: () => ({
+      status: 409,
+      body: { reasonCode: "COLLECTION_ACTIVE", error: "다른 시세 수집이 진행 중입니다." },
     }),
   });
 
@@ -718,6 +849,7 @@ test("8. [시나리오 5] 승인·주문·무장 호출 0건, KRX 휴장일·스
         baseUrl: serverSkipped.baseUrl,
         stateFile,
         isoDate: nonTradingDate,
+        now: new Date(`${nonTradingDate}T15:40:00+09:00`),
         checkKrxTradingDay: true,
         calendarPath: calendarFile,
       });
@@ -734,35 +866,59 @@ test("8. [시나리오 5] 승인·주문·무장 호출 0건, KRX 휴장일·스
       baseUrl: serverSkipped.baseUrl,
       stateFile,
       isoDate: "2026-12-09",
+      now: new Date("2026-12-09T15:40:00+09:00"),
       pollIntervalMs: 10,
     });
     assert.equal(resSkipped.ok, true);
     assert.equal(resSkipped.status, "skipped");
     assert.equal(resSkipped.morningClose.attempted, false);
     assert.equal(resSkipped.morningClose.status, "skipped_sync_not_succeeded");
-    assert.equal(
-      serverSkipped.requests.filter((r) => r.pathname.startsWith("/api/morning")).length,
-      0
-    );
+    assert.equal(serverSkipped.requests.filter((r) => r.pathname.startsWith("/api/morning")).length, 0);
     serverSkipped.assertNoForbiddenCalls();
 
-    // ALREADY_SYNCED 재실행 시 GET /api/morning 1회 + POST /api/morning/close 1회, 금지 경로 0건
-    const resAlready = await runPostCloseSync({
-      baseUrl: serverAlreadySynced.baseUrl,
+    // 실제 동일일 2회 연속 실행: 1회차 closed, 2회차 새 run succeeded → already_closed (총 POST /api/morning/close === 1)
+    const run1 = await runPostCloseSync({
+      baseUrl: serverRerun.baseUrl,
       stateFile,
       isoDate: "2026-12-09",
+      now: new Date("2026-12-09T15:40:00+09:00"),
+      pollIntervalMs: 10,
     });
-    assert.equal(resAlready.ok, true);
-    assert.equal(resAlready.status, "ALREADY_SYNCED");
-    assert.equal(resAlready.syncOk, true);
-    assert.equal(resAlready.morningClose.ok, true);
-    assert.equal(resAlready.morningClose.attempted, true);
-    assert.equal(resAlready.morningClose.status, "closed");
+    assert.equal(run1.ok, true);
+    assert.equal(run1.runId, "run_rerun_1");
+    assert.equal(run1.morningClose.status, "closed");
+    assert.equal(run1.morningClose.attempted, true);
+
+    const run2 = await runPostCloseSync({
+      baseUrl: serverRerun.baseUrl,
+      stateFile,
+      isoDate: "2026-12-09",
+      now: new Date("2026-12-09T15:42:00+09:00"),
+      pollIntervalMs: 10,
+    });
+    assert.equal(run2.ok, true);
+    assert.equal(run2.runId, "run_rerun_2");
+    assert.equal(run2.morningClose.status, "already_closed");
+    assert.equal(run2.morningClose.attempted, false);
     assert.equal(
-      serverAlreadySynced.requests.filter((r) => r.method === "POST" && r.pathname === "/api/morning/close").length,
+      serverRerun.requests.filter((r) => r.method === "POST" && r.pathname === "/api/morning/close").length,
       1
     );
-    serverAlreadySynced.assertNoForbiddenCalls();
+    serverRerun.assertNoForbiddenCalls();
+
+    // 409 COLLECTION_ACTIVE는 하드 실패 + /api/morning* 호출 0건
+    const resConflict = await runPostCloseSync({
+      baseUrl: serverConflict.baseUrl,
+      stateFile,
+      isoDate: "2026-12-09",
+      now: new Date("2026-12-09T15:40:00+09:00"),
+    });
+    assert.equal(resConflict.ok, false);
+    assert.equal(resConflict.status, "COLLECTION_ACTIVE");
+    assert.equal(resConflict.escalateToOrchestrator, true);
+    assert.equal(resConflict.morningClose.attempted, false);
+    assert.equal(serverConflict.requests.filter((r) => r.pathname.startsWith("/api/morning")).length, 0);
+    serverConflict.assertNoForbiddenCalls();
 
     // sanitizeErrorText 단위 검증 (URL userinfo, 쿼리 시크릿, JSON 키, 계좌번호, 멀티라인 제거)
     const rawDirty =
@@ -773,7 +929,229 @@ test("8. [시나리오 5] 승인·주문·무장 호출 0건, KRX 휴장일·스
     }
     assert.equal(cleaned.includes("[REDACTED]"), true);
   } finally {
-    await Promise.all([serverSkipped.close(), serverAlreadySynced.close()]);
+    await Promise.all([serverSkipped.close(), serverRerun.close(), serverConflict.close()]);
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("9. [Major 2 · Minor 1] 미완성 마감(close.hold === null) 재마감 1회 허용 및 closeWarning.canClose === false 사전 스킵을 검증한다", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "post-close-sync-r1-m2-"));
+  const reportId = "550e8400-e29b-41d4-a716-446655440009";
+
+  // 1) close.hold === null (미완성 마감) + closeWarning.canClose === true → 재마감 1회 호출
+  const serverIncomplete = await startMockStock03Server({
+    morningGet: () => ({
+      status: 200,
+      body: buildMorningPayload({
+        report: { id: reportId, day: "2026-12-09", approvedAt: "2026-12-09T00:05:00.000Z", cash: 5000000, equity: 10200000 },
+        close: buildMorningCloseRecord(null),
+        closeWarning: {
+          missing: true,
+          reason: "incomplete",
+          canClose: true,
+          reasonCode: "MISSING_CLOSE",
+          reasons: ["보유 유지 평가액이 없어 장후 마감이 미완성입니다."],
+        },
+      }),
+    }),
+    morningClosePost: (_req, body) => {
+      assert.deepEqual(body, { id: reportId });
+      return { status: 200, body: { message: "장후 계좌와 보유 유지 결과를 기록했습니다." } };
+    },
+  });
+
+  // 2) closeWarning.canClose === false (예: MISSING_BALANCE) → 400 실패 없이 morning_close_blocked 스킵
+  const serverBlocked = await startMockStock03Server({
+    morningGet: () => ({
+      status: 200,
+      body: buildMorningPayload({
+        report: { id: reportId, day: "2026-12-09", approvedAt: "2026-12-09T00:05:00.000Z", cash: null, equity: null },
+        close: null,
+        closeWarning: {
+          missing: true,
+          reason: "missing",
+          canClose: false,
+          reasonCode: "MISSING_BALANCE",
+          reasons: ["장후 마감 기록이 없습니다.", "장전 잔고가 없어 마감할 수 없습니다."],
+        },
+      }),
+    }),
+  });
+
+  try {
+    const stateFile = path.join(tmpDir, "state.json");
+
+    const resIncomplete = await runPostCloseSync({
+      baseUrl: serverIncomplete.baseUrl,
+      stateFile,
+      isoDate: "2026-12-09",
+      now: new Date("2026-12-09T15:40:00+09:00"),
+      pollIntervalMs: 10,
+    });
+    assert.equal(resIncomplete.ok, true);
+    assert.equal(resIncomplete.status, "succeeded");
+    assert.equal(resIncomplete.morningClose.ok, true);
+    assert.equal(resIncomplete.morningClose.attempted, true);
+    assert.equal(resIncomplete.morningClose.status, "closed");
+    assert.equal(
+      serverIncomplete.requests.filter((r) => r.method === "POST" && r.pathname === "/api/morning/close").length,
+      1
+    );
+    serverIncomplete.assertNoForbiddenCalls();
+
+    const resBlocked = await runPostCloseSync({
+      baseUrl: serverBlocked.baseUrl,
+      stateFile,
+      isoDate: "2026-12-09",
+      now: new Date("2026-12-09T15:40:00+09:00"),
+      pollIntervalMs: 10,
+    });
+    assert.equal(resBlocked.ok, true);
+    assert.equal(resBlocked.status, "succeeded");
+    assert.equal(resBlocked.escalateToOrchestrator, false);
+    assert.equal(resBlocked.morningClose.ok, true);
+    assert.equal(resBlocked.morningClose.attempted, false);
+    assert.equal(resBlocked.morningClose.status, "morning_close_blocked");
+    assert.equal(resBlocked.morningClose.reasonCode, "MISSING_BALANCE");
+    assert.equal(
+      serverBlocked.requests.filter((r) => r.method === "POST" && r.pathname === "/api/morning/close").length,
+      0
+    );
+    serverBlocked.assertNoForbiddenCalls();
+  } finally {
+    await Promise.all([serverIncomplete.close(), serverBlocked.close()]);
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("10. [Major 3 · Minor 2·3 · Nit 1·2] 폴링 타임아웃(SYNC_TIMEOUT), 기본 타임아웃 60s, 당일 외 isoDate·report.day 불일치 스킵 및 1MiB 응답 상한을 검증한다", async () => {
+  assert.equal(DEFAULT_MORNING_TIMEOUT_MS, 60_000);
+  assert.equal(MAX_RESPONSE_BYTES, 1024 * 1024);
+
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "post-close-sync-r1-m3-"));
+  const reportId = "550e8400-e29b-41d4-a716-446655440010";
+
+  // 1) 폴링 타임아웃(계속 running 상태 유지) → SYNC_TIMEOUT 실패·에스컬레이션
+  const serverRunningTimeout = await startMockStock03Server({
+    syncPost: () => ({ status: 202, body: { runId: "run_stuck_1" } }),
+    syncPollGet: () => ({
+      status: 200,
+      body: {
+        active: { runId: "run_stuck_1", status: "running" },
+        runs: [{ runId: "run_stuck_1", status: "running", targetDate: "2026-12-09" }],
+      },
+    }),
+  });
+
+  // 2) report.day 불일치 방어 (요청 2026-12-09, 응답 report.day 2026-12-08)
+  const serverDateMismatch = await startMockStock03Server({
+    morningGet: () => ({
+      status: 200,
+      body: buildMorningPayload({
+        report: { id: reportId, day: "2026-12-08", approvedAt: null, cash: 5000000, equity: 10200000 },
+        close: null,
+      }),
+    }),
+  });
+
+  // 3) 응답 본문 크기 상한 초과(1 MiB 초과) 방어
+  const oversizedPayload = JSON.stringify({
+    report: { id: reportId, day: "2026-12-09", pad: "A".repeat(MAX_RESPONSE_BYTES + 1024) },
+    close: null,
+  });
+  const serverOversized = await startMockStock03Server({
+    morningGet: () => ({
+      status: 200,
+      rawString: oversizedPayload,
+    }),
+  });
+
+  try {
+    const stateFile = path.join(tmpDir, "state.json");
+
+    // 10-a) 폴링 타임아웃 → SYNC_TIMEOUT (ok: false, escalateToOrchestrator: true, /api/morning* 0회)
+    const resPollTimeout = await runPostCloseSync({
+      baseUrl: serverRunningTimeout.baseUrl,
+      stateFile,
+      isoDate: "2026-12-09",
+      now: new Date("2026-12-09T15:40:00+09:00"),
+      pollIntervalMs: 10,
+      maxWaitMs: 45,
+    });
+    assert.equal(resPollTimeout.ok, false);
+    assert.equal(resPollTimeout.status, "SYNC_TIMEOUT");
+    assert.equal(resPollTimeout.syncOk, false);
+    assert.equal(resPollTimeout.syncStatus, "SYNC_TIMEOUT");
+    assert.equal(resPollTimeout.reasonCode, "SYNC_TIMEOUT");
+    assert.equal(resPollTimeout.escalateToOrchestrator, true);
+    assert.equal(resPollTimeout.morningClose.attempted, false);
+    assert.equal(resPollTimeout.morningClose.status, "skipped_sync_failed");
+    assert.equal(
+      serverRunningTimeout.requests.filter((r) => r.pathname.startsWith("/api/morning")).length,
+      0
+    );
+    serverRunningTimeout.assertNoForbiddenCalls();
+
+    // 10-b) 당일 외 --iso-date (요청 2026-12-08, 당일 KST 2026-12-09) → skipped_non_today + /api/morning* 0회
+    const resNonToday = await runPostCloseSync({
+      baseUrl: serverDateMismatch.baseUrl,
+      stateFile,
+      isoDate: "2026-12-08",
+      now: new Date("2026-12-09T15:40:00+09:00"),
+      pollIntervalMs: 10,
+    });
+    assert.equal(resNonToday.ok, true);
+    assert.equal(resNonToday.status, "succeeded");
+    assert.equal(resNonToday.escalateToOrchestrator, false);
+    assert.equal(resNonToday.morningClose.attempted, false);
+    assert.equal(resNonToday.morningClose.status, "skipped_non_today");
+    assert.equal(resNonToday.morningClose.reasonCode, "NON_TODAY_ISO_DATE");
+    assert.equal(serverDateMismatch.requests.filter((r) => r.pathname.startsWith("/api/morning")).length, 0);
+
+    // 10-c) report.day !== isoDate 방어 → morning_report_date_mismatch + POST /api/morning/close 0회
+    const resMismatch = await runPostCloseSync({
+      baseUrl: serverDateMismatch.baseUrl,
+      stateFile,
+      isoDate: "2026-12-09",
+      now: new Date("2026-12-09T15:40:00+09:00"),
+      pollIntervalMs: 10,
+    });
+    assert.equal(resMismatch.ok, true);
+    assert.equal(resMismatch.status, "succeeded");
+    assert.equal(resMismatch.morningClose.attempted, false);
+    assert.equal(resMismatch.morningClose.status, "morning_report_date_mismatch");
+    assert.equal(resMismatch.morningClose.reasonCode, "REPORT_DATE_MISMATCH");
+    assert.equal(
+      serverDateMismatch.requests.filter((r) => r.method === "POST" && r.pathname === "/api/morning/close").length,
+      0
+    );
+    serverDateMismatch.assertNoForbiddenCalls();
+
+    // 10-d) 1 MiB 초과 응답 본문 상한 방어 → RESPONSE_TOO_LARGE + POST /api/morning/close 0회
+    const resOversized = await runPostCloseSync({
+      baseUrl: serverOversized.baseUrl,
+      stateFile,
+      isoDate: "2026-12-09",
+      now: new Date("2026-12-09T15:40:00+09:00"),
+      pollIntervalMs: 10,
+    });
+    assert.equal(resOversized.ok, false);
+    assert.equal(resOversized.status, "MORNING_CLOSE_FAILED");
+    assert.equal(resOversized.syncOk, true);
+    assert.equal(resOversized.morningClose.attempted, false);
+    assert.equal(resOversized.morningClose.status, "morning_fetch_error");
+    assert.equal(resOversized.morningClose.reasonCode, "RESPONSE_TOO_LARGE");
+    assert.equal(
+      serverOversized.requests.filter((r) => r.method === "POST" && r.pathname === "/api/morning/close").length,
+      0
+    );
+    serverOversized.assertNoForbiddenCalls();
+  } finally {
+    await Promise.all([
+      serverRunningTimeout.close(),
+      serverDateMismatch.close(),
+      serverOversized.close(),
+    ]);
     await rm(tmpDir, { recursive: true, force: true });
   }
 });

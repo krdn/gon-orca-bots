@@ -7,8 +7,9 @@
  *   `krx-trading-day` 휴장일 판정만 맡긴다(필요 시 `--check-krx-day` 옵션으로 내부 KRX 휴장일 가드도 병행 가능).
  * - 대신 에이전트(`gon-stock03-ops`)가 여러 턴에 걸쳐 `curl`·`kis/check`·`sync`·폴링·`morning/close`를 반복하지 않도록
  *   전체 HTTP 시퀀스를 단일 결정론 스크립트 1회 호출로 압축한다.
- * - `POST /api/data/sync` 성공(또는 `ALREADY_SYNCED`) 직후 당일 `GET /api/morning`을 조회해
- *   `report !== null && close === null`인 경우에만 `POST /api/morning/close`를 정확히 1회 호출한다.
+ * - `POST /api/data/sync` 성공(`succeeded`) 직후 당일(KST) `GET /api/morning`을 조회해
+ *   `report !== null && (close === null || close.hold == null)`이고 `closeWarning?.canClose !== false`인 경우에만
+ *   `POST /api/morning/close`를 정확히 1회 호출한다.
  * - 수동 기동 서버(4304)가 닫혀 있는 `4304_DOWN` 단발 발생 시에는 총괄(`dev-orchestrator`)의 고비용 세션을
  *   깨우지 않고 연속 2거래일 이상 `4304_DOWN`이거나 실제 동기화·장후 마감 실패일 때만 에스컬레이션 플래그를 켠다.
  * - 보안·안전 불변식:
@@ -28,6 +29,8 @@ export const DEFAULT_STATE_FILE = path.join(
   ".orca/bots/gon-stock03-ops/memory/post-close-sync-state.json"
 );
 export const SCOPE_NOTICE = "우선 범위 수집 기준(범위 밖 미검증)";
+export const DEFAULT_MORNING_TIMEOUT_MS = 60_000;
+export const MAX_RESPONSE_BYTES = 1024 * 1024;
 
 const MAX_REASON_LENGTH = 300;
 const BEARER_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
@@ -167,13 +170,59 @@ export function updateDownStreakState(stateFile, isoDate, isDown) {
 }
 
 /**
- * 타임아웃이 적용된 JSON HTTP 요청을 수행한다.
+ * 응답 본문을 지정된 바이트 상한(`maxBytes`) 안에서 안전하게 읽는다.
+ * 상한을 초과하면 스트림을 즉시 취소하고 `RESPONSE_TOO_LARGE` 오류를 발생시킨다.
+ * @param {Response} res
+ * @param {number} maxBytes
+ * @returns {Promise<string>}
+ */
+async function readLimitedResponseText(res, maxBytes) {
+  const contentLengthHeader = res.headers?.get?.("content-length");
+  if (contentLengthHeader != null) {
+    const declared = Number(contentLengthHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      await res.body?.cancel?.().catch(() => {});
+      const err = new Error(`응답 본문 크기 상한(${maxBytes}B) 초과`);
+      err.code = "RESPONSE_TOO_LARGE";
+      throw err;
+    }
+  }
+  if (res.body && typeof res.body.getReader === "function") {
+    const reader = res.body.getReader();
+    const chunks = [];
+    let totalBytes = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const buf = value instanceof Uint8Array ? value : Buffer.from(value);
+      totalBytes += buf.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => {});
+        const err = new Error(`응답 본문 크기 상한(${maxBytes}B) 초과`);
+        err.code = "RESPONSE_TOO_LARGE";
+        throw err;
+      }
+      chunks.push(buf);
+    }
+    return Buffer.concat(chunks, totalBytes).toString("utf8");
+  }
+  const text = await res.text();
+  if (Buffer.byteLength(text, "utf8") > maxBytes) {
+    const err = new Error(`응답 본문 크기 상한(${maxBytes}B) 초과`);
+    err.code = "RESPONSE_TOO_LARGE";
+    throw err;
+  }
+  return text;
+}
+
+/**
+ * 타임아웃 및 응답 크기 상한이 적용된 JSON HTTP 요청을 수행한다.
  * @param {typeof fetch} fetchImpl
  * @param {string} url
- * @param {RequestInit & { timeoutMs?: number }} [init]
+ * @param {RequestInit & { timeoutMs?: number, maxBytes?: number }} [init]
  */
 async function requestJson(fetchImpl, url, init = {}) {
-  const { timeoutMs = 8000, ...rest } = init;
+  const { timeoutMs = 8000, maxBytes = MAX_RESPONSE_BYTES, ...rest } = init;
   const ctrl = new AbortController();
   let timedOut = false;
   const timer = setTimeout(() => {
@@ -182,7 +231,7 @@ async function requestJson(fetchImpl, url, init = {}) {
   }, timeoutMs);
   try {
     const res = await fetchImpl(url, { ...rest, signal: ctrl.signal });
-    const text = await res.text();
+    const text = await readLimitedResponseText(res, maxBytes);
     let body = null;
     try {
       body = text ? JSON.parse(text) : null;
@@ -203,8 +252,8 @@ async function requestJson(fetchImpl, url, init = {}) {
 }
 
 /**
- * 당일 `GET /api/morning`을 조회해 `report !== null && close === null`인 경우에만
- * `POST /api/morning/close`를 정확히 1회 호출한다.
+ * 당일 `GET /api/morning`을 조회해 `report !== null && (close === null || close.hold == null)`이고
+ * `closeWarning?.canClose !== false`인 경우에만 `POST /api/morning/close`를 정확히 1회 호출한다.
  * 주문 승인(`/api/morning/approve`), 주문 발주, 전략 무장(`/api/autopilot/arm`)은 절대 호출하지 않는다.
  *
  * @param {{
@@ -213,6 +262,7 @@ async function requestJson(fetchImpl, url, init = {}) {
  *   workbenchHeaders: Record<string, string>,
  *   fetchImpl: typeof fetch,
  *   morningTimeoutMs?: number,
+ *   maxResponseBytes?: number,
  * }} params
  */
 export async function runMorningCloseCheck({
@@ -220,7 +270,8 @@ export async function runMorningCloseCheck({
   isoDate,
   workbenchHeaders,
   fetchImpl,
-  morningTimeoutMs = 15000,
+  morningTimeoutMs = DEFAULT_MORNING_TIMEOUT_MS,
+  maxResponseBytes = MAX_RESPONSE_BYTES,
 }) {
   const morningUrl = /^\d{4}-\d{2}-\d{2}$/.test(isoDate)
     ? `${baseUrl}/api/morning?day=${encodeURIComponent(isoDate)}`
@@ -233,16 +284,18 @@ export async function runMorningCloseCheck({
       method: "GET",
       headers: { Accept: "application/json" },
       timeoutMs: morningTimeoutMs,
+      maxBytes: maxResponseBytes,
     });
   } catch (err) {
     const timedOut = isTimeoutError(err);
+    const isTooLarge = Boolean(err && typeof err === "object" && err.code === "RESPONSE_TOO_LARGE");
     return {
       ok: false,
       attempted: false,
       status: timedOut ? "morning_fetch_timeout" : "morning_fetch_error",
       httpStatus: null,
       reportId: null,
-      reasonCode: timedOut ? "TIMEOUT" : "REQUEST_ERROR",
+      reasonCode: timedOut ? "TIMEOUT" : isTooLarge ? "RESPONSE_TOO_LARGE" : "REQUEST_ERROR",
       reason: sanitizeErrorText(
         `GET /api/morning 조회 실패: ${err instanceof Error ? err.message : String(err)}`
       ),
@@ -279,7 +332,7 @@ export async function runMorningCloseCheck({
     };
   }
 
-  const { report, close } = morningRes.body;
+  const { report, close, closeWarning } = morningRes.body;
 
   // 2. report === null이면 close를 호출하지 않고 누락 사유를 구조화 기록한다.
   if (report == null) {
@@ -296,8 +349,48 @@ export async function runMorningCloseCheck({
 
   const reportId = validateReportId(report?.id);
 
-  // 3. 이미 close !== null이면 중복 호출하지 않는다(멱등 already_closed).
-  if (close !== null && close !== undefined) {
+  // 2b. 조회된 리포트 일자(report.day)가 요청 일자(isoDate)와 다르면 안전 스킵한다.
+  if (typeof report.day === "string" && report.day.trim() && report.day.trim() !== isoDate) {
+    return {
+      ok: true,
+      attempted: false,
+      status: "morning_report_date_mismatch",
+      httpStatus: morningRes.httpStatus,
+      reportId,
+      reasonCode: "REPORT_DATE_MISMATCH",
+      reason: sanitizeErrorText(
+        `조회된 리포트 일자(${report.day})가 요청 일자(${isoDate})와 달라 POST /api/morning/close를 생략했습니다.`
+      ),
+    };
+  }
+
+  // 3. close 키가 누락되었거나 비정상 타입이면 무작정 마감 호출하지 않고 실패로 기록한다.
+  if (close === undefined) {
+    return {
+      ok: false,
+      attempted: false,
+      status: "morning_fetch_invalid_body",
+      httpStatus: morningRes.httpStatus,
+      reportId,
+      reasonCode: "MISSING_CLOSE_FIELD",
+      reason: "GET /api/morning 응답에 close 필드가 누락되어 마감 호출을 생략했습니다.",
+    };
+  }
+  if (close !== null && (typeof close !== "object" || Array.isArray(close))) {
+    return {
+      ok: false,
+      attempted: false,
+      status: "morning_fetch_invalid_body",
+      httpStatus: morningRes.httpStatus,
+      reportId,
+      reasonCode: "INVALID_CLOSE_FIELD",
+      reason: "GET /api/morning 응답의 close 필드 형식이 올바르지 않습니다.",
+    };
+  }
+
+  // 4. 이미 완성된 마감(close !== null && close.hold != null)이면 중복 호출하지 않는다(멱등 already_closed).
+  //    반면 close.hold == null(미완성 마감)은 서버(server/http.ts·store.ts) 정책과 동일하게 재마감을 허용한다.
+  if (close !== null && close.hold !== null && close.hold !== undefined) {
     return {
       ok: true,
       attempted: false,
@@ -309,16 +402,22 @@ export async function runMorningCloseCheck({
     };
   }
 
-  // close 키 자체가 누락된 비정상 응답은 무작정 마감 호출하지 않고 실패로 기록한다.
-  if (close === undefined) {
+  // 5. closeWarning이 존재하고 canClose === false이면 무의미한 400 실패·반복 에스컬레이션을 막기 위해 사전 스킵한다.
+  //    (미승인 관찰 리포트 등 closeWarning == null인 경우는 정상 진행)
+  if (closeWarning && typeof closeWarning === "object" && closeWarning.canClose === false) {
+    const blockedCode = sanitizeReasonCode(closeWarning.reasonCode, "CLOSE_BLOCKED");
+    const blockedReason =
+      Array.isArray(closeWarning.reasons) && closeWarning.reasons.length > 0
+        ? closeWarning.reasons.filter((r) => typeof r === "string" && r.trim()).join(" / ")
+        : `장후 마감 불가 조건(${blockedCode})으로 POST /api/morning/close를 생략했습니다.`;
     return {
-      ok: false,
+      ok: true,
       attempted: false,
-      status: "morning_fetch_invalid_body",
+      status: "morning_close_blocked",
       httpStatus: morningRes.httpStatus,
       reportId,
-      reasonCode: "MISSING_CLOSE_FIELD",
-      reason: "GET /api/morning 응답에 close 필드가 누락되어 마감 호출을 생략했습니다.",
+      reasonCode: blockedCode,
+      reason: sanitizeErrorText(blockedReason),
     };
   }
 
@@ -334,7 +433,7 @@ export async function runMorningCloseCheck({
     };
   }
 
-  // 4. report !== null && close === null → POST /api/morning/close 정확히 1회 호출
+  // 6. report !== null && (close === null || close.hold == null) → POST /api/morning/close 정확히 1회 호출
   let closeRes;
   try {
     closeRes = await requestJson(fetchImpl, `${baseUrl}/api/morning/close`, {
@@ -342,16 +441,18 @@ export async function runMorningCloseCheck({
       headers: workbenchHeaders,
       body: JSON.stringify({ id: reportId }),
       timeoutMs: morningTimeoutMs,
+      maxBytes: maxResponseBytes,
     });
   } catch (err) {
     const timedOut = isTimeoutError(err);
+    const isTooLarge = Boolean(err && typeof err === "object" && err.code === "RESPONSE_TOO_LARGE");
     return {
       ok: false,
       attempted: true,
       status: timedOut ? "morning_close_timeout" : "morning_close_error",
       httpStatus: null,
       reportId,
-      reasonCode: timedOut ? "TIMEOUT" : "REQUEST_ERROR",
+      reasonCode: timedOut ? "TIMEOUT" : isTooLarge ? "RESPONSE_TOO_LARGE" : "REQUEST_ERROR",
       reason: sanitizeErrorText(
         `POST /api/morning/close 호출 실패: ${err instanceof Error ? err.message : String(err)}`
       ),
@@ -393,21 +494,27 @@ export async function runMorningCloseCheck({
  * 장후 시세·마스터 동기화 및 조건부 장후 마감 지표 기록 전체 시퀀스를 실행한다.
  *
  * 종료·오류 계약:
- * - `POST /api/data/sync` 성공(`succeeded` 또는 `ALREADY_SYNCED`) 직후 당일 `GET /api/morning`을 조회해
- *   `report !== null && close === null`이면 `POST /api/morning/close`를 정확히 1회 호출한다.
+ * - `POST /api/data/sync` 성공(`succeeded`) 직후 당일 KST(`isoDate === todayKst`)에 한해 `GET /api/morning`을 조회해
+ *   `report !== null && (close === null || close.hold == null)`이고 `closeWarning?.canClose !== false`이면
+ *   `POST /api/morning/close`를 정확히 1회 호출한다.
+ * - 당일 외 `--iso-date` 지정 시에는 `skipped_non_today`로 마감 호출을 생략한다.
+ * - 폴링 제한 시간(`maxWaitMs`) 초과 시 `SYNC_TIMEOUT`(`ok: false`, `escalateToOrchestrator: true`, 종료 코드 `1`)으로 처리한다.
  * - `data/sync`는 성공(`syncOk: true`)했으나 `GET /api/morning` 또는 `POST /api/morning/close`가 실패하면
  *   `ok: false`, `status: "MORNING_CLOSE_FAILED"`, `syncOk: true`, `syncStatus` 보존, `escalateToOrchestrator: true`를 반환하고
  *   CLI는 종료 코드 `1`로 종료한다.
- * - `report === null`(`morning_report_missing`) 또는 이미 마감됨(`already_closed`)은 정상 스킵(`ok: true`, 종료 코드 `0`)으로 기록한다.
+ * - `report === null`(`morning_report_missing`), 완성 마감 존재(`already_closed`), `closeWarning.canClose === false`(`morning_close_blocked`),
+ *   리포트 일자 불일치(`morning_report_date_mismatch`), 당일 외 일자(`skipped_non_today`)는 정상 스킵(`ok: true`, 종료 코드 `0`)으로 기록한다.
  *
  * @param {{
  *   baseUrl?: string,
  *   stateFile?: string,
  *   isoDate?: string,
+ *   now?: Date,
  *   limit?: number,
  *   pollIntervalMs?: number,
  *   maxWaitMs?: number,
  *   morningTimeoutMs?: number,
+ *   maxResponseBytes?: number,
  *   checkKrxTradingDay?: boolean,
  *   calendarPath?: string,
  *   holidaysPath?: string,
@@ -417,11 +524,13 @@ export async function runMorningCloseCheck({
 export async function runPostCloseSync(options = {}) {
   const baseUrl = (options.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
   const stateFile = options.stateFile ?? DEFAULT_STATE_FILE;
-  const isoDate = options.isoDate ?? getKstDate();
+  const todayKst = getKstDate(options.now ?? new Date());
+  const isoDate = options.isoDate ?? todayKst;
   const limit = options.limit ?? 30;
   const pollIntervalMs = options.pollIntervalMs ?? 2000;
   const maxWaitMs = options.maxWaitMs ?? 90000;
-  const morningTimeoutMs = options.morningTimeoutMs ?? 15000;
+  const morningTimeoutMs = options.morningTimeoutMs ?? DEFAULT_MORNING_TIMEOUT_MS;
+  const maxResponseBytes = options.maxResponseBytes ?? MAX_RESPONSE_BYTES;
   const checkKrxTradingDay = Boolean(options.checkKrxTradingDay);
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
 
@@ -458,7 +567,7 @@ export async function runPostCloseSync(options = {}) {
   // 1. 4304 상태 읽기 확인 (미기동 시 자동 기동·DB 직접 접근 절대 금지)
   let stateRes;
   try {
-    stateRes = await requestJson(fetchImpl, `${baseUrl}/api/state`, { timeoutMs: 5000 });
+    stateRes = await requestJson(fetchImpl, `${baseUrl}/api/state`, { timeoutMs: 5000, maxBytes: maxResponseBytes });
   } catch {
     const consecutiveDownDays = updateDownStreakState(stateFile, isoDate, true);
     return {
@@ -549,6 +658,7 @@ export async function runPostCloseSync(options = {}) {
         headers: workbenchHeaders,
         body: "{}",
         timeoutMs: 15000,
+        maxBytes: maxResponseBytes,
       });
       balancePrimed = checkRes.httpOk;
     } catch {
@@ -564,6 +674,7 @@ export async function runPostCloseSync(options = {}) {
       headers: workbenchHeaders,
       body: JSON.stringify({ trigger: "post_close", limit, includeMaster: true }),
       timeoutMs: 15000,
+      maxBytes: maxResponseBytes,
     });
   } catch (err) {
     return {
@@ -598,34 +709,9 @@ export async function runPostCloseSync(options = {}) {
     );
     const nonErrorSkips = new Set([
       "KIS_UNCONFIGURED",
-      "ALREADY_SYNCED",
       "NON_TRADING_DAY",
     ]);
     const isHardIssue = !nonErrorSkips.has(reasonCode);
-
-    // ALREADY_SYNCED인 경우 동일 거래일 재실행 시 누락된 장후 마감 지표만 멱등 보완한다.
-    if (reasonCode === "ALREADY_SYNCED") {
-      const morningClose = await runMorningCloseCheck({
-        baseUrl,
-        isoDate,
-        workbenchHeaders,
-        fetchImpl,
-        morningTimeoutMs,
-      });
-      const overallOk = morningClose.ok;
-      return {
-        ok: overallOk,
-        status: overallOk ? reasonCode : "MORNING_CLOSE_FAILED",
-        syncOk: true,
-        syncStatus: reasonCode,
-        httpStatus: syncTriggerRes.httpStatus,
-        isoDate,
-        balancePrimed,
-        morningClose,
-        escalateToOrchestrator: !overallOk,
-        scopeNotice: SCOPE_NOTICE,
-      };
-    }
 
     const skipStatus =
       reasonCode === "NON_TRADING_DAY"
@@ -658,13 +744,15 @@ export async function runPostCloseSync(options = {}) {
 
   const startedRunId = trigBody?.run?.runId ?? trigBody?.runId ?? null;
 
-  // 4. active === null이 될 때까지 완료 폴링
+  // 4. active === null 및 비-running 종료 상태가 될 때까지 완료 폴링
   const deadline = Date.now() + maxWaitMs;
   let latestRun = trigBody?.run || (trigBody?.runId && trigBody?.status ? trigBody : null);
+  let pollCompleted = false;
 
   while (Date.now() <= deadline) {
     const pollRes = await requestJson(fetchImpl, `${baseUrl}/api/data/sync?limit=5`, {
       timeoutMs: 8000,
+      maxBytes: maxResponseBytes,
     }).catch(() => null);
 
     if (pollRes?.httpOk && pollRes.body) {
@@ -677,27 +765,47 @@ export async function runPostCloseSync(options = {}) {
       } else if (runs.length > 0) {
         latestRun = runs[0];
       }
-      if (active === null && latestRun && (!startedRunId || latestRun.runId === startedRunId)) {
+      if (
+        active === null &&
+        latestRun &&
+        latestRun.status !== "running" &&
+        (!startedRunId || latestRun.runId === startedRunId)
+      ) {
+        pollCompleted = true;
         break;
       }
     }
     await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
   }
 
-  const syncStatus = String(latestRun?.status || "unknown");
-  const isSyncFailure = syncStatus === "failed" || syncStatus === "partial" || syncStatus === "unknown";
+  const timedOutPolling = !pollCompleted || latestRun?.status === "running";
+  const syncStatus = timedOutPolling ? "SYNC_TIMEOUT" : String(latestRun?.status || "unknown");
+  const isSyncFailure = timedOutPolling || (syncStatus !== "succeeded" && syncStatus !== "skipped");
   const syncOk = !isSyncFailure;
 
-  // 5. 시세 동기화 성공(succeeded) 직후 당일 GET /api/morning → 조건부 1회 POST /api/morning/close 정렬
+  // 5. 시세 동기화 성공(succeeded) 직후 당일(KST) GET /api/morning → 조건부 1회 POST /api/morning/close 정렬
   let morningClose;
   if (syncStatus === "succeeded") {
-    morningClose = await runMorningCloseCheck({
-      baseUrl,
-      isoDate,
-      workbenchHeaders,
-      fetchImpl,
-      morningTimeoutMs,
-    });
+    if (isoDate !== todayKst) {
+      morningClose = {
+        ok: true,
+        attempted: false,
+        status: "skipped_non_today",
+        httpStatus: null,
+        reportId: null,
+        reasonCode: "NON_TODAY_ISO_DATE",
+        reason: `대상 일자(${isoDate})가 당일 KST(${todayKst})와 달라 POST /api/morning/close를 생략했습니다.`,
+      };
+    } else {
+      morningClose = await runMorningCloseCheck({
+        baseUrl,
+        isoDate,
+        workbenchHeaders,
+        fetchImpl,
+        morningTimeoutMs,
+        maxResponseBytes,
+      });
+    }
   } else if (syncStatus === "skipped" && latestRun?.reasonCode === "NON_TRADING_DAY") {
     morningClose = {
       ok: true,
@@ -715,10 +823,12 @@ export async function runPostCloseSync(options = {}) {
       status: isSyncFailure ? "skipped_sync_failed" : "skipped_sync_not_succeeded",
       httpStatus: null,
       reportId: null,
-      reasonCode: latestRun?.reasonCode ?? null,
-      reason: isSyncFailure
-        ? `시세 동기화 실패(${syncStatus})로 장후 마감 호출을 생략했습니다.`
-        : `시세 동기화 상태(${syncStatus})로 장후 마감 호출을 생략했습니다.`,
+      reasonCode: timedOutPolling ? "SYNC_TIMEOUT" : latestRun?.reasonCode ?? null,
+      reason: timedOutPolling
+        ? `시세 동기화 완료 대기 시간 초과(${maxWaitMs}ms)로 장후 마감 호출을 생략했습니다.`
+        : isSyncFailure
+          ? `시세 동기화 실패(${syncStatus})로 장후 마감 호출을 생략했습니다.`
+          : `시세 동기화 상태(${syncStatus})로 장후 마감 호출을 생략했습니다.`,
     };
   }
 
@@ -739,7 +849,7 @@ export async function runPostCloseSync(options = {}) {
     totalSymbols: latestRun?.totalSymbols ?? null,
     succeededSymbols: latestRun?.succeededSymbols ?? null,
     failedSymbols: latestRun?.failedSymbols ?? null,
-    reasonCode: latestRun?.reasonCode ?? null,
+    reasonCode: timedOutPolling ? "SYNC_TIMEOUT" : latestRun?.reasonCode ?? null,
     morningClose,
     escalateToOrchestrator: !overallOk,
     scopeNotice: SCOPE_NOTICE,
@@ -750,7 +860,7 @@ async function main() {
   const args = process.argv.slice(2);
   if (args.includes("-h") || args.includes("--help")) {
     console.log(
-      "사용법: post-close-sync.mjs [--base-url http://127.0.0.1:4304] [--limit 30] [--iso-date YYYY-MM-DD] [--state-file <path>] [--poll-interval-ms 2000] [--morning-timeout-ms 15000] [--check-krx-day] [--calendar-file <path>] [--holidays-file <path>]"
+      "사용법: post-close-sync.mjs [--base-url http://127.0.0.1:4304] [--limit 30] [--iso-date YYYY-MM-DD] [--state-file <path>] [--poll-interval-ms 2000] [--morning-timeout-ms 60000] [--check-krx-day] [--calendar-file <path>] [--holidays-file <path>]"
     );
     return;
   }
@@ -769,7 +879,7 @@ async function main() {
     else if (args[i] === "--iso-date") isoDate = args[++i];
     else if (args[i] === "--state-file") stateFile = args[++i];
     else if (args[i] === "--poll-interval-ms") pollIntervalMs = Number(args[++i] || 2000);
-    else if (args[i] === "--morning-timeout-ms") morningTimeoutMs = Number(args[++i] || 15000);
+    else if (args[i] === "--morning-timeout-ms") morningTimeoutMs = Number(args[++i] || DEFAULT_MORNING_TIMEOUT_MS);
     else if (args[i] === "--check-krx-day") checkKrxTradingDay = true;
     else if (args[i] === "--calendar-file") calendarPath = args[++i];
     else if (args[i] === "--holidays-file") holidaysPath = args[++i];
