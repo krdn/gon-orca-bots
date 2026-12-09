@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
+import { existsSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -9,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import {
   DEFAULT_MORNING_TIMEOUT_MS,
   MAX_RESPONSE_BYTES,
+  MAX_STATE_RESPONSE_BYTES,
   runPostCloseSync,
   sanitizeErrorText,
 } from "../src/post-close-sync.mjs";
@@ -78,6 +80,7 @@ function buildMorningCloseRecord(hold = 10200000) {
  * 모든 요청 경로·헤더·본문을 기록하며 금지 경로 접촉 여부를 추적한다.
  *
  * @param {{
+ *   stateGet?: (req: any, url: URL) => Promise<{ status: number, body?: unknown, rawString?: string }> | { status: number, body?: unknown, rawString?: string },
  *   morningGet?: (req: any, url: URL) => Promise<{ status: number, body: unknown, delayMs?: number, rawString?: string }> | { status: number, body: unknown, delayMs?: number, rawString?: string },
  *   morningClosePost?: (req: any, parsedBody: any) => Promise<{ status: number, body: unknown, delayMs?: number }> | { status: number, body: unknown, delayMs?: number },
  *   syncPost?: (req: any, parsedBody: any) => { status: number, body: unknown },
@@ -115,6 +118,11 @@ async function startMockStock03Server(handlers = {}) {
     };
 
     if (req.method === "GET" && url.pathname === "/api/state") {
+      if (handlers.stateGet) {
+        const out = await handlers.stateGet(req, url);
+        sendJson(out.status, out.rawString !== undefined ? out.rawString : out.body);
+        return;
+      }
       sendJson(200, { connection: { configured: true, balance: { ok: true, cash: 50000000 } } });
       return;
     }
@@ -1152,6 +1160,117 @@ test("10. [Major 3 · Minor 2·3 · Nit 1·2] 폴링 타임아웃(SYNC_TIMEOUT),
       serverDateMismatch.close(),
       serverOversized.close(),
     ]);
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("11. [R2 보완] GET /api/state는 1 MiB 초과(16 MiB 이내) 응답을 정상 통과시키고 상한 초과 시 4304_DOWN이 아닌 STATE_RESPONSE_TOO_LARGE(종료코드 1·즉시 에스컬레이션)로 분류한다", async () => {
+  assert.equal(MAX_STATE_RESPONSE_BYTES, 16 * 1024 * 1024);
+
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "post-close-sync-r2-state-"));
+  const reportId = "550e8400-e29b-41d4-a716-446655440011";
+
+  // 1) 1.2 MiB 크기의 실제 /api/state(최대 1000건 이벤트 모사) → MAX_STATE_RESPONSE_BYTES(16 MiB) 이내 정상 통과
+  const largeValidStateRaw = JSON.stringify({
+    connection: { configured: true, balance: { ok: true, cash: 50000000 } },
+    events: Array.from({ length: 1000 }, (_, i) => ({
+      id: `evt-${i}`,
+      message: "E".repeat(1200),
+    })),
+  });
+  assert.ok(
+    Buffer.byteLength(largeValidStateRaw, "utf8") > MAX_RESPONSE_BYTES,
+    "테스트 픽스처 /api/state 크기가 1 MiB를 초과해야 함"
+  );
+  assert.ok(
+    Buffer.byteLength(largeValidStateRaw, "utf8") < MAX_STATE_RESPONSE_BYTES,
+    "테스트 픽스처 /api/state 크기가 16 MiB 이내여야 함"
+  );
+
+  const serverLargeValidState = await startMockStock03Server({
+    stateGet: () => ({ status: 200, rawString: largeValidStateRaw }),
+    morningGet: () => ({
+      status: 200,
+      body: buildMorningPayload({
+        report: { id: reportId, day: "2026-12-09", approvedAt: null, cash: 5000000, equity: 10200000 },
+        close: null,
+      }),
+    }),
+  });
+
+  // 2) 16 MiB 초과 /api/state 응답 → STATE_RESPONSE_TOO_LARGE(ok: false, escalate: true, CLI exit 1)
+  const overLimitStateRaw = `{"connection":{"configured":true},"pad":"${"S".repeat(MAX_STATE_RESPONSE_BYTES + 2048)}"}`;
+  const serverOverState = await startMockStock03Server({
+    stateGet: () => ({ status: 200, rawString: overLimitStateRaw }),
+  });
+
+  try {
+    const validStateFile = path.join(tmpDir, "valid-state.json");
+    const resLargeValid = await runPostCloseSync({
+      baseUrl: serverLargeValidState.baseUrl,
+      stateFile: validStateFile,
+      isoDate: "2026-12-09",
+      now: new Date("2026-12-09T15:40:00+09:00"),
+      pollIntervalMs: 10,
+    });
+    assert.equal(resLargeValid.ok, true);
+    assert.equal(resLargeValid.status, "succeeded");
+    assert.equal(resLargeValid.syncOk, true);
+    assert.equal(resLargeValid.morningClose.status, "closed");
+    assert.equal(resLargeValid.morningClose.attempted, true);
+    serverLargeValidState.assertNoForbiddenCalls();
+
+    // 상한 초과(커스텀 stateMaxResponseBytes 및 기본 16 MiB 초과) → 4304_DOWN 오분류 금지, 즉시 에스컬레이션
+    const overStateFile = path.join(tmpDir, "over-state.json");
+    const resOver = await runPostCloseSync({
+      baseUrl: serverLargeValidState.baseUrl,
+      stateFile: overStateFile,
+      isoDate: "2026-12-09",
+      now: new Date("2026-12-09T15:40:00+09:00"),
+      stateMaxResponseBytes: 1024,
+    });
+    assert.equal(resOver.ok, false);
+    assert.equal(resOver.status, "STATE_RESPONSE_TOO_LARGE");
+    assert.equal(resOver.syncOk, false);
+    assert.equal(resOver.syncStatus, "STATE_RESPONSE_TOO_LARGE");
+    assert.equal(resOver.escalateToOrchestrator, true);
+    assert.equal(resOver.morningClose.attempted, false);
+    assert.equal(resOver.morningClose.reasonCode, "STATE_RESPONSE_TOO_LARGE");
+    assert.equal(existsSync(overStateFile), false, "STATE_RESPONSE_TOO_LARGE 시 4304_DOWN 연일 상태를 기록하면 안 됨");
+
+    // CLI 하위 프로세스에서도 기본 16 MiB 초과 시 종료코드 1 + STATE_RESPONSE_TOO_LARGE 검증
+    const cliProc = await new Promise((resolve, reject) => {
+      const child = spawn(
+        process.execPath,
+        [
+          POST_CLOSE_SYNC_CLI,
+          "--base-url",
+          serverOverState.baseUrl,
+          "--state-file",
+          path.join(tmpDir, "cli-over-state.json"),
+        ],
+        { env: { ...process.env, HOME: tmpDir }, stdio: ["ignore", "pipe", "pipe"] }
+      );
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (chunk) => {
+        stdout += String(chunk);
+      });
+      child.stderr.on("data", (chunk) => {
+        stderr += String(chunk);
+      });
+      child.on("error", reject);
+      child.on("close", (status) => resolve({ status, stdout, stderr }));
+    });
+    assert.equal(cliProc.status, 1, `STATE_RESPONSE_TOO_LARGE는 종료코드 1이어야 함: ${cliProc.stdout}`);
+    const cliJson = JSON.parse(cliProc.stdout.trim());
+    assert.equal(cliJson.ok, false);
+    assert.equal(cliJson.status, "STATE_RESPONSE_TOO_LARGE");
+    assert.equal(cliJson.escalateToOrchestrator, true);
+    assert.equal(serverOverState.requests.filter((r) => r.pathname !== "/api/state").length, 0);
+    serverOverState.assertNoForbiddenCalls();
+  } finally {
+    await Promise.all([serverLargeValidState.close(), serverOverState.close()]);
     await rm(tmpDir, { recursive: true, force: true });
   }
 });

@@ -31,6 +31,7 @@ export const DEFAULT_STATE_FILE = path.join(
 export const SCOPE_NOTICE = "우선 범위 수집 기준(범위 밖 미검증)";
 export const DEFAULT_MORNING_TIMEOUT_MS = 60_000;
 export const MAX_RESPONSE_BYTES = 1024 * 1024;
+export const MAX_STATE_RESPONSE_BYTES = 16 * 1024 * 1024;
 
 const MAX_REASON_LENGTH = 300;
 const BEARER_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
@@ -515,6 +516,7 @@ export async function runMorningCloseCheck({
  *   maxWaitMs?: number,
  *   morningTimeoutMs?: number,
  *   maxResponseBytes?: number,
+ *   stateMaxResponseBytes?: number,
  *   checkKrxTradingDay?: boolean,
  *   calendarPath?: string,
  *   holidaysPath?: string,
@@ -531,6 +533,7 @@ export async function runPostCloseSync(options = {}) {
   const maxWaitMs = options.maxWaitMs ?? 90000;
   const morningTimeoutMs = options.morningTimeoutMs ?? DEFAULT_MORNING_TIMEOUT_MS;
   const maxResponseBytes = options.maxResponseBytes ?? MAX_RESPONSE_BYTES;
+  const stateMaxResponseBytes = options.stateMaxResponseBytes ?? MAX_STATE_RESPONSE_BYTES;
   const checkKrxTradingDay = Boolean(options.checkKrxTradingDay);
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
 
@@ -565,10 +568,37 @@ export async function runPostCloseSync(options = {}) {
   }
 
   // 1. 4304 상태 읽기 확인 (미기동 시 자동 기동·DB 직접 접근 절대 금지)
+  //    GET /api/state는 전체 상태와 최대 1000건 이벤트를 포함해 1 MiB를 넘을 수 있으므로 별도 상한(기본 16 MiB)을 적용한다.
   let stateRes;
   try {
-    stateRes = await requestJson(fetchImpl, `${baseUrl}/api/state`, { timeoutMs: 5000, maxBytes: maxResponseBytes });
-  } catch {
+    stateRes = await requestJson(fetchImpl, `${baseUrl}/api/state`, {
+      timeoutMs: 5000,
+      maxBytes: stateMaxResponseBytes,
+    });
+  } catch (err) {
+    if (err && typeof err === "object" && err.code === "RESPONSE_TOO_LARGE") {
+      return {
+        ok: false,
+        status: "STATE_RESPONSE_TOO_LARGE",
+        syncOk: false,
+        syncStatus: "STATE_RESPONSE_TOO_LARGE",
+        isoDate,
+        escalateToOrchestrator: true,
+        morningClose: {
+          ok: true,
+          attempted: false,
+          status: "skipped_sync_failed",
+          httpStatus: null,
+          reportId: null,
+          reasonCode: "STATE_RESPONSE_TOO_LARGE",
+          reason: "GET /api/state 응답 크기 상한 초과로 장후 마감 호출을 생략했습니다.",
+        },
+        scopeNotice: SCOPE_NOTICE,
+        reason: sanitizeErrorText(
+          `GET /api/state 응답 본문이 크기 상한(${stateMaxResponseBytes}B)을 초과했습니다.`
+        ),
+      };
+    }
     const consecutiveDownDays = updateDownStreakState(stateFile, isoDate, true);
     return {
       ok: false,
