@@ -8,9 +8,15 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  DEFAULT_MAX_WAIT_MS,
   DEFAULT_MORNING_TIMEOUT_MS,
+  DEFAULT_SYNC_LIMIT,
+  MAX_MAX_WAIT_MS,
   MAX_RESPONSE_BYTES,
   MAX_STATE_RESPONSE_BYTES,
+  MIN_MAX_WAIT_MS,
+  parseCliArgs,
+  parseMaxWaitMsArg,
   runPostCloseSync,
   sanitizeErrorText,
 } from "../src/post-close-sync.mjs";
@@ -1271,6 +1277,354 @@ test("11. [R2 보완] GET /api/state는 1 MiB 초과(16 MiB 이내) 응답을 �
     serverOverState.assertNoForbiddenCalls();
   } finally {
     await Promise.all([serverLargeValidState.close(), serverOverState.close()]);
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+/**
+ * `post-close-sync.mjs` CLI를 격리된 HOME 환경에서 실행하고 종료 코드·stdout·stderr를 수집한다.
+ * @param {string[]} cliArgs
+ * @param {string} homeDir
+ */
+function runPostCloseSyncCli(cliArgs, homeDir) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [POST_CLOSE_SYNC_CLI, ...cliArgs], {
+      env: { ...process.env, HOME: homeDir },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => {
+      stdout += String(chunk);
+    });
+    child.stderr.on("data", (chunk) => {
+      stderr += String(chunk);
+    });
+    child.on("error", reject);
+    child.on("close", (status) => resolve({ status, stdout, stderr }));
+  });
+}
+
+test("12. [item:535 PR-2] 기본 limit=35·maxWaitMs=180_000 정렬 및 명시적 --limit 하위 호환을 검증한다", async () => {
+  assert.equal(DEFAULT_SYNC_LIMIT, 35);
+  assert.equal(DEFAULT_MAX_WAIT_MS, 180_000);
+  assert.equal(MIN_MAX_WAIT_MS, 1_000);
+  assert.equal(MAX_MAX_WAIT_MS, 1_800_000);
+
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "post-close-sync-535-defaults-"));
+  const server = await startMockStock03Server();
+
+  try {
+    const stateFile = path.join(tmpDir, "state.json");
+
+    // 1) 기본 호출: limit 생략 시 POST /api/data/sync에 limit=35 전송
+    const resDefault = await runPostCloseSync({
+      baseUrl: server.baseUrl,
+      stateFile,
+      isoDate: "2026-12-10",
+      now: new Date("2026-12-10T15:40:00+09:00"),
+      pollIntervalMs: 10,
+    });
+    assert.equal(resDefault.ok, true);
+    assert.equal(resDefault.status, "succeeded");
+
+    const syncPosts = () => server.requests.filter((r) => r.method === "POST" && r.pathname === "/api/data/sync");
+    assert.equal(syncPosts().length, 1);
+    assert.deepEqual(syncPosts()[0].body, {
+      trigger: "post_close",
+      limit: 35,
+      includeMaster: true,
+    });
+
+    // 2) 명시적 --limit 30 CLI 인자 하위 호환 (기존 값 30 전달 확인)
+    const cliCompat = await runPostCloseSyncCli(
+      [
+        "--base-url",
+        server.baseUrl,
+        "--limit",
+        "30",
+        "--iso-date",
+        "2026-12-08",
+        "--state-file",
+        path.join(tmpDir, "cli-compat-state.json"),
+        "--poll-interval-ms",
+        "10",
+      ],
+      tmpDir
+    );
+    assert.equal(cliCompat.status, 0, `명시적 --limit 30 CLI 실행 실패: ${cliCompat.stdout} ${cliCompat.stderr}`);
+    assert.equal(syncPosts().length, 2);
+    assert.deepEqual(syncPosts()[1].body, {
+      trigger: "post_close",
+      limit: 30,
+      includeMaster: true,
+    });
+
+    // 3) CLI --limit 생략 시 기본값 35 전송 확인
+    const cliDefault = await runPostCloseSyncCli(
+      [
+        "--base-url",
+        server.baseUrl,
+        "--iso-date",
+        "2026-12-08",
+        "--state-file",
+        path.join(tmpDir, "cli-default-state.json"),
+        "--poll-interval-ms",
+        "10",
+      ],
+      tmpDir
+    );
+    assert.equal(cliDefault.status, 0, `기본 CLI 실행 실패: ${cliDefault.stdout} ${cliDefault.stderr}`);
+    assert.equal(syncPosts().length, 3);
+    assert.deepEqual(syncPosts()[2].body, {
+      trigger: "post_close",
+      limit: 35,
+      includeMaster: true,
+    });
+
+    // 4) --help 출력에 정렬된 기본값(--limit 35, --max-wait-ms 180000) 노출 확인
+    const helpProc = await runPostCloseSyncCli(["--help"], tmpDir);
+    assert.equal(helpProc.status, 0);
+    assert.equal(helpProc.stdout.includes("--limit 35"), true);
+    assert.equal(helpProc.stdout.includes("--max-wait-ms 180000"), true);
+    server.assertNoForbiddenCalls();
+  } finally {
+    await server.close();
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("13. [item:535 PR-2] --max-wait-ms 정상 파싱과 형식·범위 오류 거부(비정상 종료·시크릿 마스킹)를 검증한다", async () => {
+  // 1) 단위 파싱 정상 케이스 (하한·기본·상한·= 구문·생략)
+  assert.equal(parseMaxWaitMsArg("1000"), 1_000);
+  assert.equal(parseMaxWaitMsArg("180000"), 180_000);
+  assert.equal(parseMaxWaitMsArg("1800000"), 1_800_000);
+
+  const parsedSpace = parseCliArgs(["--max-wait-ms", "240000", "--limit", "40"]);
+  assert.equal(parsedSpace.maxWaitMs, 240_000);
+  assert.equal(parsedSpace.limit, 40);
+
+  const parsedEq = parseCliArgs(["--max-wait-ms=120000", "--limit=25"]);
+  assert.equal(parsedEq.maxWaitMs, 120_000);
+  assert.equal(parsedEq.limit, 25);
+
+  const parsedOmitted = parseCliArgs([]);
+  assert.equal(parsedOmitted.maxWaitMs, undefined);
+  assert.equal(parsedOmitted.limit, undefined);
+
+  // 2) 단위 파싱 오류 케이스 (누락·음수·0·하한 미만·상한 초과·소수·문자열·지수표기)
+  const invalidArgVectors = [
+    ["--max-wait-ms"],
+    ["--max-wait-ms="],
+    ["--max-wait-ms", ""],
+    ["--max-wait-ms", "--check-krx-day"],
+    ["--max-wait-ms", "0"],
+    ["--max-wait-ms", "-5000"],
+    ["--max-wait-ms", "999"],
+    ["--max-wait-ms", "1800001"],
+    ["--max-wait-ms", "999999999999"],
+    ["--max-wait-ms", "12.5"],
+    ["--max-wait-ms", "abc"],
+    ["--max-wait-ms", "180000ms"],
+    ["--max-wait-ms", "1e5"],
+  ];
+  for (const argv of invalidArgVectors) {
+    assert.throws(
+      () => parseCliArgs(argv),
+      (err) => err instanceof Error && err.code === "INVALID_MAX_WAIT_MS" && err.message.includes("--max-wait-ms"),
+      `잘못된 인자 ${JSON.stringify(argv)}는 INVALID_MAX_WAIT_MS로 거부되어야 함`
+    );
+  }
+
+  // 3) 프로그래밍 API runPostCloseSync의 잘못된 maxWaitMs(0, 음수, NaN, Infinity) 거부 검증
+  for (const badMaxWaitMs of [0, -100, Number.NaN, Number.POSITIVE_INFINITY]) {
+    await assert.rejects(
+      () =>
+        runPostCloseSync({
+          maxWaitMs: badMaxWaitMs,
+          fetchImpl: async () => {
+            throw new Error("should not call fetch");
+          },
+        }),
+      (err) => err instanceof Error && err.code === "INVALID_MAX_WAIT_MS"
+    );
+  }
+
+  // 4) 실제 CLI 하위 프로세스: 잘못된 --max-wait-ms 입력 시 비정상 종료(exit 1)·명확한 에러·HTTP 0회·시크릿 마스킹
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "post-close-sync-535-invalid-"));
+  const server = await startMockStock03Server();
+  const secretToken = "ghp_SuperSecretTokenValue1234567890";
+
+  try {
+    for (const cliArgs of [
+      ["--base-url", server.baseUrl, "--max-wait-ms", "999"],
+      ["--base-url", server.baseUrl, "--max-wait-ms", "1800001"],
+      ["--base-url", server.baseUrl, "--max-wait-ms", "abc"],
+      ["--base-url", server.baseUrl, "--max-wait-ms"],
+      ["--base-url", server.baseUrl, `--max-wait-ms=${secretToken}`],
+    ]) {
+      const proc = await runPostCloseSyncCli(cliArgs, tmpDir);
+      assert.equal(proc.status, 1, `잘못된 CLI 인자 ${JSON.stringify(cliArgs)}는 exit 1이어야 함`);
+      assert.ok(proc.stderr.includes("--max-wait-ms"), `stderr에 명확한 에러 메시지 누락: ${proc.stderr}`);
+      const outJson = JSON.parse(proc.stdout.trim());
+      assert.equal(outJson.ok, false);
+      assert.equal(outJson.status, "INVALID_MAX_WAIT_MS");
+      assert.equal(outJson.reasonCode, "INVALID_MAX_WAIT_MS");
+      assert.equal(outJson.escalateToOrchestrator, true);
+      assert.ok(typeof outJson.reason === "string" && outJson.reason.includes("--max-wait-ms"));
+      assert.equal(proc.stdout.includes(secretToken), false, "stdout에 시크릿 원문이 노출되면 안 됨");
+      assert.equal(proc.stderr.includes(secretToken), false, "stderr에 시크릿 원문이 노출되면 안 됨");
+    }
+    assert.equal(server.requests.length, 0, "잘못된 --max-wait-ms 입력 시 서버로 HTTP 요청을 보내면 안 됨");
+  } finally {
+    await server.close();
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("14. [item:535 PR-2 · 체크리스트 #6] SYNC_TIMEOUT은 클라이언트 폴링 대기만 타임아웃되며 로컬 4304 서버 비동기 작업은 중단되지 않고 계속 진행됨을 실측 검증한다", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "post-close-sync-535-c6-"));
+
+  // 서버 측 비동기 동기화 작업을 실제로 지연 완료시키는 mock 4304 서버 생성 헬퍼
+  const createAsyncSyncServer = async (runId, completeAfterMs) => {
+    let serverJobCompleted = false;
+    /** @type {ReturnType<typeof setTimeout> | null} */
+    let bgTimer = null;
+    const server = await startMockStock03Server({
+      syncPost: () => {
+        serverJobCompleted = false;
+        bgTimer = setTimeout(() => {
+          serverJobCompleted = true;
+        }, completeAfterMs);
+        return { status: 202, body: { runId } };
+      },
+      syncPollGet: () => {
+        if (!serverJobCompleted) {
+          return {
+            status: 200,
+            body: {
+              active: { runId, status: "running" },
+              runs: [{ runId, status: "running", targetDate: "2026-12-10" }],
+            },
+          };
+        }
+        return {
+          status: 200,
+          body: {
+            active: null,
+            runs: [
+              {
+                runId,
+                status: "succeeded",
+                targetDate: "2026-12-10",
+                masterRefreshed: true,
+                calendarVerified: true,
+                totalSymbols: 35,
+                succeededSymbols: 35,
+                failedSymbols: 0,
+                reasonCode: null,
+              },
+            ],
+          },
+        };
+      },
+    });
+    return {
+      server,
+      isCompleted: () => serverJobCompleted,
+      cleanup: async () => {
+        if (bgTimer) clearTimeout(bgTimer);
+        await server.close();
+      },
+    };
+  };
+
+  const apiMock = await createAsyncSyncServer("run_async_bg_api", 180);
+  const cliMock = await createAsyncSyncServer("run_async_bg_cli", 1_250);
+
+  try {
+    const stateFile = path.join(tmpDir, "state.json");
+
+    // 1) 프로그래밍 API: 클라이언트 45ms 타임아웃 시 SYNC_TIMEOUT + 서버 비동기 계속 진행 안내 검증
+    const resTimeout = await runPostCloseSync({
+      baseUrl: apiMock.server.baseUrl,
+      stateFile,
+      isoDate: "2026-12-10",
+      now: new Date("2026-12-10T15:40:00+09:00"),
+      pollIntervalMs: 10,
+      maxWaitMs: 45,
+    });
+    assert.equal(resTimeout.ok, false);
+    assert.equal(resTimeout.status, "SYNC_TIMEOUT");
+    assert.equal(resTimeout.syncOk, false);
+    assert.equal(resTimeout.syncStatus, "SYNC_TIMEOUT");
+    assert.equal(resTimeout.reasonCode, "SYNC_TIMEOUT");
+    assert.equal(resTimeout.escalateToOrchestrator, true);
+    assert.equal(resTimeout.timeoutScope, "client_polling_only");
+    assert.equal(resTimeout.serverSyncMayStillBeRunning, true);
+    assert.equal(typeof resTimeout.reason, "string");
+    assert.match(resTimeout.reason, /로컬 4304 서버/);
+    assert.match(resTimeout.reason, /중단되지 않고/);
+    assert.match(resTimeout.reason, /백그라운드/);
+    assert.match(resTimeout.reason, /GET \/api\/data\/sync\?limit=5/);
+    assert.match(resTimeout.morningClose.reason, /중단되지 않고/);
+    assert.equal(resTimeout.morningClose.attempted, false);
+    assert.equal(resTimeout.morningClose.status, "skipped_sync_failed");
+    assert.equal(apiMock.isCompleted(), false, "클라이언트 타임아웃 직후에는 서버 비동기 작업이 아직 진행 중이어야 함");
+    assert.equal(
+      apiMock.server.requests.filter((r) => r.pathname.startsWith("/api/morning")).length,
+      0
+    );
+    apiMock.server.assertNoForbiddenCalls();
+
+    // 클라이언트 타임아웃 반환 이후 서버 비동기 작업이 중단 없이 독립 완료되는지 실측 확인
+    await new Promise((resolve) => setTimeout(resolve, 220));
+    assert.equal(apiMock.isCompleted(), true, "클라이언트 타임아웃 이후에도 서버 비동기 작업이 완료되어야 함");
+    const afterRes = await fetch(`${apiMock.server.baseUrl}/api/data/sync?limit=5`);
+    const afterBody = await afterRes.json();
+    assert.equal(afterBody.active, null);
+    assert.equal(afterBody.runs[0].runId, "run_async_bg_api");
+    assert.equal(afterBody.runs[0].status, "succeeded");
+    assert.equal(afterBody.runs[0].totalSymbols, 35);
+
+    // 2) CLI 하위 프로세스: --max-wait-ms 1000 초과 시 exit 1 + SYNC_TIMEOUT + 서버 비동기 독립 완료 실측
+    const cliProc = await runPostCloseSyncCli(
+      [
+        "--base-url",
+        cliMock.server.baseUrl,
+        "--iso-date",
+        "2026-12-10",
+        "--state-file",
+        path.join(tmpDir, "cli-c6-state.json"),
+        "--poll-interval-ms",
+        "100",
+        "--max-wait-ms",
+        "1000",
+      ],
+      tmpDir
+    );
+    assert.equal(cliProc.status, 1, `CLI SYNC_TIMEOUT은 exit 1이어야 함: ${cliProc.stdout}`);
+    const cliJson = JSON.parse(cliProc.stdout.trim());
+    assert.equal(cliJson.ok, false);
+    assert.equal(cliJson.status, "SYNC_TIMEOUT");
+    assert.equal(cliJson.reasonCode, "SYNC_TIMEOUT");
+    assert.equal(cliJson.timeoutScope, "client_polling_only");
+    assert.equal(cliJson.serverSyncMayStillBeRunning, true);
+    assert.match(cliJson.reason, /중단되지 않고/);
+    assert.match(cliJson.morningClose.reason, /중단되지 않고/);
+    assert.equal(cliMock.isCompleted(), false, "CLI 타임아웃 종료 직후 서버 작업은 계속 실행 중이어야 함");
+
+    // CLI 종료 후 서버 백그라운드 작업 독립 완료 확인
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    assert.equal(cliMock.isCompleted(), true);
+    const cliAfterRes = await fetch(`${cliMock.server.baseUrl}/api/data/sync?limit=5`);
+    const cliAfterBody = await cliAfterRes.json();
+    assert.equal(cliAfterBody.active, null);
+    assert.equal(cliAfterBody.runs[0].runId, "run_async_bg_cli");
+    assert.equal(cliAfterBody.runs[0].status, "succeeded");
+    cliMock.server.assertNoForbiddenCalls();
+  } finally {
+    await Promise.all([apiMock.cleanup(), cliMock.cleanup()]);
     await rm(tmpDir, { recursive: true, force: true });
   }
 });

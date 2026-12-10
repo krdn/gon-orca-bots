@@ -484,17 +484,31 @@ node ./src/token-audit.mjs --days 3 --compact
 
 ## 10. `post-close-sync.mjs` — `gon-stock03` 장후 시세·마스터 동기화 및 장후 마감 기록 헬퍼
 
-`gon-stock03-ops` 평일 `15:40` 장후 동기화 작업에서 에이전트의 다중 턴 `curl`·폴링·장후 마감 호출 루프를 단일 결정론 실행 1회로 압축하는 헬퍼입니다 (`krdn/gon-stock03#416` 정렬 반영).
+`gon-stock03-ops` 평일 `15:40` 장후 동기화 작업에서 에이전트의 다중 턴 `curl`·폴링·장후 마감 호출 루프를 단일 결정론 실행 1회로 압축하는 헬퍼입니다 (`krdn/gon-stock03#416` 장후 마감 정렬 및 `item:535` 코어 유니버스 확장·`-135일` 백필 + ETF PDF 훅 대응 반영).
 
 ### 10.1 CLI 사용법
 
 ```bash
-# 기본 로컬 4304 서버 대상 장후 시세·마스터 동기화 및 조건부 장후 마감 지표 기록 (상위 30종목)
-node ./src/post-close-sync.mjs --base-url http://127.0.0.1:4304 --limit 30
+# 기본 로컬 4304 서버 대상 장후 시세·마스터 동기화 및 조건부 장후 마감 지표 기록
+# (기본값: --limit 35, --max-wait-ms 180000 [3분], --poll-interval-ms 2000, --morning-timeout-ms 60000)
+node ./src/post-close-sync.mjs --base-url http://127.0.0.1:4304
 
-# 선택 옵션: KRX 비거래일 내부 사전 가드·대상 일자·타임아웃(기본 60000ms)·상태 파일 지정
-node ./src/post-close-sync.mjs --base-url http://127.0.0.1:4304 --limit 30 --check-krx-day --morning-timeout-ms 60000
+# 선택 옵션: 종목 상한·폴링 최대 대기 시간·KRX 비거래일 내부 사전 가드·장후 마감 타임아웃 지정
+node ./src/post-close-sync.mjs --base-url http://127.0.0.1:4304 --limit 35 --max-wait-ms 180000 --check-krx-day --morning-timeout-ms 60000
 ```
+
+#### 주요 CLI 옵션
+
+| 옵션 | 기본값 | 설명 및 검증 규약 |
+| --- | :---: | --- |
+| `--base-url <url>` | `http://127.0.0.1:4304` | 로컬 `gon-stock03` API 기본 주소 |
+| `--limit <n>` | `35` | `POST /api/data/sync` 종목 상한(`DEFAULT_SYNC_LIMIT = 35`). 명시적 `--limit <n>` 인자는 기존 범위 내에서 100% 하위 호환 |
+| `--max-wait-ms <ms>` | `180000` | 완료 폴링 클라이언트 최대 대기 시간(`DEFAULT_MAX_WAIT_MS = 180_000`, 3분). **`1000`~`1800000`ms 범위의 양의 정수**만 허용하며, 누락·형식 오류·범위 초과 시 HTTP 요청 없이 `INVALID_MAX_WAIT_MS` 오류 메시지와 종료 코드 `1`로 즉시 실패 |
+| `--poll-interval-ms <ms>` | `2000` | `GET /api/data/sync?limit=5` 폴링 간격 |
+| `--morning-timeout-ms <ms>` | `60000` | `GET /api/morning`·`POST /api/morning/close` 요청 타임아웃(`DEFAULT_MORNING_TIMEOUT_MS`) |
+| `--iso-date <YYYY-MM-DD>` | 당일 KST | 동기화 대상 기준 일자 (당일 외 지정 시 `POST /api/morning/close`는 `skipped_non_today`로 생략) |
+| `--state-file <path>` | `~/.orca/bots/gon-stock03-ops/memory/post-close-sync-state.json` | 연속 `4304_DOWN` 거래일 상태 파일 경로 (비밀값 미저장) |
+| `--check-krx-day` | `false` | KRX 확정 휴장일·주말 내부 사전 가드 활성화 (`--calendar-file`, `--holidays-file` 병행 가능) |
 
 ### 10.2 실행 시퀀스 및 안전·오류 처리 규약
 
@@ -502,7 +516,8 @@ node ./src/post-close-sync.mjs --base-url http://127.0.0.1:4304 --limit 30 --che
 2. `GET /api/state`로 로컬 4304 서버 기동 여부 및 `connection.configured`·`balance` 캐시 존재 확인 (미기동 시 자동 기동·DB 직접 접근 금지; 대용량 이벤트 목록을 감안해 별도 응답 상한 `MAX_STATE_RESPONSE_BYTES = 16 MiB` 적용, 초과 시 `4304_DOWN`이 아닌 `STATE_RESPONSE_TOO_LARGE`·`escalateToOrchestrator: true`·종료 코드 `1`).
 3. `4304_DOWN` 발생 시 상태 파일(`post-close-sync-state.json`)에 날짜만 기록하고 **단발(1거래일)은 `escalateToOrchestrator: false`**, **연속 2거래일 이상일 때만 `escalateToOrchestrator: true`** 반환.
 4. `configured === true`이고 `balance`가 비어 있을 때만 `POST /api/kis/check`를 1회 호출(`X-Workbench: local`, 계좌번호·잔고 금액은 절대 출력·저장하지 않음).
-5. `POST /api/data/sync` (`{ trigger: "post_close", limit, includeMaster: true }`) 호출 후 `GET /api/data/sync?limit=5`를 `active === null` 및 비-`running` 종료 상태까지 폴링해 최종 동기화 상태(`succeeded`/`skipped`/`partial`/`failed`)를 확정한다. 제한 시간(`maxWaitMs`) 초과 시 `SYNC_TIMEOUT`(`ok: false`, `escalateToOrchestrator: true`, CLI 종료 코드 `1`)으로 실패 처리한다.
+5. `POST /api/data/sync` (`{ trigger: "post_close", limit, includeMaster: true }`, 기본 `limit: 35`) 호출 후 `GET /api/data/sync?limit=5`를 `active === null` 및 비-`running` 종료 상태까지 폴링해 최종 동기화 상태(`succeeded`/`skipped`/`partial`/`failed`)를 확정한다. 제한 시간(`maxWaitMs`, 기본 `180_000ms`) 초과 시 `SYNC_TIMEOUT`(`ok: false`, `timeoutScope: "client_polling_only"`, `serverSyncMayStillBeRunning: true`, `escalateToOrchestrator: true`, CLI 종료 코드 `1`)으로 실패 처리한다.
+   - **서버 비동기 분리 계속 실행 주의**: `SYNC_TIMEOUT`은 **폴링 클라이언트의 대기만 타임아웃**된 것이며, 로컬 4304 서버에서 실행 중인 비동기 동기화 작업은 중단·취소되지 않고 **서버 백그라운드에서 계속 진행 중일 수 있다**. 후속 재실행(409 `COLLECTION_ACTIVE` 위험)이나 에스컬레이션 전 `GET /api/data/sync?limit=5`로 서버 측 실제 완료 여부를 확인한다.
 6. **장후 마감 지표 조건부 1회 정렬 (`krdn/gon-stock03#416`)**: `data/sync`가 `succeeded`로 완료된 직후, 대상 일자가 당일 KST(`isoDate === todayKst`)일 때만 `GET /api/morning?day=<YYYY-MM-DD>`를 조회한다(당일 외 `--iso-date` 지정 시 `skipped_non_today`로 생략, 응답 크기 상한 `1 MiB`).
    - `report !== null && (close === null || close.hold == null)`이고 `closeWarning?.canClose !== false`: `X-Workbench: local` + `Content-Type: application/json` 헤더로 `POST /api/morning/close` (`{ "id": report.id }`)를 **정확히 1회** 호출(`morningClose.status: "closed"`, 기본 타임아웃 `60_000ms`). 미완성 마감(`close.hold == null`)도 서버 정책과 동일하게 1회 재마감을 허용한다.
    - `report !== null && close !== null && close.hold != null`: 중복 호출 없이 멱등 스킵(`morningClose.status: "already_closed"`, `ok: true`, 종료 코드 `0`).
@@ -511,7 +526,7 @@ node ./src/post-close-sync.mjs --base-url http://127.0.0.1:4304 --limit 30 --che
    - `report.day !== isoDate`: 리포트 일자 불일치 시 안전 스킵(`morningClose.status: "morning_report_date_mismatch"`, `ok: true`).
    - `GET /api/morning` 또는 `POST /api/morning/close` 4xx/5xx·타임아웃·응답 상한 초과 실패 시: `syncOk: true` 및 기존 `syncStatus`를 보존한 채 `ok: false`, `status: "MORNING_CLOSE_FAILED"`, `escalateToOrchestrator: true`, 시크릿 마스킹(`sanitizeErrorText`)이 적용된 `morningClose` 구조화 진단(`status`, `httpStatus`, `reasonCode`, `reason`)을 반환하고 CLI 종료 코드 `1`로 종료.
    - 주문 승인(`/api/morning/approve`), 주문 발주, 이월 감시 기동, 전략 무장(`/api/autopilot/arm`) 경로는 절대 호출하지 않음.
-7. **주요 Export**: `runPostCloseSync(options?)`, `runMorningCloseCheck(params)`, `updateDownStreakState(stateFile, isoDate, isDown)`, `sanitizeErrorText(raw)`, `DEFAULT_MORNING_TIMEOUT_MS`, `MAX_RESPONSE_BYTES`, `MAX_STATE_RESPONSE_BYTES`.
+7. **주요 Export**: `runPostCloseSync(options?)`, `runMorningCloseCheck(params)`, `updateDownStreakState(stateFile, isoDate, isDown)`, `parseMaxWaitMsArg(rawValue)`, `parseCliArgs(args)`, `sanitizeErrorText(raw)`, `DEFAULT_SYNC_LIMIT`, `DEFAULT_MAX_WAIT_MS`, `MIN_MAX_WAIT_MS`, `MAX_MAX_WAIT_MS`, `DEFAULT_MORNING_TIMEOUT_MS`, `MAX_RESPONSE_BYTES`, `MAX_STATE_RESPONSE_BYTES`.
 
 ---
 
@@ -614,7 +629,7 @@ node ./src/context-hygiene.mjs mark-notified --report "$REPORT" --notified "$STA
 
 ---
 
-## 14. 전체 테스트 검증 (162종) 및 관련 문서
+## 14. 전체 테스트 검증 (165종) 및 관련 문서
 
 ```bash
 npm test

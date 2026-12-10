@@ -29,6 +29,10 @@ export const DEFAULT_STATE_FILE = path.join(
   ".orca/bots/gon-stock03-ops/memory/post-close-sync-state.json"
 );
 export const SCOPE_NOTICE = "우선 범위 수집 기준(범위 밖 미검증)";
+export const DEFAULT_SYNC_LIMIT = 35;
+export const DEFAULT_MAX_WAIT_MS = 180_000;
+export const MIN_MAX_WAIT_MS = 1_000;
+export const MAX_MAX_WAIT_MS = 1_800_000;
 export const DEFAULT_MORNING_TIMEOUT_MS = 60_000;
 export const MAX_RESPONSE_BYTES = 1024 * 1024;
 export const MAX_STATE_RESPONSE_BYTES = 16 * 1024 * 1024;
@@ -499,7 +503,9 @@ export async function runMorningCloseCheck({
  *   `report !== null && (close === null || close.hold == null)`이고 `closeWarning?.canClose !== false`이면
  *   `POST /api/morning/close`를 정확히 1회 호출한다.
  * - 당일 외 `--iso-date` 지정 시에는 `skipped_non_today`로 마감 호출을 생략한다.
- * - 폴링 제한 시간(`maxWaitMs`) 초과 시 `SYNC_TIMEOUT`(`ok: false`, `escalateToOrchestrator: true`, 종료 코드 `1`)으로 처리한다.
+ * - 기본 동기화 종목 상한은 `DEFAULT_SYNC_LIMIT = 35`, 기본 폴링 제한 시간은 `DEFAULT_MAX_WAIT_MS = 180_000`(3분)이다.
+ * - 폴링 제한 시간(`maxWaitMs`) 초과 시 `SYNC_TIMEOUT`(`ok: false`, `timeoutScope: "client_polling_only"`, `serverSyncMayStillBeRunning: true`, `escalateToOrchestrator: true`, 종료 코드 `1`)으로 처리한다.
+ *   이때 클라이언트 폴링 대기만 타임아웃되며 로컬 4304 서버의 비동기 동기화 작업은 중단되지 않고 서버 백그라운드에서 계속 진행 중일 수 있다.
  * - `data/sync`는 성공(`syncOk: true`)했으나 `GET /api/morning` 또는 `POST /api/morning/close`가 실패하면
  *   `ok: false`, `status: "MORNING_CLOSE_FAILED"`, `syncOk: true`, `syncStatus` 보존, `escalateToOrchestrator: true`를 반환하고
  *   CLI는 종료 코드 `1`로 종료한다.
@@ -528,9 +534,14 @@ export async function runPostCloseSync(options = {}) {
   const stateFile = options.stateFile ?? DEFAULT_STATE_FILE;
   const todayKst = getKstDate(options.now ?? new Date());
   const isoDate = options.isoDate ?? todayKst;
-  const limit = options.limit ?? 30;
+  const limit = options.limit ?? DEFAULT_SYNC_LIMIT;
   const pollIntervalMs = options.pollIntervalMs ?? 2000;
-  const maxWaitMs = options.maxWaitMs ?? 90000;
+  const maxWaitMs = options.maxWaitMs ?? DEFAULT_MAX_WAIT_MS;
+  if (typeof maxWaitMs !== "number" || !Number.isFinite(maxWaitMs) || maxWaitMs <= 0) {
+    const err = new Error("maxWaitMs는 0보다 큰 유한한 숫자(ms)여야 합니다.");
+    err.code = "INVALID_MAX_WAIT_MS";
+    throw err;
+  }
   const morningTimeoutMs = options.morningTimeoutMs ?? DEFAULT_MORNING_TIMEOUT_MS;
   const maxResponseBytes = options.maxResponseBytes ?? MAX_RESPONSE_BYTES;
   const stateMaxResponseBytes = options.stateMaxResponseBytes ?? MAX_STATE_RESPONSE_BYTES;
@@ -805,7 +816,9 @@ export async function runPostCloseSync(options = {}) {
         break;
       }
     }
-    await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) break;
+    await new Promise((resolve) => setTimeout(resolve, Math.min(pollIntervalMs, remainingMs)));
   }
 
   const timedOutPolling = !pollCompleted || latestRun?.status === "running";
@@ -855,7 +868,7 @@ export async function runPostCloseSync(options = {}) {
       reportId: null,
       reasonCode: timedOutPolling ? "SYNC_TIMEOUT" : latestRun?.reasonCode ?? null,
       reason: timedOutPolling
-        ? `시세 동기화 완료 대기 시간 초과(${maxWaitMs}ms)로 장후 마감 호출을 생략했습니다.`
+        ? `폴링 대기 시간 초과(${maxWaitMs}ms)로 장후 마감 호출을 생략했습니다(로컬 4304 서버의 비동기 동기화 작업은 중단되지 않고 서버 백그라운드에서 계속 진행 중일 수 있음).`
         : isSyncFailure
           ? `시세 동기화 실패(${syncStatus})로 장후 마감 호출을 생략했습니다.`
           : `시세 동기화 상태(${syncStatus})로 장후 마감 호출을 생략했습니다.`,
@@ -880,50 +893,120 @@ export async function runPostCloseSync(options = {}) {
     succeededSymbols: latestRun?.succeededSymbols ?? null,
     failedSymbols: latestRun?.failedSymbols ?? null,
     reasonCode: timedOutPolling ? "SYNC_TIMEOUT" : latestRun?.reasonCode ?? null,
+    ...(timedOutPolling
+      ? {
+          timeoutScope: "client_polling_only",
+          serverSyncMayStillBeRunning: true,
+          reason: `폴링 클라이언트 대기 시간 초과(${maxWaitMs}ms): 로컬 4304 서버의 비동기 동기화 작업은 중단되지 않고 서버 백그라운드에서 계속 진행 중일 수 있습니다. GET /api/data/sync?limit=5로 실제 완료 여부를 확인하세요.`,
+        }
+      : {}),
     morningClose,
     escalateToOrchestrator: !overallOk,
     scopeNotice: SCOPE_NOTICE,
   };
 }
 
-async function main() {
-  const args = process.argv.slice(2);
-  if (args.includes("-h") || args.includes("--help")) {
-    console.log(
-      "사용법: post-close-sync.mjs [--base-url http://127.0.0.1:4304] [--limit 30] [--iso-date YYYY-MM-DD] [--state-file <path>] [--poll-interval-ms 2000] [--morning-timeout-ms 60000] [--check-krx-day] [--calendar-file <path>] [--holidays-file <path>]"
+/**
+ * CLI `--max-wait-ms` 인자를 양의 정수(ms) 및 허용 범위(`MIN_MAX_WAIT_MS`~`MAX_MAX_WAIT_MS`)로 검증·파싱한다.
+ * @param {unknown} rawValue
+ * @returns {number}
+ */
+export function parseMaxWaitMsArg(rawValue) {
+  if (typeof rawValue !== "string" || rawValue.length === 0) {
+    const err = new Error(
+      `--max-wait-ms 값이 필요합니다(${MIN_MAX_WAIT_MS}~${MAX_MAX_WAIT_MS}ms 범위의 양의 정수).`
     );
-    return;
+    err.code = "INVALID_MAX_WAIT_MS";
+    throw err;
+  }
+  if (!/^\d+$/.test(rawValue)) {
+    const err = new Error(
+      `--max-wait-ms는 ${MIN_MAX_WAIT_MS}~${MAX_MAX_WAIT_MS}ms 범위의 양의 정수여야 합니다(입력: ${sanitizeErrorText(rawValue)}).`
+    );
+    err.code = "INVALID_MAX_WAIT_MS";
+    throw err;
+  }
+  const parsed = Number(rawValue);
+  if (!Number.isSafeInteger(parsed) || parsed < MIN_MAX_WAIT_MS || parsed > MAX_MAX_WAIT_MS) {
+    const err = new Error(
+      `--max-wait-ms는 ${MIN_MAX_WAIT_MS}~${MAX_MAX_WAIT_MS}ms 범위의 양의 정수여야 합니다(입력: ${sanitizeErrorText(rawValue)}).`
+    );
+    err.code = "INVALID_MAX_WAIT_MS";
+    throw err;
+  }
+  return parsed;
+}
+
+/**
+ * `post-close-sync.mjs` CLI 인자 배열을 파싱·검증한다.
+ * @param {string[]} args
+ */
+export function parseCliArgs(args) {
+  if (args.includes("-h") || args.includes("--help")) {
+    return { help: true };
   }
   let baseUrl;
   let limit;
   let isoDate;
   let stateFile;
   let pollIntervalMs;
+  let maxWaitMs;
   let morningTimeoutMs;
   let checkKrxTradingDay = false;
   let calendarPath;
   let holidaysPath;
   for (let i = 0; i < args.length; i += 1) {
-    if (args[i] === "--base-url") baseUrl = args[++i];
-    else if (args[i] === "--limit") limit = Number(args[++i] || 30);
-    else if (args[i] === "--iso-date") isoDate = args[++i];
-    else if (args[i] === "--state-file") stateFile = args[++i];
-    else if (args[i] === "--poll-interval-ms") pollIntervalMs = Number(args[++i] || 2000);
-    else if (args[i] === "--morning-timeout-ms") morningTimeoutMs = Number(args[++i] || DEFAULT_MORNING_TIMEOUT_MS);
-    else if (args[i] === "--check-krx-day") checkKrxTradingDay = true;
-    else if (args[i] === "--calendar-file") calendarPath = args[++i];
-    else if (args[i] === "--holidays-file") holidaysPath = args[++i];
+    const arg = args[i];
+    if (arg === "--base-url") baseUrl = args[++i];
+    else if (arg === "--limit") limit = Number(args[++i] || DEFAULT_SYNC_LIMIT);
+    else if (arg.startsWith("--limit=")) limit = Number(arg.slice("--limit=".length) || DEFAULT_SYNC_LIMIT);
+    else if (arg === "--iso-date") isoDate = args[++i];
+    else if (arg === "--state-file") stateFile = args[++i];
+    else if (arg === "--poll-interval-ms") pollIntervalMs = Number(args[++i] || 2000);
+    else if (arg === "--max-wait-ms") {
+      const raw = i + 1 < args.length ? args[++i] : undefined;
+      maxWaitMs = parseMaxWaitMsArg(raw);
+    } else if (arg.startsWith("--max-wait-ms=")) {
+      maxWaitMs = parseMaxWaitMsArg(arg.slice("--max-wait-ms=".length));
+    } else if (arg === "--morning-timeout-ms") morningTimeoutMs = Number(args[++i] || DEFAULT_MORNING_TIMEOUT_MS);
+    else if (arg === "--check-krx-day") checkKrxTradingDay = true;
+    else if (arg === "--calendar-file") calendarPath = args[++i];
+    else if (arg === "--holidays-file") holidaysPath = args[++i];
   }
-  const result = await runPostCloseSync({
+  return {
+    help: false,
     baseUrl,
     limit,
     isoDate,
     stateFile,
     pollIntervalMs,
+    maxWaitMs,
     morningTimeoutMs,
     checkKrxTradingDay,
     calendarPath,
     holidaysPath,
+  };
+}
+
+async function main() {
+  const parsed = parseCliArgs(process.argv.slice(2));
+  if (parsed.help) {
+    console.log(
+      `사용법: post-close-sync.mjs [--base-url http://127.0.0.1:4304] [--limit ${DEFAULT_SYNC_LIMIT}] [--iso-date YYYY-MM-DD] [--state-file <path>] [--poll-interval-ms 2000] [--max-wait-ms ${DEFAULT_MAX_WAIT_MS}] [--morning-timeout-ms ${DEFAULT_MORNING_TIMEOUT_MS}] [--check-krx-day] [--calendar-file <path>] [--holidays-file <path>]`
+    );
+    return;
+  }
+  const result = await runPostCloseSync({
+    baseUrl: parsed.baseUrl,
+    limit: parsed.limit,
+    isoDate: parsed.isoDate,
+    stateFile: parsed.stateFile,
+    pollIntervalMs: parsed.pollIntervalMs,
+    maxWaitMs: parsed.maxWaitMs,
+    morningTimeoutMs: parsed.morningTimeoutMs,
+    checkKrxTradingDay: parsed.checkKrxTradingDay,
+    calendarPath: parsed.calendarPath,
+    holidaysPath: parsed.holidaysPath,
   });
   console.log(JSON.stringify(result));
   if (!result.ok && result.status !== "4304_DOWN") {
@@ -937,13 +1020,22 @@ const isDirectRun =
 
 if (isDirectRun) {
   main().catch((err) => {
+    const status =
+      err && typeof err === "object" && typeof err.code === "string" && err.code.startsWith("INVALID_")
+        ? err.code
+        : "UNEXPECTED_ERROR";
+    const reason = sanitizeErrorText(err instanceof Error ? err.message : String(err));
+    if (status !== "UNEXPECTED_ERROR") {
+      console.error(reason);
+    }
     console.log(
       JSON.stringify({
         ok: false,
-        status: "UNEXPECTED_ERROR",
+        status,
+        reasonCode: status,
         escalateToOrchestrator: true,
         scopeNotice: SCOPE_NOTICE,
-        reason: sanitizeErrorText(err instanceof Error ? err.message : String(err)),
+        reason,
       })
     );
     process.exitCode = 1;
