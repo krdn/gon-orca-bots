@@ -194,6 +194,7 @@ test("install-3. 격리된 타 계정 HOME 환경변수 하위 프로세스에�
       model: "claude-opus-5-5",
       effort: "high",
       timeoutMs: 600000,
+      cliArgs: ["--model", "claude-opus-5-5", "--effort", "high"],
     });
     assert.deepEqual(stockJson.decision.secondaryReviewWorker, {
       agent: "antigravity",
@@ -246,6 +247,7 @@ test("install-3. 격리된 타 계정 HOME 환경변수 하위 프로세스에�
       model: "claude-sonnet-5-5",
       effort: "high",
       timeoutMs: 600000,
+      cliArgs: ["--model", "claude-sonnet-5-5", "--effort", "high"],
     });
     assert.deepEqual(devJson.decision.secondaryReviewWorker, {
       agent: "antigravity",

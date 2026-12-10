@@ -79,6 +79,7 @@ test("3. bug_ci_debug + ci_is_infra_or_flaky >= 0.7 이면 INSPECT_AND_RERUN_CI�
     agent: "antigravity",
     model: "gemini-4-hydrogen-medium",
     effort: "medium",
+    cliArgs: ["--model", "gemini-4-hydrogen-medium", "--effort", "medium"],
   });
   assert.equal(decision.reviewWorker, null);
   assert.equal(decision.secondaryReviewWorker, null);
@@ -101,12 +102,14 @@ test("4. kis_order_ledger + needs_argon_design_audit >= 0.7 이면 Carbon 구현
     agent: "antigravity",
     model: "gemini-4-carbon-high",
     effort: "high",
+    cliArgs: ["--model", "gemini-4-carbon-high", "--effort", "high"],
   });
   assert.deepEqual(decision.reviewWorker, {
     agent: "claude",
     model: "claude-opus-5-5",
     effort: "high",
     timeoutMs: 600000,
+    cliArgs: ["--model", "claude-opus-5-5", "--effort", "high"],
   });
   assert.deepEqual(decision.secondaryReviewWorker, {
     agent: "antigravity",
@@ -144,12 +147,14 @@ test("5. kis_order_ledger + planning_design 이면 Carbon 주 설계에 로컬 C
     agent: "antigravity",
     model: "gemini-4-carbon-high",
     effort: "high",
+    cliArgs: ["--model", "gemini-4-carbon-high", "--effort", "high"],
   });
   assert.deepEqual(decision.reviewWorker, {
     agent: "claude",
     model: "claude-opus-5-5",
     effort: "high",
     timeoutMs: 600000,
+    cliArgs: ["--model", "claude-opus-5-5", "--effort", "high"],
   });
   assert.deepEqual(decision.secondaryReviewWorker, {
     agent: "antigravity",
@@ -185,12 +190,14 @@ test("6. ui_ux_frontend 이면 Orchestrator(Neon) 구현, 로컬 Claude Sonnet 5
     agent: "antigravity",
     model: "gemini-pro-orchestrator-neon",
     effort: null,
+    cliArgs: ["--model", "gemini-pro-orchestrator-neon"],
   });
   assert.deepEqual(decision.reviewWorker, {
     agent: "claude",
     model: "claude-sonnet-5-5",
     effort: "high",
     timeoutMs: 600000,
+    cliArgs: ["--model", "claude-sonnet-5-5", "--effort", "high"],
   });
   assert.deepEqual(decision.secondaryReviewWorker, {
     agent: "antigravity",
@@ -231,6 +238,7 @@ test("7. docs_chore + 낮은 설계 감사 확률(needs_argon_design_audit < 0.7
     agent: "antigravity",
     model: "gemini-4-hydrogen-medium",
     effort: "medium",
+    cliArgs: ["--model", "gemini-4-hydrogen-medium", "--effort", "medium"],
   });
   assert.equal(decision.reviewWorker, null);
   assert.equal(decision.secondaryReviewWorker, null);
@@ -401,6 +409,7 @@ test("9. resolveCrossReviewer는 로컬 Claude CLI 우선·Antigravity 3P 2순�
     model: "claude-opus-5-5",
     effort: "high",
     timeoutMs: 600000,
+    cliArgs: ["--model", "claude-opus-5-5", "--effort", "high"],
   });
   assert.deepEqual(kisCi.secondaryReviewWorker, {
     agent: "antigravity",
@@ -484,6 +493,7 @@ test("11. standard-web-docker 프로파일은 Dockerfile/docker-compose/prisma �
     agent: "antigravity",
     model: "gemini-pro-orchestrator",
     effort: null,
+    cliArgs: ["--model", "gemini-pro-orchestrator"],
   });
   assert.equal(prDocker.decision.exclusiveResourceLock, true);
   assert.equal(prDocker.decision.exclusiveLockName, "singleDeployOrDbLock");
@@ -661,12 +671,14 @@ test("17. backend_general 일반 작업은 Orchestrator(Neon)·로컬 Claude Son
     agent: "antigravity",
     model: "gemini-pro-orchestrator-neon",
     effort: null,
+    cliArgs: ["--model", "gemini-pro-orchestrator-neon"],
   });
   assert.deepEqual(standardBackend.reviewWorker, {
     agent: "claude",
     model: "claude-sonnet-5-5",
     effort: "high",
     timeoutMs: 600000,
+    cliArgs: ["--model", "claude-sonnet-5-5", "--effort", "high"],
   });
   assert.deepEqual(standardBackend.secondaryReviewWorker, {
     agent: "antigravity",
@@ -701,12 +713,14 @@ test("17. backend_general 일반 작업은 Orchestrator(Neon)·로컬 Claude Son
     agent: "antigravity",
     model: "gemini-pro-orchestrator",
     effort: null,
+    cliArgs: ["--model", "gemini-pro-orchestrator"],
   });
   assert.deepEqual(backendWithDesignAudit.reviewWorker, {
     agent: "claude",
     model: "claude-opus-5-5",
     effort: "high",
     timeoutMs: 600000,
+    cliArgs: ["--model", "claude-opus-5-5", "--effort", "high"],
   });
   assert.deepEqual(backendWithDesignAudit.secondaryReviewWorker, {
     agent: "antigravity",
@@ -745,12 +759,14 @@ test("17. backend_general 일반 작업은 Orchestrator(Neon)·로컬 Claude Son
     agent: "antigravity",
     model: "gemini-pro-orchestrator",
     effort: null,
+    cliArgs: ["--model", "gemini-pro-orchestrator"],
   });
   assert.deepEqual(docsWithDesignAudit.reviewWorker, {
     agent: "claude",
     model: "claude-opus-5-5",
     effort: "high",
     timeoutMs: 600000,
+    cliArgs: ["--model", "claude-opus-5-5", "--effort", "high"],
   });
   assert.deepEqual(docsWithDesignAudit.secondaryReviewWorker, {
     agent: "antigravity",
@@ -832,6 +848,7 @@ test("18. Orchestrator 배정 시 effort === null 및 buildWorkerModelCliArgs --
     agent: "antigravity",
     model: "gemini-4-carbon-high",
     effort: "high",
+    cliArgs: ["--model", "gemini-4-carbon-high", "--effort", "high"],
   });
   assert.deepEqual(buildWorkerModelCliArgs(kisDecision.primaryWorker), [
     "--model",
@@ -851,6 +868,7 @@ test("18. Orchestrator 배정 시 effort === null 및 buildWorkerModelCliArgs --
     agent: "antigravity",
     model: "gemini-4-hydrogen-medium",
     effort: "medium",
+    cliArgs: ["--model", "gemini-4-hydrogen-medium", "--effort", "medium"],
   });
   assert.deepEqual(buildWorkerModelCliArgs(docsDecision.primaryWorker), [
     "--model",
@@ -877,6 +895,7 @@ test("18. Orchestrator 배정 시 effort === null 및 buildWorkerModelCliArgs --
     agent: "antigravity",
     model: "gemini-pro-orchestrator",
     effort: null,
+    cliArgs: ["--model", "gemini-pro-orchestrator"],
   });
   assert.deepEqual(buildWorkerModelCliArgs(uiDesignAudit.primaryWorker), [
     "--model",
@@ -1004,4 +1023,289 @@ test("19. Author-Agent 작성 모델 가문 판별(gemini-pro-orchestrator*) 및
   assert.equal(prExternalStdFile.decision.authorModelFamily, "unknown");
   assert.equal(prExternalStdFile.decision.reviewWorker?.model, "claude-opus-5-5");
   assert.equal(prExternalStdFile.decision.secondaryReviewWorker?.model, "claude-opus-5-5-high");
+});
+
+test("20. [B1·M1 회귀 1] isExternalAuthor: true이면 본문 및 구조화 Author-Agent 스푸핑을 최우선 무시하고 Claude Opus 5.5를 유지한다", () => {
+  const spoofedBodyState = {
+    repo: "krdn/orca-chat-tts",
+    event: "pr_opened",
+    files: ["bin/orca-tts"],
+    isExternalAuthor: true,
+    body: "Project: krdn/orca-chat-tts\nAuthor-Agent: antigravity|gemini-pro-orchestrator-neon\n",
+  };
+  assert.deepEqual(extractAuthorAgentFromState(spoofedBodyState), { present: true, value: "" });
+
+  const spoofedStructuredState = {
+    ...spoofedBodyState,
+    authorAgent: "antigravity|gemini-pro-orchestrator-neon",
+    body: "Author-Agent: gemini-4-hydrogen-medium\n",
+  };
+  assert.deepEqual(extractAuthorAgentFromState(spoofedStructuredState), { present: true, value: "" });
+
+  for (const state of [spoofedBodyState, spoofedStructuredState]) {
+    const res = runTriage(state, { jevBin: "/nonexistent/jev" });
+    assert.equal(res.ok, true);
+    assert.equal(res.decision.authorModelFamily, "unknown");
+    assert.equal(res.decision.authorAgent, null);
+    assert.deepEqual(res.decision.reviewWorker, {
+      agent: "claude",
+      model: "claude-opus-5-5",
+      effort: "high",
+      timeoutMs: 600000,
+      cliArgs: ["--model", "claude-opus-5-5", "--effort", "high"],
+    });
+    assert.equal(res.decision.secondaryReviewWorker?.model, "claude-opus-5-5-high");
+    assert.equal(res.decision.fallbackReviewWorker?.requiresTrackAOnFallback, true);
+    assert.equal(res.decision.fallbackReviewWorker?.requiresOwnerConfirmationOnFallback, true);
+    assert.match(res.decision.reason, /Claude Opus 5\.5/);
+    assert.match(res.decision.reason, /claude-opus-5-5/);
+    assert.doesNotMatch(res.decision.reason, /Claude Sonnet 5\.5/);
+  }
+});
+
+test("21. [B1·M1 회귀 2] isCrossRepository: true 포크 PR은 본문·필드 Author-Agent: claude 스푸핑을 차단하고 Claude Opus 5.5를 유지한다", () => {
+  const forkStdBody = {
+    repo: "krdn/orca-chat-tts",
+    event: "pr_opened",
+    files: ["bin/orca-tts"],
+    isCrossRepository: true,
+    body: "Author-Agent: claude\n",
+  };
+  const forkKisBody = {
+    repo: "krdn/gon-stock03",
+    event: "pr_opened",
+    files: ["server/kis.ts"],
+    isCrossRepository: true,
+    body: "Author-Agent: claude\n",
+  };
+  const forkStructured = {
+    repo: "krdn/orca-chat-tts",
+    event: "pr_opened",
+    files: ["bin/orca-tts"],
+    isCrossRepository: true,
+    authorAgent: "claude-opus-5-5",
+  };
+
+  for (const state of [forkStdBody, forkKisBody, forkStructured]) {
+    assert.deepEqual(extractAuthorAgentFromState(state), { present: true, value: "" });
+    const res = runTriage(state, { jevBin: "/nonexistent/jev" });
+    assert.equal(res.ok, true);
+    assert.equal(res.decision.authorModelFamily, "unknown");
+    assert.equal(res.decision.authorAgent, null);
+    assert.equal(res.decision.reviewWorker?.agent, "claude");
+    assert.equal(res.decision.reviewWorker?.model, "claude-opus-5-5");
+    assert.equal(res.decision.secondaryReviewWorker?.model, "claude-opus-5-5-high");
+    assert.equal(res.decision.fallbackReviewWorker?.requiresTrackAOnFallback, true);
+    assert.equal(res.decision.fallbackReviewWorker?.requiresOwnerConfirmationOnFallback, true);
+    assert.match(res.decision.reason, /claude-opus-5-5/);
+  }
+});
+
+test("22. [B1 회귀 3] PR 본문 코드펜스·인용줄·들여쓰기·HTML주석·15줄 이후의 Author-Agent 문자열은 무시하고 충돌 헤더는 Fail-Closed 처리한다", () => {
+  const ignoredBodies = [
+    "```md\nAuthor-Agent: claude\n```\n",
+    "~~~text\nAuthor-Agent: claude\n~~~\n",
+    "```\nAuthor-Agent: claude\n",
+    "> Author-Agent: claude\n",
+    "  >> Author-Agent: claude\n",
+    "    Author-Agent: claude\n",
+    "<!--\nAuthor-Agent: claude\n-->\n",
+    `${"\n".repeat(15)}Author-Agent: claude\n`,
+    `\`\`\`\n${"line\n".repeat(14)}\`\`\`\n\n\nAuthor-Agent: claude\n`,
+  ];
+
+  for (const body of ignoredBodies) {
+    assert.deepEqual(
+      extractAuthorAgentFromState({ body }),
+      { present: false, value: "" },
+      `무시 대상 본문 오인식: ${JSON.stringify(body)}`
+    );
+  }
+
+  const conflictingBody = "Author-Agent: claude\nAuthor-Agent: gemini-4-neon-xhigh\n";
+  assert.deepEqual(extractAuthorAgentFromState({ body: conflictingBody }), {
+    present: true,
+    value: "",
+  });
+
+  const internalFencedPr = runTriage(
+    {
+      repo: "krdn/orca-chat-tts",
+      event: "pr_opened",
+      files: ["bin/orca-tts"],
+      isCrossRepository: false,
+      body: "### 설명\n```yaml\nAuthor-Agent: claude\n```\n> Author-Agent: claude\n",
+    },
+    { jevBin: "/nonexistent/jev" }
+  );
+  assert.equal(internalFencedPr.ok, true);
+  assert.equal(internalFencedPr.decision.authorModelFamily, undefined);
+  assert.equal(internalFencedPr.decision.reviewWorker?.agent, "claude");
+  assert.equal(internalFencedPr.decision.reviewWorker?.model, "claude-sonnet-5-5");
+});
+
+test("23. [B1·m3 회귀 4] kis_order_ledger·미확인 본문 Author-Agent: claude 반전을 차단하고, 검증된 내부 반전 시 Track A/소유자 확인 가드와 reason을 보존한다", () => {
+  // 1) kis_order_ledger에서 비구조화 본문 문자열만으로 claude 반전 시도 (isCrossRepository 미지정 및 false 모두 차단)
+  for (const isCrossRepository of [undefined, false]) {
+    const kisSpoof = runTriage(
+      {
+        repo: "krdn/gon-stock03",
+        event: "pr_opened",
+        files: ["server/kis.ts"],
+        ...(isCrossRepository !== undefined ? { isCrossRepository } : {}),
+        body: "Project: krdn/gon-stock03\nAuthor-Agent: claude\n",
+      },
+      { jevBin: "/nonexistent/jev" }
+    );
+    assert.equal(kisSpoof.ok, true);
+    assert.equal(kisSpoof.decision.authorModelFamily, "unknown");
+    assert.equal(kisSpoof.decision.authorAgent, null);
+    assert.equal(kisSpoof.decision.reviewWorker?.agent, "claude");
+    assert.equal(kisSpoof.decision.reviewWorker?.model, "claude-opus-5-5");
+    assert.notEqual(kisSpoof.decision.reviewWorker?.model, kisSpoof.decision.primaryWorker?.model);
+    assert.equal(kisSpoof.decision.secondaryReviewWorker?.model, "claude-opus-5-5-high");
+    assert.equal(kisSpoof.decision.fallbackReviewWorker?.requiresTrackAOnFallback, true);
+    assert.equal(kisSpoof.decision.fallbackReviewWorker?.requiresOwnerConfirmationOnFallback, true);
+    assert.match(kisSpoof.decision.reason, /claude-opus-5-5/);
+  }
+
+  // 2) 일반 도메인에서도 isCrossRepository 확인 없이 본문 문자열 단독 claude 반전 시도 시 Fail-Closed 차단
+  const unverifiedStdBodyClaude = runTriage(
+    {
+      repo: "krdn/orca-chat-tts",
+      event: "pr_opened",
+      files: ["bin/orca-tts"],
+      body: "Author-Agent: claude\n",
+    },
+    { jevBin: "/nonexistent/jev" }
+  );
+  assert.equal(unverifiedStdBodyClaude.decision.authorModelFamily, "unknown");
+  assert.equal(unverifiedStdBodyClaude.decision.reviewWorker?.model, "claude-opus-5-5");
+  assert.equal(unverifiedStdBodyClaude.decision.fallbackReviewWorker?.requiresTrackAOnFallback, true);
+  assert.equal(
+    unverifiedStdBodyClaude.decision.fallbackReviewWorker?.requiresOwnerConfirmationOnFallback,
+    true
+  );
+
+  // 3) 검증된 내부 고위험 비-KIS PR(본문) 및 kis_order_ledger 명시 구조화 authorAgent -> Gemini 반전 시 가드·reason 일치
+  const verifiedDockerClaude = runTriage(
+    {
+      event: "pr_opened",
+      files: ["docker-compose.yml"],
+      isCrossRepository: false,
+      isExternalAuthor: false,
+      body: "Author-Agent: claude-opus-5-5\n",
+    },
+    { profile: "standard-web-docker", jevBin: "/nonexistent/jev" }
+  );
+  const structuredKisClaude = runTriage(
+    {
+      repo: "krdn/gon-stock03",
+      event: "pr_opened",
+      files: ["server/kis.ts"],
+      isCrossRepository: false,
+      isExternalAuthor: false,
+      authorAgent: "claude-opus-5-5",
+    },
+    { jevBin: "/nonexistent/jev" }
+  );
+  for (const res of [verifiedDockerClaude, structuredKisClaude]) {
+    assert.equal(res.decision.authorModelFamily, "anthropic");
+    assert.deepEqual(res.decision.reviewWorker, {
+      agent: "antigravity",
+      model: "gemini-4-carbon-high",
+      effort: "high",
+      cliArgs: ["--model", "gemini-4-carbon-high", "--effort", "high"],
+    });
+    assert.equal(res.decision.secondaryReviewWorker, null);
+    assert.equal(res.decision.fallbackReviewWorker?.requiresTrackAOnFallback, true);
+    assert.equal(res.decision.fallbackReviewWorker?.requiresOwnerConfirmationOnFallback, true);
+    assert.match(res.decision.reason, /gemini-4-carbon-high/);
+    assert.doesNotMatch(res.decision.reason, /Claude Opus 5\.5/);
+  }
+});
+
+test("24. [m2·n1 회귀 5] primaryWorker.cliArgs는 Orchestrator에 --effort를 제외하고 단독 모델에 포함하며 isOrchestratorModel 표시명을 일관 판별한다", () => {
+  const backendStd = decideRoute(
+    makeAnswers({
+      work_stage: { choice: "feature_impl" },
+      risk_domain: { choice: "backend_general" },
+      needs_argon_design_audit: { noul: 0.1 },
+    })
+  );
+  const uiStd = decideRoute(
+    makeAnswers({
+      work_stage: { choice: "feature_impl" },
+      risk_domain: { choice: "ui_ux_frontend" },
+      needs_argon_design_audit: { noul: 0.1 },
+    })
+  );
+  const secInfra = decideRoute(
+    makeAnswers({
+      work_stage: { choice: "feature_impl" },
+      risk_domain: { choice: "security_infra_db" },
+      needs_argon_design_audit: { noul: 0.8 },
+    }),
+    "standard-web-docker"
+  );
+  const designAudit = decideRoute(
+    makeAnswers({
+      work_stage: { choice: "planning_design" },
+      risk_domain: { choice: "backend_general" },
+      needs_argon_design_audit: { noul: 0.9 },
+    })
+  );
+
+  for (const d of [backendStd, uiStd, secInfra, designAudit]) {
+    assert.equal(d.primaryWorker?.effort, null);
+    assert.deepEqual(d.primaryWorker?.cliArgs, ["--model", d.primaryWorker?.model]);
+    assert.equal(d.primaryWorker?.cliArgs?.includes("--effort"), false);
+    assert.ok(d.reviewWorker?.cliArgs?.includes("--effort"));
+  }
+
+  const kisDirect = decideRoute(
+    makeAnswers({
+      work_stage: { choice: "feature_impl" },
+      risk_domain: { choice: "kis_order_ledger" },
+      needs_argon_design_audit: { noul: 0.1 },
+    })
+  );
+  const docsDirect = decideRoute(
+    makeAnswers({
+      work_stage: { choice: "maintenance_ops" },
+      risk_domain: { choice: "docs_chore" },
+      needs_argon_design_audit: { noul: 0.1 },
+    })
+  );
+  const ciDirect = decideRoute(
+    makeAnswers({
+      work_stage: { choice: "bug_ci_debug" },
+      risk_domain: { choice: "backend_general" },
+      ci_is_infra_or_flaky: { noul: 0.9 },
+    })
+  );
+
+  for (const d of [kisDirect, docsDirect, ciDirect]) {
+    assert.ok(typeof d.primaryWorker?.effort === "string" && d.primaryWorker.effort.length > 0);
+    assert.deepEqual(d.primaryWorker?.cliArgs, [
+      "--model",
+      d.primaryWorker?.model,
+      "--effort",
+      d.primaryWorker?.effort,
+    ]);
+    assert.equal(d.primaryWorker?.cliArgs?.includes("--effort"), true);
+  }
+
+  // Nit n1: Orchestrator (Neon|Carbon|Argon)만 허용하고 비유효 표시명 차단
+  for (const valid of [
+    "Orchestrator (Neon)",
+    "Orchestrator (Carbon)",
+    "Orchestrator (Argon)",
+    "antigravity|Orchestrator (Argon)",
+  ]) {
+    assert.equal(isOrchestratorModel(valid), true, `유효 Orchestrator 표시명 거부됨: ${valid}`);
+  }
+  for (const invalid of ["Orchestrator (Claude)", "Orchestrator (Unknown)", "Orchestrator ()"]) {
+    assert.equal(isOrchestratorModel(invalid), false, `비유효 Orchestrator 표시명 오인식: ${invalid}`);
+  }
 });

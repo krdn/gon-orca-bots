@@ -774,7 +774,7 @@ function readChoiceValue(answers, key, validSet) {
 }
 
 /**
- * Antigravity `Orchestrator` 이원화 모델(`gemini-pro-orchestrator*`, `Orchestrator (Neon/Carbon)`) 여부를 판정한다.
+ * Antigravity `Orchestrator` 이원화 모델(`gemini-pro-orchestrator*`, `Orchestrator (Neon/Carbon/Argon)`) 여부를 판정한다.
  * 공식 명세상 `Orchestrator` 계열은 `--effort` 플래그 조정을 지원하지 않으므로 반드시 `--effort`를 생략해야 한다.
  *
  * @param {unknown} modelId
@@ -792,7 +792,7 @@ export function isOrchestratorModel(modelId) {
   const modelPart = (pipeIdx >= 0 ? stripped.slice(pipeIdx + 1) : stripped).trim();
   return (
     /^gemini-pro-orchestrator(?:-[a-z0-9-]+)?$/i.test(modelPart) ||
-    /^orchestrator\s*\([^)]+\)$/i.test(modelPart)
+    /^orchestrator\s*\(\s*(?:neon|carbon|argon)\s*\)$/i.test(modelPart)
   );
 }
 
@@ -845,6 +845,160 @@ export function detectAuthorModelFamily(actualModelOrFamily) {
   return "unknown";
 }
 
+/** PR 본문 상단 메타데이터 헤더에서 `Author-Agent`를 허용할 최대 줄 수 */
+const PR_BODY_HEADER_MAX_LINES = 15;
+
+/**
+ * PR 본문 마크다운에서 코드펜스·인용줄·HTML 주석을 줄 번호 보존 상태로 제거한 뒤
+ * 상단 15줄 메타데이터 구간의 `Author-Agent:` 행만 안전하게 파싱한다.
+ *
+ * @param {string} rawBody
+ * @returns {{ found: boolean, value: string }}
+ */
+function extractAuthorAgentFromPrBody(rawBody) {
+  const normalized = rawBody.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const lines = normalized.split("\n");
+  /** @type {string[]} */
+  const cleanedLines = [];
+  let inFence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
+
+  for (const line of lines) {
+    if (inFence) {
+      const closeRe = new RegExp(`^\\s*${fenceChar === "`" ? "`" : "~"}{${fenceLen},}\\s*$`);
+      if (closeRe.test(line)) {
+        inFence = false;
+        fenceChar = "";
+        fenceLen = 0;
+      }
+      cleanedLines.push("");
+      continue;
+    }
+
+    if (/^\s*>/.test(line)) {
+      cleanedLines.push("");
+      continue;
+    }
+
+    const fenceMatch = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fenceMatch) {
+      const fc = fenceMatch[1][0];
+      const fl = fenceMatch[1].length;
+      const rest = fenceMatch[2];
+      if (fc === "`" && !rest.includes("`")) {
+        inFence = true;
+        fenceChar = fc;
+        fenceLen = fl;
+      } else if (fc === "~" && !new RegExp(`~{${fl},}`).test(rest)) {
+        inFence = true;
+        fenceChar = fc;
+        fenceLen = fl;
+      }
+      cleanedLines.push("");
+      continue;
+    }
+
+    cleanedLines.push(line);
+  }
+
+  const withoutComments = cleanedLines
+    .join("\n")
+    .replace(/<!--[\s\S]*?(?:-->|$)/g, (match) => match.replace(/[^\n]/g, ""));
+  const headerLines = withoutComments.split("\n").slice(0, PR_BODY_HEADER_MAX_LINES);
+
+  /** @type {string[]} */
+  const matches = [];
+  for (const line of headerLines) {
+    const match = /^Author-Agent\s*:\s*([^\r\n]+)$/i.exec(line);
+    if (match) {
+      matches.push(match[1].trim());
+    }
+  }
+
+  if (matches.length === 0) {
+    return { found: false, value: "" };
+  }
+  const uniqueNormalized = new Set(matches.map((item) => item.toLowerCase()));
+  if (uniqueNormalized.size > 1) {
+    // 서로 다른 Author-Agent 헤더가 복수 존재하면 Fail-Closed로 unknown 승격
+    return { found: true, value: "" };
+  }
+  return { found: true, value: matches[0] };
+}
+
+/**
+ * 트리아지 입력 상태 객체에서 PR `Author-Agent` 메타데이터와 신뢰 경계를 함께 추출한다.
+ * `isCrossRepository === true` 또는 `isExternalAuthor === true`인 경우 어떤 필드·본문 값도 신뢰하지 않고
+ * 최우선으로 비신뢰 외부(`""` -> `"unknown"`)로 고정한다.
+ *
+ * @param {unknown} inputState
+ * @returns {{
+ *   present: boolean,
+ *   value: string,
+ *   source: "none" | "untrusted_external" | "structured" | "body",
+ *   untrustedExternal: boolean,
+ *   verifiedInternal: boolean,
+ * }}
+ */
+function inspectAuthorAgentState(inputState) {
+  if (!inputState || typeof inputState !== "object" || Array.isArray(inputState)) {
+    return {
+      present: false,
+      value: "",
+      source: "none",
+      untrustedExternal: false,
+      verifiedInternal: false,
+    };
+  }
+  const rec = /** @type {Record<string, unknown>} */ (inputState);
+  if (rec.isCrossRepository === true || rec.isExternalAuthor === true) {
+    return {
+      present: true,
+      value: "",
+      source: "untrusted_external",
+      untrustedExternal: true,
+      verifiedInternal: false,
+    };
+  }
+
+  const verifiedInternal = rec.isCrossRepository === false && rec.isExternalAuthor !== true;
+
+  for (const key of ["authorAgent", "author_agent", "Author-Agent"]) {
+    if (Object.prototype.hasOwnProperty.call(rec, key)) {
+      const val = rec[key];
+      return {
+        present: true,
+        value: val === null || val === undefined ? "" : String(val).trim(),
+        source: "structured",
+        untrustedExternal: false,
+        verifiedInternal,
+      };
+    }
+  }
+  for (const bodyKey of ["body", "prBody"]) {
+    if (typeof rec[bodyKey] === "string") {
+      const parsed = extractAuthorAgentFromPrBody(rec[bodyKey]);
+      if (parsed.found) {
+        return {
+          present: true,
+          value: parsed.value,
+          source: "body",
+          untrustedExternal: false,
+          verifiedInternal,
+        };
+      }
+    }
+  }
+  return {
+    present: false,
+    value: "",
+    source: "none",
+    untrustedExternal: false,
+    verifiedInternal,
+  };
+}
+
 /**
  * 트리아지 입력 상태 객체에서 PR `Author-Agent` 작성 모델 메타데이터를 추출한다.
  *
@@ -852,28 +1006,8 @@ export function detectAuthorModelFamily(actualModelOrFamily) {
  * @returns {{ present: boolean, value: string }}
  */
 export function extractAuthorAgentFromState(inputState) {
-  if (!inputState || typeof inputState !== "object" || Array.isArray(inputState)) {
-    return { present: false, value: "" };
-  }
-  const rec = /** @type {Record<string, unknown>} */ (inputState);
-  for (const key of ["authorAgent", "author_agent", "Author-Agent"]) {
-    if (Object.prototype.hasOwnProperty.call(rec, key)) {
-      const val = rec[key];
-      return { present: true, value: val === null || val === undefined ? "" : String(val).trim() };
-    }
-  }
-  for (const bodyKey of ["body", "prBody"]) {
-    if (typeof rec[bodyKey] === "string") {
-      const match = /^\s*Author-Agent\s*:\s*(.+)$/im.exec(rec[bodyKey]);
-      if (match) {
-        return { present: true, value: match[1].trim() };
-      }
-    }
-  }
-  if (rec.isExternalAuthor === true) {
-    return { present: true, value: "" };
-  }
-  return { present: false, value: "" };
+  const inspected = inspectAuthorAgentState(inputState);
+  return { present: inspected.present, value: inspected.value };
 }
 
 /**
@@ -989,8 +1123,8 @@ export function resolveCrossReviewer(actualModelOrFamily, options = {}) {
  *   reviewBot: string | null,
  *   requiresUserApproval: boolean,
  *   worktreeMode: "none" | "new-child",
- *   primaryWorker: { agent: string, model: string, effort: string | null } | null,
- *   reviewWorker: { agent: string, model: string, effort: string, timeoutMs?: number } | null,
+ *   primaryWorker: { agent: string, model: string, effort: string | null, cliArgs: string[] } | null,
+ *   reviewWorker: { agent: string, model: string, effort: string, timeoutMs?: number, cliArgs: string[] } | null,
  *   secondaryReviewWorker: {
  *     agent: string,
  *     model: string,
@@ -1122,7 +1256,12 @@ export function decideRoute(answers, profileInput) {
       reviewBot: null,
       requiresUserApproval: false,
       worktreeMode: "none",
-      primaryWorker: { agent: "antigravity", model: "gemini-4-hydrogen-medium", effort: "medium" },
+      primaryWorker: {
+        agent: "antigravity",
+        model: "gemini-4-hydrogen-medium",
+        effort: "medium",
+        cliArgs: buildWorkerModelCliArgs({ model: "gemini-4-hydrogen-medium", effort: "medium" }),
+      },
       reviewWorker: null,
       secondaryReviewWorker: null,
       fallbackReviewWorker: null,
@@ -1141,10 +1280,26 @@ export function decideRoute(answers, profileInput) {
   if (isCriticalDomain) {
     const isKisCore = riskDomain === "kis_order_ledger" || singleKisSessionLock;
     const primaryWorker = isKisCore
-      ? { agent: "antigravity", model: "gemini-4-carbon-high", effort: "high" }
-      : { agent: "antigravity", model: "gemini-pro-orchestrator", effort: null };
+      ? {
+          agent: "antigravity",
+          model: "gemini-4-carbon-high",
+          effort: "high",
+          cliArgs: buildWorkerModelCliArgs({ model: "gemini-4-carbon-high", effort: "high" }),
+        }
+      : {
+          agent: "antigravity",
+          model: "gemini-pro-orchestrator",
+          effort: null,
+          cliArgs: buildWorkerModelCliArgs({ model: "gemini-pro-orchestrator", effort: null }),
+        };
     // 1순위: 동일 모델 가문 자기 리뷰 금지 — 반대 가문 로컬 Claude Code CLI 최상위 감사 배정 (10분 멈춤 상한)
-    const reviewWorker = { agent: "claude", model: "claude-opus-5-5", effort: "high", timeoutMs: 600000 };
+    const reviewWorker = {
+      agent: "claude",
+      model: "claude-opus-5-5",
+      effort: "high",
+      timeoutMs: 600000,
+      cliArgs: buildWorkerModelCliArgs({ model: "claude-opus-5-5", effort: "high" }),
+    };
     // 2순위: 1순위 실패·쿼터 소진 시 Antigravity 3P 동일 Claude 모델 (소비자가 3p-weekly/3p-5h 잔여 확인 후 선택)
     const secondaryReviewWorker = {
       agent: "antigravity",
@@ -1201,11 +1356,33 @@ export function decideRoute(answers, profileInput) {
       requiresUserApproval: false,
       worktreeMode: "new-child",
       primaryWorker: argonDesignAudit
-        ? { agent: "antigravity", model: "gemini-pro-orchestrator", effort: null }
-        : { agent: "antigravity", model: "gemini-pro-orchestrator-neon", effort: null },
+        ? {
+            agent: "antigravity",
+            model: "gemini-pro-orchestrator",
+            effort: null,
+            cliArgs: buildWorkerModelCliArgs({ model: "gemini-pro-orchestrator", effort: null }),
+          }
+        : {
+            agent: "antigravity",
+            model: "gemini-pro-orchestrator-neon",
+            effort: null,
+            cliArgs: buildWorkerModelCliArgs({ model: "gemini-pro-orchestrator-neon", effort: null }),
+          },
       reviewWorker: argonDesignAudit
-        ? { agent: "claude", model: "claude-opus-5-5", effort: "high", timeoutMs: 600000 }
-        : { agent: "claude", model: "claude-sonnet-5-5", effort: "high", timeoutMs: 600000 },
+        ? {
+            agent: "claude",
+            model: "claude-opus-5-5",
+            effort: "high",
+            timeoutMs: 600000,
+            cliArgs: buildWorkerModelCliArgs({ model: "claude-opus-5-5", effort: "high" }),
+          }
+        : {
+            agent: "claude",
+            model: "claude-sonnet-5-5",
+            effort: "high",
+            timeoutMs: 600000,
+            cliArgs: buildWorkerModelCliArgs({ model: "claude-sonnet-5-5", effort: "high" }),
+          },
       secondaryReviewWorker: argonDesignAudit
         ? {
             agent: "antigravity",
@@ -1249,11 +1426,33 @@ export function decideRoute(answers, profileInput) {
   // 규칙 5: 일반 백엔드·테스트·스크립트 영역 또는 대형 설계 감사가 필요한 문서/설정
   if (riskDomain === "backend_general" || argonDesignAudit) {
     const primaryWorker = argonDesignAudit
-      ? { agent: "antigravity", model: "gemini-pro-orchestrator", effort: null }
-      : { agent: "antigravity", model: "gemini-pro-orchestrator-neon", effort: null };
+      ? {
+          agent: "antigravity",
+          model: "gemini-pro-orchestrator",
+          effort: null,
+          cliArgs: buildWorkerModelCliArgs({ model: "gemini-pro-orchestrator", effort: null }),
+        }
+      : {
+          agent: "antigravity",
+          model: "gemini-pro-orchestrator-neon",
+          effort: null,
+          cliArgs: buildWorkerModelCliArgs({ model: "gemini-pro-orchestrator-neon", effort: null }),
+        };
     const reviewWorker = argonDesignAudit
-      ? { agent: "claude", model: "claude-opus-5-5", effort: "high", timeoutMs: 600000 }
-      : { agent: "claude", model: "claude-sonnet-5-5", effort: "high", timeoutMs: 600000 };
+      ? {
+          agent: "claude",
+          model: "claude-opus-5-5",
+          effort: "high",
+          timeoutMs: 600000,
+          cliArgs: buildWorkerModelCliArgs({ model: "claude-opus-5-5", effort: "high" }),
+        }
+      : {
+          agent: "claude",
+          model: "claude-sonnet-5-5",
+          effort: "high",
+          timeoutMs: 600000,
+          cliArgs: buildWorkerModelCliArgs({ model: "claude-sonnet-5-5", effort: "high" }),
+        };
     const secondaryReviewWorker = argonDesignAudit
       ? {
           agent: "antigravity",
@@ -1321,7 +1520,12 @@ export function decideRoute(answers, profileInput) {
     reviewBot: null,
     requiresUserApproval: false,
     worktreeMode: "new-child",
-    primaryWorker: { agent: "antigravity", model: "gemini-4-hydrogen-medium", effort: "medium" },
+    primaryWorker: {
+      agent: "antigravity",
+      model: "gemini-4-hydrogen-medium",
+      effort: "medium",
+      cliArgs: buildWorkerModelCliArgs({ model: "gemini-4-hydrogen-medium", effort: "medium" }),
+    },
     reviewWorker: null,
     secondaryReviewWorker: null,
     fallbackReviewWorker: null,
@@ -1333,34 +1537,132 @@ export function decideRoute(answers, profileInput) {
   });
 }
 
+const REVIEWER_DISPLAY_NAMES = Object.freeze({
+  "claude-opus-5-5": "Claude Opus 5.5",
+  "claude-sonnet-5-5": "Claude Sonnet 5.5",
+  "gemini-4-carbon-high": "Gemini 4 Carbon High",
+  "gemini-4-neon-xhigh": "Gemini 4 Neon XHigh",
+  "gemini-4-neon-high": "Gemini 4 Neon High",
+});
+
 /**
- * 입력 상태에 `Author-Agent` 또는 외부 작성자 정보가 명시된 경우 실제 작성 모델 가문에 맞춰 교차 감사 워커를 정합하게 보강한다.
+ * 실제 배정된 `reviewWorker.model`에 맞춰 `decision.reason` 문자열을 일관되게 동기화한다.
+ *
+ * @param {string} baseReason
+ * @param {string} prevModel
+ * @param {string} nextModel
+ * @param {{ authorModelFamily: string, untrustedExternal: boolean, spoofBlocked: boolean }} meta
+ * @returns {string}
+ */
+function syncDecisionReasonWithReviewer(baseReason, prevModel, nextModel, meta) {
+  const reasonText = typeof baseReason === "string" ? baseReason : "";
+  if (nextModel === prevModel && !meta.untrustedExternal && !meta.spoofBlocked) {
+    return reasonText;
+  }
+  const displayName = REVIEWER_DISPLAY_NAMES[nextModel] ?? nextModel;
+  const updatedBase = reasonText.replace(/Claude (?:Opus|Sonnet) 5\.5/g, displayName);
+  let detailTag = `작성 가문 미기재/미인식 승격: ${displayName} / ${nextModel}`;
+  if (meta.authorModelFamily === "anthropic") {
+    detailTag = `Claude 작성물 반전 감사: ${displayName} / ${nextModel}`;
+  } else if (meta.spoofBlocked) {
+    detailTag = `비신뢰 PR 본문 Author-Agent 반전 차단·Fail-Closed: ${displayName} / ${nextModel}`;
+  } else if (meta.untrustedExternal) {
+    detailTag = `외부/포크 PR 최우선 차단: ${displayName} / ${nextModel}`;
+  }
+  return updatedBase ? `${updatedBase} (${detailTag})` : detailTag;
+}
+
+/**
+ * 입력 상태에 `Author-Agent` 또는 외부 작성자 정보가 명시된 경우 신뢰 경계를 검증한 뒤
+ * 실제 작성 모델 가문에 맞춰 교차 감사 워커·안전 가드·`cliArgs`·`reason`을 정합하게 보강한다.
+ *
  * @param {Record<string, any>} decision
  * @param {unknown} inputState
+ * @param {{ riskDomain?: string }} [context]
  * @returns {Record<string, any>}
  */
-function applyAuthorAgentCrossReview(decision, inputState) {
+function applyAuthorAgentCrossReview(decision, inputState, context = {}) {
   if (!decision || !decision.reviewWorker) return decision;
-  const extracted = extractAuthorAgentFromState(inputState);
+  const extracted = inspectAuthorAgentState(inputState);
   if (!extracted.present) return decision;
-  const authorModelFamily = detectAuthorModelFamily(extracted.value);
-  const isHighRisk =
+
+  const isKisOrderLedger =
+    context?.riskDomain === "kis_order_ledger" || Boolean(decision.singleKisSessionLock);
+  const detectedFamily = extracted.untrustedExternal
+    ? "unknown"
+    : detectAuthorModelFamily(extracted.value);
+
+  // 비신뢰 PR 본문 문자열만으로 Claude 작성 반전을 시도하거나 KIS 원장 도메인에서 본문 단독 반전을 시도하면 Fail-Closed 차단
+  const isUnverifiedBodyClaudeInversion =
+    extracted.source === "body" &&
+    detectedFamily === "anthropic" &&
+    (!extracted.verifiedInternal || isKisOrderLedger);
+
+  const authorModelFamily = isUnverifiedBodyClaudeInversion ? "unknown" : detectedFamily;
+  const effectiveValue =
+    extracted.untrustedExternal || isUnverifiedBodyClaudeInversion ? "" : extracted.value;
+
+  const isHighRiskBase =
     decision.reviewWorker.model === "claude-opus-5-5" ||
     Boolean(decision.argonDesignAudit) ||
-    authorModelFamily === "unknown";
-  const cross = resolveCrossReviewer(extracted.value, { highRisk: isHighRisk });
+    Boolean(decision.exclusiveResourceLock) ||
+    isKisOrderLedger;
+  const isHighRisk = isHighRiskBase || authorModelFamily === "unknown";
+
+  const cross = resolveCrossReviewer(effectiveValue, { highRisk: isHighRisk });
+  const nextReviewWorker = {
+    agent: cross.agent,
+    model: cross.model,
+    effort: cross.effort,
+    ...(cross.timeoutMs !== undefined ? { timeoutMs: cross.timeoutMs } : {}),
+    cliArgs: buildWorkerModelCliArgs({ model: cross.model, effort: cross.effort }),
+  };
+
+  const preserveTrackAGuard = Boolean(
+    cross.fallbackReviewWorker?.requiresTrackAOnFallback ||
+      decision.fallbackReviewWorker?.requiresTrackAOnFallback ||
+      isHighRisk
+  );
+  const preserveOwnerConfirmGuard = Boolean(
+    cross.fallbackReviewWorker?.requiresOwnerConfirmationOnFallback ||
+      decision.fallbackReviewWorker?.requiresOwnerConfirmationOnFallback ||
+      isHighRisk
+  );
+  const nextFallbackReviewWorker = cross.fallbackReviewWorker
+    ? {
+        ...cross.fallbackReviewWorker,
+        ...(preserveTrackAGuard ||
+        cross.fallbackReviewWorker.requiresTrackAOnFallback !== undefined ||
+        decision.fallbackReviewWorker?.requiresTrackAOnFallback !== undefined
+          ? { requiresTrackAOnFallback: preserveTrackAGuard }
+          : {}),
+        ...(preserveOwnerConfirmGuard ||
+        cross.fallbackReviewWorker.requiresOwnerConfirmationOnFallback !== undefined ||
+        decision.fallbackReviewWorker?.requiresOwnerConfirmationOnFallback !== undefined
+          ? { requiresOwnerConfirmationOnFallback: preserveOwnerConfirmGuard }
+          : {}),
+      }
+    : null;
+
+  const nextReason = syncDecisionReasonWithReviewer(
+    decision.reason,
+    decision.reviewWorker.model,
+    nextReviewWorker.model,
+    {
+      authorModelFamily,
+      untrustedExternal: extracted.untrustedExternal,
+      spoofBlocked: isUnverifiedBodyClaudeInversion,
+    }
+  );
+
   return {
     ...decision,
-    authorAgent: extracted.value || null,
+    reason: nextReason,
+    authorAgent: effectiveValue || null,
     authorModelFamily,
-    reviewWorker: {
-      agent: cross.agent,
-      model: cross.model,
-      effort: cross.effort,
-      ...(cross.timeoutMs !== undefined ? { timeoutMs: cross.timeoutMs } : {}),
-    },
+    reviewWorker: nextReviewWorker,
     secondaryReviewWorker: cross.secondaryReviewWorker,
-    fallbackReviewWorker: cross.fallbackReviewWorker,
+    fallbackReviewWorker: nextFallbackReviewWorker,
   };
 }
 
@@ -1556,7 +1858,9 @@ export function runTriage(inputState, options = {}) {
       planDocOnlyDesignAudit: fileClassification.planDocOnlyDesignAudit,
       designAuditReasons: fileClassification.designAuditReasons,
     };
-    const decision = applyAuthorAgentCrossReview(baseDecision, inputState);
+    const decision = applyAuthorAgentCrossReview(baseDecision, inputState, {
+      riskDomain: fileClassification.domain,
+    });
     return {
       ok: true,
       profile: profile.project,
@@ -1621,7 +1925,9 @@ export function runTriage(inputState, options = {}) {
 
   let decision;
   try {
-    decision = applyAuthorAgentCrossReview(decideRoute(answers, profile), inputState);
+    decision = applyAuthorAgentCrossReview(decideRoute(answers, profile), inputState, {
+      riskDomain: answers.risk_domain?.choice,
+    });
   } catch (err) {
     return buildFailClosedResult(err instanceof Error ? err.message : String(err), profile.project);
   }
