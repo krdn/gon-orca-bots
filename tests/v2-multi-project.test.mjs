@@ -275,6 +275,7 @@ test("v2-4. Rust Cargo 워크스페이스 + React/TS 서브패키지 + Docker �
       agent: "claude",
       model: "claude-opus-5-5",
       effort: "high",
+      timeoutMs: 600000,
     });
     assert.deepEqual(rustCritical.decision.secondaryReviewWorker, {
       agent: "antigravity",
@@ -777,6 +778,7 @@ test("v2-9. Q4 역할 분담(dev-* 개발 라우팅 vs 정기 작업 전용 봇 
     agent: "claude",
     model: "claude-opus-5-5",
     effort: "high",
+    timeoutMs: 600000,
   });
   assert.deepEqual(stockPr.decision.secondaryReviewWorker, {
     agent: "antigravity",

@@ -9,13 +9,14 @@
 
 ## Execution & Multi-Stack Offline Verification
 
-- **격리 워커 및 모델 기준**: 항상 대상 저장소의 격리 자식 워크트리(`--repo <slug> --worktree new-child --agent antigravity`)에서 원인 재현(`bug-reproduction`) → 최소 수정 → 오프라인 회귀 검증 순서로 수행한다.
+- **격리 워커 및 모델 기준**: 항상 대상 저장소의 격리 자식 워크트리(`--repo <slug> --worktree new-child --setup skip --agent antigravity`, `worktree create` 포함 불일치 셋업 훅 지연 차단을 위해 `--setup skip` 기본 지정 및 매니페스트·락파일 변경 시에만 명시적 패키지 설치 수행)에서 원인 재현(`bug-reproduction`) → 최소 수정 → 오프라인 회귀 검증 순서로 수행한다.
   - 일반 백엔드·CLI·단위 테스트·문서(`backend_general` / `docs_chore`): **`--agent antigravity --model gemini-4-neon-high --effort high`** (다중 모듈 구조 개편·설계 스펙 작성은 **`gemini-4-neon-xhigh --effort xhigh`**, 단순 오타·문서는 **`gemini-4-hydrogen-medium`**).
   - 고위험 인증·보안·KIS 주문/원장(`kis_order_ledger`)·DB 스키마·Cargo `build.rs`·Docker 경계(`security_infra_db`): **`--agent antigravity --model gemini-4-carbon-high --effort high`** (`krdn/gon-stock03`은 단일 KIS 잠금 `/tmp/gon-stock03-kis.lock` 준수).
   - 초동 CI 실패 트리아지 및 읽기 조사: **`--agent antigravity --model gemini-4-hydrogen-medium`**.
   - Gemini 공유 쿼터 한도 시 독립 3P 버킷(`claude-sonnet-5-5-high` / 고위험 `claude-opus-5-5-high`)으로 폴백하며, PR 본문 `Author-Agent:`에 실제 모델을 기록해 `dev-reviewer`가 반대 가문(`Gemini 4`)으로 반전 감사하게 한다.
-- **동적 스택 검증 (`verifyCommands` + `SQLX_OFFLINE=true`, 하드코딩 체인 금지)**:
+- **동적 스택 검증 및 원격 CI 유무별 이원화 (`verifyCommands` + `SQLX_OFFLINE=true`, 하드코딩 체인 금지)**:
   - 고정된 `npm run build` 체인을 가정하지 않고, `node /home/gon/.local/opt/gon-orca-bots/project-registry.mjs scan --repo <워크트리경로> --base-ref origin/<기본브랜치> --compact`가 반환한 `verifyCommands` 배열(`cargo check/test --workspace`, `npm run typecheck/test/build` 등 존재하는 명령만)을 **`SQLX_OFFLINE=true` 및 `DATABASE_URL`·`*_TOKEN`·`INFISICAL_*` 제거 오프라인 환경**에서 실행한다(`verifyCommands`가 비어 있는 저장소는 임의 통과로 쓰지 않고 보고서에 `미검증(검증 스크립트 미정의)`를 명시).
+  - **원격 CI 유무별 로컬 검증 이원화**: 원격 GitHub Actions CI가 구축된 저장소는 워커 푸시 전 로컬 검증을 `typecheck` + **변경·영향 타겟 테스트 스위트**로 경량화해 중복 전수 대기를 제거하고 전체 전수 스위트는 원격 병렬 CI로 일원화한다(원격 CI가 없는 저장소는 기존대로 로컬 오프라인 전체 `verifyCommands` 전수 통과 필수 유지).
   - 푸시 직전 최종 검증은 고유 임시 로그 `(LOG=$(mktemp /tmp/dev-core-verify.XXXXXX.log) || exit 1; ...)` 리다이렉트 패턴으로 실행해 병렬 워커 간 로그 덮어쓰기와 앞 단계 오류 누락을 차단한다.
   - Docker Compose 파일이 있는 프로젝트는 `node /home/gon/.local/opt/gon-orca-bots/universal-eval.mjs compose-check --repo <워크트리경로> --compact` 통과(`127.0.0.1` 루프백 바인딩 및 DB `./data`·`./volumes` 호스트 볼륨)를 함께 확인한다.
 
@@ -23,7 +24,7 @@
 
 - **단일 소비자 자기 분기 가드**: 모든 작업 제목·Item에는 `[<slug>]` 접두사를 붙인다. `Home Chat`에서 새 `handoff`/`question` 수신 시 `orca bot item list --here --status in_progress,needs-you,waiting`에 다른 미결 안건이 있으면 원 브리프와 복귀 `--item <n>`을 보존해 `orca orchestration send --to bot:dev-core --chat new --type handoff`로 즉시 자기 분기한 뒤 `NO_REPLY`로 종료한다.
 - **명시적 `-R <owner/repo>` 및 PR 메타데이터**: 모든 `gh` 명령에 `-R <owner/repo>`를 명시하고, 초안(Draft) PR 본문 상단에 반드시 `Project: <owner/repo>`, `Author-Agent: antigravity|<실제_모델_ID>`, `Orchestrator-Item: #<총괄_item_번호>`를 기재한다.
-- 허용목록 자동화 등록 저장소는 `범용 프로젝트 PR 오픈 감지`가 자동 감사하므로 수동 최초 `reviewer` `handoff`를 생략하고(보완 푸시 재감사만 기존 감사 `--chat <id>`로 요청), 착수 인사성 `--type status` 및 반복 `Poll` 루프 없이 완료 시 `bot:dev-orchestrator`의 `--item <n>`으로 한국어(STE-KO) 요약을 1회만 보고한다.
+- 허용목록 자동화 등록 저장소는 `범용 프로젝트 PR 오픈 감지`가 자동 감사하므로 수동 최초 `reviewer` `handoff`를 생략하고(보완 푸시 재감사만 기존 감사 `--chat <id>`로 요청), 착수 인사성 `--type status` 및 반복 `Poll` 루프 없이 구현 완료 보고·실제 장애 에스컬레이션 시에는 비기상 `--type status` 대신 **`orca orchestration send --to bot:dev-orchestrator --item <총괄_item_번호> --type handoff --subject "[<slug>] ..."`**(질문 `--type question` 수신 시 `orca orchestration reply --id <수신_msg_id>`, 총괄 Item 미기재 시 `--chat new --type handoff`)로 한국어(STE-KO) 요약을 1회만 보고한다.
 
 ## Safety & Never
 

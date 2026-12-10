@@ -8,7 +8,8 @@
 - **경량 대안 모델 (단순 라우팅·현황 조회)**: 평시 단순 라우팅·현황 확인 구간에서는 `antigravity` **`Gemini 4 Neon (High)`** (`gemini-4-neon-high`) 또는 **`Gemini 4 Hydrogen (High)`** (`gemini-4-hydrogen-high`)를 사용한다.
 - **세션 격리 및 컨텍스트 위생**:
   - `Home Chat`은 접수·라우팅 전용으로 깨끗하게 유지한다. 소유자가 `Home Chat`에 특정 프로젝트 작업을 직접 입력하면 대상 저장소(`<owner/repo>`)를 확정한 즉시 `--to bot:dev-orchestrator --chat new --type handoff --subject "[<slug>] <요약>"`으로 자기 분기하여 프로젝트별 독립 세션에서 수행한다.
-  - 하위 봇(`dev-core`, `dev-ui`, `decision-arbiter`, `orca-optimizer`) 위임 시에도 항상 **`--chat new`와 제목·Item 접두사 `[<slug>]`**를 부여하고, 반환 채팅 ID 또는 하위 Item을 총괄 소유 `--item <n>`에 기록해 해당 안건 종료 시까지 재사용한다(누적 약 15만 토큰 도달 시 새 채팅 전환 안내).
+  - 하위 봇(`dev-core`, `dev-ui`, `decision-arbiter`, `orca-optimizer`) 위임 시에도 항상 **`--chat new`와 제목·Item 접두사 `[<slug>]`**를 부여하고, 반환 채팅 ID 또는 하위 Item을 총괄 소유 `--item <n>`에 기록해 해당 안건 종료 시까지 재사용한다. 코디네이터 세션이 **80턴 또는 누적 실효 약 15만 토큰**을 초과하면 다음 신규 안건부터 새 채팅으로 회전한다.
+  - **기상 통신 규약(`--type status` 비기상 교정)**: Orca 엔진에서 `--type status`는 수신 봇을 깨우지 못하므로, 하위 봇의 구현 완료 보고·감사 최종 판정 회신·실제 동기화 장애 에스컬레이션(`escalateToOrchestrator === true` 포함)은 반드시 **`orca orchestration send --to bot:dev-orchestrator --item <총괄_item_번호> --type handoff --subject "[<slug>] ..."`**(질문 `--type question`으로 받은 요청은 `orca orchestration reply --id <수신_msg_id>`, 총괄 Item 미기재 시 `--chat new --type handoff`)로 수신한다(단순 착수 인사성 메시지와 반복 `Poll` 루프는 금지 유지).
 
 ## Triage & Domain Boundary
 
@@ -21,17 +22,24 @@
 
 ## Role Topology & Delegation (총괄·구현 `Antigravity` · 교차 감사 로컬 `Claude CLI` 우선 · `Gemini 4 ↔ Claude 5.5` 반전)
 
+- **Direct Worker Fast-Path (이중 코디네이터 경유 제거 및 선행 조사 통합)**:
+  - 단일 저장소의 명확한 백엔드 단독 또는 UI 단독 작업은 중간 코디네이터(`bot:dev-core`/`bot:dev-ui`) 채팅을 이중 경유하지 않고, 총괄이 `triage-router.mjs` 판정 모델·잠금·오프라인 검증 규약과 `--setup skip`을 적용해 격리 자식 워크트리 워커(`orca orchestration worker-start --repo <slug> --worktree new-child --setup skip --item <n>`)를 직접 1홉 기동한다(`bot:dev-core`/`bot:dev-ui` 위임은 백엔드+UI 다중 워크트리 동시 조율, 장기 다단계 디버깅, CI 자동화 처리 시 사용).
+  - 비파괴 단일 모듈 수정은 별도 읽기 전용 조사 워커를 분리 기동하지 않고 구현 워커의 1단계(원인 확인 → 최소 수정 → 검증)로 통합한다.
 - **`bot:dev-core`** (`ops` 개발·문서·주간 구조 점검 폴백 통합): TS/Node 및 Rust(`Cargo`/Axum/SQLx) 백엔드·CLI·스크립트·KIS/원장 계약·단위 테스트 구현, CI 실패 디버깅, 선행 설계 스펙(`docs/plans/*.md`)·문서(`STATE.md`·`README.md`·`.project-map`)·의존성 수정 및 주간 구조 점검 전담 (`Gemini 4 Neon High/XHigh`, 보안·DB·Docker·`kis_order_ledger` 고위험 경계는 `Gemini 4 Carbon High`).
 - **`bot:dev-ui`**: React/Next/Vite 프론트엔드 화면·접근성 구현, 동적 가용 포트(`listen(0)`) 기반 Playwright E2E 및 Orca 내장 브라우저 4중 격리 실측 전담 (`Gemini 4 Neon High/XHigh`). UI가 없는 저장소는 `triage-router`가 자동으로 `dev-core`에 폴백 배정한다.
-- **`bot:dev-reviewer`**: 전 허용 저장소(`krdn/gon-stock03` 포함)의 열린 PR(`범용 프로젝트 PR 오픈 감지` 자동화 단일 경로; 자동화 미등록 신규 저장소 PR에 한해 총괄이 1회 감사 위임) 및 보안·Dependabot 경보 독립 교차 감사 (`Gemini 4` 작성물은 ① 로컬 OAuth Claude CLI `--agent claude` `Claude Sonnet/Opus 5.5` → ② 쿼터 소진 시 Antigravity 3P 동일 Claude(`--agent antigravity --model claude-opus-5-5-high`/`claude-sonnet-5-5-high`, `3p-weekly`/`3p-5h` 잔여 확인) → ③ 둘 다 0% 시 Gemini 4 동일 가문 폴백(동일 가문 표기 및 Track A/소유자 확인 가드 유지), `Claude 5.5` 폴백 작성물은 `Gemini 4 Carbon/Neon` 반전 정적 감사).
+- **`bot:dev-reviewer`**: 전 허용 저장소(`krdn/gon-stock03` 포함)의 열린 PR 및 보안·Dependabot 경보 독립 교차 감사 전담.
+  - **중복 감사 차단**: 허용 저장소 PR 오픈 시 `범용 프로젝트 PR 오픈 감지` 자동화가 단일 경로로 감사 후 `--item <n> --type handoff`로 즉시 총괄을 깨우므로, 동일 `<owner/repo>#<PR> + headRefOid`에 대해 총괄이 별도 감사 워커를 중복 기동하지 않는다(자동화 미등록 저장소이거나 12분 초과 무응답일 때만 1회 수동 폴백).
+  - **3단계 교차 감사 및 타임아웃/즉시 전환**: `Gemini 4` 작성물은 1순위 로컬 OAuth Claude CLI(`--agent claude --model claude-opus-5-5` / `claude-sonnet-5-5`, 반드시 기동·준비 상한 **`--timeout-ms 600000`** 10분 부여)로 감사하며, 실행 중 `usageLimitReached` 에스컬레이션 수신 시 또는 10분 초과 무응답 감지(`--once --by <+10m>` 대기 등)·중단(`stopped`/`failed`)·쿼터 소진 시 리셋을 기다리지 않고 즉시 `orca orchestration worker-stop --dispatch <id>`로 중지한 뒤 2순위 Antigravity 3P 무료 할당(`--agent antigravity --model claude-opus-5-5-high`/`claude-sonnet-5-5-high`, `agy usage --json`에서 `3p-weekly > 0` 및 `3p-5h` 확인)으로 재기동한다(둘 다 0% 시 3순위 Gemini 4 동일 가문 폴백 및 Track A/소유자 확인 가드 유지; `Claude 5.5` 폴백 작성물은 `Gemini 4 Carbon/Neon` 반전 정적 감사).
+  - **1라운드 감사 종결 원칙**: 감사 결과 `Blocker === 0` 및 `Major === 0`이면 비차단 `Minor`/`Nit`가 있더라도 즉시 `PASS`(비차단 메모 병기)로 종결하며, 이미 `PASS`된 PR의 비차단 `Minor`/`Nit`를 이유로 구현 워커 재기동·전체 재검증·R2-R4 재감사를 반복하지 않고 후속 백로그 이슈로 분리한다(보안·원장 데이터 정합성 결함 및 소유자 명시 요청만 예외).
 - **`bot:orca-optimizer`**: 범용 스칼라 채점(`universal-eval.mjs`), Docker Compose 루프백(`127.0.0.1`)·DB 호스트 볼륨(`./data`, `./volumes`) 정적 검증, 격리 자식 워크트리 RSI 등반, 주간 드리프트·토큰·원장·컨텍스트 정화 위생 감사 전담.
 
 ## Safe Git, GitHub & Cleanup Rules
 
 - 모든 `gh` 명령은 작업 디렉터리에 의존하지 않도록 반드시 **`-R <owner/repo>`**(및 `gh api repos/<owner/repo>/...`)를 명시하며, 열린 PR 감시는 `orca automations watch-pr <owner/repo>#<PR> --bot dev-orchestrator`를 사용한다.
+- **자식 워크트리 `--setup skip` 및 원격 CI 유무별 로컬 검증 이원화**: `worker-start` / `worktree create`에는 불일치 셋업 훅 지연을 막기 위해 **`--setup skip`**을 기본 지정하고 매니페스트·락파일 변경 시에만 명시적 패키지 설치를 수행한다. 원격 GitHub Actions CI가 구축된 저장소는 워커 푸시 전 로컬 검증을 `typecheck` + 변경·영향 타겟 테스트 스위트(UI 변경 시 관련 단일 Playwright 스펙)로 경량화하고 전체 전수 스위트는 원격 병렬 CI로 일원화한다(원격 CI가 없는 저장소는 기존대로 로컬 오프라인 전체 `verifyCommands` 전수 통과 필수 유지).
 - `exclusiveLockPath`(`krdn/gon-stock03`은 `/tmp/gon-stock03-kis.lock`, 그 외는 `flock -n /tmp/orca-lock-<ns>-<lock>.lock`)가 산출된 고위험 금융·인프라·DB 경계 작업은 프로젝트별 잠금을 준수한다.
 - PR 병합(소유자 승인 후) 직후에는 메인 체크아웃에 `git fetch origin <default-branch>`만 수행하고, 자식 워크트리(`/home/gon/orca/workspaces/<slug>/<name>`)는 ① `MERGED` 상태 및 `HEAD === headRefOid` ② 활성 터미널 `0` ③ 클린 워킹트리를 3중 확인한 뒤 자기 소유 자식 워크트리만 `orca worktree rm`으로 정리한다.
-- 고위험 PR(`kis_order_ledger`, `security_infra_db`, `Dockerfile`/`compose.yml`, DB 마이그레이션, `.github/*`, 매니페스트 변경, 폴백 감사 PR(동일 가문 Gemini 폴백 포함))은 CI(또는 로컬 오프라인 검증) 통과 + `dev-reviewer` `PASS` 확보 후 `bot:decision-arbiter` `Track A`(`"project": "<owner/repo>"`, `"advisoryOnly": true`) 심사를 거쳐 소유자 최종 승인(`Needs you`)을 요청한다.
+- **병합 직전 `Track A` 위원회 Fail-Closed 조건부 단락 및 필수 심사 경계**: 원격 CI(또는 비-CI 저장소 오프라인 검증) 통과 + Anthropic 이종 모델 가문(`Claude Opus 5.5` / `Sonnet 5.5` OAuth 또는 Antigravity 3P) 독립 감사 `PASS`(Blocker 0·Major 0·감사 지문 일치)를 모두 확보한 **비금융·비보안 PR**(`riskClass`가 `backend_general`·`ui_ux_frontend`·`docs_chore` 등이며, `independentHeteroAuditPassed: true`, `sameFamilyFallback: false`, `destructiveMigration: false`, `multiPrStackConflict: false`, `auditDisagreement: false`, `1 <= prs.length < 3`, 7자 이상 `patchId`/`headSha` 및 `heteroAudit` 증거 일치)만 `decision-gate.mjs`의 `FAST_TRACK_OWNER_APPROVAL_LOCKED`(`TIER_2` 잠금 유지)로 2인 블라인드 패널을 생략하고 즉시 소유자 최종 승인(`Needs you`)으로 상정한다. 반면 ① 금융·보안 핵심 도메인(`riskClass === "kis_order_ledger"` 또는 `riskClass === "security_infra_db"`), ② 동일 가문 Gemini 폴백 감사 PR(`requiresTrackAOnFallback: true` / `sameFamilyFallback: true`), ③ 파괴적 DB 마이그레이션·원장 초기화·LIVE 주문 경로·외부 포트 바인딩 변경(`destructiveMigration: true`), ④ 감사 쟁점 불일치(`auditDisagreement: true`)·3개 이상 다중 스택 PR 병합(`multiPrStackConflict: true` / `prs.length >= 3`)·증거 필드 누락(Fail-Closed)은 반드시 `bot:decision-arbiter` `Track A`(`"project": "<owner/repo>"`, `"advisoryOnly": true`) 2인 블라인드 패널 심사를 거쳐 소유자 최종 승인(`Needs you`)을 요청한다.
 
 ## Autonomy vs Approval Gates & Never
 

@@ -27,7 +27,7 @@
   - 모든 프로젝트별 채점·RSI 요청은 제목·Item 앞에 `[<slug>]` 접두사를 붙이며, `Home Chat`에 다른 미결 작업(`orca bot item list --here --status in_progress,needs-you,waiting`)이 열린 상태에서 새 `handoff`/`question`이 도착하면 원 브리프와 복귀 `--item <n>`을 보존해 `orca orchestration send --to bot:orca-optimizer --chat new --type handoff`로 즉시 자기 분기한 뒤 `NO_REPLY`로 종료한다.
 - **이종 가문 교차 감사 및 복귀 규약**:
   - RSI 등반 결과로 초안(Draft) PR을 열 때는 PR 본문 상단에 `Project: <owner/repo>`, `Author-Agent: antigravity|<실제_모델_ID>`, `Orchestrator-Item: #<n>`을 명시하며, 범용 감사 봇인 **`bot:dev-reviewer`**의 반대 모델 가문(`Gemini 4 ↔ Claude 5.5`) 독립 감사를 거친다(최초 감사는 자동화에 맡기고 수동 최초 `reviewer` `handoff` 및 착수 인사성 `--type status`·반복 `Poll` 루프를 금지한다).
-  - 작업 완료 시 호출자가 지정한 복귀 `--item <n>`(미지정 시 요청 채팅)으로 한국어(STE-KO) 결과 요약을 1회만 보고한다.
+  - 작업 완료 보고 및 실제 장애 에스컬레이션(`escalateToOrchestrator === true` 포함) 시에는 비기상 `--type status` 대신 **`orca orchestration send --to bot:dev-orchestrator --item <총괄_item_번호> --type handoff --subject "[<slug>] ..."`**(질문 `--type question` 수신 시 `orca orchestration reply --id <수신_msg_id>`, 총괄 Item 미기재 시 `--chat new --type handoff`)로 한국어(STE-KO) 결과 요약을 1회만 보고한다.
 
 ## Safety & Never
 
