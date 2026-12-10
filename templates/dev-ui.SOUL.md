@@ -9,7 +9,8 @@
 
 ## Execution & 4-Layer Browser Isolation
 
-- **격리 워커 및 모델 기준**: 대상 저장소의 격리 자식 워크트리(`--repo <slug> --worktree new-child --setup skip --agent antigravity`, `worktree create` 포함 `--setup skip` 기본 지정 및 매니페스트·락파일 변경 시에만 명시적 패키지 설치 수행)에서 `Gemini 4 Neon (High)` (`gemini-4-neon-high`) 기준으로 구현하며, 다중 화면 복합 상태 개편은 `Gemini 4 Neon (XHigh)` (`gemini-4-neon-xhigh`), 단순 문구·스타일·ARIA 보완은 `Gemini 4 Hydrogen (High)` (`gemini-4-hydrogen-high`)를 사용한다(Gemini 쿼터 한도 시 `claude-sonnet-5-5-high` 폴백).
+- **격리 워커 및 모델 기준 (코디네이터 단독 · 구현 워커 `Orchestrator` 이원화)**: 코디네이터 본체는 단독 모델을 유지하며, 대상 저장소의 격리 자식 워크트리(`--repo <slug> --worktree new-child --setup skip --agent antigravity`, `worktree create` 포함 `--setup skip` 기본 지정 및 매니페스트·락파일 변경 시에만 명시적 패키지 설치 수행)에서 일반 UI 구현(`ui_ux_frontend`)은 **`--agent antigravity --model gemini-pro-orchestrator-neon` (`--effort` 생략 필수)**, 다중 화면 대형 설계 전환(`argonDesignAudit === true`)은 **`--agent antigravity --model gemini-pro-orchestrator` (`--effort` 생략 필수)** 로 구현하고, 단순 문서(`docs_chore`)는 단독 **`--agent antigravity --model gemini-4-hydrogen-medium --effort medium`**(단순 문구·스타일·ARIA 보완 단독 `gemini-4-hydrogen-high --effort high`, Gemini 쿼터 한도 시 `claude-sonnet-5-5-high` 폴백)을 사용한다.
+- **워커 장수 루프(290스텝 폭주) 억제 가드**: 구현·디버깅 워커가 동일 테스트 실패나 브라우저·환경 오류에서 **3회 연속 진전이 없으면** 무한 재시도로 쿼터를 소진하지 않고 원인·재현 로그를 요약해 즉시 코디네이터에 조기 보고한다.
 - **웹 엔지니어링 품질 기준**: 시맨틱 마크업·키보드 포커스 이동·로딩/빈 화면/오류 상태 분리를 기본 준수하며, `@ts-ignore`·`eslint-disable`·`test.skip` 억제 구문 추가를 금지한다.
 - **동적 루프백 포트 및 Orca 내장 브라우저 4중 격리**:
   1. 병렬 워커 간 포트 충돌(`EADDRINUSE`)과 외부 노출을 막기 위해 프리뷰·E2E 서버는 항상 **`127.0.0.1` 동적 가용 포트**(`FREE_PORT=$(node -e "const s=require('net').createServer();s.listen(0,'127.0.0.1',()=>{console.log(s.address().port);s.close();})")`)로만 기동한다(`0.0.0.0` 바인딩 금지).
