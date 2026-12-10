@@ -1,16 +1,23 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   DEFAULT_CALENDAR_PATH,
+  evaluateCiFailedPrecheck,
   evaluateKrxTradingDayPrecheck,
+  evaluatePrOpenedPrecheck,
   evaluateWeeklyOpsPrecheck,
   parseKrxCalendarSnapshot,
 } from "../src/automation-precheck.mjs";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PRECHECK_CLI = path.resolve(__dirname, "../src/automation-precheck.mjs");
 
 const LEGACY_KRX_CALENDAR_TS = [
   "export const isCalendarSnapshotFresh = (year: number) => year === 2026;",
@@ -226,4 +233,246 @@ test("5. 주간 점검 precheck는 7일 커밋 0건 + 클린 트리 + 유효 pro
   } finally {
     await rm(tmpRepo, { recursive: true, force: true });
   }
+});
+
+test("6. ci-failed 결정론 가드(Fail-Closed): defaultBranch 누락·기본 브랜치·종료 워커·만료 watch-pr·고아 실패는 RUN, 활성 working 워커 또는 유효 watch-pr만 SKIP한다", () => {
+  // 1) defaultBranch 미전달 시 Fail-Closed -> RUN
+  const missingDefault = evaluateCiFailedPrecheck({
+    branch: "feat/item547-opt",
+    hasLiveActiveWorker: true,
+    hasMatchingActiveWatchPr: true,
+  });
+  assert.equal(missingDefault.decision, "RUN");
+  assert.equal(missingDefault.shouldSkip, false);
+
+  // 2) 기본 브랜치 실패는 활성 워커/watch-pr 여부와 무관하게 항상 RUN
+  const mainFail = evaluateCiFailedPrecheck({
+    branch: "main",
+    defaultBranch: "main",
+    hasLiveActiveWorker: true,
+    hasMatchingActiveWatchPr: true,
+  });
+  assert.equal(mainFail.decision, "RUN");
+  assert.equal(mainFail.shouldSkip, false);
+
+  const refsHeadMaster = evaluateCiFailedPrecheck({
+    branch: "refs/heads/master",
+    defaultBranch: "master",
+    hasLiveActiveWorker: true,
+    hasMatchingActiveWatchPr: false,
+  });
+  assert.equal(refsHeadMaster.decision, "RUN");
+  assert.equal(refsHeadMaster.shouldSkip, false);
+
+  // 3) 비기본 브랜치에서 활성 working 워커 또는 유효 matching watch-pr 확인 시 -> SKIP
+  const managedWorker = evaluateCiFailedPrecheck({
+    branch: "feat/item547-opt",
+    defaultBranch: "master",
+    hasLiveActiveWorker: true,
+    workerState: "working",
+    hasMatchingActiveWatchPr: false,
+  });
+  assert.equal(managedWorker.decision, "SKIP");
+  assert.equal(managedWorker.shouldSkip, true);
+
+  const managedWatch = evaluateCiFailedPrecheck({
+    branch: "fix/ci-retry",
+    defaultBranch: "main",
+    hasLiveActiveWorker: false,
+    hasMatchingActiveWatchPr: true,
+    watchPrExpired: false,
+  });
+  assert.equal(managedWatch.decision, "SKIP");
+  assert.equal(managedWatch.shouldSkip, true);
+
+  // 4) 멈춘/종료된 워커(stopped/failed/waiting) 또는 만료된 watch-pr은 Fail-Closed -> RUN
+  const stoppedWorker = evaluateCiFailedPrecheck({
+    branch: "feat/stalled",
+    defaultBranch: "main",
+    hasLiveActiveWorker: true,
+    workerState: "stopped",
+    hasMatchingActiveWatchPr: false,
+  });
+  assert.equal(stoppedWorker.decision, "RUN");
+  assert.equal(stoppedWorker.shouldSkip, false);
+
+  const expiredWatch = evaluateCiFailedPrecheck({
+    branch: "feat/expired-watch",
+    defaultBranch: "main",
+    hasLiveActiveWorker: false,
+    hasMatchingActiveWatchPr: true,
+    watchPrExpired: true,
+  });
+  assert.equal(expiredWatch.decision, "RUN");
+  assert.equal(expiredWatch.shouldSkip, false);
+
+  // 5) 관리 주체 없는 고아(orphan) 실패 및 모호 입력 -> RUN
+  const orphan = evaluateCiFailedPrecheck({
+    branch: "feat/orphan-branch",
+    defaultBranch: "main",
+    hasLiveActiveWorker: false,
+    hasMatchingActiveWatchPr: false,
+  });
+  assert.equal(orphan.decision, "RUN");
+  assert.equal(orphan.shouldSkip, false);
+
+  const emptyFailClosed = evaluateCiFailedPrecheck({});
+  assert.equal(emptyFailClosed.decision, "RUN");
+  assert.equal(emptyFailClosed.shouldSkip, false);
+
+  // 6) CLI 서브커맨드(위치 인자 + --mode) 종료 코드 및 JSON 출력 검증
+  const cliSkip = spawnSync(
+    process.execPath,
+    [
+      PRECHECK_CLI,
+      "ci-failed",
+      "--state",
+      JSON.stringify({
+        branch: "feat/work",
+        defaultBranch: "master",
+        hasLiveActiveWorker: true,
+        workerState: "working",
+        hasMatchingActiveWatchPr: false,
+      }),
+      "--compact",
+    ],
+    { encoding: "utf8" }
+  );
+  assert.equal(cliSkip.status, 1);
+  assert.equal(JSON.parse(cliSkip.stdout.trim()).decision, "SKIP");
+
+  const cliRunDefault = spawnSync(
+    process.execPath,
+    [
+      PRECHECK_CLI,
+      "--mode",
+      "ci-failed",
+      "--branch",
+      "master",
+      "--default-branch",
+      "master",
+      "--has-live-active-worker",
+      "--compact",
+    ],
+    { encoding: "utf8" }
+  );
+  assert.equal(cliRunDefault.status, 0);
+  assert.equal(JSON.parse(cliRunDefault.stdout.trim()).decision, "RUN");
+
+  const cliRunExpired = spawnSync(
+    process.execPath,
+    [
+      PRECHECK_CLI,
+      "ci-failed",
+      "--branch",
+      "feat/expired",
+      "--default-branch",
+      "master",
+      "--has-matching-active-watch-pr",
+      "--watch-pr-expired",
+      "--compact",
+    ],
+    { encoding: "utf8" }
+  );
+  assert.equal(cliRunExpired.status, 0);
+  assert.equal(JSON.parse(cliRunExpired.stdout.trim()).decision, "RUN");
+});
+
+test("7. pr-opened 결정론 가드: CLOSED/MERGED 또는 이미 감사된 headRefOid는 SKIP, 신규 오픈 PR은 RUN으로 판정한다", () => {
+  // 1) CLOSED / MERGED 상태 -> SKIP
+  const closed = evaluatePrOpenedPrecheck({
+    repo: "krdn/gon-orca-bots",
+    prNumber: 17,
+    headRefOid: "abcdef1234567890",
+    state: "CLOSED",
+    alreadyAuditedOids: [],
+  });
+  assert.equal(closed.decision, "SKIP");
+  assert.equal(closed.shouldSkip, true);
+
+  const merged = evaluatePrOpenedPrecheck({
+    repo: "krdn/gon-orca-bots",
+    prNumber: 17,
+    headRefOid: "abcdef1234567890",
+    state: "merged",
+    alreadyAuditedOids: [],
+  });
+  assert.equal(merged.decision, "SKIP");
+  assert.equal(merged.shouldSkip, true);
+
+  // 2) 동일 headRefOid(전체 또는 7자 이상 접두) 이미 감사됨 -> SKIP
+  const dupExact = evaluatePrOpenedPrecheck({
+    repo: "krdn/gon-orca-bots",
+    prNumber: 17,
+    headRefOid: "abcdef1234567890abcdef1234567890abcdef12",
+    state: "OPEN",
+    alreadyAuditedOids: ["ABCDEF1234567890ABCDEF1234567890ABCDEF12"],
+  });
+  assert.equal(dupExact.decision, "SKIP");
+  assert.equal(dupExact.shouldSkip, true);
+
+  const dupPrefix = evaluatePrOpenedPrecheck({
+    repo: "krdn/gon-orca-bots",
+    prNumber: 17,
+    headRefOid: "abcdef1234567890",
+    state: "OPEN",
+    alreadyAuditedOids: ["abcdef1"],
+  });
+  assert.equal(dupPrefix.decision, "SKIP");
+  assert.equal(dupPrefix.shouldSkip, true);
+
+  // 3) 신규 OPEN PR + 미감사 OID -> RUN
+  const fresh = evaluatePrOpenedPrecheck({
+    repo: "krdn/gon-orca-bots",
+    prNumber: 17,
+    headRefOid: "9999999abcdef1234567",
+    state: "OPEN",
+    alreadyAuditedOids: ["1111111abcdef1234567"],
+  });
+  assert.equal(fresh.decision, "RUN");
+  assert.equal(fresh.shouldSkip, false);
+
+  // 4) CLI 서브커맨드(위치 인자 + --mode) 종료 코드 및 JSON 출력 검증
+  const cliSkip = spawnSync(
+    process.execPath,
+    [
+      PRECHECK_CLI,
+      "pr-opened",
+      "--repo",
+      "krdn/gon-orca-bots",
+      "--pr",
+      "17",
+      "--head-ref-oid",
+      "abcdef1234567890",
+      "--pr-state",
+      "OPEN",
+      "--already-audited-oids",
+      "abcdef1234567890,0000000111111111",
+      "--compact",
+    ],
+    { encoding: "utf8" }
+  );
+  assert.equal(cliSkip.status, 1);
+  assert.equal(JSON.parse(cliSkip.stdout.trim()).decision, "SKIP");
+
+  const cliRun = spawnSync(
+    process.execPath,
+    [
+      PRECHECK_CLI,
+      "--mode",
+      "pr-opened",
+      "--state",
+      JSON.stringify({
+        repo: "krdn/gon-orca-bots",
+        prNumber: 18,
+        headRefOid: "fedcba9876543210",
+        state: "OPEN",
+        alreadyAuditedOids: ["1234567890abcdef"],
+      }),
+      "--compact",
+    ],
+    { encoding: "utf8" }
+  );
+  assert.equal(cliRun.status, 0);
+  assert.equal(JSON.parse(cliRun.stdout.trim()).decision, "RUN");
 });

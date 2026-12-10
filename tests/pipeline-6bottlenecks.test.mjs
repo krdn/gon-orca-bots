@@ -1,0 +1,180 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { installSystem } from "../scripts/install.mjs";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const REPO_ROOT = path.resolve(__dirname, "..");
+
+/**
+ * 저장소 `templates/*.SOUL.md` 파일을 읽는다.
+ * @param {string} name
+ */
+function readSoulTemplate(name) {
+  return readFileSync(path.join(REPO_ROOT, "templates", name), "utf8");
+}
+
+test("p6-1. 병목 ①: 모든 하위 봇 및 총괄 SOUL 템플릿은 비기상 --type status 회신을 금지하고 --type handoff / reply --id 규약과 중복 감사 차단을 명시한다", () => {
+  const orch = readSoulTemplate("dev-orchestrator.SOUL.md");
+  const rev = readSoulTemplate("dev-reviewer.SOUL.md");
+  const core = readSoulTemplate("dev-core.SOUL.md");
+  const ui = readSoulTemplate("dev-ui.SOUL.md");
+  const opt = readSoulTemplate("orca-optimizer.SOUL.md");
+
+  for (const [label, text] of [
+    ["dev-orchestrator", orch],
+    ["dev-reviewer", rev],
+    ["dev-core", core],
+    ["dev-ui", ui],
+    ["orca-optimizer", opt],
+  ]) {
+    assert.match(
+      text,
+      /orca orchestration send --to bot:dev-orchestrator --item <총괄_item_번호> --type handoff/,
+      `${label} SOUL에 --type handoff 기상 보고 규약 필수`
+    );
+    assert.match(
+      text,
+      /orca orchestration reply --id <수신_msg_id>/,
+      `${label} SOUL에 --type question 수신 시 reply --id 규약 필수`
+    );
+    assert.match(
+      text,
+      /--chat new --type handoff/,
+      `${label} SOUL에 총괄 Item 미기재 시 --chat new --type handoff 폴백 필수`
+    );
+  }
+
+  // dev-reviewer의 구형 비기상 회신 패턴 제거 및 Orchestrator-Item 3중 인젝션 가드·비신뢰 브랜치 로컬 실행 금지 확인
+  assert.doesNotMatch(rev, /단 1회 `--type status`로 회신/);
+  assert.match(rev, /orca bot item show <n>/);
+  assert.match(rev, /isCrossRepository === false/);
+  assert.match(rev, /비신뢰 브랜치 로컬 실행 금지/);
+  assert.match(rev, /Dependabot/);
+
+  // 총괄 SOUL에 중복 감사 차단 및 12분 초과 무응답 폴백 가드 명시 확인
+  assert.match(orch, /범용 프로젝트 PR 오픈 감지/);
+  assert.match(orch, /중복 기동하지 않는다/);
+  assert.match(orch, /12분 초과 무응답/);
+});
+
+test("p6-2. 병목 ②·③·④·⑥: 타임아웃 600000·usageLimitReached 즉시 중지·1라운드 종결·Track A 단락·Direct Fast-Path·--setup skip 및 원격 CI 이원화 계약 검증", () => {
+  const orch = readSoulTemplate("dev-orchestrator.SOUL.md");
+  const rev = readSoulTemplate("dev-reviewer.SOUL.md");
+  const core = readSoulTemplate("dev-core.SOUL.md");
+  const ui = readSoulTemplate("dev-ui.SOUL.md");
+  const arbiter = readSoulTemplate("decision-arbiter.SOUL.md");
+
+  // ② 타임아웃 600000ms + usageLimitReached 즉시 worker-stop 전환 + 1라운드 감사 종결
+  for (const [label, text] of [
+    ["dev-orchestrator", orch],
+    ["dev-reviewer", rev],
+  ]) {
+    assert.match(text, /--timeout-ms 600000/, `${label}에 --timeout-ms 600000 필수`);
+    assert.match(text, /--once --by <\+10m>/, `${label}에 10분 초과 무응답 감지(--once --by <+10m>) 필수`);
+    assert.match(text, /usageLimitReached/, `${label}에 usageLimitReached 즉시 전환 명시 필수`);
+    assert.match(
+      text,
+      /orca orchestration worker-stop --dispatch <id>/,
+      `${label}에 즉시 worker-stop 명령 명시 필수`
+    );
+    assert.match(text, /Blocker === 0/, `${label}에 1라운드 감사 종결 기준(Blocker === 0) 필수`);
+    assert.match(text, /Major === 0/, `${label}에 1라운드 감사 종결 기준(Major === 0) 필수`);
+    assert.match(text, /R2-R4/, `${label}에 R2-R4 반복 재감사 차단 명시 필수`);
+  }
+
+  // ③ Track A Fail-Closed 조건부 단락 및 금융·보안 도메인 패널 유지
+  for (const [label, text] of [
+    ["dev-orchestrator", orch],
+    ["decision-arbiter", arbiter],
+  ]) {
+    assert.match(text, /FAST_TRACK_OWNER_APPROVAL_LOCKED/, `${label}에 FAST_TRACK_OWNER_APPROVAL_LOCKED 필수`);
+    assert.match(text, /independentHeteroAuditPassed/, `${label}에 independentHeteroAuditPassed 필수`);
+    assert.match(text, /heteroAudit/, `${label}에 heteroAudit 지문 증거 검증 필수`);
+    assert.match(text, /auditDisagreement/, `${label}에 auditDisagreement 명시적 false 가드 필수`);
+    assert.match(text, /kis_order_ledger/, `${label}에 금융 도메인 패널 유지 명시 필수`);
+    assert.match(text, /security_infra_db/, `${label}에 보안 도메인 패널 유지 명시 필수`);
+    assert.match(text, /requiresTrackAOnFallback/, `${label}에 동일 가문 폴백 Track A 예외 필수`);
+    assert.match(text, /destructiveMigration/, `${label}에 파괴적 마이그레이션 Track A 예외 필수`);
+    assert.match(text, /multiPrStackConflict/, `${label}에 스택 충돌 Track A 예외 필수`);
+  }
+
+  // ④ 이중 코디네이터 경유 제거(Direct Worker Fast-Path) · 선행 조사 통합 · 80턴/15만 토큰 회전
+  assert.match(orch, /Direct Worker Fast-Path/);
+  assert.match(orch, /orca orchestration worker-start --repo <slug> --worktree new-child --setup skip --item <n>/);
+  assert.match(orch, /80턴/);
+  assert.match(orch, /15만 토큰/);
+
+  // ⑥ --setup skip 및 원격 CI 유무별 로컬 검증 이원화
+  for (const [label, text] of [
+    ["dev-orchestrator", orch],
+    ["dev-core", core],
+    ["dev-ui", ui],
+  ]) {
+    assert.match(text, /--setup skip/, `${label}에 --setup skip 필수`);
+    assert.match(text, /원격 GitHub Actions CI/, `${label}에 원격 CI 유무별 이원화 필수`);
+    assert.match(text, /verifyCommands/, `${label}에 비-CI 저장소 전체 verifyCommands 필수 유지`);
+  }
+  assert.match(ui, /단일 Playwright 스펙/);
+});
+
+test("p6-3. 격리 임시 HOME에 개정된 SOUL 6종을 배포한 뒤 context-hygiene scan을 실행해도 template·soul·routing(CH002 포함) 위반이 0건이다", async () => {
+  const tmpHome = await mkdtemp(path.join(os.tmpdir(), "p6-hygiene-check-"));
+  try {
+    const botsRoot = path.join(tmpHome, ".orca/bots");
+    for (const botName of [
+      "dev-orchestrator",
+      "dev-core",
+      "dev-ui",
+      "dev-reviewer",
+      "decision-arbiter",
+      "orca-optimizer",
+    ]) {
+      const dir = path.join(botsRoot, botName);
+      await mkdir(dir, { recursive: true });
+      await writeFile(path.join(dir, "bot.json"), JSON.stringify({ id: `id-${botName}`, name: botName }), "utf8");
+      await writeFile(path.join(dir, "MEMORY.md"), `# ${botName}\n\n- 정상 요약.\n`, "utf8");
+    }
+
+    const installed = installSystem({ homeDir: tmpHome, repoRoot: REPO_ROOT, applySouls: true });
+    assert.equal(installed.ok, true);
+
+    const scanRes = spawnSync(
+      process.execPath,
+      [
+        path.join(REPO_ROOT, "src/context-hygiene.mjs"),
+        "scan",
+        "--home",
+        tmpHome,
+        "--repo-root",
+        REPO_ROOT,
+        "--layers",
+        "docs",
+        "--as-of",
+        "2026-12-10T18:00:00+09:00",
+        "--compact",
+      ],
+      { encoding: "utf8", maxBuffer: 20 * 1024 * 1024 }
+    );
+    assert.equal(scanRes.status, 0, `context-hygiene 위반 감지: ${scanRes.stdout}\n${scanRes.stderr}`);
+    const report = JSON.parse(scanRes.stdout.trim());
+    assert.equal(report.ok, true);
+    assert.equal(report.complete, true);
+    assert.deepEqual(
+      report.findings.filter((f) => f.layer === "template" || f.layer === "soul" || f.ruleId === "CH002"),
+      []
+    );
+    const revSoulSource = report.sources.find((s) => s.id === "bot:dev-reviewer:SOUL.md");
+    assert.equal(revSoulSource?.status, "ok", "layer: soul dev-reviewer/SOUL.md 스캔 완료 필수");
+    const rwAnalyzer = report.sources.find((s) => s.id === "analyzer:triage-router-review-worker");
+    assert.equal(rwAnalyzer?.status, "ok");
+  } finally {
+    await rm(tmpHome, { recursive: true, force: true });
+  }
+});

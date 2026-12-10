@@ -102,6 +102,7 @@ test("4. kis_order_ledger + needs_argon_design_audit >= 0.7 이면 Carbon 구현
     agent: "claude",
     model: "claude-opus-5-5",
     effort: "high",
+    timeoutMs: 600000,
   });
   assert.deepEqual(decision.secondaryReviewWorker, {
     agent: "antigravity",
@@ -144,6 +145,7 @@ test("5. kis_order_ledger + planning_design 이면 Carbon 주 설계에 로컬 C
     agent: "claude",
     model: "claude-opus-5-5",
     effort: "high",
+    timeoutMs: 600000,
   });
   assert.deepEqual(decision.secondaryReviewWorker, {
     agent: "antigravity",
@@ -184,6 +186,7 @@ test("6. ui_ux_frontend 이면 Neon 구현, 로컬 Claude Sonnet 5.5 이종 가�
     agent: "claude",
     model: "claude-sonnet-5-5",
     effort: "high",
+    timeoutMs: 600000,
   });
   assert.deepEqual(decision.secondaryReviewWorker, {
     agent: "antigravity",
@@ -257,6 +260,7 @@ test("9. resolveCrossReviewer는 로컬 Claude CLI 우선·Antigravity 3P 2순�
     model: "claude-opus-5-5",
     fallbackModel: "gemini-4-neon-xhigh",
     effort: "high",
+    timeoutMs: 600000,
     secondaryReviewWorker: {
       agent: "antigravity",
       model: "claude-opus-5-5-high",
@@ -285,6 +289,7 @@ test("9. resolveCrossReviewer는 로컬 Claude CLI 우선·Antigravity 3P 2순�
     model: "claude-opus-5-5",
     fallbackModel: "gemini-4-carbon-high",
     effort: "high",
+    timeoutMs: 600000,
     secondaryReviewWorker: {
       agent: "antigravity",
       model: "claude-opus-5-5-high",
@@ -309,6 +314,7 @@ test("9. resolveCrossReviewer는 로컬 Claude CLI 우선·Antigravity 3P 2순�
     model: "claude-sonnet-5-5",
     fallbackModel: "gemini-4-carbon-high",
     effort: "high",
+    timeoutMs: 600000,
     secondaryReviewWorker: {
       agent: "antigravity",
       model: "claude-sonnet-5-5-high",
@@ -390,6 +396,7 @@ test("9. resolveCrossReviewer는 로컬 Claude CLI 우선·Antigravity 3P 2순�
     agent: "claude",
     model: "claude-opus-5-5",
     effort: "high",
+    timeoutMs: 600000,
   });
   assert.deepEqual(kisCi.secondaryReviewWorker, {
     agent: "antigravity",
@@ -650,6 +657,7 @@ test("17. backend_general 일반 작업은 Neon 구현·로컬 Claude Sonnet 5.5
     agent: "claude",
     model: "claude-sonnet-5-5",
     effort: "high",
+    timeoutMs: 600000,
   });
   assert.deepEqual(standardBackend.secondaryReviewWorker, {
     agent: "antigravity",
@@ -689,6 +697,7 @@ test("17. backend_general 일반 작업은 Neon 구현·로컬 Claude Sonnet 5.5
     agent: "claude",
     model: "claude-opus-5-5",
     effort: "high",
+    timeoutMs: 600000,
   });
   assert.deepEqual(backendWithDesignAudit.secondaryReviewWorker, {
     agent: "antigravity",
@@ -732,6 +741,7 @@ test("17. backend_general 일반 작업은 Neon 구현·로컬 Claude Sonnet 5.5
     agent: "claude",
     model: "claude-opus-5-5",
     effort: "high",
+    timeoutMs: 600000,
   });
   assert.deepEqual(docsWithDesignAudit.secondaryReviewWorker, {
     agent: "antigravity",

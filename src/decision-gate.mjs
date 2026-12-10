@@ -207,20 +207,150 @@ function readChoice(answers, key, validSet) {
   return value;
 }
 
+/** Track A 조건부 단락을 영구 금지하는 금융·보안 핵심 도메인 위험 등급 */
+const FAST_TRACK_BLOCKED_RISK_CLASSES = Object.freeze(
+  new Set(["kis_order_ledger", "security_infra_db", "critical_core"])
+);
+
+/**
+ * Track A(`advisoryOnly: true`) 조건부 단락(`FAST_TRACK_OWNER_APPROVAL_LOCKED`)의 엄격한 Fail-Closed 조건을 검증한다.
+ *
+ * 필수 조건 (하나라도 누락·불일치 시 단락 거부 → 기존 2인 블라인드 패널 유지):
+ * 1. `independentHeteroAuditPassed === true`
+ * 2. 4종 안전 플래그 모두 명시적 `false`: `sameFamilyFallback`, `destructiveMigration`, `multiPrStackConflict`, `auditDisagreement`
+ * 3. `riskClass`가 비어 있지 않은 문자열이며 금융·보안 도메인(`kis_order_ledger`, `security_infra_db`, `critical_core`)이 아닐 것
+ * 4. 정규화 PR 목록(`entries`)이 `1 <= length < 3`이고 모든 PR에 7자 이상 지문(`patchId` 또는 `headSha`) 존재(`hasLegacyPrTextHint` 단독 금지)
+ * 5. `heteroAudit` 증거 객체(`reviewerFamily: "anthropic"`, `verdict: "PASS"`, `blocker === 0`, `major === 0`)의
+ *    감사 완료 PR·지문이 요청된 모든 `entries`와 정확히 일치할 것
+ *
+ * @param {{
+ *   independentHeteroAuditPassed?: unknown,
+ *   sameFamilyFallback?: unknown,
+ *   destructiveMigration?: unknown,
+ *   multiPrStackConflict?: unknown,
+ *   auditDisagreement?: unknown,
+ *   riskClass?: unknown,
+ *   heteroAudit?: unknown,
+ *   entries?: Array<{ prNumber: number, headSha: string, patchId: string }>,
+ * }} params
+ * @returns {{ eligible: boolean, prCount: number, riskClass: string | null }}
+ */
+function evaluateAdvisoryFastTrackEligibility(params) {
+  if (!params || typeof params !== "object") {
+    return { eligible: false, prCount: 0, riskClass: null };
+  }
+
+  // 1) 이종 독립 감사 통과 명시 및 4종 안전 플래그 엄격한 명시적 false 확인 (Fail-Closed)
+  if (
+    params.independentHeteroAuditPassed !== true ||
+    params.sameFamilyFallback !== false ||
+    params.destructiveMigration !== false ||
+    params.multiPrStackConflict !== false ||
+    params.auditDisagreement !== false
+  ) {
+    return { eligible: false, prCount: 0, riskClass: null };
+  }
+
+  // 2) 금융·보안 도메인 가드: riskClass 문자열 필수 및 kis_order_ledger / security_infra_db 단락 금지
+  if (typeof params.riskClass !== "string" || !params.riskClass.trim()) {
+    return { eligible: false, prCount: 0, riskClass: null };
+  }
+  const normalizedRiskClass = params.riskClass.trim().toLowerCase();
+  if (FAST_TRACK_BLOCKED_RISK_CLASSES.has(normalizedRiskClass)) {
+    return { eligible: false, prCount: 0, riskClass: normalizedRiskClass };
+  }
+
+  // 3) 정규화 PR 목록(1 <= entries.length < 3) 및 각 PR 7자 이상 유효 지문 검증
+  const entries = Array.isArray(params.entries) ? params.entries : [];
+  if (entries.length < 1 || entries.length >= 3) {
+    return { eligible: false, prCount: entries.length, riskClass: normalizedRiskClass };
+  }
+  if (entries.some((e) => e.patchId.length < 7 && e.headSha.length < 7)) {
+    return { eligible: false, prCount: entries.length, riskClass: normalizedRiskClass };
+  }
+
+  // 4) heteroAudit 감사 증거 객체 검증 및 모든 PR 번호·지문 일치 확인
+  const audit = params.heteroAudit;
+  if (!audit || typeof audit !== "object" || Array.isArray(audit)) {
+    return { eligible: false, prCount: entries.length, riskClass: normalizedRiskClass };
+  }
+  const auditRec = /** @type {Record<string, any>} */ (audit);
+  const reviewerFamily =
+    typeof auditRec.reviewerFamily === "string" ? auditRec.reviewerFamily.trim().toLowerCase() : "";
+  const verdict = typeof auditRec.verdict === "string" ? auditRec.verdict.trim().toUpperCase() : "";
+  if (
+    reviewerFamily !== "anthropic" ||
+    verdict !== "PASS" ||
+    auditRec.blocker !== 0 ||
+    auditRec.major !== 0
+  ) {
+    return { eligible: false, prCount: entries.length, riskClass: normalizedRiskClass };
+  }
+
+  /** @type {Array<{ prNumber: number, headSha: string, patchId: string }>} */
+  let auditedEntries = [];
+  if (Array.isArray(auditRec.auditedPrs)) {
+    auditedEntries = normalizeAdvisoryPrRefs({ prs: auditRec.auditedPrs }).entries;
+  } else if (
+    entries.length === 1 &&
+    (typeof auditRec.auditedHeadSha === "string" || typeof auditRec.auditedPatchId === "string")
+  ) {
+    const targetPrNum = entries[0].prNumber;
+    if (auditRec.prNumber !== undefined && Number(auditRec.prNumber) !== targetPrNum) {
+      return { eligible: false, prCount: entries.length, riskClass: normalizedRiskClass };
+    }
+    auditedEntries = normalizeAdvisoryPrRefs({
+      prNumber: targetPrNum,
+      headSha: typeof auditRec.auditedHeadSha === "string" ? auditRec.auditedHeadSha : "",
+      patchId: typeof auditRec.auditedPatchId === "string" ? auditRec.auditedPatchId : "",
+    }).entries;
+  } else {
+    return { eligible: false, prCount: entries.length, riskClass: normalizedRiskClass };
+  }
+
+  if (!matchesExactPrEntries(entries, auditedEntries)) {
+    return { eligible: false, prCount: entries.length, riskClass: normalizedRiskClass };
+  }
+
+  return { eligible: true, prCount: entries.length, riskClass: normalizedRiskClass };
+}
+
 /**
  * Jev 판단 결과를 결정론적 진리표로 평가해 Stage 2 라우팅과 기본 Tier를 결정한다.
  *
  * @param {Record<string, any>} answers - Jev answers 객체
- * @param {{ advisoryOnly?: boolean }} [options] - Gate 옵션 (`advisoryOnly`는 Track A 사전 심사용)
+ * @param {{
+ *   advisoryOnly?: boolean,
+ *   independentHeteroAuditPassed?: boolean,
+ *   sameFamilyFallback?: boolean,
+ *   destructiveMigration?: boolean,
+ *   multiPrStackConflict?: boolean,
+ *   auditDisagreement?: boolean,
+ *   riskClass?: string,
+ *   heteroAudit?: Record<string, unknown>,
+ *   entries?: Array<{ prNumber: number, headSha: string, patchId: string }>,
+ *   prs?: unknown[],
+ *   prNumber?: number,
+ *   headSha?: string,
+ *   patchId?: string,
+ * }} [options] - Gate 옵션 (`advisoryOnly`는 Track A 사전 심사용)
  * @returns {{
- *   route: "LOCK_OWNER_APPROVAL_ONLY" | "RUN_ADVISORY_PANEL_LOCKED" | "NEED_FACT_CHECK" | "FAST_PATH_SINGLE" | "RUN_BLIND_PANEL",
+ *   route:
+ *     | "LOCK_OWNER_APPROVAL_ONLY"
+ *     | "RUN_ADVISORY_PANEL_LOCKED"
+ *     | "FAST_TRACK_OWNER_APPROVAL_LOCKED"
+ *     | "NEED_FACT_CHECK"
+ *     | "FAST_PATH_SINGLE"
+ *     | "RUN_BLIND_PANEL",
  *   tier: "TIER_0" | "TIER_1" | "TIER_2",
+ *   gateTier?: "TIER_2",
  *   category: string,
  *   reason: string,
  *   requiresUserApproval: boolean,
+ *   autoApproved?: boolean,
  *   runBlindPanel: boolean,
  *   devilAdvocateOnly: boolean,
- *   panels: { panelistA: object, panelistB: object, tiebreakerC: object } | null,
+ *   panels: { panelistA: object, panelistB: object } | null,
  * }}
  */
 export function decideGate(answers, options = {}) {
@@ -238,6 +368,33 @@ export function decideGate(answers, options = {}) {
 
   // 규칙 0 (Blocker 방지): Track A 사전 심사(advisoryOnly)는 hardGate 점수와 무관하게 무조건 TIER_2 잠금 유지
   if (advisoryOnly) {
+    const entries = Array.isArray(options?.entries)
+      ? options.entries
+      : normalizeAdvisoryPrRefs(options).entries;
+    const fastTrackCheck = evaluateAdvisoryFastTrackEligibility({
+      independentHeteroAuditPassed: options?.independentHeteroAuditPassed,
+      sameFamilyFallback: options?.sameFamilyFallback,
+      destructiveMigration: options?.destructiveMigration,
+      multiPrStackConflict: options?.multiPrStackConflict,
+      auditDisagreement: options?.auditDisagreement,
+      riskClass: options?.riskClass,
+      heteroAudit: options?.heteroAudit,
+      entries,
+    });
+    if (fastTrackCheck.eligible) {
+      return {
+        route: "FAST_TRACK_OWNER_APPROVAL_LOCKED",
+        tier: "TIER_2",
+        gateTier: "TIER_2",
+        category,
+        reason: `비금융·비보안(${fastTrackCheck.riskClass}) PR ${fastTrackCheck.prCount}건의 Anthropic 이종 모델 독립 감사 PASS(Blocker 0·Major 0·지문 일치) 및 Fail-Closed 안전 조건 충족 — Track A 2인 블라인드 패널 중복 가동 생략, 소유자 최종 승인(TIER_2) 잠금 유지`,
+        requiresUserApproval: true,
+        autoApproved: false,
+        runBlindPanel: false,
+        devilAdvocateOnly: true,
+        panels: null,
+      };
+    }
     return {
       route: "RUN_ADVISORY_PANEL_LOCKED",
       tier: "TIER_2",
@@ -625,13 +782,43 @@ export function runDecisionGate(inputState, options = {}) {
       needs_multi_model_panel: { noul: 1 },
       decision_category: { choice: category },
     };
+    const readOptOrInput = (key) => (options[key] !== undefined ? options[key] : inputState[key]);
+    const riskClass = readOptOrInput("riskClass");
+    const gate = decideGate(syntheticAnswers, {
+      advisoryOnly: true,
+      independentHeteroAuditPassed: readOptOrInput("independentHeteroAuditPassed"),
+      sameFamilyFallback: readOptOrInput("sameFamilyFallback"),
+      destructiveMigration: readOptOrInput("destructiveMigration"),
+      multiPrStackConflict: readOptOrInput("multiPrStackConflict"),
+      auditDisagreement: readOptOrInput("auditDisagreement"),
+      riskClass,
+      heteroAudit: readOptOrInput("heteroAudit"),
+      entries: prRefs.entries,
+    });
+    if (gate.route === "FAST_TRACK_OWNER_APPROVAL_LOCKED") {
+      return {
+        ok: true,
+        latencyMs: 0,
+        model: "deterministic-advisory-fast-track",
+        usage: null,
+        judgments: null,
+        fastTrack: {
+          panelSkipped: true,
+          independentHeteroAuditPassed: true,
+          riskClass: String(riskClass).trim().toLowerCase(),
+          prCount: prRefs.entries.length,
+          skipReason: gate.reason,
+        },
+        gate,
+      };
+    }
     return {
       ok: true,
       latencyMs: 0,
       model: "deterministic-advisory-bypass",
       usage: null,
       judgments: null,
-      gate: decideGate(syntheticAnswers, { advisoryOnly: true }),
+      gate,
     };
   }
 

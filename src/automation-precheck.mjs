@@ -258,6 +258,203 @@ export function evaluateWeeklyOpsPrecheck(options = {}) {
   }
 }
 
+/**
+ * CI 실패 이벤트 자동화(`github.ci_failed` 등) 노이즈 차단용 Fail-Closed 결정론 사전 검사기.
+ * - `branch` 또는 `defaultBranch`가 누락되면 Fail-Closed로 `RUN` 처리한다.
+ * - 기본 브랜치(`branch === defaultBranch`) 실패는 항상 `RUN`.
+ * - 비기본 브랜치는 동일 `<owner/repo>#<PR>`에 기한이 유효한 활성 `watch-pr`(`hasMatchingActiveWatchPr === true`,
+ *   `watchPrExpired !== true`) 또는 최근 활동 중인 비종료(`working`) 워커(`hasLiveActiveWorker === true`,
+ *   `workerState` 미지정 또는 `"working"`)가 명시적으로 확인될 때만 `SKIP`한다.
+ * - 멈춘·종료된 워커나 만료된 `watch-pr`, 관리 주체 없는 고아(orphan) 실패는 모두 `RUN`으로 판정한다.
+ *
+ * @param {{
+ *   branch?: string,
+ *   defaultBranch?: string,
+ *   hasLiveActiveWorker?: boolean,
+ *   hasMatchingActiveWatchPr?: boolean,
+ *   workerState?: string,
+ *   watchPrExpired?: boolean,
+ * }} [input]
+ * @returns {{ decision: "RUN" | "SKIP", shouldSkip: boolean, reason: string }}
+ */
+export function evaluateCiFailedPrecheck(input = {}) {
+  try {
+    if (!input || typeof input !== "object" || Array.isArray(input)) {
+      return {
+        decision: "RUN",
+        shouldSkip: false,
+        reason: "RUN: 입력 상태 누락 — Fail-Closed 실행",
+      };
+    }
+
+    const branch =
+      typeof input.branch === "string"
+        ? input.branch.trim().replace(/^refs\/heads\//, "")
+        : "";
+    const defaultBranch =
+      typeof input.defaultBranch === "string"
+        ? input.defaultBranch.trim().replace(/^refs\/heads\//, "")
+        : "";
+
+    // branch 또는 defaultBranch 미전달 시 Fail-Closed로 RUN
+    if (!branch || !defaultBranch) {
+      return {
+        decision: "RUN",
+        shouldSkip: false,
+        reason: "RUN: branch 또는 defaultBranch 미전달 — Fail-Closed 실행",
+      };
+    }
+
+    if (branch === defaultBranch) {
+      return {
+        decision: "RUN",
+        shouldSkip: false,
+        reason: `RUN: 기본 브랜치(${branch}) CI 실패 — 즉시 대응 대상`,
+      };
+    }
+
+    const normalizedWorkerState =
+      typeof input.workerState === "string" && input.workerState.trim()
+        ? input.workerState.trim().toLowerCase()
+        : "working";
+    const liveWorkerActive =
+      input.hasLiveActiveWorker === true && normalizedWorkerState === "working";
+    const matchingWatchPrActive =
+      input.hasMatchingActiveWatchPr === true && input.watchPrExpired !== true;
+
+    if (liveWorkerActive || matchingWatchPrActive) {
+      const managers = [];
+      if (liveWorkerActive) managers.push("live-working-worker");
+      if (matchingWatchPrActive) managers.push("matching-active-watch-pr");
+      return {
+        decision: "SKIP",
+        shouldSkip: true,
+        reason: `SKIP: 비기본 브랜치(${branch})는 활성 관리 주체 확인됨(${managers.join(", ")})`,
+      };
+    }
+
+    return {
+      decision: "RUN",
+      shouldSkip: false,
+      reason: `RUN: 활성 워커·유효 watch-pr 미확인 고아 CI 실패(${branch}) — 복구 대상`,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      decision: "RUN",
+      shouldSkip: false,
+      reason: `RUN: 예외 발생(${msg}) — Fail-Closed 실행`,
+    };
+  }
+}
+
+/**
+ * 두 커밋 OID 문자열이 동일 커밋을 가리키는지 비교한다(완전 일치 또는 7자 이상 hex 접두 일치).
+ * @param {string} a
+ * @param {string} b
+ * @returns {boolean}
+ */
+function matchesCommitOid(a, b) {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const hexRe = /^[0-9a-f]{7,40}$/;
+  if (hexRe.test(a) && hexRe.test(b)) {
+    return a.startsWith(b) || b.startsWith(a);
+  }
+  return false;
+}
+
+/**
+ * PR 오픈 이벤트 자동화(`github.pr_opened`) 중복·종결 노이즈 차단용 결정론적 사전 검사기.
+ * - `state`가 `CLOSED` 또는 `MERGED`이면 `SKIP`.
+ * - `headRefOid`가 `alreadyAuditedOids`에 이미 포함되어 있으면 `SKIP`.
+ * - 신규 감사 대상이면 `RUN`으로 판정한다.
+ * - 입력 오류 등 불확실한 예외 상황에서는 Fail-Open(`RUN`)으로 통과시킨다.
+ *
+ * @param {{
+ *   repo?: string,
+ *   prNumber?: number | string,
+ *   headRefOid?: string,
+ *   state?: string,
+ *   alreadyAuditedOids?: string[] | Set<string>,
+ * }} [input]
+ * @returns {{ decision: "RUN" | "SKIP", shouldSkip: boolean, reason: string }}
+ */
+export function evaluatePrOpenedPrecheck(input = {}) {
+  try {
+    if (!input || typeof input !== "object" || Array.isArray(input)) {
+      return {
+        decision: "RUN",
+        shouldSkip: false,
+        reason: "RUN: 입력 상태 누락 — Fail-Open 실행",
+      };
+    }
+
+    const repo = typeof input.repo === "string" ? input.repo.trim() : "";
+    const prNumber =
+      input.prNumber !== undefined && input.prNumber !== null
+        ? String(input.prNumber).trim()
+        : "";
+    const prLabel = repo && prNumber ? `${repo}#${prNumber}` : prNumber ? `PR #${prNumber}` : repo || "unknown-pr";
+    const headRefOid =
+      typeof input.headRefOid === "string" ? input.headRefOid.trim().toLowerCase() : "";
+    const state = typeof input.state === "string" ? input.state.trim().toUpperCase() : "";
+
+    if (state === "CLOSED" || state === "MERGED") {
+      return {
+        decision: "SKIP",
+        shouldSkip: true,
+        reason: `SKIP: PR 상태가 ${state}(${prLabel})이므로 신규 감사를 건너뜀`,
+      };
+    }
+
+    /** @type {string[]} */
+    let auditedList = [];
+    if (Array.isArray(input.alreadyAuditedOids)) {
+      auditedList = input.alreadyAuditedOids;
+    } else if (input.alreadyAuditedOids instanceof Set) {
+      auditedList = [...input.alreadyAuditedOids];
+    }
+    const normalizedAudited = auditedList
+      .filter((v) => typeof v === "string")
+      .map((v) => v.trim().toLowerCase())
+      .filter(Boolean);
+
+    if (headRefOid && normalizedAudited.some((oid) => matchesCommitOid(headRefOid, oid))) {
+      return {
+        decision: "SKIP",
+        shouldSkip: true,
+        reason: `SKIP: 동일 headRefOid(${headRefOid.slice(0, 12)})가 이미 감사 진행·완료 목록에 존재함(${prLabel})`,
+      };
+    }
+
+    const oidNote = headRefOid ? ` @ ${headRefOid.slice(0, 12)}` : "";
+    return {
+      decision: "RUN",
+      shouldSkip: false,
+      reason: `RUN: 신규 PR 감사 대상(${prLabel}${oidNote})`,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      decision: "RUN",
+      shouldSkip: false,
+      reason: `RUN: 예외 발생(${msg}) — Fail-Open 실행`,
+    };
+  }
+}
+
+/**
+ * CLI 불리언 문자열을 파싱한다.
+ * @param {string | undefined} raw
+ * @returns {boolean}
+ */
+function parseCliBool(raw) {
+  if (raw === undefined) return true;
+  const normalized = String(raw).trim().toLowerCase();
+  return normalized !== "false" && normalized !== "0" && normalized !== "no";
+}
+
 function main() {
   const args = process.argv.slice(2);
   let mode = "";
@@ -265,28 +462,140 @@ function main() {
   let repoPath;
   let calendarPath;
   let holidaysPath;
+  let jsonOut = false;
+  let compact = false;
+  let stateJsonRaw;
+  let stateFile;
+  /** @type {Record<string, any>} */
+  const eventOverrides = {};
 
-  for (let i = 0; i < args.length; i += 1) {
+  let idx = 0;
+  if (args[0] && !args[0].startsWith("-")) {
+    mode = args[0];
+    idx = 1;
+  }
+
+  for (let i = idx; i < args.length; i += 1) {
     const a = args[i];
     if (a === "--mode") mode = args[++i] ?? "";
     else if (a === "--date") isoDate = args[++i];
-    else if (a === "--repo") repoPath = args[++i];
-    else if (a === "--calendar-file") calendarPath = args[++i];
+    else if (a === "--repo") {
+      const val = args[++i];
+      repoPath = val;
+      eventOverrides.repo = val;
+    } else if (a === "--calendar-file") calendarPath = args[++i];
     else if (a === "--holidays-file") holidaysPath = args[++i];
+    else if (a === "--json") jsonOut = true;
+    else if (a === "--compact") {
+      jsonOut = true;
+      compact = true;
+    } else if (a === "--file") stateFile = args[++i];
+    else if (a.startsWith("--file=")) stateFile = a.slice("--file=".length);
+    else if (a === "--input") stateJsonRaw = args[++i];
+    else if (a.startsWith("--input=")) stateJsonRaw = a.slice("--input=".length);
+    else if (a === "--state") {
+      const val = args[++i] ?? "";
+      if (val.trim().startsWith("{")) stateJsonRaw = val;
+      else eventOverrides.state = val;
+    } else if (a.startsWith("--state=")) {
+      const val = a.slice("--state=".length);
+      if (val.trim().startsWith("{")) stateJsonRaw = val;
+      else eventOverrides.state = val;
+    } else if (a === "--pr-state") eventOverrides.state = args[++i];
+    else if (a === "--branch") eventOverrides.branch = args[++i];
+    else if (a === "--default-branch") eventOverrides.defaultBranch = args[++i];
+    else if (a === "--has-live-active-worker") {
+      const next = args[i + 1];
+      if (next && !next.startsWith("-")) {
+        eventOverrides.hasLiveActiveWorker = parseCliBool(args[++i]);
+      } else {
+        eventOverrides.hasLiveActiveWorker = true;
+      }
+    } else if (a.startsWith("--has-live-active-worker=")) {
+      eventOverrides.hasLiveActiveWorker = parseCliBool(a.slice("--has-live-active-worker=".length));
+    } else if (a === "--has-matching-active-watch-pr") {
+      const next = args[i + 1];
+      if (next && !next.startsWith("-")) {
+        eventOverrides.hasMatchingActiveWatchPr = parseCliBool(args[++i]);
+      } else {
+        eventOverrides.hasMatchingActiveWatchPr = true;
+      }
+    } else if (a.startsWith("--has-matching-active-watch-pr=")) {
+      eventOverrides.hasMatchingActiveWatchPr = parseCliBool(
+        a.slice("--has-matching-active-watch-pr=".length)
+      );
+    } else if (a === "--worker-state") {
+      eventOverrides.workerState = args[++i];
+    } else if (a === "--watch-pr-expired") {
+      const next = args[i + 1];
+      if (next && !next.startsWith("-")) {
+        eventOverrides.watchPrExpired = parseCliBool(args[++i]);
+      } else {
+        eventOverrides.watchPrExpired = true;
+      }
+    } else if (a.startsWith("--watch-pr-expired=")) {
+      eventOverrides.watchPrExpired = parseCliBool(a.slice("--watch-pr-expired=".length));
+    } else if (a === "--pr-number" || a === "--pr") {
+      const rawPr = args[++i];
+      if (rawPr !== undefined && /^\d+$/.test(rawPr.trim())) {
+        eventOverrides.prNumber = Number(rawPr.trim());
+      } else if (rawPr !== undefined) {
+        eventOverrides.prNumber = rawPr;
+      }
+    } else if (a === "--head-ref-oid" || a === "--head-sha") {
+      eventOverrides.headRefOid = args[++i];
+    } else if (a === "--already-audited-oids") {
+      const raw = args[++i] ?? "";
+      eventOverrides.alreadyAuditedOids = raw
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
   }
+
+  const loadEventInput = () => {
+    let base = {};
+    if (stateFile) {
+      base = JSON.parse(readFileSync(stateFile, "utf8"));
+    } else if (stateJsonRaw) {
+      base = JSON.parse(stateJsonRaw);
+    }
+    if (!base || typeof base !== "object" || Array.isArray(base)) {
+      return base;
+    }
+    return { ...base, ...eventOverrides };
+  };
 
   let res;
   if (mode === "krx-trading-day") {
     res = evaluateKrxTradingDayPrecheck({ isoDate, calendarPath, holidaysPath });
   } else if (mode === "weekly-ops-drift") {
     res = evaluateWeeklyOpsPrecheck({ repoPath });
+  } else if (mode === "ci-failed") {
+    try {
+      res = evaluateCiFailedPrecheck(loadEventInput());
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res = { decision: "RUN", shouldSkip: false, reason: `RUN: 입력 JSON 파싱 실패(${msg}) — Fail-Open 실행` };
+    }
+  } else if (mode === "pr-opened") {
+    try {
+      res = evaluatePrOpenedPrecheck(loadEventInput());
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res = { decision: "RUN", shouldSkip: false, reason: `RUN: 입력 JSON 파싱 실패(${msg}) — Fail-Open 실행` };
+    }
   } else {
     // 알 수 없는 모드여도 조용한 자동화 누락을 막기 위해 Fail-Open(0)으로 통과시킨다.
     console.log("WARN: 알 수 없는 precheck 모드 — Fail-Open 실행");
     process.exit(0);
   }
 
-  console.log(res.reason);
+  if (jsonOut) {
+    console.log(compact ? JSON.stringify(res) : JSON.stringify(res, null, 2));
+  } else {
+    console.log(res.reason);
+  }
   process.exit(res.shouldSkip ? 1 : 0);
 }
 

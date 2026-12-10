@@ -472,3 +472,242 @@ test("16. evaluatePanel은 서로 다른 사건(case_id 불일치)의 패널 결
     /사건 결속 위반/
   );
 });
+
+test("17. Track A 조건부 단락(FAST_TRACK_OWNER_APPROVAL_LOCKED): 엄격한 Fail-Closed · 지문/heteroAudit 일치 · 금융/보안 도메인 패널 유지 검증", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "arbiter-fast-track-"));
+  const baseValidFastTrack = {
+    caseId: "item547-pr17-solo",
+    project: "krdn/gon-orca-bots",
+    advisoryOnly: true,
+    prNumber: 17,
+    headSha: "1111111222222233333333444444445555555566",
+    riskClass: "backend_general",
+    independentHeteroAuditPassed: true,
+    sameFamilyFallback: false,
+    destructiveMigration: false,
+    multiPrStackConflict: false,
+    auditDisagreement: false,
+    heteroAudit: {
+      reviewerFamily: "anthropic",
+      verdict: "PASS",
+      blocker: 0,
+      major: 0,
+      auditedHeadSha: "1111111222222233333333444444445555555566",
+    },
+  };
+  try {
+    // 1) 정상 단락: 비금융·비보안 단일 PR(auditedHeadSha) 및 2개 스택 PR(auditedPrs)
+    const soloFastTrack = runDecisionGate(baseValidFastTrack, { jevBin: "/nonexistent/jev" });
+    assert.equal(soloFastTrack.ok, true);
+    assert.equal(soloFastTrack.model, "deterministic-advisory-fast-track");
+    assert.equal(soloFastTrack.gate.route, "FAST_TRACK_OWNER_APPROVAL_LOCKED");
+    assert.equal(soloFastTrack.gate.tier, "TIER_2");
+    assert.equal(soloFastTrack.gate.gateTier, "TIER_2");
+    assert.equal(soloFastTrack.gate.requiresUserApproval, true);
+    assert.equal(soloFastTrack.gate.autoApproved, false);
+    assert.equal(soloFastTrack.gate.runBlindPanel, false);
+    assert.equal(soloFastTrack.gate.panels, null);
+    assert.equal(soloFastTrack.fastTrack?.panelSkipped, true);
+    assert.equal(soloFastTrack.fastTrack?.prCount, 1);
+    assert.equal(soloFastTrack.fastTrack?.riskClass, "backend_general");
+    assert.match(soloFastTrack.gate.reason, /패널 중복 가동 생략/);
+
+    const twoPrFastTrack = runDecisionGate(
+      {
+        caseId: "item547-pr17-18-stack",
+        project: "krdn/gon-orca-bots",
+        advisoryOnly: true,
+        riskClass: "ui_ux_frontend",
+        prs: [
+          { prNumber: 17, headSha: "aaaaaaa1111111" },
+          { prNumber: 18, patchId: "patch_pr18_v2" },
+        ],
+        independentHeteroAuditPassed: true,
+        sameFamilyFallback: false,
+        destructiveMigration: false,
+        multiPrStackConflict: false,
+        auditDisagreement: false,
+        heteroAudit: {
+          reviewerFamily: "anthropic",
+          verdict: "PASS",
+          blocker: 0,
+          major: 0,
+          auditedPrs: [
+            { prNumber: 17, headSha: "aaaaaaa1111111" },
+            { prNumber: 18, patchId: "patch_pr18_v2" },
+          ],
+        },
+      },
+      { jevBin: "/nonexistent/jev" }
+    );
+    assert.equal(twoPrFastTrack.gate.route, "FAST_TRACK_OWNER_APPROVAL_LOCKED");
+    assert.equal(twoPrFastTrack.gate.gateTier, "TIER_2");
+    assert.equal(twoPrFastTrack.gate.requiresUserApproval, true);
+    assert.equal(twoPrFastTrack.fastTrack?.prCount, 2);
+
+    // 2) 하위 호환 & Fail-Closed 거부 가드 전수 검증 (생략, true, 도메인, 지문 불일치, 레거시 힌트 단독, 3건 이상)
+    const rejectCases = [
+      { label: "independentHeteroAuditPassed 생략", state: { ...baseValidFastTrack, independentHeteroAuditPassed: undefined } },
+      { label: "sameFamilyFallback 생략(Fail-Closed)", state: { ...baseValidFastTrack, sameFamilyFallback: undefined } },
+      { label: "destructiveMigration 생략(Fail-Closed)", state: { ...baseValidFastTrack, destructiveMigration: undefined } },
+      { label: "multiPrStackConflict 생략(Fail-Closed)", state: { ...baseValidFastTrack, multiPrStackConflict: undefined } },
+      { label: "auditDisagreement 생략(Fail-Closed)", state: { ...baseValidFastTrack, auditDisagreement: undefined } },
+      { label: "sameFamilyFallback=true", state: { ...baseValidFastTrack, sameFamilyFallback: true } },
+      { label: "destructiveMigration=true", state: { ...baseValidFastTrack, destructiveMigration: true } },
+      { label: "multiPrStackConflict=true", state: { ...baseValidFastTrack, multiPrStackConflict: true } },
+      { label: "auditDisagreement=true", state: { ...baseValidFastTrack, auditDisagreement: true } },
+      { label: "riskClass 누락(Fail-Closed)", state: { ...baseValidFastTrack, riskClass: undefined } },
+      { label: "금융 도메인 kis_order_ledger", state: { ...baseValidFastTrack, riskClass: "kis_order_ledger" } },
+      { label: "보안 도메인 security_infra_db", state: { ...baseValidFastTrack, riskClass: "security_infra_db" } },
+      { label: "heteroAudit 누락", state: { ...baseValidFastTrack, heteroAudit: undefined } },
+      {
+        label: "heteroAudit reviewerFamily 불일치(google)",
+        state: { ...baseValidFastTrack, heteroAudit: { ...baseValidFastTrack.heteroAudit, reviewerFamily: "google" } },
+      },
+      {
+        label: "heteroAudit major > 0",
+        state: { ...baseValidFastTrack, heteroAudit: { ...baseValidFastTrack.heteroAudit, major: 1 } },
+      },
+      {
+        label: "heteroAudit 지문(headSha) 불일치",
+        state: { ...baseValidFastTrack, heteroAudit: { ...baseValidFastTrack.heteroAudit, auditedHeadSha: "99999998888888" } },
+      },
+      {
+        label: "PR 지문 7자 미만",
+        state: {
+          ...baseValidFastTrack,
+          headSha: "123456",
+          heteroAudit: { ...baseValidFastTrack.heteroAudit, auditedHeadSha: "123456" },
+        },
+      },
+      {
+        label: "hasLegacyPrTextHint 단독 패킷(entries 0건)",
+        state: {
+          case_id: "pr228_merge",
+          project: "krdn/gon-orca-bots",
+          advisoryOnly: true,
+          riskClass: "backend_general",
+          independentHeteroAuditPassed: true,
+          sameFamilyFallback: false,
+          destructiveMigration: false,
+          multiPrStackConflict: false,
+          auditDisagreement: false,
+          heteroAudit: { reviewerFamily: "anthropic", verdict: "PASS", blocker: 0, major: 0, auditedHeadSha: "11111112222222" },
+        },
+      },
+      {
+        label: "정규화 prs 3건 이상",
+        state: {
+          ...baseValidFastTrack,
+          prNumber: undefined,
+          headSha: undefined,
+          prs: [
+            { prNumber: 17, headSha: "aaaaaaa1111111" },
+            { prNumber: 18, headSha: "bbbbbbb2222222" },
+            { prNumber: 19, headSha: "ccccccc3333333" },
+          ],
+          heteroAudit: {
+            reviewerFamily: "anthropic",
+            verdict: "PASS",
+            blocker: 0,
+            major: 0,
+            auditedPrs: [
+              { prNumber: 17, headSha: "aaaaaaa1111111" },
+              { prNumber: 18, headSha: "bbbbbbb2222222" },
+              { prNumber: 19, headSha: "ccccccc3333333" },
+            ],
+          },
+        },
+      },
+    ];
+    for (const tc of rejectCases) {
+      const blocked = runDecisionGate(tc.state, { jevBin: "/nonexistent/jev" });
+      assert.equal(
+        blocked.gate.route,
+        "RUN_ADVISORY_PANEL_LOCKED",
+        `${tc.label} 조건에서는 반드시 RUN_ADVISORY_PANEL_LOCKED로 단락을 거부해야 함`
+      );
+      assert.equal(blocked.gate.tier, "TIER_2");
+      assert.equal(blocked.gate.runBlindPanel, true);
+    }
+
+    // 3) 유효 원장 캐시가 있으면 금융 도메인·단락 거부 조건이어도 기존 CACHED_ADVISORY_LOCKED 재사용
+    await appendDecisionLog(
+      tmpDir,
+      {
+        caseId: "item547-cached-pr20",
+        project: "krdn/gon-orca-bots",
+        advisoryOnly: true,
+        prNumber: 20,
+        headSha: "ddddddd4444444",
+        stage3: {
+          verdict: "LOCK_OWNER_APPROVAL_ONLY",
+          consensus: "UNANIMOUS_2",
+          recommendedChoice: "opt1",
+          mustHaveConditions: ["조건 유지"],
+          counterarguments: [],
+          evidenceGaps: [],
+        },
+      },
+      new Date("2026-12-10T01:00:00Z")
+    );
+    const cacheOverReject = runDecisionGate(
+      {
+        ...baseValidFastTrack,
+        caseId: "item547-cached-pr20-recheck",
+        prNumber: 20,
+        headSha: "ddddddd4444444",
+        riskClass: "kis_order_ledger",
+      },
+      { ledgerPath: tmpDir, jevBin: "/nonexistent/jev" }
+    );
+    assert.equal(cacheOverReject.gate.route, "CACHED_ADVISORY_LOCKED");
+
+    // 4) decideGate 직접 호출 시에도 Fail-Closed 단락 허용/거부가 동일하게 동작한다
+    const directFast = decideGate(makeGateAnswers({ touches_hard_gate: { noul: 0.95 } }), {
+      advisoryOnly: true,
+      prNumber: 17,
+      headSha: "11111112222222",
+      riskClass: "backend_general",
+      independentHeteroAuditPassed: true,
+      sameFamilyFallback: false,
+      destructiveMigration: false,
+      multiPrStackConflict: false,
+      auditDisagreement: false,
+      heteroAudit: {
+        reviewerFamily: "anthropic",
+        verdict: "PASS",
+        blocker: 0,
+        major: 0,
+        auditedHeadSha: "11111112222222",
+      },
+    });
+    assert.equal(directFast.route, "FAST_TRACK_OWNER_APPROVAL_LOCKED");
+    assert.equal(directFast.gateTier, "TIER_2");
+    assert.equal(directFast.requiresUserApproval, true);
+    assert.equal(directFast.runBlindPanel, false);
+
+    const directReject = decideGate(makeGateAnswers({ touches_hard_gate: { noul: 0.95 } }), {
+      advisoryOnly: true,
+      prNumber: 17,
+      headSha: "11111112222222",
+      riskClass: "security_infra_db",
+      independentHeteroAuditPassed: true,
+      sameFamilyFallback: false,
+      destructiveMigration: false,
+      multiPrStackConflict: false,
+      auditDisagreement: false,
+      heteroAudit: {
+        reviewerFamily: "anthropic",
+        verdict: "PASS",
+        blocker: 0,
+        major: 0,
+        auditedHeadSha: "11111112222222",
+      },
+    });
+    assert.equal(directReject.route, "RUN_ADVISORY_PANEL_LOCKED");
+    assert.equal(directReject.runBlindPanel, true);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});

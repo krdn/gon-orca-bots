@@ -790,6 +790,7 @@ function readChoiceValue(answers, key, validSet) {
  *   model: string,
  *   fallbackModel?: string,
  *   effort: string,
+ *   timeoutMs?: number,
  *   secondaryReviewWorker: {
  *     agent: string,
  *     model: string,
@@ -856,6 +857,7 @@ export function resolveCrossReviewer(actualModelOrFamily, options = {}) {
     model: reviewModel,
     fallbackModel: fallbackReviewWorker.model,
     effort: "high",
+    timeoutMs: 600000,
     secondaryReviewWorker,
     fallbackReviewWorker,
   };
@@ -875,7 +877,7 @@ export function resolveCrossReviewer(actualModelOrFamily, options = {}) {
  *   requiresUserApproval: boolean,
  *   worktreeMode: "none" | "new-child",
  *   primaryWorker: { agent: string, model: string, effort: string } | null,
- *   reviewWorker: { agent: string, model: string, effort: string } | null,
+ *   reviewWorker: { agent: string, model: string, effort: string, timeoutMs?: number } | null,
  *   secondaryReviewWorker: {
  *     agent: string,
  *     model: string,
@@ -1022,8 +1024,8 @@ export function decideRoute(answers, profileInput) {
   // 규칙 3: 핵심 보안·인프라·원장·DB 경계 (Gemini 4 Carbon 구현 ↔ ① 로컬 Claude CLI Opus 5.5 → ② Antigravity 3P Opus 5.5 → ③ 서브모델 반전 Gemini Neon XHigh 폴백)
   if (isCriticalDomain) {
     const primaryWorker = { agent: "antigravity", model: "gemini-4-carbon-high", effort: "high" };
-    // 1순위: 동일 모델 가문 자기 리뷰 금지 — 반대 가문 로컬 Claude Code CLI 최상위 감사 배정
-    const reviewWorker = { agent: "claude", model: "claude-opus-5-5", effort: "high" };
+    // 1순위: 동일 모델 가문 자기 리뷰 금지 — 반대 가문 로컬 Claude Code CLI 최상위 감사 배정 (10분 멈춤 상한)
+    const reviewWorker = { agent: "claude", model: "claude-opus-5-5", effort: "high", timeoutMs: 600000 };
     // 2순위: 1순위 실패·쿼터 소진 시 Antigravity 3P 동일 Claude 모델 (소비자가 3p-weekly/3p-5h 잔여 확인 후 선택)
     const secondaryReviewWorker = {
       agent: "antigravity",
@@ -1076,7 +1078,7 @@ export function decideRoute(answers, profileInput) {
       requiresUserApproval: false,
       worktreeMode: "new-child",
       primaryWorker: { agent: "antigravity", model: "gemini-4-neon-high", effort: "high" },
-      reviewWorker: { agent: "claude", model: "claude-sonnet-5-5", effort: "high" },
+      reviewWorker: { agent: "claude", model: "claude-sonnet-5-5", effort: "high", timeoutMs: 600000 },
       secondaryReviewWorker: {
         agent: "antigravity",
         model: "claude-sonnet-5-5-high",
@@ -1106,8 +1108,8 @@ export function decideRoute(answers, profileInput) {
       ? { agent: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh" }
       : { agent: "antigravity", model: "gemini-4-neon-high", effort: "high" };
     const reviewWorker = argonDesignAudit
-      ? { agent: "claude", model: "claude-opus-5-5", effort: "high" }
-      : { agent: "claude", model: "claude-sonnet-5-5", effort: "high" };
+      ? { agent: "claude", model: "claude-opus-5-5", effort: "high", timeoutMs: 600000 }
+      : { agent: "claude", model: "claude-sonnet-5-5", effort: "high", timeoutMs: 600000 };
     const secondaryReviewWorker = argonDesignAudit
       ? {
           agent: "antigravity",
