@@ -5,31 +5,31 @@ description: krdn/gon-orca-bots v2.1.2 18종 실행 모듈(스택 레지스트�
 
 # gon-orca-bots v2.1.2 멀티프로젝트·RSI 통합 운영 스킬
 
-`krdn/gon-orca-bots`(`~/.local/opt/gon-orca-bots`) **18종 실행 모듈** CLI로 공용 개발 4봇(`dev-*`), `gon-stock03` 정기 주식 2봇(`ops`·`analyst`), 공용 3봇(`decision-arbiter`·`orca-optimizer`·`생성봇`)을 운영한다.
+`krdn/gon-orca-bots`(`~/.local/opt/gon-orca-bots`) **18종 모듈**로 개발 4봇(`dev-*`), `gon-stock03` 정기 2봇(`ops`·`analyst`), 공용 3봇(`decision-arbiter`·`orca-optimizer`·`생성봇`)을 운영한다.
 
-## 1. 핵심 원칙 및 Q4 역할·안전 불변식
+## 1. 핵심 원칙 · 모델 이원화 · 안전 불변식
 
-- **경로**: `~/orca/projects/gon-orca-bots` (링크 `~/.local/opt/gon-orca-bots`→`gon-stock03-bot`, 위원회 `decision-arbiter`)
-- **무의존성 · 유휴 토큰 `0`**: 외부 npm 패키지 `0개`(Node.js `>=20.0.0`), 범용 4봇은 `Antigravity` 런타임(`Look around` 미실행) · 자체 `cron 0건`.
-- **멀티프로젝트 4대 안전 불변식**:
-  1. **Q4 역할 & KIS 경계**: `gon-stock03` 개발·PR·리뷰·주간 점검은 `dev-*`(`ops→dev-core`), 정기 작업은 `gon-stock03-ops`·`analyst`가 맡고 `/tmp/gon-stock03-kis.lock`·실거래·4303/4304·원장 Hard Gate를 강제한다.
-  2. **허용목록 & 세션 격리**: GitHub 자동화는 저장소 ID 허용목록으로 이중 발화를 차단하고 프로젝트별 `--chat new`·`[<slug>]` 세션을 분리한다.
-  3. **오프라인 검증 가드**: `verifyCommands`는 `SQLX_OFFLINE=true`·`DATABASE_URL`/토큰 제거로 `192.168.0.5` DB 접촉을 차단하고, 원격 CI 없는 PR은 `dev-reviewer`가 격리 검증 1회를 수행한다.
-  4. **인라인 시각 카드**: `ORCA_CHAT_SCRATCH_DIR` 설정 채팅 보고 시 `orca-chat-visuals/SKILL.md` HTML 카드를 병행 제공한다.
+- **경로·무의존성**: `~/orca/projects/gon-orca-bots` (`~/.local/opt/gon-orca-bots`, `decision-arbiter`), 외부 npm `0개`(Node `>=20`), 유휴 토큰 `0`.
+- **모델 이원화·폭주·경계**: 본체·분석·감사는 단독 `Gemini 4` 유지. 격리 구현 워커는 일반 `gemini-pro-orchestrator-neon` / 고위험·대형설계 `gemini-pro-orchestrator`(`--effort` 생략)를 쓰되 `kis_order_ledger` `gemini-4-carbon-high --effort high`·`docs_chore` `gemini-4-hydrogen-medium --effort medium`·초동 조사 단독은 예외. 3회 무진전 시 조기 보고하며 `/swarm`·`/teamwork`는 대화형 전용(`disable-model-invocation`, `Quota Heavy`)으로 무인 봇 호출 금지.
+- **파이프라인 4대 규칙**:
+  1. **Q4·KIS 경계**: `gon-stock03` 개발·리뷰는 `dev-*`, 정기 주식은 `ops`·`analyst`가 맡고 `/tmp/gon-stock03-kis.lock`·실거래·4303/4304·원장 Hard Gate를 강제한다.
+  2. **Direct Fast-Path·기상 `handoff`**: 단일 영역은 `--worktree new-child --setup skip` 직통 기동, 원격 CI 유무별 검증 이원화(`SQLX_OFFLINE=true`), 비기상 `status` 대신 `--type handoff`/`reply --id`로 보고한다.
+  3. **1R 감사·3P 즉시 전환**: `Author-Agent`(`gemini-pro-orchestrator*` 포함) 가문 반전. 일반 `claude-sonnet-5-5`, 고위험·외부 `claude-opus-5-5`(`--timeout-ms 600000`) 우선, `usageLimitReached` 시 즉시 `worker-stop` 후 3P(`*-high`) 전환, `Blocker=0·Major=0` 시 1R `PASS` 종결.
+  4. **시각 카드**: `ORCA_CHAT_SCRATCH_DIR` 설정 시 `orca-chat-visuals/SKILL.md` HTML 카드를 병행 제공한다.
 
 ## 2. 작업별 실행 명령 (18종 모듈)
 
-### ① 스택 레지스트리 및 트리아지 라우팅 (`project-registry.mjs` · `triage-router.mjs`)
-`Zero-Exec`로 스택을 스캔하고 구현 `Gemini 4` ↔ 감사 3단계(① 로컬 OAuth Claude CLI `--agent claude` → ② 소진 시 Antigravity 3P 동일 Claude `--agent antigravity --model claude-opus-5-5-high`, `3p-weekly`/`3p-5h` 확인 → ③ 둘 다 0% 시 Gemini 4 동일 가문 폴백·Track A/소유자 확인) 워커를 배정한다.
+### ① 스택 스캔 및 트리아지 라우팅 (`project-registry.mjs` · `triage-router.mjs`)
+`Zero-Exec` 스캔과 `Orchestrator` 이원화·`buildWorkerModelCliArgs`(`--effort` 생략)·3단 감사(`claude` → 3P → Gemini 반전)를 배정한다.
 
 ```bash
-node ~/.local/opt/gon-orca-bots/project-registry.mjs scan --repo /home/gon/orca/projects/gon-orca-bots --compact
+node ~/.local/opt/gon-orca-bots/project-registry.mjs scan --repo ~/orca/projects/gon-orca-bots --compact
 node ~/.local/opt/gon-orca-bots/project-registry.mjs resolve --require-explicit --compact --state '{"repo":"krdn/orca-chat-tts"}'
 node ~/.local/opt/gon-orca-bots/triage-router.mjs --require-explicit-project --compact --state '{"repo":"krdn/orca-chat-tts","event":"pr_opened","files":["bin/orca-tts"]}'
 ```
 
 ### ② 범용 TS/Rust/Docker 스칼라 평가 (`universal-eval.mjs` · `eval-harness.mjs` · `gon-stock03-eval.mjs`)
-빈 증거·테스트 삭제·신규 억제 주석(`@ts-ignore`, `eslint-disable`, `#[allow]`, `.skip`) 0건 Hard Gate와 Compose 루프백(`127.0.0.1`/`::1`)·DB 호스트 볼륨(`./data`, `./volumes`) 15종 매트릭스를 검증해 `0~100` 점수를 산출한다(`gon-stock03-eval.mjs`는 금융 `briefing`/`replay` 전용).
+억제 주석(`@ts-ignore`, `eslint-disable`, `#[allow]`, `.skip`) 0건 Hard Gate와 Compose 루프백(`127.0.0.1`/`::1`)·DB 볼륨(`./data`, `./volumes`) 15종을 검증해 `0~100` 채점(`gon-stock03-eval.mjs`는 `briefing`/`replay` 전용).
 
 ```bash
 node ~/.local/opt/gon-orca-bots/universal-eval.mjs compose-check --repo <저장소경로> --compact
@@ -37,16 +37,15 @@ node ~/.local/opt/gon-orca-bots/universal-eval.mjs score --file <report.json> --
 ```
 
 ### ③ 의사결정 게이트 및 계층형 Taste 원장 (`decision-gate.mjs` · `arbiter-eval.mjs` · `taste-ledger.mjs`)
-`canonicalRepoKey` 단위 `--ledger` 캐시 격리와 기록 순서 무관 `global → <project>` 2단계 Taste 병합(`locked` 보호, `disabled` 툼스톤, `[0.1, 3.0]` 클램프)을 수행한다.
+`canonicalRepoKey` 원장 캐시 격리와 비금융·비보안 `FAST_TRACK_OWNER_APPROVAL_LOCKED` 단락, `global → <project>` Taste 병합(`locked`, `disabled`, `[0.1, 3.0]`)을 수행한다.
 
 ```bash
 node ~/.local/opt/gon-orca-bots/decision-gate.mjs --ledger ~/.orca/bots/decision-arbiter/memory/decisions --compact --state '{"case_id":"prop-1","project":"krdn/gon-stock03","advisoryOnly":true,"prNumber":101,"headSha":"abc1234","question":"PR #101 심사"}'
 node ~/.local/opt/decision-arbiter/taste-ledger.mjs export-jev --ledger ~/.orca/bots/decision-arbiter/memory/taste-ledger.jsonl --project gon-stock03
 ```
 
-### ④ 커널 샌드박스 무인 RSI 러너 (`rsi-runner.mjs` · `rsi-program.mjs` · `rsi-exec.mjs` · `rsi-guard.mjs` · `rsi-climber.mjs`)
-상세 매뉴얼은 `docs/RSI_GUIDE_AND_PLAYBOOK.md`, 스타터 예제는 `examples/rsi/` 참조.
-- **불변식**: 링크 워크트리(`rsi/`), `bwrap`, `program.md` Git blob 3면 잠금, **2단계 `subject`(무Git·무Holdout)+`scorer`(무워크트리·fd 3 `nonce`)**(단일 `argv` 금지), `requireDeterministicGain`, 종료 `0`/`1`(전회차 예외)/`2`(계약·격리)/`3`(보안 격리)/`4`(샌드박스 불가·복구 보류).
+### ④ 샌드박스 RSI 러너 (`rsi-runner.mjs` · `rsi-program.mjs` · `rsi-exec.mjs` · `rsi-guard.mjs` · `rsi-climber.mjs`)
+매뉴얼 `docs/RSI_GUIDE_AND_PLAYBOOK.md`, 예제 `examples/rsi/`. `bwrap`+3면 잠금, **2단계 `subject`+`scorer`(fd 3 `nonce`)**, `requireDeterministicGain`, 종료 `0`~`4` 준수.
 
 ```bash
 node ~/.local/opt/gon-orca-bots/rsi-runner.mjs lock --worktree <링크워크트리> --program-ref HEAD:examples/rsi/program.example.md --compact
@@ -57,19 +56,20 @@ node ~/.local/opt/gon-orca-bots/rsi-runner.mjs digest --run-dir ~/.local/state/g
 ```
 
 ### ⑤ 0-토큰 실패 부검 반성 및 RRSI 압축 게이트 (`rsi-reflect.mjs`)
-0-토큰 Union-Find 군집화 및 격리 Holdout 대기열(`holdout-candidates.jsonl`, 승인 전 봉인 금지)을 생성한다. `check-budget`은 `SOUL.md` 영구 차단, `SKILL.md` `12288B/250줄`·`MEMORY.md` `3000B/40줄`·80% 포화 1-in-1-out·5-gram 중복 `> 0.5`를 검사한다.
+Union-Find 군집화·격리 Holdout 대기열(`holdout-candidates.jsonl`) 생성 및 `check-budget`(`SOUL.md` 차단, `SKILL.md` `12288B/250줄`·80% 포화 1-in-1-out·5-gram 중복 `> 0.5`) 검증.
 
 ```bash
 node ~/.local/opt/gon-orca-bots/rsi-reflect.mjs summarize --as-of 2026-12-01T09:00:00+09:00 --project krdn/gon-orca-bots --decisions-dir ~/.orca/bots/decision-arbiter/memory/decisions --taste-ledger ~/.orca/bots/decision-arbiter/memory/taste-ledger.jsonl --rsi-dir ~/.local/state/gon-orca-bots/rsi --split-salt-file ~/.local/state/gon-orca-bots/sealed/split.salt --out-holdout-queue ~/.local/state/gon-orca-bots/reflect/holdout-candidates.jsonl --compact
 git show master:templates/gon-orca-bots.SKILL.md > /tmp/before-skill.md && node ~/.local/opt/gon-orca-bots/rsi-reflect.mjs check-budget --path SKILL.md --before-file /tmp/before-skill.md --after-file templates/gon-orca-bots.SKILL.md --compact
 ```
 
-### ⑥ 0-토큰 컨텍스트 정화·토큰 감사·사전 검사·장후 동기화 (`context-hygiene.mjs` · `token-audit.mjs` · `automation-precheck.mjs` · `post-close-sync.mjs`)
-수정 후 `npm test`로 검증하며, 로컬 배포(`install:system`)·`SOUL.md` 반영(`install:souls`)은 소유자 승인 후 수동 실행한다.
+### ⑥ 정화·토큰·사전검사·장후 동기화 (`context-hygiene.mjs` · `token-audit.mjs` · `automation-precheck.mjs` · `post-close-sync.mjs`)
+수정 후 `npm test`로 검증하며 `install:system`·`install:souls`는 소유자 승인 후 수동 실행한다.
 
 ```bash
+node ~/.local/opt/gon-orca-bots/automation-precheck.mjs pr-opened --repo krdn/gon-orca-bots --pr 18 --head-ref-oid abc1234 --compact
+node ~/.local/opt/gon-orca-bots/automation-precheck.mjs ci-failed --branch feat/x --default-branch master --has-live-active-worker --compact
 node ~/.local/opt/gon-orca-bots/context-hygiene.mjs scan --as-of "$(date -Iseconds)" --compact
 node ~/.local/opt/gon-orca-bots/token-audit.mjs --days 7 --compact
-npm --prefix ~/orca/projects/gon-orca-bots test
-npm --prefix ~/orca/projects/gon-orca-bots run doctor
+npm --prefix ~/orca/projects/gon-orca-bots test && npm --prefix ~/orca/projects/gon-orca-bots run doctor
 ```

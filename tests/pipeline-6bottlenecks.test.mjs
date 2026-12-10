@@ -167,14 +167,61 @@ test("p6-3. 격리 임시 HOME에 개정된 SOUL 6종을 배포한 뒤 context-h
     assert.equal(report.ok, true);
     assert.equal(report.complete, true);
     assert.deepEqual(
-      report.findings.filter((f) => f.layer === "template" || f.layer === "soul" || f.ruleId === "CH002"),
+      report.findings.filter(
+        (f) => f.layer === "template" || f.layer === "soul" || f.layer === "routing" || f.ruleId === "CH002"
+      ),
       []
     );
-    const revSoulSource = report.sources.find((s) => s.id === "bot:dev-reviewer:SOUL.md");
-    assert.equal(revSoulSource?.status, "ok", "layer: soul dev-reviewer/SOUL.md 스캔 완료 필수");
+    for (const botName of [
+      "dev-orchestrator",
+      "dev-core",
+      "dev-ui",
+      "dev-reviewer",
+      "decision-arbiter",
+      "orca-optimizer",
+    ]) {
+      const soulSrc = report.sources.find((s) => s.id === `bot:${botName}:SOUL.md`);
+      assert.equal(soulSrc?.status, "ok", `layer: soul ${botName}/SOUL.md 스캔 완료 필수`);
+    }
     const rwAnalyzer = report.sources.find((s) => s.id === "analyzer:triage-router-review-worker");
     assert.equal(rwAnalyzer?.status, "ok");
   } finally {
     await rm(tmpHome, { recursive: true, force: true });
   }
+});
+
+test("p6-4. Item #556: SOUL 템플릿 4종에 Orchestrator(Neon/Carbon)·--effort 생략·단독 예외·3회 무진전 조기 보고·/swarm 경계·Sonnet/Opus 감사 등급이 반영되어 있다", () => {
+  const orch = readSoulTemplate("dev-orchestrator.SOUL.md");
+  const core = readSoulTemplate("dev-core.SOUL.md");
+  const ui = readSoulTemplate("dev-ui.SOUL.md");
+  const rev = readSoulTemplate("dev-reviewer.SOUL.md");
+
+  for (const [label, text] of [
+    ["dev-orchestrator", orch],
+    ["dev-core", core],
+    ["dev-ui", ui],
+  ]) {
+    assert.match(text, /gemini-pro-orchestrator-neon/, `${label}에 gemini-pro-orchestrator-neon 필수`);
+    assert.match(text, /gemini-pro-orchestrator/, `${label}에 gemini-pro-orchestrator 필수`);
+    assert.match(text, /--effort`? 생략/, `${label}에 --effort 생략 가드 필수`);
+    assert.match(text, /3회 연속 진전/, `${label}에 3회 연속 무진전 조기 보고 가드 필수`);
+    assert.match(text, /gemini-4-hydrogen-medium/, `${label}에 docs_chore 단독 Hydrogen Medium 예외 필수`);
+  }
+
+  for (const [label, text] of [
+    ["dev-orchestrator", orch],
+    ["dev-core", core],
+  ]) {
+    assert.match(text, /kis_order_ledger/, `${label}에 kis_order_ledger 예외 명시 필수`);
+    assert.match(text, /gemini-4-carbon-high --effort high/, `${label}에 KIS 단독 Carbon High --effort high 필수`);
+  }
+
+  assert.match(orch, /\/swarm/);
+  assert.match(orch, /\/teamwork/);
+  assert.match(orch, /disable-model-invocation/);
+  assert.match(orch, /Quota Heavy/);
+
+  assert.match(rev, /gemini-pro-orchestrator\*/);
+  assert.match(rev, /claude-sonnet-5-5/);
+  assert.match(rev, /claude-opus-5-5/);
 });
