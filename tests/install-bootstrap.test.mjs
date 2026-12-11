@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -10,10 +10,15 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   ARBITER_RUNTIME_MODULES,
   DEFAULT_REPO_ROOT,
+  DEFAULT_TTS_REPO_URL,
   discoverOrcaBots,
+  installOrcaChatTts,
   installSystem,
+  MISSING_FFPLAY_HINT,
+  parseCliArgs,
   renderTemplateForHome,
   runDoctor,
+  validateTtsRepoUrl,
 } from "../scripts/install.mjs";
 import { computeImportClosure } from "../src/rsi-guard.mjs";
 
@@ -330,5 +335,615 @@ test("install-4. ARBITER_RUNTIME_MODULES 각 모듈의 상대 import 폐포는 A
     }
   } finally {
     await rm(tmpHome, { recursive: true, force: true });
+  }
+});
+
+/**
+ * 테스트 전용 격리 로컬 bare Git 저장소(`origin.git`)와 작업 시드(`seed`)를 생성한다.
+ * 더미 `install.sh` 및 `orca-tts`는 외부 네트워크·오디오 재생 없이 격리 `$HOME`만 사용한다.
+ * @param {string} baseDir
+ */
+async function createFakeTtsRemoteRepo(baseDir) {
+  const seedDir = path.join(baseDir, "tts-seed");
+  const bareDir = path.join(baseDir, "tts-origin.git");
+  await mkdir(path.join(seedDir, "bin"), { recursive: true });
+  await mkdir(path.join(seedDir, "src"), { recursive: true });
+
+  execFileSync("git", ["init", "--bare", "-b", "main", bareDir], { encoding: "utf8" });
+  execFileSync("git", ["init", "-b", "main", seedDir], { encoding: "utf8" });
+  execFileSync("git", ["config", "user.email", "tts-test@localhost"], { cwd: seedDir });
+  execFileSync("git", ["config", "user.name", "TTS Test"], { cwd: seedDir });
+
+  const dummyCli = `#!/usr/bin/env node
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
+
+const args = process.argv.slice(2);
+const homeDir = process.env.ORCA_TTS_HOME || process.env.HOME;
+const configDir = path.join(process.env.XDG_CONFIG_HOME || path.join(homeDir, ".config"), "orca-chat-tts");
+const cacheDir = process.env.XDG_CACHE_HOME || path.join(homeDir, ".cache");
+const configPath = path.join(configDir, "config.json");
+
+if (args[0] === "bot-voices" && args[1] === "on") {
+  mkdirSync(configDir, { recursive: true });
+  const cfg = existsSync(configPath)
+    ? JSON.parse(readFileSync(configPath, "utf8"))
+    : { enabled: true, botVoices: { enabled: false, announce: "on-change", announceCooldownSec: 180 } };
+  cfg.botVoices = cfg.botVoices || { announce: "on-change", announceCooldownSec: 180 };
+  cfg.botVoices.enabled = true;
+  if (!cfg.botVoices.announce) cfg.botVoices.announce = "on-change";
+  writeFileSync(configPath, JSON.stringify(cfg, null, 2) + "\\n", "utf8");
+  console.log("봇별 음성 프로파일(botVoices): ON");
+  process.exit(0);
+}
+
+if (args[0] === "doctor" && args[1] === "--json") {
+  const modePath = path.join(cacheDir, "mock-doctor-mode");
+  const mode = existsSync(modePath) ? readFileSync(modePath, "utf8").trim() : "ok";
+  if (mode === "invalid-json") {
+    console.log("not valid json");
+    process.exit(1);
+  }
+  if (mode === "missing-ffplay") {
+    console.log(JSON.stringify({
+      ok: false,
+      checks: [
+        { name: "audio_bins", status: "FAIL", detail: "ffplay와 spd-say 모두 찾을 수 없습니다." },
+        { name: "bot_voices", status: "OK", detail: "botVoices=ON" },
+      ],
+    }));
+    process.exit(1);
+  }
+  console.log(JSON.stringify({
+    ok: true,
+    checks: [
+      { name: "audio_bins", status: "OK", detail: "ffplay=/usr/bin/ffplay" },
+      { name: "bot_voices", status: "OK", detail: "botVoices=ON" },
+    ],
+  }));
+  process.exit(0);
+}
+
+console.error("unsupported test cli args: " + args.join(" "));
+process.exit(1);
+`;
+
+  const dummyInstallSh = `#!/usr/bin/env bash
+set -euo pipefail
+SOURCE_DIR="$(cd "$(dirname "\${BASH_SOURCE[0]}")" && pwd)"
+HOME_DIR="\${ORCA_TTS_HOME:-\$HOME}"
+XDG_CONFIG="\${XDG_CONFIG_HOME:-\$HOME_DIR/.config}"
+XDG_CACHE="\${XDG_CACHE_HOME:-\$HOME_DIR/.cache}"
+
+mkdir -p "$HOME_DIR/.local/bin" "$HOME_DIR/.gemini/config/hooks" "$XDG_CONFIG/orca-chat-tts" "$XDG_CACHE"
+
+node -e '
+  const fs = require("node:fs");
+  const out = {
+    args: process.argv.slice(1),
+    env: {
+      HOME: process.env.HOME || null,
+      ORCA_TTS_HOME: process.env.ORCA_TTS_HOME || null,
+      ORCA_TTS_SOURCE_REPO: process.env.ORCA_TTS_SOURCE_REPO || null,
+      ORCA_TTS_RUNTIME_DIR: process.env.ORCA_TTS_RUNTIME_DIR || null,
+      XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME || null,
+      XDG_DATA_HOME: process.env.XDG_DATA_HOME || null,
+      XDG_CACHE_HOME: process.env.XDG_CACHE_HOME || null,
+      PATH: process.env.PATH || null,
+    },
+  };
+  fs.writeFileSync(process.env.XDG_CACHE_HOME + "/install-sh-invocation.json", JSON.stringify(out, null, 2));
+' -- "$@"
+
+cp "$SOURCE_DIR/bin/orca-tts" "$HOME_DIR/.local/bin/orca-tts"
+chmod +x "$HOME_DIR/.local/bin/orca-tts"
+cat > "$HOME_DIR/.gemini/config/hooks/chat-tts.py" <<'EOF'
+#!/usr/bin/env python3
+print('{"decision": ""}')
+EOF
+chmod +x "$HOME_DIR/.gemini/config/hooks/chat-tts.py"
+
+cat > "$HOME_DIR/.gemini/config/hooks.json" <<EOF
+{
+  "chat-tts": {
+    "enabled": true,
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 '$HOME_DIR/.gemini/config/hooks/chat-tts.py'",
+        "timeout": 10
+      }
+    ]
+  }
+}
+EOF
+
+cat > "$HOME_DIR/.gemini/GEMINI.md" <<'EOF'
+<!-- orca-chat-tts:begin -->
+6. **음성 브리핑 요약 주석**
+<!-- orca-chat-tts:end -->
+EOF
+
+if [[ ! -f "$XDG_CONFIG/orca-chat-tts/config.json" ]]; then
+  cat > "$XDG_CONFIG/orca-chat-tts/config.json" <<'EOF'
+{
+  "enabled": true,
+  "botVoices": {
+    "enabled": false,
+    "announce": "on-change",
+    "announceCooldownSec": 180
+  }
+}
+EOF
+fi
+`;
+
+  await writeFile(path.join(seedDir, "bin/orca-tts"), dummyCli, "utf8");
+  await chmod(path.join(seedDir, "bin/orca-tts"), 0o755);
+  await writeFile(path.join(seedDir, "install.sh"), dummyInstallSh, "utf8");
+  await chmod(path.join(seedDir, "install.sh"), 0o755);
+  await writeFile(path.join(seedDir, "version.txt"), "v1\n", "utf8");
+
+  execFileSync("git", ["add", "."], { cwd: seedDir, stdio: "pipe" });
+  execFileSync("git", ["commit", "-m", "chore: initial fake tts repo v1"], { cwd: seedDir, stdio: "pipe" });
+  execFileSync("git", ["remote", "add", "origin", bareDir], { cwd: seedDir, stdio: "pipe" });
+  execFileSync("git", ["push", "-u", "origin", "main"], { cwd: seedDir, stdio: "pipe" });
+
+  return {
+    seedDir,
+    bareDir,
+    async pushVersion(tag) {
+      await writeFile(path.join(seedDir, "version.txt"), `${tag}\n`, "utf8");
+      execFileSync("git", ["add", "version.txt"], { cwd: seedDir, stdio: "pipe" });
+      execFileSync("git", ["commit", "-m", `chore: bump ${tag}`], { cwd: seedDir, stdio: "pipe" });
+      execFileSync("git", ["push", "origin", "main"], { cwd: seedDir, stdio: "pipe" });
+    },
+  };
+}
+
+test("install-5. 기본 installSystem()은 TTS·네트워크 호출 없이 기존 호환성을 유지하고 runDoctor()는 참고용 tts 필드를 포함한다", async () => {
+  const tmpHome = await mkdtemp(path.join(os.tmpdir(), "gon-orca-no-tts-"));
+  try {
+    let spawnCalled = 0;
+    const forbidSpawn = () => {
+      spawnCalled += 1;
+      throw new Error("withTts=false일 때 spawnImpl이 호출되어서는 안 됩니다.");
+    };
+
+    const res = installSystem({
+      homeDir: tmpHome,
+      repoRoot: DEFAULT_REPO_ROOT,
+      spawnImpl: forbidSpawn,
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.tts, null);
+    assert.equal(spawnCalled, 0);
+    assert.equal(DEFAULT_TTS_REPO_URL, "https://github.com/krdn/orca-chat-tts.git");
+
+    const doc = runDoctor({
+      homeDir: tmpHome,
+      repoRoot: DEFAULT_REPO_ROOT,
+      platform: "linux",
+      checkCmdImpl: () => true,
+    });
+    assert.equal(doc.ok, true, `기본 doctor 실패: ${JSON.stringify(doc.issues)}`);
+    assert.deepEqual(doc.issues, []);
+    assert.equal(doc.tts.installed, false);
+    assert.equal(doc.tts.botVoicesEnabled, false);
+    assert.ok(doc.tts.issues.length > 0);
+  } finally {
+    await rm(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test("install-6. --with-tts 최초 클론 설치·격리 env 주입·ffplay 힌트 및 재실행(ff-only 업데이트·dirty 스킵·오프라인 폴백·비JSON doctor)을 검증한다", async () => {
+  const tmpBase = await mkdtemp(path.join(os.tmpdir(), "gon-orca-with-tts-"));
+  const tmpHome = path.join(tmpBase, "linux-user");
+  try {
+    const remote = await createFakeTtsRemoteRepo(tmpBase);
+    const ttsDir = path.join(tmpHome, "dev/orca-chat-tts");
+    const observedCheckCmdArgs = [];
+
+    // 1) 최초 클론 설치 + --tts-skip-venv + ffplay 미설치 힌트 확인
+    const first = installSystem({
+      homeDir: tmpHome,
+      repoRoot: DEFAULT_REPO_ROOT,
+      withTts: true,
+      ttsRepoUrl: remote.bareDir,
+      ttsSkipVenv: true,
+      platform: "linux",
+      checkCmdImpl: (cmd, args) => {
+        observedCheckCmdArgs.push([cmd, args]);
+        return cmd !== "ffplay";
+      },
+    });
+    assert.equal(first.ok, true, `1차 설치 실패: ${first.tts?.error}`);
+    assert.equal(first.tts.ok, true);
+    assert.equal(first.tts.repoAction, "cloned");
+    assert.equal(first.tts.ttsDir, ttsDir);
+    assert.equal(first.tts.botVoicesEnabled, true);
+    assert.equal(first.tts.announceMode, "on-change");
+    assert.equal(first.tts.doctorOk, true);
+    assert.equal(first.tts.missingAudioHint, MISSING_FFPLAY_HINT);
+    assert.deepEqual(
+      observedCheckCmdArgs.find(([cmd]) => cmd === "ffplay"),
+      ["ffplay", ["-version"]]
+    );
+
+    const invocation = JSON.parse(
+      readFileSync(path.join(tmpHome, ".cache/install-sh-invocation.json"), "utf8")
+    );
+    assert.equal(invocation.args.includes("--skip-venv"), true);
+    assert.equal(invocation.env.HOME, tmpHome);
+    assert.equal(invocation.env.ORCA_TTS_HOME, tmpHome);
+    assert.equal(invocation.env.ORCA_TTS_SOURCE_REPO, ttsDir);
+    assert.equal(invocation.env.ORCA_TTS_RUNTIME_DIR, path.join(tmpHome, ".cache/orca-chat-tts-run"));
+    assert.equal(invocation.env.XDG_CONFIG_HOME, path.join(tmpHome, ".config"));
+    assert.equal(invocation.env.XDG_DATA_HOME, path.join(tmpHome, ".local/share"));
+    assert.equal(invocation.env.XDG_CACHE_HOME, path.join(tmpHome, ".cache"));
+    assert.equal(
+      invocation.env.PATH.startsWith(`${path.join(tmpHome, ".local/bin")}${path.delimiter}`),
+      true
+    );
+
+    // doctor --json이 audio_bins FAIL(ffplay 누락)을 보고할 때도 치명 중단 없이 힌트 반환
+    await writeFile(path.join(tmpHome, ".cache/mock-doctor-mode"), "missing-ffplay", "utf8");
+    const docMissingFfplay = installOrcaChatTts({
+      homeDir: tmpHome,
+      ttsRepoUrl: remote.bareDir,
+      platform: "linux",
+      checkCmdImpl: () => true,
+    });
+    assert.equal(docMissingFfplay.ok, true);
+    assert.equal(docMissingFfplay.doctorOk, false);
+    assert.equal(docMissingFfplay.missingAudioHint, MISSING_FFPLAY_HINT);
+    assert.equal(
+      docMissingFfplay.warnings.some((w) => w.includes("[orca-tts doctor:FAIL] audio_bins")),
+      true
+    );
+
+    // 2) 원격 main 커밋 추가 후 클린 체크아웃 재실행 -> ff-only 업데이트
+    await writeFile(path.join(tmpHome, ".cache/mock-doctor-mode"), "ok", "utf8");
+    await remote.pushVersion("v2");
+    const second = installSystem({
+      homeDir: tmpHome,
+      repoRoot: DEFAULT_REPO_ROOT,
+      withTts: true,
+      ttsRepoUrl: remote.bareDir,
+      platform: "linux",
+      checkCmdImpl: () => true,
+    });
+    assert.equal(second.ok, true);
+    assert.equal(second.tts.repoAction, "updated");
+    assert.equal(second.tts.missingAudioHint, null);
+    assert.equal(readFileSync(path.join(ttsDir, "version.txt"), "utf8").trim(), "v2");
+
+    // 3) 로컬 dirty 상태 재실행 -> git 건드리지 않고 skipped-dirty + 경고 + 로컬 파일 보존
+    await writeFile(path.join(ttsDir, "version.txt"), "local-dirty\n", "utf8");
+    const third = installOrcaChatTts({
+      homeDir: tmpHome,
+      ttsRepoUrl: remote.bareDir,
+      platform: "linux",
+      checkCmdImpl: () => true,
+    });
+    assert.equal(third.ok, true);
+    assert.equal(third.repoAction, "skipped-dirty");
+    assert.equal(third.warnings.some((w) => w.includes("로컬 변경 사항")), true);
+    assert.equal(readFileSync(path.join(ttsDir, "version.txt"), "utf8").trim(), "local-dirty");
+
+    // 4) 워킹트리 복구 후 원격 오프라인(fetch 실패) -> existing + 경고로 정상 설치 지속
+    execFileSync("git", ["-C", ttsDir, "checkout", "--", "version.txt"]);
+    execFileSync("git", ["-C", ttsDir, "remote", "set-url", "origin", "/nonexistent/offline-tts.git"]);
+    const fourth = installOrcaChatTts({
+      homeDir: tmpHome,
+      ttsRepoUrl: remote.bareDir,
+      platform: "linux",
+      checkCmdImpl: () => true,
+    });
+    assert.equal(fourth.ok, true);
+    assert.equal(fourth.repoAction, "existing");
+    assert.equal(fourth.warnings.some((w) => w.includes("git fetch origin main 실패")), true);
+
+    // 5) doctor --json 비JSON 출력 시에도 치명 실패 없이 doctorOk: false 처리
+    await writeFile(path.join(tmpHome, ".cache/mock-doctor-mode"), "invalid-json", "utf8");
+    const fifth = installOrcaChatTts({
+      homeDir: tmpHome,
+      ttsRepoUrl: remote.bareDir,
+      platform: "linux",
+      checkCmdImpl: () => true,
+    });
+    assert.equal(fifth.ok, true);
+    assert.equal(fifth.doctorOk, false);
+    assert.equal(fifth.warnings.some((w) => w.includes("파싱에 실패")), true);
+
+    // 6) Linux 호스트에서 CLI 하위 프로세스(--with-tts --tts-dir --tts-repo) 통합 확인
+    if (process.platform === "linux") {
+      const cliHome = path.join(tmpBase, "cli-user");
+      const customDir = path.join(tmpBase, "custom-tts-checkout");
+      const cliProc = spawnSync(
+        process.execPath,
+        [
+          path.join(REPO_ROOT, "scripts/install.mjs"),
+          "--home",
+          cliHome,
+          "--with-tts",
+          "--tts-repo",
+          remote.bareDir,
+          "--tts-dir",
+          customDir,
+          "--tts-skip-venv",
+          "--compact",
+        ],
+        { encoding: "utf8", timeout: 30000 }
+      );
+      assert.equal(cliProc.status, 0, cliProc.stderr);
+      const cliJson = JSON.parse(cliProc.stdout.trim());
+      assert.equal(cliJson.ok, true);
+      assert.equal(cliJson.tts.repoAction, "cloned");
+      assert.equal(cliJson.tts.ttsDir, customDir);
+      assert.equal(cliJson.tts.botVoicesEnabled, true);
+      assert.equal(cliJson.tts.announceMode, "on-change");
+    }
+  } finally {
+    await rm(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test("install-7. install.sh 없는 기존 충돌 디렉터리 덮어쓰기 거부 및 비-Linux 플랫폼 안전 차단을 검증한다", async () => {
+  const tmpBase = await mkdtemp(path.join(os.tmpdir(), "gon-orca-tts-guard-"));
+  const tmpHome = path.join(tmpBase, "linux-collide");
+  const macHome = path.join(tmpBase, "darwin-host");
+  try {
+    // 1) install.sh 없는 기존 사용자 디렉터리 보호
+    const collidingTtsDir = path.join(tmpHome, "dev/orca-chat-tts");
+    await mkdir(collidingTtsDir, { recursive: true });
+    const keepFile = path.join(collidingTtsDir, "my-notes.txt");
+    await writeFile(keepFile, "do-not-delete", "utf8");
+
+    const res = installSystem({
+      homeDir: tmpHome,
+      repoRoot: DEFAULT_REPO_ROOT,
+      withTts: true,
+      ttsDir: collidingTtsDir,
+      platform: "linux",
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.tts.ok, false);
+    assert.match(res.tts.error, /install\.sh가 없어 덮어쓰기를 거부/);
+    assert.equal(readFileSync(keepFile, "utf8"), "do-not-delete");
+
+    // 2) 비-Linux 플랫폼(darwin)에서 프로세스 실행·디렉터리 생성 0회로 안전 차단
+    let macSpawnCount = 0;
+    const macRes = installOrcaChatTts({
+      homeDir: macHome,
+      platform: "darwin",
+      spawnImpl: () => {
+        macSpawnCount += 1;
+        throw new Error("darwin에서는 spawn이 호출되면 안 됩니다.");
+      },
+    });
+    assert.equal(macRes.ok, false);
+    assert.equal(macRes.platform, "darwin");
+    assert.match(macRes.error, /Linux 환경만 지원/);
+    assert.equal(macSpawnCount, 0);
+    assert.equal(existsSync(path.join(macHome, "dev/orca-chat-tts")), false);
+  } finally {
+    await rm(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test("install-8. --tts-repo git 옵션 인젝션·제어문자 및 CLI 누락 인자 차단을 검증한다", async () => {
+  const tmpHome = await mkdtemp(path.join(os.tmpdir(), "gon-orca-tts-sec-"));
+  try {
+    let spawnCount = 0;
+    const forbidSpawn = () => {
+      spawnCount += 1;
+      throw new Error("위험한 입력으로 spawn이 호출되면 안 됩니다.");
+    };
+
+    const badRepos = [
+      "--upload-pack=touch /tmp/pwn",
+      "-u origin",
+      "https://example.com/repo.git\n--upload-pack=x",
+      "https://example.com/repo.git\0",
+      "ext::sh -c id",
+      "   ",
+      "",
+      null,
+      123,
+    ];
+    for (const bad of badRepos) {
+      assert.equal(validateTtsRepoUrl(bad).ok, false, `차단 실패: ${String(bad)}`);
+      const res = installOrcaChatTts({
+        homeDir: tmpHome,
+        ttsRepoUrl: bad,
+        platform: "linux",
+        spawnImpl: forbidSpawn,
+      });
+      assert.equal(res.ok, false);
+    }
+    assert.equal(spawnCount, 0);
+
+    // parseCliArgs 값 누락 및 '--' 시작 인자 차단 검증
+    const badArgLists = [
+      ["--home"],
+      ["--home", "--with-tts"],
+      ["--tts-dir"],
+      ["--tts-dir", "--check"],
+      ["--tts-repo"],
+      ["--tts-repo", "--with-tts"],
+      ["--tts-repo=--upload-pack=evil"],
+      ["--tts-repo=-oProxyCommand=evil"],
+      ["--home="],
+      ["--unknown-flag"],
+    ];
+    for (const argv of badArgLists) {
+      assert.throws(() => parseCliArgs(argv), /옵션|알 수 없는/);
+    }
+
+    // 실제 CLI 프로세스 종료 코드 1 확인
+    const cliFail = spawnSync(
+      process.execPath,
+      [path.join(REPO_ROOT, "scripts/install.mjs"), "--tts-repo", "--with-tts"],
+      { encoding: "utf8", timeout: 10000 }
+    );
+    assert.equal(cliFail.status, 1);
+    const errObj = JSON.parse(cliFail.stderr.trim());
+    assert.equal(errObj.ok, false);
+    assert.match(errObj.error, /누락/);
+  } finally {
+    await rm(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test("install-9. runDoctor({ withTts: true }) 정상 통과 및 항목 누락(botVoices·hooks·GEMINI·ffplay·비Linux) 실패 감지를 검증한다", async () => {
+  const tmpBase = await mkdtemp(path.join(os.tmpdir(), "gon-orca-doctor-tts-"));
+  const tmpHome = path.join(tmpBase, "doctor-user");
+  try {
+    const remote = await createFakeTtsRemoteRepo(tmpBase);
+
+    const installed = installSystem({
+      homeDir: tmpHome,
+      repoRoot: DEFAULT_REPO_ROOT,
+      withTts: true,
+      ttsRepoUrl: remote.bareDir,
+      platform: "linux",
+      checkCmdImpl: () => true,
+    });
+    assert.equal(installed.ok, true);
+
+    // 1) 정상 상태 통과
+    const docOk = runDoctor({
+      homeDir: tmpHome,
+      repoRoot: DEFAULT_REPO_ROOT,
+      withTts: true,
+      platform: "linux",
+      checkCmdImpl: (cmd, args) => {
+        if (cmd === "ffplay") {
+          assert.deepEqual(args, ["-version"]);
+        }
+        return true;
+      },
+    });
+    assert.equal(docOk.ok, true, `doctor --with-tts 실패: ${JSON.stringify(docOk.issues)}`);
+    assert.deepEqual(docOk.issues, []);
+    assert.equal(docOk.tts.installed, true);
+    assert.equal(docOk.tts.cliExists, true);
+    assert.equal(docOk.tts.hookExists, true);
+    assert.equal(docOk.tts.hookRegistered, true);
+    assert.equal(docOk.tts.geminiRulePresent, true);
+    assert.equal(docOk.tts.botVoicesEnabled, true);
+    assert.equal(docOk.tts.announceMode, "on-change");
+    assert.equal(docOk.tts.tools.python3, true);
+    assert.equal(docOk.tts.tools.ffplay, true);
+
+    // 2) botVoices.enabled: false -> withTts: true 실패 vs 기본 runDoctor 호환 유지
+    const configPath = path.join(tmpHome, ".config/orca-chat-tts/config.json");
+    const origConfig = readFileSync(configPath, "utf8");
+    await writeFile(
+      configPath,
+      JSON.stringify({ enabled: true, botVoices: { enabled: false, announce: "on-change" } }),
+      "utf8"
+    );
+    const docDisabledBv = runDoctor({
+      homeDir: tmpHome,
+      repoRoot: DEFAULT_REPO_ROOT,
+      withTts: true,
+      platform: "linux",
+      checkCmdImpl: () => true,
+    });
+    assert.equal(docDisabledBv.ok, false);
+    assert.equal(docDisabledBv.tts.botVoicesEnabled, false);
+    assert.equal(docDisabledBv.issues.some((m) => m.includes("botVoices.enabled")), true);
+
+    const docDefaultCompat = runDoctor({
+      homeDir: tmpHome,
+      repoRoot: DEFAULT_REPO_ROOT,
+      platform: "linux",
+      checkCmdImpl: () => true,
+    });
+    assert.equal(docDefaultCompat.ok, true);
+    assert.equal(docDefaultCompat.tts.botVoicesEnabled, false);
+    await writeFile(configPath, origConfig, "utf8");
+
+    // 3) hooks.json chat-tts 누락 감지
+    const hooksPath = path.join(tmpHome, ".gemini/config/hooks.json");
+    const origHooks = readFileSync(hooksPath, "utf8");
+    await writeFile(hooksPath, JSON.stringify({ herdr: { enabled: true } }), "utf8");
+    const docNoHook = runDoctor({
+      homeDir: tmpHome,
+      repoRoot: DEFAULT_REPO_ROOT,
+      withTts: true,
+      platform: "linux",
+      checkCmdImpl: () => true,
+    });
+    assert.equal(docNoHook.ok, false);
+    assert.equal(docNoHook.tts.hookRegistered, false);
+    await writeFile(hooksPath, origHooks, "utf8");
+
+    // 4) GEMINI.md 마커 손상(역순/누락) 감지
+    const geminiPath = path.join(tmpHome, ".gemini/GEMINI.md");
+    const origGemini = readFileSync(geminiPath, "utf8");
+    await writeFile(
+      geminiPath,
+      "<!-- orca-chat-tts:end -->\nbroken\n<!-- orca-chat-tts:begin -->\n",
+      "utf8"
+    );
+    const docBadGemini = runDoctor({
+      homeDir: tmpHome,
+      repoRoot: DEFAULT_REPO_ROOT,
+      withTts: true,
+      platform: "linux",
+      checkCmdImpl: () => true,
+    });
+    assert.equal(docBadGemini.ok, false);
+    assert.equal(docBadGemini.tts.geminiRulePresent, false);
+    await writeFile(geminiPath, origGemini, "utf8");
+
+    // 5) ffplay 미설치 및 비-Linux 플랫폼 감지
+    const docNoFfplay = runDoctor({
+      homeDir: tmpHome,
+      repoRoot: DEFAULT_REPO_ROOT,
+      withTts: true,
+      platform: "linux",
+      checkCmdImpl: (cmd) => cmd !== "ffplay",
+    });
+    assert.equal(docNoFfplay.ok, false);
+    assert.equal(docNoFfplay.tts.tools.ffplay, false);
+    assert.equal(docNoFfplay.issues.includes(MISSING_FFPLAY_HINT), true);
+
+    const docMac = runDoctor({
+      homeDir: tmpHome,
+      repoRoot: DEFAULT_REPO_ROOT,
+      withTts: true,
+      platform: "darwin",
+      checkCmdImpl: () => true,
+    });
+    assert.equal(docMac.ok, false);
+    assert.equal(docMac.issues.some((m) => m.includes("Linux 환경만 지원")), true);
+
+    // 6) CLI --check --with-tts 실패 exit 1 및 --help 문구 검증
+    const emptyHome = path.join(tmpBase, "empty-home");
+    const cliDocFail = spawnSync(
+      process.execPath,
+      [path.join(REPO_ROOT, "scripts/install.mjs"), "--check", "--with-tts", "--home", emptyHome],
+      { encoding: "utf8", timeout: 10000 }
+    );
+    assert.equal(cliDocFail.status, 1);
+    const cliDocJson = JSON.parse(cliDocFail.stdout);
+    assert.equal(cliDocJson.ok, false);
+    assert.equal(cliDocJson.tts.installed, false);
+
+    const helpProc = spawnSync(
+      process.execPath,
+      [path.join(REPO_ROOT, "scripts/install.mjs"), "--help"],
+      { encoding: "utf8", timeout: 10000 }
+    );
+    assert.equal(helpProc.status, 0);
+    for (const flag of ["--with-tts", "--tts-repo", "--tts-dir", "--tts-skip-venv"]) {
+      assert.equal(helpProc.stdout.includes(flag), true, `--help에 ${flag} 누락`);
+    }
+  } finally {
+    await rm(tmpBase, { recursive: true, force: true });
   }
 });

@@ -23,6 +23,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  statSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
@@ -36,6 +37,15 @@ const __dirname = path.dirname(__filename);
 
 /** 저장소 루트 기본 경로 */
 export const DEFAULT_REPO_ROOT = path.resolve(__dirname, "..");
+
+/** `orca-chat-tts` 기본 Git 저장소 URL */
+export const DEFAULT_TTS_REPO_URL = "https://github.com/krdn/orca-chat-tts.git";
+
+/** Linux 환경에서 `ffplay` 미설치 시 안내 메시지 */
+export const MISSING_FFPLAY_HINT = "오디오 재생기 ffplay 미설치: sudo apt install -y ffmpeg";
+
+const TTS_GEMINI_BEGIN_MARKER = "<!-- orca-chat-tts:begin -->";
+const TTS_GEMINI_END_MARKER = "<!-- orca-chat-tts:end -->";
 
 /** `decision-arbiter` 런타임 디렉터리에 배포할 코어 모듈 8종 */
 export const ARBITER_RUNTIME_MODULES = Object.freeze([
@@ -207,6 +217,472 @@ function ensureSafeSymlink(targetPath, linkPath) {
 }
 
 /**
+ * 일반 객체(Plain Object) 여부를 판별한다.
+ * @param {unknown} value
+ * @returns {value is Record<string, unknown>}
+ */
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * 경로가 실제 파일(심볼릭 링크 대상 포함)인지 확인한다.
+ * @param {string} filePath
+ * @returns {boolean}
+ */
+function isExistingFile(filePath) {
+  try {
+    return statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 깨진 심볼릭 링크를 포함해 경로 엔트리가 존재하는지 확인한다.
+ * @param {string} targetPath
+ * @returns {boolean}
+ */
+function pathExistsLstat(targetPath) {
+  try {
+    lstatSync(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * `spawnSync` 실패 결과를 사람이 읽을 수 있는 요약 문자열로 변환한다.
+ * @param {import("node:child_process").SpawnSyncReturns<string> | null | undefined} res
+ * @returns {string}
+ */
+function formatSpawnError(res) {
+  if (!res) return "알 수 없는 실행 오류";
+  if (res.error) {
+    return res.error instanceof Error ? res.error.message : String(res.error);
+  }
+  const stderr = typeof res.stderr === "string" ? res.stderr.trim() : "";
+  if (stderr) return stderr;
+  if (res.status !== null && res.status !== undefined) {
+    return `종료 코드 ${res.status}`;
+  }
+  if (res.signal) {
+    return `시그널 ${res.signal}`;
+  }
+  return "알 수 없는 실행 오류";
+}
+
+/**
+ * `ttsRepoUrl` 입력값을 검증해 git 옵션 인젝션 및 제어 문자를 차단한다.
+ * @param {unknown} rawUrl
+ * @returns {{ ok: true, value: string } | { ok: false, error: string }}
+ */
+export function validateTtsRepoUrl(rawUrl) {
+  if (typeof rawUrl !== "string") {
+    return { ok: false, error: "ttsRepoUrl은 비어 있지 않은 문자열이어야 합니다." };
+  }
+  if (/[\x00-\x1f\x7f]/.test(rawUrl)) {
+    return { ok: false, error: "ttsRepoUrl에 제어 문자 또는 NUL 문자를 포함할 수 없습니다." };
+  }
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    return { ok: false, error: "ttsRepoUrl은 비어 있을 수 없습니다." };
+  }
+  if (trimmed.startsWith("-")) {
+    return { ok: false, error: "ttsRepoUrl은 '-'로 시작할 수 없습니다(git 옵션 인젝션 차단)." };
+  }
+  if (/^ext::/i.test(trimmed)) {
+    return { ok: false, error: "ttsRepoUrl에 ext:: 프로토콜을 사용할 수 없습니다." };
+  }
+  return { ok: true, value: trimmed };
+}
+
+/**
+ * `ttsDir` 경로 입력을 검증하고 정규화된 절대 경로를 반환한다.
+ * @param {unknown} rawDir
+ * @param {string} homeDir
+ * @returns {{ ok: true, value: string } | { ok: false, error: string }}
+ */
+function validateTtsDir(rawDir, homeDir) {
+  if (typeof rawDir !== "string" || /[\x00-\x1f\x7f]/.test(rawDir) || !rawDir.trim()) {
+    return { ok: false, error: "ttsDir은 유효한 비어 있지 않은 경로 문자열이어야 합니다." };
+  }
+  const resolved = path.resolve(rawDir.trim());
+  if (resolved === homeDir || resolved === path.parse(resolved).root) {
+    return { ok: false, error: "ttsDir로 홈 디렉터리 자체 또는 루트 경로를 지정할 수 없습니다." };
+  }
+  return { ok: true, value: resolved };
+}
+
+/**
+ * `orca-chat-tts` 설치·검증 시 대상 홈 디렉터리로 완전히 격리된 환경 변수를 구성한다.
+ * @param {string} homeDir
+ * @param {string} ttsDir
+ * @returns {NodeJS.ProcessEnv}
+ */
+function buildTtsIsolatedEnv(homeDir, ttsDir) {
+  const localBinDir = path.join(homeDir, ".local/bin");
+  const env = {
+    ...process.env,
+    HOME: homeDir,
+    ORCA_TTS_HOME: homeDir,
+    ORCA_TTS_SOURCE_REPO: ttsDir,
+    XDG_CONFIG_HOME: path.join(homeDir, ".config"),
+    XDG_DATA_HOME: path.join(homeDir, ".local/share"),
+    XDG_CACHE_HOME: path.join(homeDir, ".cache"),
+    PATH: process.env.PATH ? `${localBinDir}${path.delimiter}${process.env.PATH}` : localBinDir,
+  };
+  if (homeDir !== path.resolve(os.homedir())) {
+    env.ORCA_TTS_RUNTIME_DIR = path.join(homeDir, ".cache/orca-chat-tts-run");
+    delete env.XDG_RUNTIME_DIR;
+    delete env.ORCA_TTS_CONFIG_PATH;
+    delete env.ORCA_TTS_BASE_DICT_PATH;
+    delete env.ORCA_TTS_LOCAL_DICT_PATH;
+    delete env.ORCA_TTS_MUTED_FLAG_PATH;
+    delete env.ORCA_TTS_VENV_DIR;
+  }
+  return env;
+}
+
+/**
+ * `hooks.json` 객체에 활성화된 `chat-tts` Stop 훅이 등록되어 있는지 확인한다.
+ * @param {unknown} hooksData
+ * @returns {boolean}
+ */
+function isChatTtsHookRegistered(hooksData) {
+  if (!isPlainObject(hooksData)) return false;
+  const chatTts = hooksData["chat-tts"];
+  if (
+    isPlainObject(chatTts) &&
+    chatTts.enabled !== false &&
+    Array.isArray(chatTts.Stop) &&
+    chatTts.Stop.length > 0
+  ) {
+    return true;
+  }
+  if (
+    Array.isArray(hooksData.Stop) &&
+    hooksData.Stop.some((item) => typeof item?.command === "string" && item.command.includes("chat-tts"))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * `~/.config/orca-chat-tts/config.json`에서 `botVoices` 및 화자 호칭 모드를 읽기 전용으로 파싱한다.
+ * @param {string} configPath
+ * @returns {{ exists: boolean, parseError: string | null, botVoicesEnabled: boolean, announceMode: string | null }}
+ */
+function readTtsConfigSummary(configPath) {
+  if (!isExistingFile(configPath)) {
+    return { exists: false, parseError: null, botVoicesEnabled: false, announceMode: null };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(configPath, "utf8"));
+  } catch (err) {
+    return {
+      exists: true,
+      parseError: err instanceof Error ? err.message : String(err),
+      botVoicesEnabled: false,
+      announceMode: null,
+    };
+  }
+  if (!isPlainObject(parsed)) {
+    return {
+      exists: true,
+      parseError: "최상위 JSON 형식이 객체가 아닙니다.",
+      botVoicesEnabled: false,
+      announceMode: null,
+    };
+  }
+  const bv = parsed.botVoices;
+  if (!isPlainObject(bv)) {
+    return { exists: true, parseError: null, botVoicesEnabled: false, announceMode: null };
+  }
+  const botVoicesEnabled = bv.enabled === true;
+  const announceMode =
+    typeof bv.announce === "string" && bv.announce.trim() ? bv.announce.trim() : "on-change";
+  return { exists: true, parseError: null, botVoicesEnabled, announceMode };
+}
+
+/**
+ * Linux 환경에서 `orca-chat-tts`를 멱등 클론/동기화·설치하고 `bot-voices`와 사후 진단을 수행한다.
+ *
+ * @param {{
+ *   homeDir?: string,
+ *   ttsRepoUrl?: string,
+ *   ttsDir?: string,
+ *   ttsSkipVenv?: boolean,
+ *   platform?: string,
+ *   spawnImpl?: typeof spawnSync,
+ *   checkCmdImpl?: (cmd: string, args: string[]) => boolean,
+ * }} [options]
+ */
+export function installOrcaChatTts(options = {}) {
+  const homeDir = path.resolve(options.homeDir || process.env.GON_ORCA_BOTS_HOME || os.homedir());
+  const effectivePlatform = options.platform || process.platform;
+  const rawRepoUrl =
+    options.ttsRepoUrl !== undefined
+      ? options.ttsRepoUrl
+      : process.env.ORCA_TTS_REPO_URL || DEFAULT_TTS_REPO_URL;
+  const rawTtsDir =
+    options.ttsDir !== undefined
+      ? options.ttsDir
+      : process.env.ORCA_TTS_SOURCE_REPO || path.join(homeDir, "dev/orca-chat-tts");
+  const warnings = [];
+
+  const fail = (error, extra = {}) => ({
+    ok: false,
+    platform: effectivePlatform,
+    ttsDir: null,
+    ttsRepoUrl: null,
+    repoAction: null,
+    botVoicesEnabled: false,
+    announceMode: null,
+    doctorOk: null,
+    missingAudioHint: null,
+    warnings,
+    error,
+    ...extra,
+  });
+
+  const urlCheck = validateTtsRepoUrl(rawRepoUrl);
+  if (!urlCheck.ok) {
+    return fail(urlCheck.error);
+  }
+  const ttsRepoUrl = urlCheck.value;
+
+  const dirCheck = validateTtsDir(rawTtsDir, homeDir);
+  if (!dirCheck.ok) {
+    return fail(dirCheck.error, { ttsRepoUrl });
+  }
+  const ttsDir = dirCheck.value;
+
+  if (effectivePlatform !== "linux") {
+    return fail(
+      `orca-chat-tts 자동 연동(--with-tts)은 Linux 환경만 지원합니다 (현재 플랫폼: ${effectivePlatform}).`,
+      { ttsDir, ttsRepoUrl }
+    );
+  }
+
+  const spawn = options.spawnImpl || spawnSync;
+
+  // 단계 1: 저장소 확보 및 안전 동기화
+  let repoAction = "existing";
+  if (!pathExistsLstat(ttsDir)) {
+    mkdirSync(path.dirname(ttsDir), { recursive: true });
+    const cloneRes = spawn("git", ["clone", "--", ttsRepoUrl, ttsDir], {
+      encoding: "utf8",
+      timeout: 120000,
+    });
+    if (cloneRes.error || cloneRes.status !== 0) {
+      return fail(`orca-chat-tts 저장소 클론 실패: ${formatSpawnError(cloneRes)}`, {
+        ttsDir,
+        ttsRepoUrl,
+      });
+    }
+    if (!isExistingFile(path.join(ttsDir, "install.sh"))) {
+      return fail(`클론된 저장소에 install.sh가 없습니다: ${ttsDir}`, {
+        ttsDir,
+        ttsRepoUrl,
+        repoAction: "cloned",
+      });
+    }
+    repoAction = "cloned";
+  } else {
+    if (!isExistingFile(path.join(ttsDir, "install.sh"))) {
+      return fail(
+        `기존 디렉터리 보호: ${ttsDir}에 install.sh가 없어 덮어쓰기를 거부합니다.`,
+        { ttsDir, ttsRepoUrl }
+      );
+    }
+    if (existsSync(path.join(ttsDir, ".git"))) {
+      const statusRes = spawn("git", ["-C", ttsDir, "status", "--porcelain"], {
+        encoding: "utf8",
+        timeout: 15000,
+      });
+      if (statusRes.error || statusRes.status !== 0) {
+        repoAction = "existing";
+        warnings.push(
+          `git 상태 확인 실패로 로컬 체크아웃(${ttsDir})으로 설치를 진행합니다: ${formatSpawnError(statusRes)}`
+        );
+      } else if ((statusRes.stdout || "").trim().length > 0) {
+        repoAction = "skipped-dirty";
+        warnings.push(
+          `로컬 변경 사항이 있어 git 동기화를 건너뛰고 현재 체크아웃(${ttsDir})으로 설치합니다.`
+        );
+      } else {
+        const branchRes = spawn("git", ["-C", ttsDir, "rev-parse", "--abbrev-ref", "HEAD"], {
+          encoding: "utf8",
+          timeout: 15000,
+        });
+        const branch =
+          !branchRes.error && branchRes.status === 0 ? (branchRes.stdout || "").trim() : "";
+        const remoteRes = spawn("git", ["-C", ttsDir, "remote", "get-url", "origin"], {
+          encoding: "utf8",
+          timeout: 15000,
+        });
+        const hasOrigin =
+          !remoteRes.error &&
+          remoteRes.status === 0 &&
+          (remoteRes.stdout || "").trim().length > 0;
+
+        if (branch === "main" && hasOrigin) {
+          const fetchRes = spawn("git", ["-C", ttsDir, "fetch", "origin", "main"], {
+            encoding: "utf8",
+            timeout: 60000,
+          });
+          if (fetchRes.error || fetchRes.status !== 0) {
+            repoAction = "existing";
+            warnings.push(
+              `git fetch origin main 실패로 기존 체크아웃(${ttsDir})으로 설치합니다: ${formatSpawnError(fetchRes)}`
+            );
+          } else {
+            const mergeRes = spawn("git", ["-C", ttsDir, "merge", "--ff-only", "origin/main"], {
+              encoding: "utf8",
+              timeout: 30000,
+            });
+            if (mergeRes.error || mergeRes.status !== 0) {
+              repoAction = "existing";
+              warnings.push(
+                `git merge --ff-only origin/main 실패로 기존 체크아웃(${ttsDir})으로 설치합니다: ${formatSpawnError(mergeRes)}`
+              );
+            } else {
+              repoAction = "updated";
+            }
+          }
+        } else {
+          repoAction = "existing";
+        }
+      }
+    }
+  }
+
+  // 단계 2: 격리 홈 환경으로 install.sh 실행
+  const isolatedEnv = buildTtsIsolatedEnv(homeDir, ttsDir);
+  const installArgs = [
+    path.join(ttsDir, "install.sh"),
+    ...(options.ttsSkipVenv ? ["--skip-venv"] : []),
+  ];
+  const installRes = spawn("bash", installArgs, {
+    env: isolatedEnv,
+    encoding: "utf8",
+    timeout: 300000,
+  });
+  if (installRes.error || installRes.status !== 0) {
+    return fail(`orca-chat-tts install.sh 실행 실패: ${formatSpawnError(installRes)}`, {
+      ttsDir,
+      ttsRepoUrl,
+      repoAction,
+    });
+  }
+
+  // 단계 3: 봇별 음성·화자 호칭 활성화 및 설정 검증
+  const orcaTtsBin = path.join(homeDir, ".local/bin/orca-tts");
+  const bvRes = spawn(orcaTtsBin, ["bot-voices", "on"], {
+    env: isolatedEnv,
+    encoding: "utf8",
+    timeout: 30000,
+  });
+  if (bvRes.error || bvRes.status !== 0) {
+    return fail(`orca-tts bot-voices on 실행 실패: ${formatSpawnError(bvRes)}`, {
+      ttsDir,
+      ttsRepoUrl,
+      repoAction,
+    });
+  }
+
+  const configPath = path.join(homeDir, ".config/orca-chat-tts/config.json");
+  const cfgSummary = readTtsConfigSummary(configPath);
+  if (cfgSummary.parseError) {
+    return fail(`orca-chat-tts 설정 파일 파싱 실패(${configPath}): ${cfgSummary.parseError}`, {
+      ttsDir,
+      ttsRepoUrl,
+      repoAction,
+    });
+  }
+  if (!cfgSummary.botVoicesEnabled) {
+    return fail(
+      `botVoices 활성화 확인 실패: ${configPath}에서 botVoices.enabled === true를 확인하지 못했습니다.`,
+      {
+        ttsDir,
+        ttsRepoUrl,
+        repoAction,
+        botVoicesEnabled: false,
+        announceMode: cfgSummary.announceMode,
+      }
+    );
+  }
+
+  // 단계 4: 사후 진단 및 오디오 재생기 힌트 확인
+  const doctorRes = spawn(orcaTtsBin, ["doctor", "--json"], {
+    env: isolatedEnv,
+    encoding: "utf8",
+    timeout: 30000,
+  });
+  let doctorOk = false;
+  let doctorReportsMissingFfplay = false;
+  const doctorStdout = typeof doctorRes?.stdout === "string" ? doctorRes.stdout.trim() : "";
+
+  if (!doctorRes.error && doctorStdout) {
+    try {
+      const parsedDoctor = JSON.parse(doctorStdout);
+      if (isPlainObject(parsedDoctor)) {
+        doctorOk =
+          typeof parsedDoctor.ok === "boolean" ? parsedDoctor.ok : doctorRes.status === 0;
+        if (Array.isArray(parsedDoctor.checks)) {
+          for (const chk of parsedDoctor.checks) {
+            if (!isPlainObject(chk)) continue;
+            const st = String(chk.status || "").toUpperCase();
+            const nm = String(chk.name || "unknown");
+            const dt = String(chk.detail || "");
+            if (st === "WARN" || st === "FAIL") {
+              warnings.push(`[orca-tts doctor:${st}] ${nm}: ${dt}`);
+            }
+            if (nm === "audio_bins" && st !== "OK" && dt.includes("ffplay")) {
+              doctorReportsMissingFfplay = true;
+            }
+          }
+        }
+      } else {
+        warnings.push("orca-tts doctor --json 출력 형식이 JSON 객체가 아닙니다.");
+      }
+    } catch {
+      warnings.push("orca-tts doctor --json 출력 파싱에 실패했습니다.");
+    }
+  } else {
+    warnings.push(`orca-tts doctor --json 실행 실패: ${formatSpawnError(doctorRes)}`);
+  }
+
+  // ffplay는 '--version'에서 exit 1을 반환하므로 반드시 단일 대시 '-version'으로 확인한다.
+  const checkCmd =
+    options.checkCmdImpl ||
+    ((cmd, args) => {
+      const r = spawn(cmd, args, { env: isolatedEnv, encoding: "utf8", timeout: 5000 });
+      return !r.error && r.status === 0;
+    });
+  const ffplayOk = !doctorReportsMissingFfplay && Boolean(checkCmd("ffplay", ["-version"]));
+  const missingAudioHint = ffplayOk ? null : MISSING_FFPLAY_HINT;
+
+  return {
+    ok: true,
+    platform: effectivePlatform,
+    ttsDir,
+    ttsRepoUrl,
+    repoAction,
+    botVoicesEnabled: cfgSummary.botVoicesEnabled,
+    announceMode: cfgSummary.announceMode,
+    doctorOk,
+    missingAudioHint,
+    warnings,
+    error: null,
+  };
+}
+
+/**
  * `gon-orca-bots` 런타임·전역 스킬·봇별 템플릿을 대상 홈 디렉터리에 멱등 설치한다.
  *
  * @param {{
@@ -215,6 +691,13 @@ function ensureSafeSymlink(targetPath, linkPath) {
  *   applySouls?: boolean,
  *   offerBots?: boolean,
  *   orcaBin?: string,
+ *   withTts?: boolean,
+ *   ttsRepoUrl?: string,
+ *   ttsDir?: string,
+ *   ttsSkipVenv?: boolean,
+ *   platform?: string,
+ *   spawnImpl?: typeof spawnSync,
+ *   checkCmdImpl?: (cmd: string, args: string[]) => boolean,
  * }} [options]
  */
 export function installSystem(options = {}) {
@@ -223,6 +706,7 @@ export function installSystem(options = {}) {
   const applySouls = Boolean(options.applySouls);
   const offerBots = Boolean(options.offerBots);
   const orcaBin = options.orcaBin || process.env.ORCA_CLI_COMMAND || "orca";
+  const withTts = Boolean(options.withTts);
 
   const srcDir = path.join(repoRoot, "src");
   const profilesSrcDir = path.join(repoRoot, "profiles");
@@ -352,8 +836,20 @@ export function installSystem(options = {}) {
     });
   }
 
+  const ttsResult = withTts
+    ? installOrcaChatTts({
+        homeDir,
+        ttsRepoUrl: options.ttsRepoUrl,
+        ttsDir: options.ttsDir,
+        ttsSkipVenv: Boolean(options.ttsSkipVenv),
+        platform: options.platform,
+        spawnImpl: options.spawnImpl,
+        checkCmdImpl: options.checkCmdImpl,
+      })
+    : null;
+
   return {
-    ok: true,
+    ok: ttsResult ? Boolean(ttsResult.ok) : true,
     homeDir,
     repoRoot,
     runtimeDir,
@@ -366,6 +862,7 @@ export function installSystem(options = {}) {
     configuredBots,
     missingBots,
     offeredBots,
+    tts: ttsResult,
   };
 }
 
@@ -381,13 +878,113 @@ function checkCommandAvailable(cmd, args = ["--version"]) {
 }
 
 /**
+ * `orca-chat-tts` 연동 상태(CLI·훅·GEMINI 마커·botVoices·도구)를 읽기 전용으로 진단한다.
+ * @param {string} homeDir
+ * @param {{ platform?: string, checkCmdImpl?: (cmd: string, args: string[]) => boolean }} [options]
+ */
+function inspectTtsDoctor(homeDir, options = {}) {
+  const effectivePlatform = options.platform || process.platform;
+  const checkCmd = options.checkCmdImpl || ((cmd, args) => checkCommandAvailable(cmd, args));
+
+  const cliPath = path.join(homeDir, ".local/bin/orca-tts");
+  const hookPath = path.join(homeDir, ".gemini/config/hooks/chat-tts.py");
+  const hooksJsonPath = path.join(homeDir, ".gemini/config/hooks.json");
+  const geminiMdPath = path.join(homeDir, ".gemini/GEMINI.md");
+  const configPath = path.join(homeDir, ".config/orca-chat-tts/config.json");
+
+  const cliExists = isExistingFile(cliPath);
+  const hookExists = isExistingFile(hookPath);
+  const installed = cliExists && hookExists;
+
+  let hookRegistered = false;
+  let hooksParseError = null;
+  if (isExistingFile(hooksJsonPath)) {
+    try {
+      const parsedHooks = JSON.parse(readFileSync(hooksJsonPath, "utf8"));
+      hookRegistered = isChatTtsHookRegistered(parsedHooks);
+    } catch (err) {
+      hooksParseError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  let geminiRulePresent = false;
+  if (isExistingFile(geminiMdPath)) {
+    const gtext = readFileSync(geminiMdPath, "utf8");
+    const beginIdx = gtext.indexOf(TTS_GEMINI_BEGIN_MARKER);
+    const endIdx = gtext.indexOf(TTS_GEMINI_END_MARKER);
+    geminiRulePresent = beginIdx !== -1 && endIdx !== -1 && beginIdx < endIdx;
+  }
+
+  const cfgSummary = readTtsConfigSummary(configPath);
+  const tools = {
+    python3: Boolean(checkCmd("python3", ["--version"])),
+    // ffplay는 '--version'에서 exit 1을 반환하므로 반드시 '-version'으로 확인한다.
+    ffplay: Boolean(checkCmd("ffplay", ["-version"])),
+  };
+
+  const ttsIssues = [];
+  if (effectivePlatform !== "linux") {
+    ttsIssues.push(
+      `orca-chat-tts 자동 연동은 Linux 환경만 지원합니다 (현재 플랫폼: ${effectivePlatform}).`
+    );
+  }
+  if (!cliExists) {
+    ttsIssues.push(`orca-tts CLI 미설치: ${cliPath}`);
+  }
+  if (!hookExists) {
+    ttsIssues.push(`chat-tts Stop 훅 스크립트 미설치: ${hookPath}`);
+  }
+  if (hooksParseError) {
+    ttsIssues.push(`hooks.json 파싱 오류(${hooksJsonPath}): ${hooksParseError}`);
+  } else if (!hookRegistered) {
+    ttsIssues.push(`hooks.json에 chat-tts Stop 훅 미등록: ${hooksJsonPath}`);
+  }
+  if (!geminiRulePresent) {
+    ttsIssues.push(`GEMINI.md에 orca-chat-tts 마커 블록 누락 또는 손상: ${geminiMdPath}`);
+  }
+  if (cfgSummary.parseError) {
+    ttsIssues.push(`orca-chat-tts 설정 파일 파싱 오류(${configPath}): ${cfgSummary.parseError}`);
+  } else if (!cfgSummary.botVoicesEnabled) {
+    ttsIssues.push(
+      `orca-chat-tts botVoices.enabled 비활성(${configPath}): 'orca-tts bot-voices on' 실행 필요`
+    );
+  }
+  if (!tools.python3) {
+    ttsIssues.push("필수 도구 python3 미설치 또는 실행 불가");
+  }
+  if (!tools.ffplay) {
+    ttsIssues.push(MISSING_FFPLAY_HINT);
+  }
+
+  return {
+    platform: effectivePlatform,
+    installed,
+    cliExists,
+    hookExists,
+    hookRegistered,
+    geminiRulePresent,
+    botVoicesEnabled: cfgSummary.botVoicesEnabled,
+    announceMode: cfgSummary.announceMode,
+    tools,
+    issues: ttsIssues,
+  };
+}
+
+/**
  * 현재 시스템의 `gon-orca-bots` 설치 정합성 및 준비 상태를 읽기 전용으로 진단한다.
  *
- * @param {{ homeDir?: string, repoRoot?: string }} [options]
+ * @param {{
+ *   homeDir?: string,
+ *   repoRoot?: string,
+ *   withTts?: boolean,
+ *   platform?: string,
+ *   checkCmdImpl?: (cmd: string, args: string[]) => boolean,
+ * }} [options]
  */
 export function runDoctor(options = {}) {
   const homeDir = path.resolve(options.homeDir || process.env.GON_ORCA_BOTS_HOME || os.homedir());
   const repoRoot = path.resolve(options.repoRoot || DEFAULT_REPO_ROOT);
+  const withTts = Boolean(options.withTts);
   const srcDir = path.join(repoRoot, "src");
 
   const nodeMajor = Number(process.versions.node.split(".")[0]);
@@ -486,6 +1083,14 @@ export function runDoctor(options = {}) {
     }
   }
 
+  const ttsReport = inspectTtsDoctor(homeDir, {
+    platform: options.platform,
+    checkCmdImpl: options.checkCmdImpl,
+  });
+  if (withTts) {
+    issues.push(...ttsReport.issues);
+  }
+
   return {
     ok: issues.length === 0,
     homeDir,
@@ -502,8 +1107,111 @@ export function runDoctor(options = {}) {
     expectedModulesCount: srcModules.length,
     presentCoreBots,
     missingCoreBots,
+    tts: ttsReport,
     issues,
   };
+}
+
+/**
+ * CLI 인자를 엄격하게 파싱해 옵션 객체를 반환한다.
+ * 값 옵션 누락, `--` 시작 값, `--tts-repo` 옵션 인젝션, 미지원 옵션을 즉시 거부한다.
+ * @param {string[]} [argv]
+ */
+export function parseCliArgs(argv = []) {
+  const parsed = {
+    help: false,
+    checkOnly: false,
+    applySouls: false,
+    offerBots: false,
+    compact: false,
+    withTts: false,
+    ttsSkipVenv: false,
+    homeDir: undefined,
+    ttsDir: undefined,
+    ttsRepoUrl: undefined,
+  };
+
+  const readOptionValue = (flag, inlineValue, idx) => {
+    let value;
+    let nextIdx = idx;
+    if (inlineValue !== undefined) {
+      value = inlineValue;
+    } else {
+      if (idx + 1 >= argv.length) {
+        throw new Error(`${flag} 옵션 뒤에 값을 지정해야 합니다.`);
+      }
+      value = argv[idx + 1];
+      nextIdx = idx + 1;
+    }
+    const trimmed = typeof value === "string" ? value.trim() : "";
+    if (!trimmed || /[\x00-\x1f\x7f]/.test(value)) {
+      throw new Error(`${flag} 옵션 값이 비어 있거나 제어 문자를 포함하고 있습니다.`);
+    }
+    if (trimmed.startsWith("--")) {
+      throw new Error(`${flag} 옵션 값이 누락되었습니다(다음 옵션 '${trimmed}'가 값 위치에 전달됨).`);
+    }
+    return { value: trimmed, nextIdx };
+  };
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i];
+    if (token === "--help" || token === "-h") {
+      parsed.help = true;
+      continue;
+    }
+    if (token === "--check" || token === "--doctor") {
+      parsed.checkOnly = true;
+      continue;
+    }
+    if (token === "--apply-souls") {
+      parsed.applySouls = true;
+      continue;
+    }
+    if (token === "--offer-bots") {
+      parsed.offerBots = true;
+      continue;
+    }
+    if (token === "--compact") {
+      parsed.compact = true;
+      continue;
+    }
+    if (token === "--with-tts") {
+      parsed.withTts = true;
+      continue;
+    }
+    if (token === "--tts-skip-venv") {
+      parsed.ttsSkipVenv = true;
+      continue;
+    }
+    if (token === "--home" || token.startsWith("--home=")) {
+      const inline = token.startsWith("--home=") ? token.slice("--home=".length) : undefined;
+      const res = readOptionValue("--home", inline, i);
+      parsed.homeDir = res.value;
+      i = res.nextIdx;
+      continue;
+    }
+    if (token === "--tts-dir" || token.startsWith("--tts-dir=")) {
+      const inline = token.startsWith("--tts-dir=") ? token.slice("--tts-dir=".length) : undefined;
+      const res = readOptionValue("--tts-dir", inline, i);
+      parsed.ttsDir = res.value;
+      i = res.nextIdx;
+      continue;
+    }
+    if (token === "--tts-repo" || token.startsWith("--tts-repo=")) {
+      const inline = token.startsWith("--tts-repo=") ? token.slice("--tts-repo=".length) : undefined;
+      const res = readOptionValue("--tts-repo", inline, i);
+      const urlCheck = validateTtsRepoUrl(res.value);
+      if (!urlCheck.ok) {
+        throw new Error(`--tts-repo 값이 올바르지 않습니다: ${urlCheck.error}`);
+      }
+      parsed.ttsRepoUrl = urlCheck.value;
+      i = res.nextIdx;
+      continue;
+    }
+    throw new Error(`알 수 없는 옵션입니다: ${token}`);
+  }
+
+  return parsed;
 }
 
 /**
@@ -511,45 +1219,51 @@ export function runDoctor(options = {}) {
  * @param {string[]} argv
  */
 export function main(argv = process.argv.slice(2)) {
-  const checkOnly = argv.includes("--check") || argv.includes("--doctor");
-  const applySouls = argv.includes("--apply-souls");
-  const offerBots = argv.includes("--offer-bots");
-  const compact = argv.includes("--compact");
+  const opts = parseCliArgs(argv);
 
-  let homeDir;
-  const homeIdx = argv.indexOf("--home");
-  if (homeIdx !== -1 && argv[homeIdx + 1]) {
-    homeDir = argv[homeIdx + 1];
-  }
-
-  if (argv.includes("--help") || argv.includes("-h")) {
+  if (opts.help) {
     console.log(
       [
         "사용법: node ./scripts/install.mjs [옵션]",
         "",
         "옵션:",
-        "  (기본)          ~/.local/opt/{gon-orca-bots,decision-arbiter}, 전역 스킬, 기존 봇 전용 스킬/원장 설치",
-        "  --apply-souls   탐지된 표준 봇(dev-* · decision-arbiter · orca-optimizer)에 표준 SOUL.md 덮어쓰기 반영",
-        "  --offer-bots    미생성 표준 봇에 대해 'orca bot create --offer' 카드 일괄 발행",
-        "  --check         파일 변경 없이 현재 시스템 설치·동기화 상태 읽기 전용 진단",
-        "  --home <경로>   설치/진단 대상 홈 디렉터리 지정 (기본값: $HOME)",
-        "  --compact       한 줄 JSON 출력",
+        "  (기본)               ~/.local/opt/{gon-orca-bots,decision-arbiter}, 전역 스킬, 기존 봇 전용 스킬/원장 설치",
+        "  --apply-souls        탐지된 표준 봇(dev-* · decision-arbiter · orca-optimizer)에 표준 SOUL.md 덮어쓰기 반영",
+        "  --offer-bots         미생성 표준 봇에 대해 'orca bot create --offer' 카드 일괄 발행",
+        "  --with-tts           [Linux 전용] orca-chat-tts 자동 클론·설치 및 봇별 음성·화자 호칭(bot-voices on) 연동",
+        "  --tts-repo <URL|경로> --with-tts에 사용할 orca-chat-tts Git 저장소 URL 또는 로컬 경로 지정",
+        "  --tts-dir <경로>     orca-chat-tts 소스 체크아웃 경로 지정 (기본값: $HOME/dev/orca-chat-tts)",
+        "  --tts-skip-venv      orca-chat-tts install.sh 실행 시 --skip-venv 전달",
+        "  --check              파일 변경 없이 현재 시스템 설치·동기화 상태 읽기 전용 진단 (--with-tts 병용 시 TTS 항목까지 실패 판정)",
+        "  --home <경로>        설치/진단 대상 홈 디렉터리 지정 (기본값: $HOME)",
+        "  --compact            한 줄 JSON 출력",
       ].join("\n")
     );
     return;
   }
 
-  if (checkOnly) {
-    const report = runDoctor({ homeDir });
-    console.log(JSON.stringify(report, null, compact ? 0 : 2));
+  if (opts.checkOnly) {
+    const report = runDoctor({ homeDir: opts.homeDir, withTts: opts.withTts });
+    console.log(JSON.stringify(report, null, opts.compact ? 0 : 2));
     if (!report.ok) {
       process.exitCode = 1;
     }
     return;
   }
 
-  const result = installSystem({ homeDir, applySouls, offerBots });
-  console.log(JSON.stringify(result, null, compact ? 0 : 2));
+  const result = installSystem({
+    homeDir: opts.homeDir,
+    applySouls: opts.applySouls,
+    offerBots: opts.offerBots,
+    withTts: opts.withTts,
+    ttsRepoUrl: opts.ttsRepoUrl,
+    ttsDir: opts.ttsDir,
+    ttsSkipVenv: opts.ttsSkipVenv,
+  });
+  console.log(JSON.stringify(result, null, opts.compact ? 0 : 2));
+  if (!result.ok) {
+    process.exitCode = 1;
+  }
 }
 
 const isDirectRun = (() => {

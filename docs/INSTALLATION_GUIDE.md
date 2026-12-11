@@ -61,10 +61,11 @@ flowchart TD
 2. **Orca 및 `Antigravity` 런타임**:
    - Orca 설치 및 실행 완료 (`orca --version` 또는 Orca 내장 터미널 확인)
    - `Antigravity` 에이전트 로그인 완료 (**`Google Gemini 4` 공유 버킷** + **`Anthropic Claude 5.5` 독립 3P 버킷** 활성화)
-3. **선택 도구 (`jev` CLI & Linux `bwrap`)**:
+3. **선택 도구 (`jev` CLI · Linux `bwrap` · Linux `orca-chat-tts` 음성 브리핑)**:
    - 모호한 비경로 자연어 질문 트리아지, `decision-gate.mjs` 6종 확률 게이트, `taste-ledger.mjs` Jev 루브릭 채점을 사용하려면 TypeSafe `jev` 실행 파일을 `~/.local/bin/jev`(또는 `JEV_BIN` 환경변수 경로)에 배치합니다.
    - Linux 커널 샌드박스 기반 무인 RSI 러너(`rsi-runner.mjs`)를 실행하려면 `bubblewrap`(`bwrap --version`)이 필요하며, 상세 설정 및 실행 절차는 **[`docs/RSI_GUIDE_AND_PLAYBOOK.md`](./RSI_GUIDE_AND_PLAYBOOK.md)**를 참조하세요.
-   - *참고:* `jev`가 없더라도 파일 경로 기반 결정론 트리아지(`triage-router.mjs`), TS/Rust/Docker 정적 평가(`universal-eval.mjs`), `rsi-runner`/`rsi-reflect`는 100% 정상 동작합니다.
+   - Linux 데스크톱 환경에서 **`--with-tts` 챗 음성 브리핑 연동**을 함께 사용하려면 **`python3`** 및 **`ffmpeg`(`ffplay` 포함)** 가 필요합니다(`sudo apt install -y ffmpeg`).
+   - *참고:* `jev`나 `ffmpeg`가 없더라도 파일 경로 기반 결정론 트리아지(`triage-router.mjs`), TS/Rust/Docker 정적 평가(`universal-eval.mjs`), `rsi-runner`/`rsi-reflect`는 100% 정상 동작합니다.
 
 ---
 
@@ -91,6 +92,33 @@ npm run install:system
 - `~/.local/opt/gon-orca-bots` → `~/.local/opt/gon-stock03-bot` 중립 심볼릭 링크
 - `~/.local/opt/decision-arbiter/*.mjs` (위원회 8종 모듈 + `SOUL.template.md`)
 - `~/.agents/skills/gon-orca-bots/SKILL.md` (`$HOME` 자동 치환본)
+
+#### Linux 신규 장비 음성 브리핑 원클릭 연동 (`--with-tts` · 선택)
+
+두 저장소(`krdn/gon-orca-bots`와 `krdn/orca-chat-tts`)의 독립성을 유지한 채, 신규 Linux 장비에서 봇 런타임과 음성 브리핑(화자 호칭 포함)을 한 번에 연결하려면 `--with-tts` 옵션을 사용합니다.
+
+```bash
+# 1) 오디오 재생기(ffplay) 사전 설치 (Ubuntu/Debian Linux)
+sudo apt install -y ffmpeg
+
+# 2) 런타임·전역 스킬 + orca-chat-tts 클론/설치 + 봇별 음성·화자 호칭 활성화
+npm --prefix ~/orca/projects/gon-orca-bots run install:with-tts
+
+# 3) 커스텀 저장소 URL/경로 또는 venv 생략 지정 시
+node ~/orca/projects/gon-orca-bots/scripts/install.mjs --with-tts \
+  --tts-repo https://github.com/krdn/orca-chat-tts.git \
+  --tts-dir ~/dev/orca-chat-tts \
+  [--tts-skip-venv]
+
+# 4) TTS 연동 상태까지 포함해 실패 여부 판정 진단
+npm --prefix ~/orca/projects/gon-orca-bots run doctor:with-tts
+```
+
+`--with-tts` 실행 시 동작 및 안전장치:
+- **Linux 전용 가드**: 비-Linux 플랫폼(`darwin` 등)에서는 안전하게 실패하고 시스템을 변경하지 않습니다.
+- **저장소 안전 동기화**: `~/dev/orca-chat-tts`가 없으면 `git clone -- <repo> <dir>`로 클론하고, 이미 존재하면 `install.sh` 존재 여부를 먼저 확인해 기존 비관련 디렉터리 덮어쓰기를 거부합니다. 또한 로컬 수정(`dirty`)이 남아 있으면 `git` 동기화를 건너뛰고(`skipped-dirty`) 현재 체크아웃으로 설치하며, 클린 `main` 브랜치만 `fetch` + `merge --ff-only`로 갱신합니다.
+- **자동 연동 항목**: `bash <ttsDir>/install.sh`로 `~/.local/bin/orca-tts` CLI, `~/.gemini/config/hooks.json` `Stop` 훅, `~/.gemini/GEMINI.md` 마커 블록을 반영한 뒤 `orca-tts bot-voices on`을 실행해 역할군별 음성과 화자 호칭 안내(기본 `on-change`, 쿨다운 `180초`)를 즉시 활성화합니다.
+- **헤드리스 서버 호환**: 기본 `npm run doctor`는 `report.tts`를 참고 정보로만 수집하고 `report.ok`에 영향을 주지 않으므로, TTS가 없는 헤드리스 서버에서도 기존과 동일하게 통과합니다. `npm run doctor:with-tts`(`--check --with-tts`)만 미구성 시 종료 코드 `1`로 실패 판정합니다.
 
 ---
 
