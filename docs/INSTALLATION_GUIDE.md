@@ -115,9 +115,10 @@ npm --prefix ~/orca/projects/gon-orca-bots run doctor:with-tts
 ```
 
 `--with-tts` 실행 시 동작 및 안전장치:
-- **Linux 전용 가드**: 비-Linux 플랫폼(`darwin` 등)에서는 안전하게 실패하고 시스템을 변경하지 않습니다.
-- **저장소 안전 동기화**: `~/dev/orca-chat-tts`가 없으면 `git clone -- <repo> <dir>`로 클론하고, 이미 존재하면 `install.sh` 존재 여부를 먼저 확인해 기존 비관련 디렉터리 덮어쓰기를 거부합니다. 또한 로컬 수정(`dirty`)이 남아 있으면 `git` 동기화를 건너뛰고(`skipped-dirty`) 현재 체크아웃으로 설치하며, 클린 `main` 브랜치만 `fetch` + `merge --ff-only`로 갱신합니다.
-- **자동 연동 항목**: `bash <ttsDir>/install.sh`로 `~/.local/bin/orca-tts` CLI, `~/.gemini/config/hooks.json` `Stop` 훅, `~/.gemini/GEMINI.md` 마커 블록을 반영한 뒤 `orca-tts bot-voices on`을 실행해 역할군별 음성과 화자 호칭 안내(기본 `on-change`, 쿨다운 `180초`)를 즉시 활성화합니다.
+- **Linux 전용 가드**: 비-Linux 플랫폼(`darwin` 등)에서는 기본 런타임·전역 스킬 배포 후 TTS 연동 단계만 차단(TTS 파일·프로세스 미실행)되며 `ok: false`와 종료 코드 `1`을 반환합니다.
+- **저장소 안전 동기화 및 경고**: `~/dev/orca-chat-tts`가 없으면 `git clone -- <repo> <dir>`로 클론하고, 이미 존재하면 `install.sh` 존재 여부를 먼저 확인해 기존 비관련 디렉터리 덮어쓰기를 거부합니다. 기존 `.git` 체크아웃에서 `origin` 원격이 `--tts-repo`와 다르거나 현재 브랜치가 `main`이 아닌 경우(또는 detached `HEAD`)에는 `warnings`에 경고를 기록하고(`originUrl` 노출), 로컬 수정(`dirty`)·비-`main` 브랜치·detached `HEAD`에서는 자동 동기화를 건너뛰고 현재 체크아웃으로 설치하며, 클린 `main` 브랜치만 `fetch origin main` + `merge --ff-only origin/main`으로 추적·갱신합니다.
+- **격리 홈·XDG 경로 정합성**: `--home`으로 격리 홈을 지정하면 호출 셸의 `ORCA_TTS_SOURCE_REPO`·`ORCA_TTS_*`·`XDG_*` 환경변수 누수를 차단하고 `<homeDir>` 하위 경로를 사용합니다. 실제 홈 실행·진단에서는 사용자의 기존 `XDG_CONFIG_HOME`·`ORCA_TTS_CONFIG_PATH`를 보존하며 `orca-chat-tts`의 `resolve_paths()`와 동일한 우선순위로 `config.json` 경로를 해석합니다.
+- **자동 연동 항목**: `bash <ttsDir>/install.sh`로 `~/.local/bin/orca-tts` CLI, `~/.gemini/config/hooks.json` `Stop` 훅, `~/.gemini/GEMINI.md` 마커 블록을 반영한 뒤 `orca-tts bot-voices on`을 실행해 역할군별 음성(`botVoices.enabled: true`)을 활성화합니다. 최초 설정 시 화자 호칭 안내는 기본 `on-change`(쿨다운 `180초`)로 설정되며, 기존 사용자가 `botVoices.announce: "off"` 등 별도 모드를 이미 설정해 둔 경우에는 기존 값을 덮어쓰지 않고 보존합니다.
 - **헤드리스 서버 호환**: 기본 `npm run doctor`는 `report.tts`를 참고 정보로만 수집하고 `report.ok`에 영향을 주지 않으므로, TTS가 없는 헤드리스 서버에서도 기존과 동일하게 통과합니다. `npm run doctor:with-tts`(`--check --with-tts`)만 미구성 시 종료 코드 `1`로 실패 판정합니다.
 
 ---

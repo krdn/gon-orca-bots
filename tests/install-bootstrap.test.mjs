@@ -9,14 +9,17 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
   ARBITER_RUNTIME_MODULES,
+  buildTtsIsolatedEnv,
   DEFAULT_REPO_ROOT,
   DEFAULT_TTS_REPO_URL,
   discoverOrcaBots,
   installOrcaChatTts,
   installSystem,
   MISSING_FFPLAY_HINT,
+  normalizeTtsAnnounceMode,
   parseCliArgs,
   renderTemplateForHome,
+  resolveTtsPathsForHome,
   runDoctor,
   validateTtsRepoUrl,
 } from "../scripts/install.mjs";
@@ -362,10 +365,10 @@ const args = process.argv.slice(2);
 const homeDir = process.env.ORCA_TTS_HOME || process.env.HOME;
 const configDir = path.join(process.env.XDG_CONFIG_HOME || path.join(homeDir, ".config"), "orca-chat-tts");
 const cacheDir = process.env.XDG_CACHE_HOME || path.join(homeDir, ".cache");
-const configPath = path.join(configDir, "config.json");
+const configPath = process.env.ORCA_TTS_CONFIG_PATH || path.join(configDir, "config.json");
 
 if (args[0] === "bot-voices" && args[1] === "on") {
-  mkdirSync(configDir, { recursive: true });
+  mkdirSync(path.dirname(configPath), { recursive: true });
   const cfg = existsSync(configPath)
     ? JSON.parse(readFileSync(configPath, "utf8"))
     : { enabled: true, botVoices: { enabled: false, announce: "on-change", announceCooldownSec: 180 } };
@@ -426,6 +429,7 @@ node -e '
       ORCA_TTS_HOME: process.env.ORCA_TTS_HOME || null,
       ORCA_TTS_SOURCE_REPO: process.env.ORCA_TTS_SOURCE_REPO || null,
       ORCA_TTS_RUNTIME_DIR: process.env.ORCA_TTS_RUNTIME_DIR || null,
+      ORCA_TTS_CONFIG_PATH: process.env.ORCA_TTS_CONFIG_PATH || null,
       XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME || null,
       XDG_DATA_HOME: process.env.XDG_DATA_HOME || null,
       XDG_CACHE_HOME: process.env.XDG_CACHE_HOME || null,
@@ -943,6 +947,491 @@ test("install-9. runDoctor({ withTts: true }) 정상 통과 및 항목 누락(bo
     for (const flag of ["--with-tts", "--tts-repo", "--tts-dir", "--tts-skip-venv"]) {
       assert.equal(helpProc.stdout.includes(flag), true, `--help에 ${flag} 누락`);
     }
+  } finally {
+    await rm(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test("install-10. [MN-1] 격리 홈(--home) 실행 시 호출 셸의 ORCA_TTS_SOURCE_REPO·ORCA_TTS_* 누수를 차단한다", async () => {
+  const tmpBase = await mkdtemp(path.join(os.tmpdir(), "gon-orca-mn1-"));
+  const hostLeakDir = path.join(tmpBase, "host-leak-source");
+  const hostConfigDir = path.join(tmpBase, "host-xdg-config");
+  const hostConfigPath = path.join(tmpBase, "host-custom-config.json");
+  const flagPath = path.join(tmpBase, "host-touched.flag");
+  const isolatedHome = path.join(tmpBase, "isolated-user");
+  const sysIsolatedHome = path.join(tmpBase, "sys-isolated-user");
+
+  try {
+    const remote = await createFakeTtsRemoteRepo(tmpBase);
+
+    await mkdir(hostLeakDir, { recursive: true });
+    const trapInstallSh = `#!/usr/bin/env bash
+touch ${JSON.stringify(flagPath)}
+exit 99
+`;
+    await writeFile(path.join(hostLeakDir, "install.sh"), trapInstallSh, "utf8");
+    await chmod(path.join(hostLeakDir, "install.sh"), 0o755);
+
+    const pollutedEnv = {
+      ...process.env,
+      ORCA_TTS_SOURCE_REPO: hostLeakDir,
+      ORCA_TTS_CONFIG_PATH: hostConfigPath,
+      XDG_CONFIG_HOME: hostConfigDir,
+      XDG_RUNTIME_DIR: path.join(tmpBase, "host-runtime"),
+    };
+
+    const res = installOrcaChatTts({
+      homeDir: isolatedHome,
+      ttsRepoUrl: remote.bareDir,
+      platform: "linux",
+      env: pollutedEnv,
+      checkCmdImpl: () => true,
+    });
+    assert.equal(res.ok, true, res.error || "");
+    assert.equal(res.ttsDir, path.join(isolatedHome, "dev/orca-chat-tts"));
+    assert.equal(existsSync(flagPath), false, "호스트 ORCA_TTS_SOURCE_REPO가 실행되면 안 됩니다.");
+
+    const invocation = JSON.parse(
+      readFileSync(path.join(isolatedHome, ".cache/install-sh-invocation.json"), "utf8")
+    );
+    assert.equal(invocation.env.ORCA_TTS_SOURCE_REPO, path.join(isolatedHome, "dev/orca-chat-tts"));
+    assert.equal(invocation.env.ORCA_TTS_CONFIG_PATH, null);
+    assert.equal(invocation.env.XDG_CONFIG_HOME, path.join(isolatedHome, ".config"));
+
+    const sysRes = installSystem({
+      homeDir: sysIsolatedHome,
+      repoRoot: DEFAULT_REPO_ROOT,
+      withTts: true,
+      ttsRepoUrl: remote.bareDir,
+      platform: "linux",
+      env: pollutedEnv,
+      checkCmdImpl: () => true,
+    });
+    assert.equal(sysRes.ok, true, sysRes.tts?.error || "");
+    assert.equal(sysRes.tts.ttsDir, path.join(sysIsolatedHome, "dev/orca-chat-tts"));
+    assert.equal(existsSync(flagPath), false);
+
+    // 명시적 ttsDir 지정 시에는 격리 홈에서도 해당 경로를 정상 우선 적용한다
+    const explicitDir = path.join(tmpBase, "explicit-isolated-tts");
+    const explicitHome = path.join(tmpBase, "explicit-home");
+    const explicitRes = installOrcaChatTts({
+      homeDir: explicitHome,
+      ttsDir: explicitDir,
+      ttsRepoUrl: remote.bareDir,
+      platform: "linux",
+      env: pollutedEnv,
+      checkCmdImpl: () => true,
+    });
+    assert.equal(explicitRes.ok, true, explicitRes.error || "");
+    assert.equal(explicitRes.ttsDir, explicitDir);
+    assert.equal(existsSync(flagPath), false);
+
+    // Linux 호스트에서 CLI 하위 프로세스(--home)에 ORCA_TTS_SOURCE_REPO가 주입되어도 누수 차단
+    if (process.platform === "linux") {
+      const cliHome = path.join(tmpBase, "cli-isolated-home");
+      const cliProc = spawnSync(
+        process.execPath,
+        [
+          path.join(REPO_ROOT, "scripts/install.mjs"),
+          "--home",
+          cliHome,
+          "--with-tts",
+          "--tts-repo",
+          remote.bareDir,
+          "--tts-skip-venv",
+          "--compact",
+        ],
+        {
+          encoding: "utf8",
+          timeout: 30000,
+          env: pollutedEnv,
+        }
+      );
+      assert.equal(cliProc.status, 0, cliProc.stderr);
+      const cliJson = JSON.parse(cliProc.stdout.trim());
+      assert.equal(cliJson.ok, true);
+      assert.equal(cliJson.tts.ttsDir, path.join(cliHome, "dev/orca-chat-tts"));
+      assert.equal(existsSync(flagPath), false);
+    }
+  } finally {
+    await rm(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test("install-11. [MN-2] 기존 .git 체크아웃의 --tts-repo 불일치, 비-main 브랜치, detached HEAD 경고를 검증한다", async () => {
+  const tmpBase = await mkdtemp(path.join(os.tmpdir(), "gon-orca-mn2-"));
+  const tmpHome = path.join(tmpBase, "mn2-user");
+  const otherBase = path.join(tmpBase, "other-remote");
+
+  try {
+    await mkdir(otherBase, { recursive: true });
+    const remote = await createFakeTtsRemoteRepo(tmpBase);
+    const otherRemote = await createFakeTtsRemoteRepo(otherBase);
+    const ttsDir = path.join(tmpHome, "dev/orca-chat-tts");
+
+    // 1) 최초 클론
+    const first = installOrcaChatTts({
+      homeDir: tmpHome,
+      ttsRepoUrl: remote.bareDir,
+      platform: "linux",
+      checkCmdImpl: () => true,
+    });
+    assert.equal(first.ok, true, first.error || "");
+    assert.equal(first.repoAction, "cloned");
+    assert.equal(first.originUrl, remote.bareDir);
+
+    // 2) 정규화 동치 URL(끝 '/', file:// URL) 전달 시 불일치 경고 없음
+    for (const equivUrl of [`${remote.bareDir}/`, pathToFileURL(remote.bareDir).href]) {
+      const equivRes = installOrcaChatTts({
+        homeDir: tmpHome,
+        ttsRepoUrl: equivUrl,
+        platform: "linux",
+        checkCmdImpl: () => true,
+      });
+      assert.equal(equivRes.ok, true, equivRes.error || "");
+      assert.equal(equivRes.originUrl, remote.bareDir);
+      assert.equal(
+        equivRes.warnings.some((w) => w.includes("origin 원격")),
+        false,
+        `동치 URL(${equivUrl})에서 불일치 경고가 발생하면 안 됩니다: ${JSON.stringify(equivRes.warnings)}`
+      );
+    }
+
+    // 3) 다른 --tts-repo 전달 시 origin 불일치 경고 및 originUrl 노출
+    const mismatchRes = installOrcaChatTts({
+      homeDir: tmpHome,
+      ttsRepoUrl: otherRemote.bareDir,
+      platform: "linux",
+      checkCmdImpl: () => true,
+    });
+    assert.equal(mismatchRes.ok, true, mismatchRes.error || "");
+    assert.equal(mismatchRes.originUrl, remote.bareDir);
+    assert.equal(
+      mismatchRes.warnings.some(
+        (w) =>
+          w.includes("origin 원격") &&
+          w.includes(remote.bareDir) &&
+          w.includes(otherRemote.bareDir)
+      ),
+      true,
+      `origin 불일치 경고 누락: ${JSON.stringify(mismatchRes.warnings)}`
+    );
+
+    // 4) 비-main 브랜치 체크아웃 시 자동 동기화 건너뜀 경고 및 커밋 보존
+    execFileSync("git", ["-C", ttsDir, "checkout", "-b", "feature/custom-tts"], { encoding: "utf8" });
+    await remote.pushVersion("v2");
+    const nonMainRes = installOrcaChatTts({
+      homeDir: tmpHome,
+      ttsRepoUrl: remote.bareDir,
+      platform: "linux",
+      checkCmdImpl: () => true,
+    });
+    assert.equal(nonMainRes.ok, true, nonMainRes.error || "");
+    assert.equal(nonMainRes.repoAction, "existing");
+    assert.equal(readFileSync(path.join(ttsDir, "version.txt"), "utf8").trim(), "v1");
+    assert.equal(
+      nonMainRes.warnings.some(
+        (w) => w.includes("feature/custom-tts") && w.includes("자동 동기화를 건너뛰고")
+      ),
+      true,
+      `비-main 경고 누락: ${JSON.stringify(nonMainRes.warnings)}`
+    );
+
+    // 5) detached HEAD 상태 시 자동 동기화 건너뜀 경고
+    const headSha = execFileSync("git", ["-C", ttsDir, "rev-parse", "HEAD"], {
+      encoding: "utf8",
+    }).trim();
+    execFileSync("git", ["-C", ttsDir, "checkout", "--detach", headSha], { encoding: "utf8" });
+    const detachedRes = installOrcaChatTts({
+      homeDir: tmpHome,
+      ttsRepoUrl: remote.bareDir,
+      platform: "linux",
+      checkCmdImpl: () => true,
+    });
+    assert.equal(detachedRes.ok, true, detachedRes.error || "");
+    assert.equal(detachedRes.repoAction, "existing");
+    assert.equal(
+      detachedRes.warnings.some(
+        (w) => w.includes("detached HEAD") && w.includes("자동 동기화를 건너뛰고")
+      ),
+      true,
+      `detached HEAD 경고 누락: ${JSON.stringify(detachedRes.warnings)}`
+    );
+  } finally {
+    await rm(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test("install-12. [MN-3] 실제 홈(!isIsolatedHome)에서 XDG_CONFIG_HOME · ORCA_TTS_CONFIG_PATH 보존 및 경로 일치를 검증한다", async () => {
+  const realHome = path.resolve(os.homedir());
+  const tmpBase = await mkdtemp(path.join(os.tmpdir(), "gon-orca-mn3-"));
+
+  try {
+    const customXdgConfig = path.join(tmpBase, "xdg-config");
+    const customXdgData = path.join(tmpBase, "xdg-data");
+    const customXdgCache = path.join(tmpBase, "xdg-cache");
+    const customXdgRuntime = path.join(tmpBase, "xdg-runtime");
+    const customConfigPath = path.join(tmpBase, "override/custom-tts-config.json");
+    const fakeRepo = path.join(tmpBase, "tts-src");
+    await mkdir(fakeRepo, { recursive: true });
+    await writeFile(path.join(fakeRepo, "install.sh"), "#!/usr/bin/env bash\nexit 0\n", "utf8");
+
+    // 1) resolveTtsPathsForHome / buildTtsIsolatedEnv: XDG_CONFIG_HOME만 지정
+    const xdgEnv = {
+      PATH: process.env.PATH,
+      XDG_CONFIG_HOME: customXdgConfig,
+      XDG_DATA_HOME: customXdgData,
+      XDG_CACHE_HOME: customXdgCache,
+      XDG_RUNTIME_DIR: customXdgRuntime,
+    };
+    const resolvedXdg = resolveTtsPathsForHome(realHome, xdgEnv);
+    assert.equal(resolvedXdg.isIsolatedHome, false);
+    assert.equal(resolvedXdg.xdgConfigHome, customXdgConfig);
+    assert.equal(resolvedXdg.configPath, path.join(customXdgConfig, "orca-chat-tts/config.json"));
+
+    const realEnvOut = buildTtsIsolatedEnv(realHome, fakeRepo, xdgEnv);
+    assert.equal(realEnvOut.HOME, realHome);
+    assert.equal(realEnvOut.ORCA_TTS_HOME, realHome);
+    assert.equal(realEnvOut.ORCA_TTS_SOURCE_REPO, fakeRepo);
+    assert.equal(realEnvOut.XDG_CONFIG_HOME, customXdgConfig);
+    assert.equal(realEnvOut.XDG_DATA_HOME, customXdgData);
+    assert.equal(realEnvOut.XDG_CACHE_HOME, customXdgCache);
+    assert.equal(realEnvOut.XDG_RUNTIME_DIR, customXdgRuntime);
+
+    // 2) ORCA_TTS_CONFIG_PATH 우선 적용 및 buildTtsIsolatedEnv 보존
+    const cfgOverrideEnv = {
+      ...xdgEnv,
+      ORCA_TTS_CONFIG_PATH: customConfigPath,
+    };
+    const resolvedCfgOverride = resolveTtsPathsForHome(realHome, cfgOverrideEnv);
+    assert.equal(resolvedCfgOverride.isIsolatedHome, false);
+    assert.equal(resolvedCfgOverride.configPath, customConfigPath);
+
+    const realCfgOut = buildTtsIsolatedEnv(realHome, fakeRepo, cfgOverrideEnv);
+    assert.equal(realCfgOut.ORCA_TTS_CONFIG_PATH, customConfigPath);
+    assert.equal(realCfgOut.XDG_CONFIG_HOME, customXdgConfig);
+
+    // 3) 격리 홈에서는 동일 env를 전달해도 호스트 XDG/ORCA_TTS_*를 완전 제거·격리한다
+    const isoHome = path.join(tmpBase, "isolated-home");
+    const resolvedIso = resolveTtsPathsForHome(isoHome, cfgOverrideEnv);
+    assert.equal(resolvedIso.isIsolatedHome, true);
+    assert.equal(resolvedIso.configPath, path.join(isoHome, ".config/orca-chat-tts/config.json"));
+    const isoEnvOut = buildTtsIsolatedEnv(isoHome, fakeRepo, cfgOverrideEnv);
+    assert.equal(isoEnvOut.XDG_CONFIG_HOME, path.join(isoHome, ".config"));
+    assert.equal(isoEnvOut.ORCA_TTS_CONFIG_PATH, undefined);
+    assert.equal(isoEnvOut.XDG_RUNTIME_DIR, undefined);
+
+    // 4) 실제 홈 installOrcaChatTts 모킹 검증 (실운영 홈 파일 무접촉, 임시 경로만 사용)
+    await mkdir(path.dirname(customConfigPath), { recursive: true });
+    await writeFile(
+      customConfigPath,
+      JSON.stringify({ enabled: true, botVoices: { enabled: true, announce: "always" } }),
+      "utf8"
+    );
+
+    const observedSpawnEnvs = [];
+    const mockSpawn = (cmd, args, opts = {}) => {
+      if (cmd === "bash" || (typeof cmd === "string" && cmd.endsWith("orca-tts"))) {
+        observedSpawnEnvs.push({ cmd, args, env: opts.env });
+      }
+      if (args.includes("doctor") && args.includes("--json")) {
+        return {
+          status: 0,
+          error: null,
+          stdout: JSON.stringify({ ok: true, checks: [] }),
+          stderr: "",
+        };
+      }
+      return { status: 0, error: null, stdout: "", stderr: "" };
+    };
+
+    const realInstallRes = installOrcaChatTts({
+      homeDir: realHome,
+      ttsDir: fakeRepo,
+      platform: "linux",
+      env: cfgOverrideEnv,
+      spawnImpl: mockSpawn,
+      checkCmdImpl: () => true,
+    });
+    assert.equal(realInstallRes.ok, true, realInstallRes.error || "");
+    assert.equal(realInstallRes.configPath, customConfigPath);
+    assert.equal(realInstallRes.botVoicesEnabled, true);
+    assert.equal(realInstallRes.announceMode, "always");
+    assert.equal(observedSpawnEnvs.length >= 3, true);
+    for (const call of observedSpawnEnvs) {
+      assert.equal(call.env.ORCA_TTS_CONFIG_PATH, customConfigPath);
+      assert.equal(call.env.XDG_CONFIG_HOME, customXdgConfig);
+    }
+
+    // 5) 읽기 전용 runDoctor에서 XDG_CONFIG_HOME 및 ORCA_TTS_CONFIG_PATH 각각 일치 확인
+    const xdgOnlyConfigFile = path.join(customXdgConfig, "orca-chat-tts/config.json");
+    await mkdir(path.dirname(xdgOnlyConfigFile), { recursive: true });
+    await writeFile(
+      xdgOnlyConfigFile,
+      JSON.stringify({ enabled: true, botVoices: { enabled: true, announce: "off" } }),
+      "utf8"
+    );
+    const docXdgOnly = runDoctor({
+      homeDir: realHome,
+      repoRoot: DEFAULT_REPO_ROOT,
+      platform: "linux",
+      env: xdgEnv,
+      checkCmdImpl: () => true,
+    });
+    assert.equal(docXdgOnly.tts.configPath, xdgOnlyConfigFile);
+    assert.equal(docXdgOnly.tts.botVoicesEnabled, true);
+    assert.equal(docXdgOnly.tts.announceMode, "off");
+
+    const docCfgOverride = runDoctor({
+      homeDir: realHome,
+      repoRoot: DEFAULT_REPO_ROOT,
+      platform: "linux",
+      env: cfgOverrideEnv,
+      checkCmdImpl: () => true,
+    });
+    assert.equal(docCfgOverride.tts.configPath, customConfigPath);
+    assert.equal(docCfgOverride.tts.botVoicesEnabled, true);
+    assert.equal(docCfgOverride.tts.announceMode, "always");
+  } finally {
+    await rm(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test("install-13. [N-1/N-2/엣지] announce 정규화·git 원격 헬퍼 차단·bot-voices 실패·손상 config.json 처리를 검증한다", async () => {
+  const tmpBase = await mkdtemp(path.join(os.tmpdir(), "gon-orca-nit-edge-"));
+  const tmpHome = path.join(tmpBase, "edge-user");
+
+  try {
+    // 1) N-1: announceMode 정규화 단위 및 config.json 반영 검증
+    assert.equal(normalizeTtsAnnounceMode("on-change"), "on-change");
+    assert.equal(normalizeTtsAnnounceMode("always"), "always");
+    assert.equal(normalizeTtsAnnounceMode("off"), "off");
+    assert.equal(normalizeTtsAnnounceMode("  off  "), "off");
+    for (const invalid of ["invalid", "ALWAYS", "always\n", "", "   ", null, undefined, 123, true]) {
+      assert.equal(
+        normalizeTtsAnnounceMode(invalid),
+        "on-change",
+        `잘못된 announce(${String(invalid)}) 폴백 실패`
+      );
+    }
+
+    // 2) N-2: 모든 git 원격 헬퍼 프로토콜(<helper>::) 차단 vs 정상 URL/경로 허용 검증
+    const badHelperUrls = [
+      "ext::sh -c id",
+      "EXT::echo pwn",
+      "fd::17/foo",
+      "hg::https://example.com/repo",
+      "remote-helper::custom/path",
+      "custom+v1.0::foo",
+    ];
+    for (const badUrl of badHelperUrls) {
+      assert.equal(validateTtsRepoUrl(badUrl).ok, false, `원격 헬퍼 차단 실패: ${badUrl}`);
+      assert.throws(() => parseCliArgs(["--tts-repo", badUrl]), /--tts-repo/);
+    }
+    const validUrls = [
+      "https://github.com/krdn/orca-chat-tts.git",
+      "http://127.0.0.1:8080/orca-chat-tts.git",
+      "ssh://git@github.com/krdn/orca-chat-tts.git",
+      "file:///tmp/orca-chat-tts.git",
+      "git@github.com:krdn/orca-chat-tts.git",
+      "/tmp/local/orca-chat-tts",
+      "./relative/orca-chat-tts",
+    ];
+    for (const okUrl of validUrls) {
+      assert.equal(validateTtsRepoUrl(okUrl).ok, true, `정상 URL 허용 실패: ${okUrl}`);
+    }
+
+    // 3) 기존 announce: "off" 설정 보존 및 잘못된 announce 값의 on-change 폴백 검증
+    const remote = await createFakeTtsRemoteRepo(tmpBase);
+    const configPath = path.join(tmpHome, ".config/orca-chat-tts/config.json");
+    await mkdir(path.dirname(configPath), { recursive: true });
+    await writeFile(
+      configPath,
+      JSON.stringify({ enabled: true, botVoices: { enabled: false, announce: "off" } }),
+      "utf8"
+    );
+
+    const preservedRes = installOrcaChatTts({
+      homeDir: tmpHome,
+      ttsRepoUrl: remote.bareDir,
+      platform: "linux",
+      checkCmdImpl: () => true,
+    });
+    assert.equal(preservedRes.ok, true, preservedRes.error || "");
+    assert.equal(preservedRes.botVoicesEnabled, true);
+    assert.equal(preservedRes.announceMode, "off");
+
+    await writeFile(
+      configPath,
+      JSON.stringify({ enabled: true, botVoices: { enabled: true, announce: "bogus-mode" } }),
+      "utf8"
+    );
+    const fallbackRes = installOrcaChatTts({
+      homeDir: tmpHome,
+      ttsRepoUrl: remote.bareDir,
+      platform: "linux",
+      checkCmdImpl: () => true,
+    });
+    assert.equal(fallbackRes.ok, true, fallbackRes.error || "");
+    assert.equal(fallbackRes.announceMode, "on-change");
+
+    const docFallback = runDoctor({
+      homeDir: tmpHome,
+      repoRoot: DEFAULT_REPO_ROOT,
+      platform: "linux",
+      checkCmdImpl: () => true,
+    });
+    assert.equal(docFallback.tts.announceMode, "on-change");
+
+    // 4) 손상된 config.json({broken json, 비객체 JSON) 처리 검증
+    for (const corruptPayload of ["{broken json", "[1, 2, 3]"]) {
+      await writeFile(configPath, corruptPayload, "utf8");
+      const docCorrupt = runDoctor({
+        homeDir: tmpHome,
+        repoRoot: DEFAULT_REPO_ROOT,
+        withTts: true,
+        platform: "linux",
+        checkCmdImpl: () => true,
+      });
+      assert.equal(docCorrupt.ok, false);
+      assert.equal(
+        docCorrupt.issues.some((m) => m.includes("설정 파일 파싱 오류")),
+        true,
+        `손상 config.json(${corruptPayload}) 오류 누락: ${JSON.stringify(docCorrupt.issues)}`
+      );
+
+      const installCorrupt = installOrcaChatTts({
+        homeDir: tmpHome,
+        ttsRepoUrl: remote.bareDir,
+        platform: "linux",
+        spawnImpl: (cmd, args, opts) => {
+          if (typeof cmd === "string" && cmd.endsWith("orca-tts") && args[0] === "bot-voices") {
+            return { status: 0, error: null, stdout: "", stderr: "" };
+          }
+          return spawnSync(cmd, args, opts);
+        },
+        checkCmdImpl: () => true,
+      });
+      assert.equal(installCorrupt.ok, false);
+      assert.match(installCorrupt.error, /설정 파일 파싱 실패/);
+    }
+
+    // 5) bot-voices on 실패 처리 검증
+    const bvFailRes = installOrcaChatTts({
+      homeDir: tmpHome,
+      ttsRepoUrl: remote.bareDir,
+      platform: "linux",
+      spawnImpl: (cmd, args, opts) => {
+        if (typeof cmd === "string" && cmd.endsWith("orca-tts") && args[0] === "bot-voices") {
+          return { status: 1, error: null, stdout: "", stderr: "bot-voices write refused" };
+        }
+        return spawnSync(cmd, args, opts);
+      },
+      checkCmdImpl: () => true,
+    });
+    assert.equal(bvFailRes.ok, false);
+    assert.match(bvFailRes.error, /orca-tts bot-voices on 실행 실패/);
+    assert.match(bvFailRes.error, /bot-voices write refused/);
   } finally {
     await rm(tmpBase, { recursive: true, force: true });
   }
