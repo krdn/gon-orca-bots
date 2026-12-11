@@ -1,0 +1,54 @@
+# krdn/gon-orca-bots GitHub Actions CI 워크플로
+# PR 및 master 브랜치 푸시 시 Node 20/22 환경에서 단위 테스트와 격리 부트스트랩 스모크를 실행한다.
+name: CI
+
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: 'ci-${{ github.workflow }}-${{ github.ref }}'
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test (Node ${{ matrix.node-version }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ['20', '22']
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      - name: Run unit tests
+        env:
+          CI: '1'
+          NODE_ENV: test
+          SQLX_OFFLINE: 'true'
+        run: npm test
+
+      - name: Smoke test bootstrap install and doctor
+        shell: bash
+        env:
+          CI: '1'
+          NODE_ENV: test
+        run: |
+          set -euo pipefail
+          TMP_HOME="$(mktemp -d)"
+          trap 'rm -rf "$TMP_HOME"' EXIT
+          node ./scripts/install.mjs --home "$TMP_HOME"
+          node ./scripts/install.mjs --check --home "$TMP_HOME"
