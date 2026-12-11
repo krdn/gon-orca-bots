@@ -46,6 +46,7 @@ export const MISSING_FFPLAY_HINT = "오디오 재생기 ffplay 미설치: sudo a
 
 const TTS_GEMINI_BEGIN_MARKER = "<!-- orca-chat-tts:begin -->";
 const TTS_GEMINI_END_MARKER = "<!-- orca-chat-tts:end -->";
+const VALID_TTS_ANNOUNCE_MODES = new Set(["on-change", "always", "off"]);
 
 /** `decision-arbiter` 런타임 디렉터리에 배포할 코어 모듈 8종 */
 export const ARBITER_RUNTIME_MODULES = Object.freeze([
@@ -274,7 +275,74 @@ function formatSpawnError(res) {
 }
 
 /**
- * `ttsRepoUrl` 입력값을 검증해 git 옵션 인젝션 및 제어 문자를 차단한다.
+ * 환경변수 객체에서 비어 있지 않은 문자열 값을 읽어 공백을 제거해 반환한다.
+ * @param {NodeJS.ProcessEnv | Record<string, string | undefined> | null | undefined} env
+ * @param {string} key
+ * @returns {string | null}
+ */
+function readNonEmptyEnv(env, key) {
+  const raw = env?.[key];
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+/**
+ * `~` 또는 `~/` 접두어를 `homeDir` 기준으로 확장하고 절대 경로로 정규화한다.
+ * @param {string} rawPath
+ * @param {string} homeDir
+ * @returns {string}
+ */
+function expandUserPath(rawPath, homeDir) {
+  const trimmed = rawPath.trim();
+  if (trimmed === "~") {
+    return path.resolve(homeDir);
+  }
+  if (trimmed.startsWith("~/") || trimmed.startsWith(`~${path.sep}`)) {
+    return path.join(path.resolve(homeDir), trimmed.slice(2));
+  }
+  return path.resolve(trimmed);
+}
+
+/**
+ * Git 원격 URL 또는 로컬 경로를 비교용 정규화 문자열(끝 `/` 및 `.git` 제거)로 변환한다.
+ * @param {string} rawUrl
+ * @returns {string}
+ */
+function normalizeGitRepoUrlForCompare(rawUrl) {
+  const stripSuffix = (value) => {
+    let out = String(value || "").replace(/\/+$/, "");
+    if (out.endsWith(".git")) {
+      out = out.slice(0, -4).replace(/\/+$/, "");
+    }
+    return out || "/";
+  };
+
+  const trimmed = String(rawUrl || "").trim();
+  if (/^file:\/\//i.test(trimmed)) {
+    try {
+      return stripSuffix(path.resolve(fileURLToPath(trimmed)));
+    } catch {
+      return stripSuffix(trimmed);
+    }
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      parsed.pathname = stripSuffix(parsed.pathname);
+      return parsed.toString().replace(/\/+$/, "");
+    } catch {
+      return stripSuffix(trimmed);
+    }
+  }
+  if (/^[^/:\s]+@[^/:\s]+:.+$/.test(trimmed)) {
+    return stripSuffix(trimmed);
+  }
+  return stripSuffix(path.resolve(trimmed));
+}
+
+/**
+ * `ttsRepoUrl` 입력값을 검증해 git 옵션 인젝션, 제어 문자, git 원격 헬퍼 문법을 차단한다.
  * @param {unknown} rawUrl
  * @returns {{ ok: true, value: string } | { ok: false, error: string }}
  */
@@ -292,8 +360,12 @@ export function validateTtsRepoUrl(rawUrl) {
   if (trimmed.startsWith("-")) {
     return { ok: false, error: "ttsRepoUrl은 '-'로 시작할 수 없습니다(git 옵션 인젝션 차단)." };
   }
-  if (/^ext::/i.test(trimmed)) {
-    return { ok: false, error: "ttsRepoUrl에 ext:: 프로토콜을 사용할 수 없습니다." };
+  const helperMatch = trimmed.match(/^([a-zA-Z][a-zA-Z0-9+.-]*)::/);
+  if (helperMatch) {
+    return {
+      ok: false,
+      error: `ttsRepoUrl에 git 원격 헬퍼 프로토콜(${helperMatch[1]}::)을 사용할 수 없습니다.`,
+    };
   }
   return { ok: true, value: trimmed };
 }
@@ -308,7 +380,7 @@ function validateTtsDir(rawDir, homeDir) {
   if (typeof rawDir !== "string" || /[\x00-\x1f\x7f]/.test(rawDir) || !rawDir.trim()) {
     return { ok: false, error: "ttsDir은 유효한 비어 있지 않은 경로 문자열이어야 합니다." };
   }
-  const resolved = path.resolve(rawDir.trim());
+  const resolved = expandUserPath(rawDir, homeDir);
   if (resolved === homeDir || resolved === path.parse(resolved).root) {
     return { ok: false, error: "ttsDir로 홈 디렉터리 자체 또는 루트 경로를 지정할 수 없습니다." };
   }
@@ -316,33 +388,112 @@ function validateTtsDir(rawDir, homeDir) {
 }
 
 /**
- * `orca-chat-tts` 설치·검증 시 대상 홈 디렉터리로 완전히 격리된 환경 변수를 구성한다.
+ * 대상 홈 디렉터리의 격리 여부에 따라 `orca-chat-tts` XDG 및 설정 파일 경로를 해석한다.
+ * - 격리 홈(`isIsolatedHome === true`): 호스트 `ORCA_TTS_*`·`XDG_*`를 무시하고 `<homeDir>` 하위 경로를 강제한다.
+ * - 실제 홈(`isIsolatedHome === false`): 사용자의 기존 `XDG_*` 및 `ORCA_TTS_CONFIG_PATH`를 `resolve_paths()` 규칙대로 보존·해석한다.
+ *
+ * @param {string} homeDir
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {{
+ *   homeDir: string,
+ *   isIsolatedHome: boolean,
+ *   xdgConfigHome: string,
+ *   xdgDataHome: string,
+ *   xdgCacheHome: string,
+ *   runtimeDir: string | null,
+ *   configPath: string,
+ * }}
+ */
+export function resolveTtsPathsForHome(homeDir, env = process.env) {
+  const resolvedHome = path.resolve(homeDir);
+  const isIsolatedHome = resolvedHome !== path.resolve(os.homedir());
+
+  if (isIsolatedHome) {
+    const xdgConfigHome = path.join(resolvedHome, ".config");
+    return {
+      homeDir: resolvedHome,
+      isIsolatedHome: true,
+      xdgConfigHome,
+      xdgDataHome: path.join(resolvedHome, ".local/share"),
+      xdgCacheHome: path.join(resolvedHome, ".cache"),
+      runtimeDir: path.join(resolvedHome, ".cache/orca-chat-tts-run"),
+      configPath: path.join(xdgConfigHome, "orca-chat-tts/config.json"),
+    };
+  }
+
+  const envConfigHome = readNonEmptyEnv(env, "XDG_CONFIG_HOME");
+  const envDataHome = readNonEmptyEnv(env, "XDG_DATA_HOME");
+  const envCacheHome = readNonEmptyEnv(env, "XDG_CACHE_HOME");
+  const envConfigPath = readNonEmptyEnv(env, "ORCA_TTS_CONFIG_PATH");
+  const envRuntimeDir = readNonEmptyEnv(env, "ORCA_TTS_RUNTIME_DIR");
+
+  const xdgConfigHome = envConfigHome
+    ? expandUserPath(envConfigHome, resolvedHome)
+    : path.join(resolvedHome, ".config");
+  const xdgDataHome = envDataHome
+    ? expandUserPath(envDataHome, resolvedHome)
+    : path.join(resolvedHome, ".local/share");
+  const xdgCacheHome = envCacheHome
+    ? expandUserPath(envCacheHome, resolvedHome)
+    : path.join(resolvedHome, ".cache");
+  const runtimeDir = envRuntimeDir ? expandUserPath(envRuntimeDir, resolvedHome) : null;
+  const configPath = envConfigPath
+    ? expandUserPath(envConfigPath, resolvedHome)
+    : path.join(xdgConfigHome, "orca-chat-tts/config.json");
+
+  return {
+    homeDir: resolvedHome,
+    isIsolatedHome: false,
+    xdgConfigHome,
+    xdgDataHome,
+    xdgCacheHome,
+    runtimeDir,
+    configPath,
+  };
+}
+
+/**
+ * `orca-chat-tts` 설치·검증 시 대상 홈 디렉터리 격리 여부에 맞춰 실행 환경 변수를 구성한다.
  * @param {string} homeDir
  * @param {string} ttsDir
+ * @param {NodeJS.ProcessEnv} [baseEnv]
  * @returns {NodeJS.ProcessEnv}
  */
-function buildTtsIsolatedEnv(homeDir, ttsDir) {
-  const localBinDir = path.join(homeDir, ".local/bin");
-  const env = {
-    ...process.env,
-    HOME: homeDir,
-    ORCA_TTS_HOME: homeDir,
-    ORCA_TTS_SOURCE_REPO: ttsDir,
-    XDG_CONFIG_HOME: path.join(homeDir, ".config"),
-    XDG_DATA_HOME: path.join(homeDir, ".local/share"),
-    XDG_CACHE_HOME: path.join(homeDir, ".cache"),
-    PATH: process.env.PATH ? `${localBinDir}${path.delimiter}${process.env.PATH}` : localBinDir,
-  };
-  if (homeDir !== path.resolve(os.homedir())) {
-    env.ORCA_TTS_RUNTIME_DIR = path.join(homeDir, ".cache/orca-chat-tts-run");
+export function buildTtsIsolatedEnv(homeDir, ttsDir, baseEnv = process.env) {
+  const paths = resolveTtsPathsForHome(homeDir, baseEnv);
+  const localBinDir = path.join(paths.homeDir, ".local/bin");
+  const env = { ...baseEnv };
+
+  if (paths.isIsolatedHome) {
+    for (const key of Object.keys(env)) {
+      if (key.startsWith("ORCA_TTS_")) {
+        delete env[key];
+      }
+    }
     delete env.XDG_RUNTIME_DIR;
-    delete env.ORCA_TTS_CONFIG_PATH;
-    delete env.ORCA_TTS_BASE_DICT_PATH;
-    delete env.ORCA_TTS_LOCAL_DICT_PATH;
-    delete env.ORCA_TTS_MUTED_FLAG_PATH;
-    delete env.ORCA_TTS_VENV_DIR;
+    env.XDG_CONFIG_HOME = paths.xdgConfigHome;
+    env.XDG_DATA_HOME = paths.xdgDataHome;
+    env.XDG_CACHE_HOME = paths.xdgCacheHome;
+    env.ORCA_TTS_RUNTIME_DIR = paths.runtimeDir;
   }
+
+  env.HOME = paths.homeDir;
+  env.ORCA_TTS_HOME = paths.homeDir;
+  env.ORCA_TTS_SOURCE_REPO = ttsDir;
+  env.PATH = baseEnv.PATH ? `${localBinDir}${path.delimiter}${baseEnv.PATH}` : localBinDir;
   return env;
+}
+
+/**
+ * `botVoices.announce` 값을 허용 열거값(`on-change` | `always` | `off`)으로 정규화한다.
+ * @param {unknown} value
+ * @returns {"on-change" | "always" | "off"}
+ */
+export function normalizeTtsAnnounceMode(value) {
+  if (typeof value !== "string") return "on-change";
+  if (/[\x00-\x1f\x7f\u0085\u2028\u2029]/.test(value)) return "on-change";
+  const cleaned = value.trim();
+  return VALID_TTS_ANNOUNCE_MODES.has(cleaned) ? cleaned : "on-change";
 }
 
 /**
@@ -403,8 +554,7 @@ function readTtsConfigSummary(configPath) {
     return { exists: true, parseError: null, botVoicesEnabled: false, announceMode: null };
   }
   const botVoicesEnabled = bv.enabled === true;
-  const announceMode =
-    typeof bv.announce === "string" && bv.announce.trim() ? bv.announce.trim() : "on-change";
+  const announceMode = normalizeTtsAnnounceMode(bv.announce);
   return { exists: true, parseError: null, botVoicesEnabled, announceMode };
 }
 
@@ -417,28 +567,37 @@ function readTtsConfigSummary(configPath) {
  *   ttsDir?: string,
  *   ttsSkipVenv?: boolean,
  *   platform?: string,
+ *   env?: NodeJS.ProcessEnv,
  *   spawnImpl?: typeof spawnSync,
  *   checkCmdImpl?: (cmd: string, args: string[]) => boolean,
  * }} [options]
  */
 export function installOrcaChatTts(options = {}) {
-  const homeDir = path.resolve(options.homeDir || process.env.GON_ORCA_BOTS_HOME || os.homedir());
+  const baseEnv = options.env || process.env;
+  const homeDir = path.resolve(
+    options.homeDir || readNonEmptyEnv(baseEnv, "GON_ORCA_BOTS_HOME") || os.homedir()
+  );
+  const ttsPaths = resolveTtsPathsForHome(homeDir, baseEnv);
   const effectivePlatform = options.platform || process.platform;
   const rawRepoUrl =
     options.ttsRepoUrl !== undefined
       ? options.ttsRepoUrl
-      : process.env.ORCA_TTS_REPO_URL || DEFAULT_TTS_REPO_URL;
+      : readNonEmptyEnv(baseEnv, "ORCA_TTS_REPO_URL") || DEFAULT_TTS_REPO_URL;
   const rawTtsDir =
     options.ttsDir !== undefined
       ? options.ttsDir
-      : process.env.ORCA_TTS_SOURCE_REPO || path.join(homeDir, "dev/orca-chat-tts");
+      : (!ttsPaths.isIsolatedHome && readNonEmptyEnv(baseEnv, "ORCA_TTS_SOURCE_REPO")) ||
+        path.join(homeDir, "dev/orca-chat-tts");
   const warnings = [];
+  let originUrl = null;
 
   const fail = (error, extra = {}) => ({
     ok: false,
     platform: effectivePlatform,
     ttsDir: null,
     ttsRepoUrl: null,
+    originUrl: null,
+    configPath: ttsPaths.configPath,
     repoAction: null,
     botVoicesEnabled: false,
     announceMode: null,
@@ -491,6 +650,7 @@ export function installOrcaChatTts(options = {}) {
         repoAction: "cloned",
       });
     }
+    originUrl = ttsRepoUrl;
     repoAction = "cloned";
   } else {
     if (!isExistingFile(path.join(ttsDir, "install.sh"))) {
@@ -500,6 +660,31 @@ export function installOrcaChatTts(options = {}) {
       );
     }
     if (existsSync(path.join(ttsDir, ".git"))) {
+      const remoteRes = spawn("git", ["-C", ttsDir, "remote", "get-url", "origin"], {
+        encoding: "utf8",
+        timeout: 15000,
+      });
+      const rawOrigin =
+        !remoteRes.error && remoteRes.status === 0 ? (remoteRes.stdout || "").trim() : "";
+      const hasOrigin = rawOrigin.length > 0;
+      originUrl = hasOrigin ? rawOrigin : null;
+
+      if (
+        originUrl &&
+        normalizeGitRepoUrlForCompare(originUrl) !== normalizeGitRepoUrlForCompare(ttsRepoUrl)
+      ) {
+        warnings.push(
+          `기존 체크아웃(${ttsDir})의 origin 원격(${originUrl})이 지정된 --tts-repo(${ttsRepoUrl})와 다릅니다.`
+        );
+      }
+
+      const branchRes = spawn("git", ["-C", ttsDir, "rev-parse", "--abbrev-ref", "HEAD"], {
+        encoding: "utf8",
+        timeout: 15000,
+      });
+      const branch =
+        !branchRes.error && branchRes.status === 0 ? (branchRes.stdout || "").trim() : "";
+
       const statusRes = spawn("git", ["-C", ttsDir, "status", "--porcelain"], {
         encoding: "utf8",
         timeout: 15000,
@@ -514,55 +699,65 @@ export function installOrcaChatTts(options = {}) {
         warnings.push(
           `로컬 변경 사항이 있어 git 동기화를 건너뛰고 현재 체크아웃(${ttsDir})으로 설치합니다.`
         );
+        if (branch === "HEAD") {
+          warnings.push(
+            `현재 체크아웃(${ttsDir})이 detached HEAD 상태입니다.`
+          );
+        } else if (branch && branch !== "main") {
+          warnings.push(
+            `현재 체크아웃(${ttsDir})의 브랜치가 '${branch}'(main 아님)입니다.`
+          );
+        }
+      } else if (branch === "HEAD") {
+        repoAction = "existing";
+        warnings.push(
+          `현재 체크아웃(${ttsDir})이 detached HEAD 상태이므로 자동 동기화를 건너뛰고 기존 체크아웃으로 설치합니다.`
+        );
+      } else if (!branch) {
+        repoAction = "existing";
+        warnings.push(
+          `현재 브랜치 확인 실패로 자동 동기화를 건너뛰고 기존 체크아웃(${ttsDir})으로 설치합니다: ${formatSpawnError(branchRes)}`
+        );
+      } else if (branch !== "main") {
+        repoAction = "existing";
+        warnings.push(
+          `현재 체크아웃(${ttsDir})의 브랜치가 '${branch}'(main 아님)이므로 자동 동기화를 건너뛰고 기존 체크아웃으로 설치합니다.`
+        );
+      } else if (!hasOrigin) {
+        repoAction = "existing";
+        warnings.push(
+          `기존 체크아웃(${ttsDir})에 origin 원격이 없어 자동 동기화를 건너뛰고 기존 체크아웃으로 설치합니다.`
+        );
       } else {
-        const branchRes = spawn("git", ["-C", ttsDir, "rev-parse", "--abbrev-ref", "HEAD"], {
+        const fetchRes = spawn("git", ["-C", ttsDir, "fetch", "origin", "main"], {
           encoding: "utf8",
-          timeout: 15000,
+          timeout: 60000,
         });
-        const branch =
-          !branchRes.error && branchRes.status === 0 ? (branchRes.stdout || "").trim() : "";
-        const remoteRes = spawn("git", ["-C", ttsDir, "remote", "get-url", "origin"], {
-          encoding: "utf8",
-          timeout: 15000,
-        });
-        const hasOrigin =
-          !remoteRes.error &&
-          remoteRes.status === 0 &&
-          (remoteRes.stdout || "").trim().length > 0;
-
-        if (branch === "main" && hasOrigin) {
-          const fetchRes = spawn("git", ["-C", ttsDir, "fetch", "origin", "main"], {
+        if (fetchRes.error || fetchRes.status !== 0) {
+          repoAction = "existing";
+          warnings.push(
+            `git fetch origin main 실패로 기존 체크아웃(${ttsDir})으로 설치합니다: ${formatSpawnError(fetchRes)}`
+          );
+        } else {
+          const mergeRes = spawn("git", ["-C", ttsDir, "merge", "--ff-only", "origin/main"], {
             encoding: "utf8",
-            timeout: 60000,
+            timeout: 30000,
           });
-          if (fetchRes.error || fetchRes.status !== 0) {
+          if (mergeRes.error || mergeRes.status !== 0) {
             repoAction = "existing";
             warnings.push(
-              `git fetch origin main 실패로 기존 체크아웃(${ttsDir})으로 설치합니다: ${formatSpawnError(fetchRes)}`
+              `git merge --ff-only origin/main 실패로 기존 체크아웃(${ttsDir})으로 설치합니다: ${formatSpawnError(mergeRes)}`
             );
           } else {
-            const mergeRes = spawn("git", ["-C", ttsDir, "merge", "--ff-only", "origin/main"], {
-              encoding: "utf8",
-              timeout: 30000,
-            });
-            if (mergeRes.error || mergeRes.status !== 0) {
-              repoAction = "existing";
-              warnings.push(
-                `git merge --ff-only origin/main 실패로 기존 체크아웃(${ttsDir})으로 설치합니다: ${formatSpawnError(mergeRes)}`
-              );
-            } else {
-              repoAction = "updated";
-            }
+            repoAction = "updated";
           }
-        } else {
-          repoAction = "existing";
         }
       }
     }
   }
 
-  // 단계 2: 격리 홈 환경으로 install.sh 실행
-  const isolatedEnv = buildTtsIsolatedEnv(homeDir, ttsDir);
+  // 단계 2: 대상 홈 환경 구성 후 install.sh 실행
+  const isolatedEnv = buildTtsIsolatedEnv(homeDir, ttsDir, baseEnv);
   const installArgs = [
     path.join(ttsDir, "install.sh"),
     ...(options.ttsSkipVenv ? ["--skip-venv"] : []),
@@ -576,6 +771,7 @@ export function installOrcaChatTts(options = {}) {
     return fail(`orca-chat-tts install.sh 실행 실패: ${formatSpawnError(installRes)}`, {
       ttsDir,
       ttsRepoUrl,
+      originUrl,
       repoAction,
     });
   }
@@ -591,16 +787,18 @@ export function installOrcaChatTts(options = {}) {
     return fail(`orca-tts bot-voices on 실행 실패: ${formatSpawnError(bvRes)}`, {
       ttsDir,
       ttsRepoUrl,
+      originUrl,
       repoAction,
     });
   }
 
-  const configPath = path.join(homeDir, ".config/orca-chat-tts/config.json");
+  const configPath = ttsPaths.configPath;
   const cfgSummary = readTtsConfigSummary(configPath);
   if (cfgSummary.parseError) {
     return fail(`orca-chat-tts 설정 파일 파싱 실패(${configPath}): ${cfgSummary.parseError}`, {
       ttsDir,
       ttsRepoUrl,
+      originUrl,
       repoAction,
     });
   }
@@ -610,6 +808,7 @@ export function installOrcaChatTts(options = {}) {
       {
         ttsDir,
         ttsRepoUrl,
+        originUrl,
         repoAction,
         botVoicesEnabled: false,
         announceMode: cfgSummary.announceMode,
@@ -672,6 +871,8 @@ export function installOrcaChatTts(options = {}) {
     platform: effectivePlatform,
     ttsDir,
     ttsRepoUrl,
+    originUrl,
+    configPath,
     repoAction,
     botVoicesEnabled: cfgSummary.botVoicesEnabled,
     announceMode: cfgSummary.announceMode,
@@ -696,16 +897,20 @@ export function installOrcaChatTts(options = {}) {
  *   ttsDir?: string,
  *   ttsSkipVenv?: boolean,
  *   platform?: string,
+ *   env?: NodeJS.ProcessEnv,
  *   spawnImpl?: typeof spawnSync,
  *   checkCmdImpl?: (cmd: string, args: string[]) => boolean,
  * }} [options]
  */
 export function installSystem(options = {}) {
-  const homeDir = path.resolve(options.homeDir || process.env.GON_ORCA_BOTS_HOME || os.homedir());
+  const baseEnv = options.env || process.env;
+  const homeDir = path.resolve(
+    options.homeDir || readNonEmptyEnv(baseEnv, "GON_ORCA_BOTS_HOME") || os.homedir()
+  );
   const repoRoot = path.resolve(options.repoRoot || DEFAULT_REPO_ROOT);
   const applySouls = Boolean(options.applySouls);
   const offerBots = Boolean(options.offerBots);
-  const orcaBin = options.orcaBin || process.env.ORCA_CLI_COMMAND || "orca";
+  const orcaBin = options.orcaBin || readNonEmptyEnv(baseEnv, "ORCA_CLI_COMMAND") || "orca";
   const withTts = Boolean(options.withTts);
 
   const srcDir = path.join(repoRoot, "src");
@@ -843,6 +1048,7 @@ export function installSystem(options = {}) {
         ttsDir: options.ttsDir,
         ttsSkipVenv: Boolean(options.ttsSkipVenv),
         platform: options.platform,
+        env: baseEnv,
         spawnImpl: options.spawnImpl,
         checkCmdImpl: options.checkCmdImpl,
       })
@@ -880,17 +1086,23 @@ function checkCommandAvailable(cmd, args = ["--version"]) {
 /**
  * `orca-chat-tts` 연동 상태(CLI·훅·GEMINI 마커·botVoices·도구)를 읽기 전용으로 진단한다.
  * @param {string} homeDir
- * @param {{ platform?: string, checkCmdImpl?: (cmd: string, args: string[]) => boolean }} [options]
+ * @param {{
+ *   platform?: string,
+ *   env?: NodeJS.ProcessEnv,
+ *   checkCmdImpl?: (cmd: string, args: string[]) => boolean,
+ * }} [options]
  */
 function inspectTtsDoctor(homeDir, options = {}) {
+  const baseEnv = options.env || process.env;
   const effectivePlatform = options.platform || process.platform;
   const checkCmd = options.checkCmdImpl || ((cmd, args) => checkCommandAvailable(cmd, args));
+  const ttsPaths = resolveTtsPathsForHome(homeDir, baseEnv);
 
   const cliPath = path.join(homeDir, ".local/bin/orca-tts");
   const hookPath = path.join(homeDir, ".gemini/config/hooks/chat-tts.py");
   const hooksJsonPath = path.join(homeDir, ".gemini/config/hooks.json");
   const geminiMdPath = path.join(homeDir, ".gemini/GEMINI.md");
-  const configPath = path.join(homeDir, ".config/orca-chat-tts/config.json");
+  const configPath = ttsPaths.configPath;
 
   const cliExists = isExistingFile(cliPath);
   const hookExists = isExistingFile(hookPath);
@@ -963,6 +1175,7 @@ function inspectTtsDoctor(homeDir, options = {}) {
     hookExists,
     hookRegistered,
     geminiRulePresent,
+    configPath,
     botVoicesEnabled: cfgSummary.botVoicesEnabled,
     announceMode: cfgSummary.announceMode,
     tools,
@@ -978,11 +1191,15 @@ function inspectTtsDoctor(homeDir, options = {}) {
  *   repoRoot?: string,
  *   withTts?: boolean,
  *   platform?: string,
+ *   env?: NodeJS.ProcessEnv,
  *   checkCmdImpl?: (cmd: string, args: string[]) => boolean,
  * }} [options]
  */
 export function runDoctor(options = {}) {
-  const homeDir = path.resolve(options.homeDir || process.env.GON_ORCA_BOTS_HOME || os.homedir());
+  const baseEnv = options.env || process.env;
+  const homeDir = path.resolve(
+    options.homeDir || readNonEmptyEnv(baseEnv, "GON_ORCA_BOTS_HOME") || os.homedir()
+  );
   const repoRoot = path.resolve(options.repoRoot || DEFAULT_REPO_ROOT);
   const withTts = Boolean(options.withTts);
   const srcDir = path.join(repoRoot, "src");
@@ -995,7 +1212,7 @@ export function runDoctor(options = {}) {
   const globalSkillPath = path.join(globalSkillDir, "SKILL.md");
   const claudeSkillLink = path.join(homeDir, ".claude/skills/gon-orca-bots");
   const claudeSkillPath = path.join(claudeSkillLink, "SKILL.md");
-  const jevPath = process.env.JEV_BIN || path.join(homeDir, ".local/bin/jev");
+  const jevPath = readNonEmptyEnv(baseEnv, "JEV_BIN") || path.join(homeDir, ".local/bin/jev");
 
   const issues = [];
 
@@ -1086,6 +1303,7 @@ export function runDoctor(options = {}) {
   const ttsReport = inspectTtsDoctor(homeDir, {
     platform: options.platform,
     checkCmdImpl: options.checkCmdImpl,
+    env: baseEnv,
   });
   if (withTts) {
     issues.push(...ttsReport.issues);
@@ -1098,7 +1316,7 @@ export function runDoctor(options = {}) {
     tools: {
       git: checkCommandAvailable("git"),
       gh: checkCommandAvailable("gh"),
-      orca: checkCommandAvailable(process.env.ORCA_CLI_COMMAND || "orca"),
+      orca: checkCommandAvailable(readNonEmptyEnv(baseEnv, "ORCA_CLI_COMMAND") || "orca"),
       jevOptional: existsSync(jevPath),
     },
     symlinkOk,
