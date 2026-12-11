@@ -225,16 +225,25 @@ gon-orca-bots/
 
 ## 5. 빠른 시작 & 핵심 CLI 레시피 (Quick Start)
 
-### ① 부트스트랩 설치 · 상태 진단 · 전체 174종 테스트
+### ① 부트스트랩 설치 · 상태 진단 · Linux 음성 브리핑 연동 · 전체 179+종 테스트
 
 ```bash
 # 로컬 런타임(~/.local/opt/gon-orca-bots, ~/.local/opt/decision-arbiter) 및 전역 스킬 멱등 설치
 npm --prefix ~/orca/projects/gon-orca-bots run install:system
 
-# 읽기 전용 설치 정합성·심볼릭 링크·18종 모듈 해시·봇 상태 진단
+# [Linux 전용 선택] 신규 장비에 orca-chat-tts 음성 브리핑(화자 호칭 포함)까지 원클릭 자동 연동
+# - 사전 요구사항(음성 출력): sudo apt install -y ffmpeg  (ffplay 제공)
+# - ~/dev/orca-chat-tts 자동 클론·install.sh 배포 + bot-voices on(화자 호칭 기본 on-change, 180초 쿨다운)
+npm --prefix ~/orca/projects/gon-orca-bots run install:with-tts
+# 또는 직접 CLI 실행: node ./scripts/install.mjs --with-tts [--tts-repo <URL|경로>] [--tts-dir <경로>] [--tts-skip-venv]
+
+# 읽기 전용 설치 정합성·심볼릭 링크·18종 모듈 해시·봇 상태 진단 (헤드리스 서버 호환)
 npm --prefix ~/orca/projects/gon-orca-bots run doctor
 
-# 전체 174종 단위·통합·적대적 보안·E2E 테스트 실행 (외부 npm 패키지 불필요)
+# [Linux 전용] orca-chat-tts 훅·GEMINI 마커·botVoices·ffplay까지 포함해 실패 여부 판정 진단
+npm --prefix ~/orca/projects/gon-orca-bots run doctor:with-tts
+
+# 전체 단위·통합·적대적 보안·E2E 테스트 실행 (외부 npm 패키지 불필요)
 npm --prefix ~/orca/projects/gon-orca-bots test
 ```
 

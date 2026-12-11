@@ -26,8 +26,10 @@
     "test": "node --test tests/*.test.mjs",
     "install:system": "node ./scripts/install.mjs",
     "install:souls": "node ./scripts/install.mjs --apply-souls",
+    "install:with-tts": "node ./scripts/install.mjs --with-tts",
     "offer:bots": "node ./scripts/install.mjs --offer-bots",
     "doctor": "node ./scripts/install.mjs --check",
+    "doctor:with-tts": "node ./scripts/install.mjs --check --with-tts",
     "list-profiles": "node ./src/triage-router.mjs --list-profiles"
   },
   "engines": {
