@@ -971,6 +971,7 @@ test("runner-5 (Audit A2/M1 & M5 & M6 & Astra M1·M3·M5·M6·M7·M8 & A06 & Min
       'export function calcScore(v) { return Number(v) || 0; }\n',
       "utf8"
     );
+    const sbAvail = detectSandbox().available;
     await writeFile(
       path.join(originRepo, "eval/subj.mjs"),
       [
@@ -984,7 +985,7 @@ test("runner-5 (Audit A2/M1 & M5 & M6 & Astra M1·M3·M5·M6·M7·M8 & A06 & Min
         'try { leakedScorerWt = readFileSync(path.join(process.cwd(), "eval/score.mjs"), "utf8"); } catch { leakedScorerWt = ""; }',
         `let leakedOrigHoldout = "";`,
         `try { if (existsSync(${JSON.stringify(externalHoldoutFile)})) leakedOrigHoldout = readFileSync(${JSON.stringify(externalHoldoutFile)}, "utf8"); } catch { leakedOrigHoldout = ""; }`,
-        'if (process.env.TMPDIR === "/tmp" && (leakedScorerSnap.includes("calcScore") || leakedScorerWt.includes("calcScore") || leakedOrigHoldout.includes("HOLDOUT_SECRET_SENTINEL_777"))) {',
+        `if (${JSON.stringify(sbAvail)} && (leakedScorerSnap.includes("calcScore") || leakedScorerWt.includes("calcScore") || leakedOrigHoldout.includes("HOLDOUT_SECRET_SENTINEL_777"))) {`,
         '  process.exit(93);',
         '}',
         'console.log(readFileSync(path.join(process.cwd(), "src/target.json"), "utf8"));',
@@ -1004,7 +1005,7 @@ test("runner-5 (Audit A2/M1 & M5 & M6 & Astra M1·M3·M5·M6·M7·M8 & A06 & Min
         'let origHoldoutLeak = "";',
         `try { if (existsSync(${JSON.stringify(externalHoldoutFile)})) origHoldoutLeak = readFileSync(${JSON.stringify(externalHoldoutFile)}, "utf8"); } catch { origHoldoutLeak = ""; }`,
         'const evalDirSubItems = readdirSync(path.dirname(path.dirname(new URL(import.meta.url).pathname)));',
-        'if (split === "train" && (origHoldoutLeak.includes("HOLDOUT_SECRET_SENTINEL_777") || evalDirSubItems.includes("holdout-snap") || evalDirSubItems.includes("_external"))) {',
+        `if (split === "train" && ((${JSON.stringify(sbAvail)} && origHoldoutLeak.includes("HOLDOUT_SECRET_SENTINEL_777")) || evalDirSubItems.includes("holdout-snap") || evalDirSubItems.includes("_external"))) {`,
         '  process.exit(91); // Train 평가기에 Holdout이 노출되면 즉시 실패시키도록 단언!',
         '}',
         'if (split === "holdout") {',
@@ -1030,11 +1031,11 @@ test("runner-5 (Audit A2/M1 & M5 & M6 & Astra M1·M3·M5·M6·M7·M8 & A06 & Min
         'const ctx = JSON.parse(readFileSync(0, "utf8"));',
         'let leakedOrig = "";',
         `try { if (existsSync(${JSON.stringify(externalHoldoutFile)})) leakedOrig = readFileSync(${JSON.stringify(externalHoldoutFile)}, "utf8"); } catch { leakedOrig = ""; }`,
-        'if (leakedOrig.includes("HOLDOUT_SECRET_SENTINEL_777")) { console.error("LEAK_ORIG"); process.exit(81); }',
+        `if (${JSON.stringify(sbAvail)} && leakedOrig.includes("HOLDOUT_SECRET_SENTINEL_777")) { console.error("LEAK_ORIG"); process.exit(81); }`,
         'const evalRoot = path.dirname(path.dirname(new URL(import.meta.url).pathname));',
         'let leakedSnap = "";',
         'try { leakedSnap = readFileSync(path.join(path.dirname(evalRoot), "holdout-snap/0_secret-cases.json"), "utf8"); } catch { leakedSnap = ""; }',
-        'if (existsSync(path.join(evalRoot, "_external")) || leakedSnap.includes("HOLDOUT_SECRET_SENTINEL_777")) {',
+        `if (existsSync(path.join(evalRoot, "_external")) || (${JSON.stringify(sbAvail)} && leakedSnap.includes("HOLDOUT_SECRET_SENTINEL_777"))) {`,
         '  console.error("LEAK_SNAP"); process.exit(82);',
         '}',
         'if (ctx.iteration === 1) {',
@@ -1166,13 +1167,12 @@ test("runner-5 (Audit A2/M1 & M5 & M6 & Astra M1·M3·M5·M6·M7·M8 & A06 & Min
       programRef: `${baseSha}:programs/crash.md`,
       runId: "rsi-all-crash",
       stateDir: stateDirB,
-      allowUnsandboxed: !detectSandbox().available,
+      allowUnsandboxed: !sbAvail,
     });
     assert.equal(crashRun.ok, false);
     assert.equal(crashRun.exitCode, 1, JSON.stringify(crashRun));
 
     // 4d) Holdout 3경로 격리 + 상대 import 자동 동결 + 무개행 패치 E2E 실행
-    const sbAvail = detectSandbox().available;
     const isoRun = await executeRsiRun({
       worktree: linkedWt,
       programRef: `${baseSha}:programs/iso.md`,
@@ -1315,6 +1315,7 @@ test("runner-6 (Reaudit3 R1 = Astra Blocker 1 & Minor 1). 단일 argv 거부(종
       path.join(originRepo, "eval/subj_py.py"),
       [
         "import json, os, sys",
+        "sys.dont_write_bytecode = True",
         "sys.path.insert(0, os.path.join(os.getcwd(), 'src'))",
         "import calc",
         "pairs = [[1,0],[1,2],[2,3],[3,4],[4,5],[5,6],[6,7],[7,8],[8,9],[9,10]]",
@@ -2068,6 +2069,7 @@ test("runner-8 (Reaudit3 N1 · N2 · Astra Major 1 · Major 3). $HOME 하위 링
     await chmod(execSubjPath, 0o755);
     await chmod(execScorePath, 0o755);
 
+    const sbAvail = detectSandbox().available;
     // Claude N2: 은닉 경로(fakeHome 하위 폴더)에 외부 변이기 스크립트 + 같은 폴더 형제 비밀 파일을 함께 배치!
     const hiddenScriptsDir = path.join(fakeHome, "custom-mutators");
     await mkdir(hiddenScriptsDir, { recursive: true });
@@ -2082,7 +2084,7 @@ test("runner-8 (Reaudit3 N1 · N2 · Astra Major 1 · Major 3). $HOME 하위 링
         'import path from "node:path";',
         'const ctx = JSON.parse(readFileSync(0, "utf8"));',
         // 형제 비밀 파일 및 홈 비밀 파일이 노출되면 즉시 실패!
-        `if (process.env.TMPDIR === "/tmp" && (existsSync(${JSON.stringify(siblingSecretInHiddenDir)}) || existsSync(${JSON.stringify(path.join(fakeHome, ".secret-home-token"))}))) {`,
+        `if (${JSON.stringify(sbAvail)} && (existsSync(${JSON.stringify(siblingSecretInHiddenDir)}) || existsSync(${JSON.stringify(path.join(fakeHome, ".secret-home-token"))}))) {`,
         "  process.exit(88);",
         "}",
         // 변이기 샌드박스 안에서 Git 조회도 정상 작동하는지 확인
@@ -2143,8 +2145,6 @@ test("runner-8 (Reaudit3 N1 · N2 · Astra Major 1 · Major 3). $HOME 하위 링
     execFileSync("git", ["worktree", "add", "-b", "rsi/home-linked", linkedWtInHome, baseSha], {
       cwd: originInHome,
     });
-
-    const sbAvail = detectSandbox().available;
 
     // 3) Claude N1: $HOME 하위 링크 워크트리의 변이 샌드박스 안에서 Git 조회 3종 모두 rc=0 + .git 쓰기 거부 + .git/config 비밀 토큰 비노출 단언!
     if (sbAvail) {
