@@ -772,3 +772,102 @@ test("8. Claude 세션에서 <synthetic> 오류와 정상 어시스턴트 사용
     await rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("9. Antigravity 모델 전환 턴에서 음수 센티널·null·문자열·NaN cache_read_tokens는 0-캐시 오탐에서 제외하고 명시적 0만 집계한다", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "token-audit-ag-sentinel-cache-"));
+  try {
+    const recentIso = new Date(Date.now() - 25 * 60 * 1000).toISOString();
+
+    /**
+     * 모델 전환 턴의 cache_read_tokens 값을 바꿔가며 Antigravity 세션 디렉터리를 생성한다.
+     * @param {string} name
+     * @param {unknown} switchCacheRead
+     * @returns {Promise<string>}
+     */
+    const createSwitchSession = async (name, switchCacheRead) => {
+      const sessDir = path.join(tmpDir, name);
+      const logDir = path.join(sessDir, ".system_generated/logs");
+      await mkdir(logDir, { recursive: true });
+      const tfLines = [
+        JSON.stringify({
+          step_index: 0,
+          type: "USER_INPUT",
+          created_at: recentIso,
+          content: "Command Working Directory: /home/gon/orca/workspaces/gon-orca-bots/saithe\n",
+        }),
+        JSON.stringify({
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          created_at: recentIso,
+          model: "gemini-4-neon-high",
+          input_tokens: 10000,
+          cache_read_tokens: 20000,
+          output_tokens: 300,
+        }),
+        JSON.stringify({
+          step_index: 2,
+          type: "PLANNER_RESPONSE",
+          created_at: recentIso,
+          model: "gemini-4-carbon-high",
+          input_tokens: 15000,
+          cache_read_tokens: switchCacheRead,
+          output_tokens: 400,
+        }),
+      ];
+      await writeFile(path.join(logDir, "transcript.jsonl"), tfLines.join("\n"), "utf8");
+      return sessDir;
+    };
+
+    // JSON 직렬화 시 NaN은 null로 저장되므로 문자열 "NaN"과 Number.NaN 케이스를 함께 검증한다.
+    const nonExplicitCases = [
+      { name: "sess-switch-neg1", value: -1 },
+      { name: "sess-switch-null", value: null },
+      { name: "sess-switch-str0", value: "0" },
+      { name: "sess-switch-str-nan", value: "NaN" },
+      { name: "sess-switch-nan", value: Number.NaN },
+    ];
+
+    for (const tc of nonExplicitCases) {
+      const sessDir = await createSwitchSession(tc.name, tc.value);
+      const parsed = parseAntigravitySessionDir(sessDir);
+      assert.ok(parsed, `case ${tc.name} should parse`);
+      assert.equal(parsed.turns, 2, `case ${tc.name} turns`);
+      assert.equal(parsed.modelSwitchCount, 1, `case ${tc.name} modelSwitchCount`);
+      assert.equal(parsed.modelSwitchZeroCacheCount, 0, `case ${tc.name} modelSwitchZeroCacheCount`);
+      assert.equal(parsed.modelSwitchUncachedTokens, 0, `case ${tc.name} modelSwitchUncachedTokens`);
+      assert.ok(parsed.cachedInputTokens >= 0, `case ${tc.name} cachedInputTokens non-negative`);
+      assert.equal(parsed.cachedInputTokens, 20000, `case ${tc.name} cachedInputTokens`);
+      assert.equal(parsed.uncachedInputTokens, 25000, `case ${tc.name} uncachedInputTokens`);
+    }
+
+    // 명시적 숫자 0은 기존대로 모델 전환 0-캐시로 정확히 집계되어야 한다.
+    const explicitZeroDir = await createSwitchSession("sess-switch-explicit-0", 0);
+    const parsedZero = parseAntigravitySessionDir(explicitZeroDir);
+    assert.ok(parsedZero);
+    assert.equal(parsedZero.turns, 2);
+    assert.equal(parsedZero.modelSwitchCount, 1);
+    assert.equal(parsedZero.modelSwitchZeroCacheCount, 1);
+    assert.equal(parsedZero.modelSwitchUncachedTokens, 15000);
+    assert.equal(parsedZero.cachedInputTokens, 20000);
+    assert.equal(parsedZero.uncachedInputTokens, 25000);
+
+    const report = runTokenAudit({
+      days: 7,
+      codexDir: null,
+      agyBrainDir: tmpDir,
+      orcaAgySessionsDir: null,
+      claudeProjectsDir: null,
+      botsDir: path.join(tmpDir, "no-bots"),
+      decisionsDir: path.join(tmpDir, "no-dec"),
+    });
+    assert.equal(report.ok, true);
+    assert.equal(report.hygiene.modelSwitchZeroCacheWarnings.length, 1);
+    assert.equal(report.hygiene.modelSwitchZeroCacheWarnings[0].provider, "antigravity");
+    assert.equal(report.hygiene.modelSwitchZeroCacheWarnings[0].model, "gemini-4-carbon-high");
+    assert.equal(report.hygiene.modelSwitchZeroCacheWarnings[0].modelSwitchCount, 1);
+    assert.equal(report.hygiene.modelSwitchZeroCacheWarnings[0].modelSwitchZeroCacheCount, 1);
+    assert.equal(report.hygiene.modelSwitchZeroCacheWarnings[0].modelSwitchUncachedTokens, 15000);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});

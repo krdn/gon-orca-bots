@@ -471,9 +471,10 @@ export function parseAntigravitySessionDir(sessionDir, options = {}) {
     const stepKey =
       obj?.step_index !== undefined ? `${obj.step_index}:${obj.type || ""}` : `line:${lineIndex}`;
     const inTok = Math.max(0, Number(obj?.input_tokens) || 0);
+    const rawCacheRead = obj?.cache_read_tokens;
     const hasExplicitCacheRead =
-      typeof obj?.cache_read_tokens === "number" && Number.isFinite(obj.cache_read_tokens);
-    const cacheTok = hasExplicitCacheRead ? Math.max(0, obj.cache_read_tokens) : 0;
+      typeof rawCacheRead === "number" && Number.isFinite(rawCacheRead) && rawCacheRead >= 0;
+    const cacheTok = hasExplicitCacheRead ? (rawCacheRead === 0 ? 0 : rawCacheRead) : 0;
     const outTok = Math.max(0, Number(obj?.output_tokens) || 0);
 
     if ((inTok > 0 || cacheTok > 0 || outTok > 0) && !seenSteps.has(stepKey)) {
@@ -492,7 +493,7 @@ export function parseAntigravitySessionDir(sessionDir, options = {}) {
       if (knownModel) {
         if (lastKnownModel !== null && knownModel !== lastKnownModel) {
           modelSwitchCount += 1;
-          if (hasExplicitCacheRead && cacheTok === 0) {
+          if (hasExplicitCacheRead && rawCacheRead === 0) {
             modelSwitchZeroCacheCount += 1;
             modelSwitchUncachedTokens += inTok;
           }
