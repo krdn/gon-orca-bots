@@ -1,13 +1,17 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  DEFAULT_CLAUDE_PROJECTS_DIR,
+  DEFAULT_ORCA_AGY_SESSIONS_DIR,
   auditBotPromptSizes,
   auditDecisionLedgers,
+  computeClaudeEffectiveTokens,
   computeEffectiveTokens,
   parseAntigravitySessionDir,
+  parseClaudeSessionFile,
   parseCodexSessionFile,
   runTokenAudit,
 } from "../src/token-audit.mjs";
@@ -232,6 +236,351 @@ test("3. 원장 및 MEMORY 위생 감사는 PR 없는 advisoryOnly 오용과 중
     });
     assert.equal(full.ok, true);
     assert.equal(full.hygiene.memoryWarnings.length, 1);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("4. Antigravity 확장: orcaAgySessionsDir 2단계 스캔, 루트 간 realpath 중복 차단, cutoffMs 필터, 미상 모델 전환 무시 및 modelSwitchZeroCacheWarnings·coldStartBloatWarnings를 검증한다", async () => {
+  assert.ok(DEFAULT_ORCA_AGY_SESSIONS_DIR.endsWith(path.join(".config", "orca", "agy-sessions")));
+  assert.ok(DEFAULT_CLAUDE_PROJECTS_DIR.endsWith(path.join(".claude", "projects")));
+
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "token-audit-orca-agy-"));
+  try {
+    const agyBrainDir = path.join(tmpDir, "agy-brain");
+    const orcaAgyDir = path.join(tmpDir, "orca-agy-sessions");
+    const cid1 = path.join(orcaAgyDir, "sid-1/brain/cid-1");
+    const logs1 = path.join(cid1, ".system_generated/logs");
+    await mkdir(logs1, { recursive: true });
+    await mkdir(agyBrainDir, { recursive: true });
+
+    const nowMs = Date.now();
+    const oldIso = new Date(nowMs - 10 * 24 * 60 * 60 * 1000).toISOString();
+    const recentIso = new Date(nowMs - 60 * 60 * 1000).toISOString();
+
+    const tfLines = [
+      JSON.stringify({
+        step_index: 0,
+        type: "USER_INPUT",
+        created_at: oldIso,
+        content: "Command Working Directory: /home/gon/orca/workspaces/gon-orca-bots/saithe\n",
+      }),
+      // 기간 외 과거 턴 -> cutoffMs로 제외되어야 함
+      JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        created_at: oldIso,
+        model: "gemini-4-neon-high",
+        input_tokens: 99999,
+        cache_read_tokens: 0,
+        output_tokens: 500,
+      }),
+      // 기간 내 첫 턴 (콜드스타트 60,000 >= 50,000)
+      JSON.stringify({
+        step_index: 2,
+        type: "PLANNER_RESPONSE",
+        created_at: recentIso,
+        model: "gemini-4-neon-high",
+        input_tokens: 20000,
+        cache_read_tokens: 40000,
+        output_tokens: 1000,
+      }),
+      // missing / "unknown" 모델 행 -> 모델 전환으로 집계 금지
+      JSON.stringify({
+        step_index: 3,
+        type: "PLANNER_RESPONSE",
+        created_at: recentIso,
+        model: "unknown",
+        input_tokens: 1000,
+        cache_read_tokens: 0,
+        output_tokens: 100,
+      }),
+      JSON.stringify({
+        step_index: 4,
+        type: "PLANNER_RESPONSE",
+        created_at: recentIso,
+        input_tokens: 500,
+        cache_read_tokens: 0,
+        output_tokens: 50,
+      }),
+      // 같은 known 모델(neon-high)로 돌아옴 -> 전환 아님
+      JSON.stringify({
+        step_index: 5,
+        type: "PLANNER_RESPONSE",
+        created_at: recentIso,
+        model: "gemini-4-neon-high",
+        input_tokens: 1000,
+        cache_read_tokens: 5000,
+        output_tokens: 200,
+      }),
+      // 다른 known 모델(carbon-high)로 전환 + cache_read_tokens === 0 -> 1회 관측
+      JSON.stringify({
+        step_index: 6,
+        type: "PLANNER_RESPONSE",
+        created_at: recentIso,
+        model: "gemini-4-carbon-high",
+        input_tokens: 12000,
+        cache_read_tokens: 0,
+        output_tokens: 400,
+      }),
+    ];
+    await writeFile(path.join(logs1, "transcript.jsonl"), tfLines.join("\n"), "utf8");
+
+    // agyBrainDir에 동일 디렉터리 심볼릭 링크 -> realpathSync 중복 차단 검증
+    await symlink(cid1, path.join(agyBrainDir, "cid-1-link"));
+
+    const cutoffMs = nowMs - 7 * 24 * 60 * 60 * 1000;
+    const parsed = parseAntigravitySessionDir(cid1, { cutoffMs });
+    assert.ok(parsed);
+    assert.equal(parsed.role, "worker:gon-orca-bots-ag");
+    assert.equal(parsed.turns, 5); // step 2,3,4,5,6 (step 1 제외)
+    assert.equal(parsed.firstTurnContextTokens, 60000);
+    assert.equal(parsed.modelSwitchCount, 1);
+    assert.equal(parsed.modelSwitchZeroCacheCount, 1);
+    assert.equal(parsed.modelSwitchUncachedTokens, 12000);
+    assert.equal(parsed.byModel["gemini-4-neon-high"].turns, 2);
+    assert.equal(parsed.byModel["gemini-4-carbon-high"].turns, 1);
+    assert.equal(parsed.byModel.unknown.turns, 2);
+
+    const report = runTokenAudit({
+      days: 7,
+      codexDir: null,
+      agyBrainDir,
+      orcaAgySessionsDir: orcaAgyDir,
+      claudeProjectsDir: null,
+      botsDir: path.join(tmpDir, "no-bots"),
+      decisionsDir: path.join(tmpDir, "no-dec"),
+    });
+    assert.equal(report.ok, true);
+    assert.equal(report.totalsByProvider.antigravity.sessions, 1); // 중복 합산 0건
+    assert.equal(report.hygiene.modelSwitchZeroCacheWarnings.length, 1);
+    assert.equal(report.hygiene.modelSwitchZeroCacheWarnings[0].modelSwitchZeroCacheCount, 1);
+    assert.equal(report.hygiene.modelSwitchZeroCacheWarnings[0].modelSwitchUncachedTokens, 12000);
+    assert.equal(report.hygiene.coldStartBloatWarnings.length, 1);
+    assert.equal(report.hygiene.coldStartBloatWarnings[0].firstTurnContextTokens, 60000);
+    const modelSum = report.modelBreakdown
+      .filter((m) => m.provider === "antigravity")
+      .reduce((acc, m) => acc + m.effectiveTokens, 0);
+    assert.equal(modelSum, report.totalsByProvider.antigravity.effectiveTokens);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("5. Claude CLI 파서: message.id 스트리밍 중복 제거, 1h 캐시 생성 보존, <synthetic>/구독 오류 격리 및 합계 정합성을 검증한다", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "token-audit-claude-"));
+  try {
+    const revProjDir = path.join(tmpDir, "-home-gon--orca-bots-dev-reviewer");
+    const synthProjDir = path.join(tmpDir, "-home-gon-orca-workspaces-gon-orca-bots");
+    await mkdir(revProjDir, { recursive: true });
+    await mkdir(synthProjDir, { recursive: true });
+
+    const nowMs = Date.now();
+    const oldIso = new Date(nowMs - 14 * 24 * 60 * 60 * 1000).toISOString();
+    const recentIso = new Date(nowMs - 30 * 60 * 1000).toISOString();
+
+    // 1) 정상 리뷰 세션 + 스트리밍 중복 + 기간 외 턴 + 1h 캐시 + 인라인 synthetic 오류 1건
+    const reviewFile = path.join(revProjDir, "sess-review.jsonl");
+    const reviewLines = [
+      JSON.stringify({
+        type: "user",
+        cwd: "/home/gon/.orca/bots/dev-reviewer",
+        timestamp: recentIso,
+        message: { role: "user", content: "독립 교차 감사 수행" },
+      }),
+      // 기간 외 과거 턴 -> 제외
+      JSON.stringify({
+        type: "assistant",
+        timestamp: oldIso,
+        uuid: "u-old",
+        message: {
+          id: "msg_old",
+          model: "claude-opus-5-5",
+          usage: { input_tokens: 50000, output_tokens: 1000 },
+        },
+      }),
+      // 동일 message.id 스트리밍 중간 스냅샷 (덮어써져야 함)
+      JSON.stringify({
+        type: "assistant",
+        timestamp: recentIso,
+        uuid: "u-1a",
+        message: {
+          id: "msg_1",
+          model: "claude-opus-5-5",
+          usage: {
+            input_tokens: 1000,
+            cache_creation_input_tokens: 4000,
+            cache_creation: { ephemeral_5m_input_tokens: 3000, ephemeral_1h_input_tokens: 1000 },
+            cache_read_input_tokens: 50000,
+            output_tokens: 50,
+          },
+        },
+      }),
+      // 동일 message.id 최종 스냅샷 (채택)
+      JSON.stringify({
+        type: "assistant",
+        timestamp: recentIso,
+        uuid: "u-1b",
+        message: {
+          id: "msg_1",
+          model: "claude-opus-5-5",
+          usage: {
+            input_tokens: 1000,
+            cache_creation_input_tokens: 4000,
+            cache_creation: { ephemeral_5m_input_tokens: 3000, ephemeral_1h_input_tokens: 1000 },
+            cache_read_input_tokens: 50000,
+            output_tokens: 600,
+          },
+        },
+      }),
+      // API 오류 / <synthetic> 턴 -> 정상 토큰에서 제외, syntheticErrorTurns만 증가
+      JSON.stringify({
+        type: "assistant",
+        timestamp: recentIso,
+        uuid: "u-err",
+        isApiErrorMessage: true,
+        message: {
+          id: "msg_err",
+          model: "<synthetic>",
+          content: [{ type: "text", text: "Your payment is past due. Please update your subscription." }],
+          usage: { input_tokens: 80000, output_tokens: 100 },
+        },
+      }),
+    ];
+    await writeFile(reviewFile, reviewLines.join("\n"), "utf8");
+
+    // 2) <synthetic> 전용 세션 -> 정상 세션·coldStartBloatWarnings에서 제외, 오류 카운트만 집계
+    const synthOnlyFile = path.join(synthProjDir, "sess-synth-only.jsonl");
+    const synthOnlyLines = [
+      JSON.stringify({
+        type: "user",
+        cwd: "/home/gon/orca/workspaces/gon-orca-bots/saithe",
+        timestamp: recentIso,
+        message: { role: "user", content: "테스트" },
+      }),
+      JSON.stringify({
+        type: "assistant",
+        timestamp: recentIso,
+        uuid: "u-synth-only",
+        isApiErrorMessage: true,
+        message: {
+          id: "msg_synth_only",
+          model: "<synthetic>",
+          content: "Authentication error: subscription expired",
+          usage: { input_tokens: 90000, output_tokens: 10 },
+        },
+      }),
+    ];
+    await writeFile(synthOnlyFile, synthOnlyLines.join("\n"), "utf8");
+
+    const cutoffMs = nowMs - 7 * 24 * 60 * 60 * 1000;
+    const parsedRev = parseClaudeSessionFile(reviewFile, { cutoffMs });
+    assert.ok(parsedRev);
+    assert.equal(parsedRev.role, "worker:dev-reviewer");
+    assert.equal(parsedRev.model, "claude-opus-5-5");
+    assert.equal(parsedRev.turns, 1);
+    assert.equal(parsedRev.freshInputTokens, 1000);
+    assert.equal(parsedRev.cacheCreationTokens, 4000);
+    assert.equal(parsedRev.cacheCreation5mInputTokens, 3000);
+    assert.equal(parsedRev.cacheCreation1hInputTokens, 1000);
+    assert.equal(parsedRev.cachedInputTokens, 50000);
+    assert.equal(parsedRev.outputTokens, 600);
+    assert.equal(parsedRev.rawTotalTokens, 55600);
+    assert.equal(
+      parsedRev.effectiveTokens,
+      computeClaudeEffectiveTokens({ input: 1000, cacheCreation: 4000, cacheRead: 50000, output: 600 })
+    );
+    assert.equal(parsedRev.effectiveTokens, 11600); // 1000 + 5000 + 5000 + 600
+    assert.equal(parsedRev.firstTurnContextTokens, 55000);
+    assert.equal(parsedRev.syntheticErrorTurns, 1);
+    assert.equal(parsedRev.subscriptionErrorTurns, 1);
+
+    const parsedSynth = parseClaudeSessionFile(synthOnlyFile, { cutoffMs });
+    assert.ok(parsedSynth);
+    assert.equal(parsedSynth.role, "worker:gon-orca-bots-claude");
+    assert.equal(parsedSynth.turns, 0);
+    assert.equal(parsedSynth.firstTurnContextTokens, 0);
+    assert.equal(parsedSynth.effectiveTokens, 0);
+    assert.equal(parsedSynth.syntheticErrorTurns, 1);
+    assert.equal(parsedSynth.subscriptionErrorTurns, 1);
+
+    const report = runTokenAudit({
+      days: 7,
+      codexDir: null,
+      agyBrainDir: null,
+      orcaAgySessionsDir: null,
+      claudeProjectsDir: tmpDir,
+      botsDir: path.join(tmpDir, "no-bots"),
+      decisionsDir: path.join(tmpDir, "no-dec"),
+    });
+    assert.equal(report.ok, true);
+    assert.ok(report.providerFormulas.claude.includes("1.25"));
+    assert.ok(report.providerFormulas.claude.includes("cacheCreation1hInputTokens"));
+    assert.equal(report.totalsByProvider.claude.sessions, 1); // synth-only 제외
+    assert.equal(report.totalsByProvider.claude.effectiveTokens, 11600);
+    assert.equal(report.totalsByProvider.claude.cacheCreation1hInputTokens, 1000);
+    assert.equal(report.hygiene.claudeSyntheticErrorCount, 2);
+    assert.equal(report.hygiene.claudeSubscriptionErrorCount, 2);
+    // coldStartBloatWarnings는 정상 리뷰 세션(55,000)만 포함, synth-only(90,000) 제외
+    assert.equal(report.hygiene.coldStartBloatWarnings.length, 1);
+    assert.equal(report.hygiene.coldStartBloatWarnings[0].role, "worker:dev-reviewer");
+    const claudeModelSum = report.modelBreakdown
+      .filter((m) => m.provider === "claude")
+      .reduce((acc, m) => acc + m.effectiveTokens, 0);
+    const claudeRoleSum = report.roleBreakdown
+      .filter((r) => r.provider === "claude")
+      .reduce((acc, r) => acc + r.effectiveTokens, 0);
+    assert.equal(claudeModelSum, report.totalsByProvider.claude.effectiveTokens);
+    assert.equal(claudeRoleSum, report.totalsByProvider.claude.effectiveTokens);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("6. 엄격한 테스트 격리: codexDir·agyBrainDir·null만 전달 시 호스트 $HOME의 orcaAgySessionsDir·claudeProjectsDir를 스캔하지 않는다", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "token-audit-iso-"));
+  try {
+    const emptyDir = path.join(tmpDir, "empty");
+    await mkdir(emptyDir, { recursive: true });
+
+    // codexDir만 지정 + agyBrainDir: null -> orcaAgySessionsDir·claudeProjectsDir 자동 null 격리
+    const codexOnly = runTokenAudit({
+      days: 7,
+      codexDir: emptyDir,
+      agyBrainDir: null,
+      botsDir: emptyDir,
+      decisionsDir: emptyDir,
+    });
+    assert.equal(codexOnly.ok, true);
+    assert.deepEqual(codexOnly.totalsByProvider, {});
+    assert.deepEqual(codexOnly.roleBreakdown, []);
+    assert.equal(codexOnly.hygiene.claudeSyntheticErrorCount, 0);
+
+    // agyBrainDir만 지정 + codexDir: null -> orcaAgySessionsDir·claudeProjectsDir 자동 null 격리
+    const agyOnly = runTokenAudit({
+      days: 7,
+      codexDir: null,
+      agyBrainDir: emptyDir,
+      botsDir: emptyDir,
+      decisionsDir: emptyDir,
+    });
+    assert.equal(agyOnly.ok, true);
+    assert.deepEqual(agyOnly.totalsByProvider, {});
+    assert.deepEqual(agyOnly.roleBreakdown, []);
+
+    // 전 소스 명시적 null
+    const allNull = runTokenAudit({
+      days: 7,
+      codexDir: null,
+      agyBrainDir: null,
+      orcaAgySessionsDir: null,
+      claudeProjectsDir: null,
+      botsDir: emptyDir,
+      decisionsDir: emptyDir,
+    });
+    assert.equal(allNull.ok, true);
+    assert.deepEqual(allNull.totalsByProvider, {});
+    assert.deepEqual(allNull.modelBreakdown, []);
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }

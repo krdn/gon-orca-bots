@@ -7,20 +7,20 @@ description: krdn/gon-orca-bots v2.1.2 18종 실행 모듈(스택 레지스트�
 
 `krdn/gon-orca-bots`(`~/.local/opt/gon-orca-bots`) **18종 모듈**로 개발 4봇(`dev-*`), `gon-stock03` 정기 2봇(`ops`·`analyst`), 공용 3봇(`decision-arbiter`·`orca-optimizer`·`생성봇`)을 운영한다.
 
-## 1. 핵심 원칙 · 모델 이원화 · 안전 불변식
+## 1. 핵심 원칙 · 단독 모델 · 3P 상한 · 안전 불변식
 
 - **경로·무의존성**: `~/orca/projects/gon-orca-bots` (`~/.local/opt/gon-orca-bots`, `decision-arbiter`), 외부 npm `0개`(Node `>=20`), 유휴 토큰 `0`.
-- **모델 이원화·폭주·경계**: 본체·분석·감사는 단독 `Gemini 4` 유지. 격리 구현 워커는 일반 `gemini-pro-orchestrator-neon` / 고위험·대형설계 `gemini-pro-orchestrator`(`--effort` 생략)를 쓰되 `kis_order_ledger` `gemini-4-carbon-high --effort high`·`docs_chore` `gemini-4-hydrogen-medium --effort medium`·초동 조사 단독은 예외. 3회 무진전 시 조기 보고하며 `/swarm`·`/teamwork`는 대화형 전용(`disable-model-invocation`, `Quota Heavy`)으로 무인 봇 호출 금지.
+- **단독 모델·과독·폭주·경계**: 본체·구현·감사 모두 단독 `Gemini 4` 유지(일반 `gemini-4-neon-high`, 고위험·`kis_order_ledger`·대형설계 `gemini-4-carbon-high`, `docs_chore` `gemini-4-hydrogen-medium`). 3회 무진전 조기 보고, 500줄 초과 통읽기 금지, `/swarm`·`/teamwork`는 대화형 전용(`disable-model-invocation`, `Quota Heavy`).
 - **파이프라인 4대 규칙**:
   1. **Q4·KIS 경계**: `gon-stock03` 개발·리뷰는 `dev-*`, 정기 주식은 `ops`·`analyst`가 맡고 `/tmp/gon-stock03-kis.lock`·실거래·4303/4304·원장 Hard Gate를 강제한다.
-  2. **Direct Fast-Path·기상 `handoff`**: 단일 영역은 `--worktree new-child --setup skip` 직통 기동, 원격 CI 유무별 검증 이원화(`SQLX_OFFLINE=true`), 비기상 `status` 대신 `--type handoff`/`reply --id`로 보고한다.
-  3. **1R 감사·3P 즉시 전환**: `Author-Agent`(`gemini-pro-orchestrator*` 포함) 가문 반전. 일반 `claude-sonnet-5-5`, 고위험·외부 `claude-opus-5-5`(`--timeout-ms 600000`) 우선, `usageLimitReached` 시 즉시 `worker-stop` 후 3P(`*-high`) 전환, `Blocker=0·Major=0` 시 1R `PASS` 종결.
+  2. **Direct Fast-Path·기상 `handoff`**: 단일 영역 `--worktree new-child --setup skip` 직통 기동, 원격 CI 유무별 검증 이원화(`SQLX_OFFLINE=true`), `--type handoff`/`reply --id`로 보고한다.
+  3. **1R 감사·3P Sonnet 상한**: `Author-Agent`(`gemini-pro-orchestrator*` 호환) 가문 반전. 일반 `claude-sonnet-5-5`, 고위험·외부 `claude-opus-5-5`(`--timeout-ms 600000`) 우선, 정상 소진 시 `worker-stop` 후 3P 상한 `claude-sonnet-5-5-high`(3P Opus·결제 오류 우회 금지), `Blocker=0·Major=0` 시 1R `PASS`·R2 증분 델타 적용.
   4. **시각 카드**: `ORCA_CHAT_SCRATCH_DIR` 설정 시 `orca-chat-visuals/SKILL.md` HTML 카드를 병행 제공한다.
 
 ## 2. 작업별 실행 명령 (18종 모듈)
 
 ### ① 스택 스캔 및 트리아지 라우팅 (`project-registry.mjs` · `triage-router.mjs`)
-`Zero-Exec` 스캔과 `Orchestrator` 이원화·`buildWorkerModelCliArgs`(`--effort` 생략)·3단 감사(`claude` → 3P → Gemini 반전)를 배정한다.
+`Zero-Exec` 스캔과 단독 `Gemini 4`·3단 감사(`claude` → 3P `sonnet` 상한 → Gemini 반전)를 배정한다.
 
 ```bash
 node ~/.local/opt/gon-orca-bots/project-registry.mjs scan --repo ~/orca/projects/gon-orca-bots --compact
@@ -64,7 +64,7 @@ git show master:templates/gon-orca-bots.SKILL.md > /tmp/before-skill.md && node 
 ```
 
 ### ⑥ 정화·토큰·사전검사·장후 동기화 (`context-hygiene.mjs` · `token-audit.mjs` · `automation-precheck.mjs` · `post-close-sync.mjs`)
-수정 후 `npm test`로 검증하며 `install:system`·`install:souls`는 소유자 승인 후 수동 실행한다.
+`token-audit.mjs`는 Antigravity(`brain`+`agy-sessions`)·Claude CLI·Codex 집계와 전환·콜드스타트·구독 오류를 보고한다. `install:system`·`install:souls`는 승인 후 수동 실행.
 
 ```bash
 node ~/.local/opt/gon-orca-bots/automation-precheck.mjs pr-opened --repo krdn/gon-orca-bots --pr 18 --head-ref-oid abc1234 --compact

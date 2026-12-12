@@ -3,36 +3,152 @@
  * 다중 봇 생태계 결정론적 토큰·캐시·컨텍스트 위생 감사기 (0 LLM Tokens).
  *
  * 설계 원칙 (이종 모델 가문 교차 검증 반영):
- * 1. Antigravity (주력 — Google Gemini 4 · Anthropic Claude 5.5): `transcript.jsonl` 단일 소스만 집계(`transcript_full.jsonl` 이중 합산 금지, 헤더 귀속 확인에만 보조 참조)하며
+ * 1. Antigravity (주력 — Google Gemini 4 · Anthropic Claude 5.5): `transcript.jsonl` 단일 소스만 집계(`transcript_full.jsonl` 이중 합산 금지, 헤더 귀속 확인에만 24KB 제한 보조 참조)하며
  *    `step_index` 중복을 제거한 뒤 비캐시 `input_tokens`와 `cache_read_tokens`, `output_tokens`를 분리 합산한다.
- * 2. Codex (과거 히스토리 로그 하위 호환): 세션별 마지막 유효 `token_count.info.total_token_usage` 스냅샷만 채택해 중간 턴 중복 합산을 차단한다.
+ *    `~/.gemini/antigravity-cli/brain`과 `~/.config/orca/agy-sessions/<sid>/brain/<cid>` 두 루트를 스캔하되 `realpathSync`로 중복 합산을 차단한다.
+ * 2. Claude Code CLI (`~/.claude/projects/**\/*.jsonl`): `message.id || uuid` 기준 마지막 유효 스냅샷 1건만 채택하고
+ *    `<synthetic>` / `isApiErrorMessage` 턴은 정상 토큰·콜드스타트 경보에서 분리 집계한다.
+ *    `cacheCreation5mInputTokens`·`cacheCreation1hInputTokens`를 별도 보존하고 추정 실효 토큰(`input + 1.25 * cacheCreation + 0.1 * cacheRead + output`)을 계산한다.
+ * 3. Codex (과거 히스토리 로그 하위 호환): 세션별 마지막 유효 `token_count.info.total_token_usage` 스냅샷만 채택해 중간 턴 중복 합산을 차단한다.
  *    `cached_input_tokens`는 `input_tokens`의 부분집합으로 처리하고 `reasoning_output_tokens`를 `output_tokens`에 이중 가산하지 않는다.
- * 3. 실효 토큰(`effectiveTokens`): 캐시 할인 가중치(`uncachedInput + 0.1 * cachedInput + output`)를 원시 총량과 병기해 과대평가를 방지한다.
- * 4. 보안: 전사 본문·쉘 인수·비밀값·계좌/잔고 정보는 절대 출력하지 않고 순수 통계·경보 코드만 반환한다.
+ * 4. 저메모리 동기 I/O: 64KB 청크 라인 리더(`forEachJsonlLineSync`)와 24KB 헤더 리더(`readFileHeadSync`)로 대용량 전사 통읽기를 방지한다.
+ * 5. 보안: 전사 본문·쉘 인수·비밀값·계좌/잔고 정보는 절대 출력하지 않고 순수 통계·경보 코드만 반환한다.
  */
 
-import {existsSync, readdirSync, readFileSync, statSync, realpathSync} from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { pathToFileURL } from "node:url";
 
 const HOME_DIR = os.homedir();
 export const DEFAULT_CODEX_DIR = path.join(HOME_DIR, ".codex/sessions");
 export const DEFAULT_AGY_BRAIN_DIR = path.join(HOME_DIR, ".gemini/antigravity-cli/brain");
+export const DEFAULT_ORCA_AGY_SESSIONS_DIR = path.join(HOME_DIR, ".config/orca/agy-sessions");
+export const DEFAULT_CLAUDE_PROJECTS_DIR = path.join(HOME_DIR, ".claude/projects");
 export const DEFAULT_BOTS_DIR = path.join(HOME_DIR, ".orca/bots");
 export const DEFAULT_DECISIONS_DIR = path.join(
   DEFAULT_BOTS_DIR,
   "decision-arbiter/memory/decisions"
 );
 
+const JSONL_CHUNK_BYTES = 65536;
+const TRANSCRIPT_HEAD_BYTES = 24576;
+const CLAUDE_SUBSCRIPTION_ERROR_RE =
+  /payment\s+is\s+past\s+due|past\s+due|subscription|authentication[\s_-]*error/i;
+
+/**
+ * 대용량 JSONL 파일을 64KB 청크 단위로 동기 순회한다(UTF-8 멀티바이트 경계 안전).
+ * @param {string} filePath
+ * @param {(line: string, lineIndex: number) => void} fn
+ */
+function forEachJsonlLineSync(filePath, fn) {
+  const fd = openSync(filePath, "r");
+  const buf = Buffer.allocUnsafe(JSONL_CHUNK_BYTES);
+  const decoder = new StringDecoder("utf8");
+  let carry = "";
+  let lineIndex = 0;
+  try {
+    while (true) {
+      const bytesRead = readSync(fd, buf, 0, buf.length, null);
+      if (bytesRead <= 0) break;
+      const combined = carry + decoder.write(buf.subarray(0, bytesRead));
+      let start = 0;
+      let nl = combined.indexOf("\n", start);
+      while (nl !== -1) {
+        const rawLine =
+          nl > start && combined.charCodeAt(nl - 1) === 13
+            ? combined.slice(start, nl - 1)
+            : combined.slice(start, nl);
+        fn(rawLine, lineIndex);
+        lineIndex += 1;
+        start = nl + 1;
+        nl = combined.indexOf("\n", start);
+      }
+      carry = combined.slice(start);
+    }
+    const tail = carry + decoder.end();
+    if (tail.length > 0) {
+      const rawLine = tail.endsWith("\r") ? tail.slice(0, -1) : tail;
+      fn(rawLine, lineIndex);
+    }
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * 파일 앞부분을 지정 바이트 상한까지만 동기적으로 읽는다.
+ * @param {string} filePath
+ * @param {number} [maxBytes]
+ * @returns {string}
+ */
+function readFileHeadSync(filePath, maxBytes = TRANSCRIPT_HEAD_BYTES) {
+  const fd = openSync(filePath, "r");
+  try {
+    const size = Math.max(0, Math.floor(maxBytes));
+    if (size === 0) return "";
+    const buf = Buffer.allocUnsafe(size);
+    let offset = 0;
+    while (offset < size) {
+      const n = readSync(fd, buf, offset, size - offset, null);
+      if (n <= 0) break;
+      offset += n;
+    }
+    const decoder = new StringDecoder("utf8");
+    return decoder.write(buf.subarray(0, offset)) + decoder.end();
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * 타임스탬프 값을 유한 epoch ms로 정규화한다. 파싱 불가 시 null 반환.
+ * @param {unknown} raw
+ * @returns {number | null}
+ */
+function parseTimestampMs(raw) {
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    return raw > 0 && raw < 1e12 ? raw * 1000 : raw;
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const ms = Date.parse(trimmed);
+    return Number.isFinite(ms) ? ms : null;
+  }
+  return null;
+}
+
+/**
+ * 비어 있거나 `"unknown"`이 아닌 유효 모델명인지 판별한다.
+ * @param {unknown} value
+ * @returns {string | null}
+ */
+function normalizeKnownModel(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.toLowerCase() === "unknown") return null;
+  return trimmed;
+}
+
 /**
  * 재귀적으로 특정 확장자/파일명 파일 목록을 수집한다.
- * @param {string} rootDir
+ * @param {string | null | undefined} rootDir
  * @param {(fullPath: string, name: string) => boolean} predicate
  * @returns {string[]}
  */
 function walkFiles(rootDir, predicate) {
-  if (!existsSync(rootDir)) return [];
+  if (!rootDir || !existsSync(rootDir)) return [];
   /** @type {string[]} */
   const out = [];
   const stack = [rootDir];
@@ -65,6 +181,20 @@ function walkFiles(rootDir, predicate) {
 export function computeEffectiveTokens({ uncachedInput, cachedInput, output }) {
   return Math.round(
     Math.max(0, uncachedInput) + 0.1 * Math.max(0, cachedInput) + Math.max(0, output)
+  );
+}
+
+/**
+ * Claude 추정 실효 토큰(캐시 쓰기 5m 기준 1.25x, 캐시 읽기 0.1x)을 계산한다.
+ * @param {{ input: number, cacheCreation: number, cacheRead: number, output: number }} p
+ * @returns {number}
+ */
+export function computeClaudeEffectiveTokens({ input, cacheCreation, cacheRead, output }) {
+  return Math.round(
+    Math.max(0, input) +
+      1.25 * Math.max(0, cacheCreation) +
+      0.1 * Math.max(0, cacheRead) +
+      Math.max(0, output)
   );
 }
 
@@ -113,8 +243,6 @@ export function classifyCodexRole(cwd, headSnippet = "") {
  * @param {string} filePath
  */
 export function parseCodexSessionFile(filePath) {
-  const raw = readFileSync(filePath, "utf8");
-  const lines = raw.split("\n");
   let cwd = "";
   let model = "unknown";
   let effort = "unknown";
@@ -123,13 +251,13 @@ export function parseCodexSessionFile(filePath) {
   let userMessages = 0;
   let firstUserText = "";
 
-  for (const line of lines) {
-    if (!line.trim()) continue;
+  forEachJsonlLineSync(filePath, (line) => {
+    if (!line.trim()) return;
     let obj;
     try {
       obj = JSON.parse(line);
     } catch {
-      continue;
+      return;
     }
     const t = obj?.type;
     const pl = obj?.payload || {};
@@ -152,7 +280,7 @@ export function parseCodexSessionFile(filePath) {
         tokenEvents += 1;
       }
     }
-  }
+  });
 
   if (!lastUsage) return null;
 
@@ -186,6 +314,17 @@ export function parseCodexSessionFile(filePath) {
     reasoningOutputTokens,
     rawTotalTokens,
     effectiveTokens,
+    byModel: {
+      [model]: {
+        turns: tokenEvents,
+        inputTokens,
+        cachedInputTokens,
+        uncachedInputTokens,
+        outputTokens,
+        rawTotalTokens,
+        effectiveTokens,
+      },
+    },
   };
 }
 
@@ -271,23 +410,32 @@ export function classifyAntigravityRole(headerText) {
   if (h.includes("to bot:gon-stock03-ui") || (isDispatchedWorker && h.includes("gon-stock03"))) {
     return "worker:gon-stock03-ag";
   }
-  if (h.includes("국내 정규장 개장 전 시장·공시 브리핑") || h.includes("국내 정규장 마감 후 당일 시장 요약")) {
+  if (
+    h.includes("국내 정규장 개장 전 시장·공시 브리핑") ||
+    h.includes("국내 정규장 마감 후 당일 시장 요약")
+  ) {
     return "coordinator:gon-stock03-analyst";
   }
   return "other:antigravity";
 }
 
 /**
- * 단일 Antigravity brain 세션 디렉터리에서 `transcript.jsonl` 단일 소스만 읽어 집계한다.
+ * 단일 Antigravity brain 세션 디렉터리에서 `transcript.jsonl` 단일 소스만 저메모리 동기 스트리밍으로 집계한다.
  * @param {string} sessionDir
+ * @param {{ cutoffMs?: number }} [options]
  */
-export function parseAntigravitySessionDir(sessionDir) {
+export function parseAntigravitySessionDir(sessionDir, options = {}) {
   const tfPath = path.join(sessionDir, ".system_generated/logs/transcript.jsonl");
   if (!existsSync(tfPath)) return null;
 
-  const raw = readFileSync(tfPath, "utf8");
-  const lines = raw.split("\n");
+  const cutoffMs =
+    typeof options?.cutoffMs === "number" && Number.isFinite(options.cutoffMs)
+      ? options.cutoffMs
+      : null;
+
   const seenSteps = new Set();
+  /** @type {Map<string, { turns: number, uncachedInputTokens: number, cachedInputTokens: number, outputTokens: number }>} */
+  const modelMap = new Map();
 
   let uncachedInputTokens = 0;
   let cachedInputTokens = 0;
@@ -295,58 +443,125 @@ export function parseAntigravitySessionDir(sessionDir) {
   let turns = 0;
   let userMessages = 0;
   let model = "unknown";
+  let lastKnownModel = null;
+  let firstTurnContextTokens = 0;
+  let hasFirstTurn = false;
+  let modelSwitchCount = 0;
+  let modelSwitchZeroCacheCount = 0;
+  let modelSwitchUncachedTokens = 0;
   let headerSample = "";
 
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i];
-    if (!line.trim()) continue;
+  forEachJsonlLineSync(tfPath, (line, lineIndex) => {
+    if (!line.trim()) return;
     let obj;
     try {
       obj = JSON.parse(line);
     } catch {
-      continue;
+      return;
     }
-    if (i < 3) headerSample += `${line}\n`;
+    if (lineIndex < 3) headerSample += `${line}\n`;
+
+    const tsMs = parseTimestampMs(obj?.created_at ?? obj?.timestamp);
+    if (cutoffMs !== null && tsMs !== null && tsMs < cutoffMs) {
+      return;
+    }
+
     if (obj?.type === "USER_INPUT") userMessages += 1;
 
     const stepKey =
-      obj?.step_index !== undefined ? `${obj.step_index}:${obj.type || ""}` : `line:${i}`;
-    const inTok = Number(obj?.input_tokens) || 0;
-    const cacheTok = Number(obj?.cache_read_tokens) || 0;
-    const outTok = Number(obj?.output_tokens) || 0;
+      obj?.step_index !== undefined ? `${obj.step_index}:${obj.type || ""}` : `line:${lineIndex}`;
+    const inTok = Math.max(0, Number(obj?.input_tokens) || 0);
+    const cacheTok = Math.max(0, Number(obj?.cache_read_tokens) || 0);
+    const outTok = Math.max(0, Number(obj?.output_tokens) || 0);
 
     if ((inTok > 0 || cacheTok > 0 || outTok > 0) && !seenSteps.has(stepKey)) {
       seenSteps.add(stepKey);
-      uncachedInputTokens += Math.max(0, inTok);
-      cachedInputTokens += Math.max(0, cacheTok);
-      outputTokens += Math.max(0, outTok);
+      uncachedInputTokens += inTok;
+      cachedInputTokens += cacheTok;
+      outputTokens += outTok;
       turns += 1;
-      if (typeof obj.model === "string" && obj.model) model = obj.model;
+
+      if (!hasFirstTurn) {
+        firstTurnContextTokens = inTok + cacheTok;
+        hasFirstTurn = true;
+      }
+
+      const knownModel = normalizeKnownModel(obj?.model);
+      if (knownModel) {
+        if (lastKnownModel !== null && knownModel !== lastKnownModel) {
+          modelSwitchCount += 1;
+          if (cacheTok === 0) {
+            modelSwitchZeroCacheCount += 1;
+            modelSwitchUncachedTokens += inTok;
+          }
+        }
+        lastKnownModel = knownModel;
+        model = knownModel;
+      }
+
+      const mKey = knownModel || "unknown";
+      const mBucket = modelMap.get(mKey) || {
+        turns: 0,
+        uncachedInputTokens: 0,
+        cachedInputTokens: 0,
+        outputTokens: 0,
+      };
+      mBucket.turns += 1;
+      mBucket.uncachedInputTokens += inTok;
+      mBucket.cachedInputTokens += cacheTok;
+      mBucket.outputTokens += outTok;
+      modelMap.set(mKey, mBucket);
     }
-  }
+  });
 
   if (uncachedInputTokens + cachedInputTokens + outputTokens === 0) return null;
 
-  // Command Working Directory가 truncated_fields로 잘린 경우에만 full의 첫 줄 헤더만 보조 참조(토큰 이중 합산 없음)
+  // Command Working Directory가 truncated_fields로 잘린 경우에만 full의 첫 24KB 헤더만 보조 참조(토큰 이중 합산 없음)
   if (!headerSample.includes("Command Working Directory:")) {
     const fullPath = path.join(sessionDir, ".system_generated/logs/transcript_full.jsonl");
     if (existsSync(fullPath)) {
       try {
-        const fd = readFileSync(fullPath, "utf8").slice(0, 24000);
-        headerSample = `${fd}\n${headerSample}`;
+        const head = readFileHeadSync(fullPath, TRANSCRIPT_HEAD_BYTES);
+        headerSample = `${head}\n${headerSample}`;
       } catch {
         // 무시
       }
     }
   }
 
+  /** @type {Record<string, any>} */
+  const byModel = {};
+  let effectiveTokensSum = 0;
+  for (const [mKey, b] of modelMap.entries()) {
+    const mInput = b.uncachedInputTokens + b.cachedInputTokens;
+    const mRaw = mInput + b.outputTokens;
+    const mEff = computeEffectiveTokens({
+      uncachedInput: b.uncachedInputTokens,
+      cachedInput: b.cachedInputTokens,
+      output: b.outputTokens,
+    });
+    byModel[mKey] = {
+      turns: b.turns,
+      inputTokens: mInput,
+      cachedInputTokens: b.cachedInputTokens,
+      uncachedInputTokens: b.uncachedInputTokens,
+      outputTokens: b.outputTokens,
+      rawTotalTokens: mRaw,
+      effectiveTokens: mEff,
+    };
+    effectiveTokensSum += mEff;
+  }
+
   const inputTokens = uncachedInputTokens + cachedInputTokens;
   const rawTotalTokens = inputTokens + outputTokens;
-  const effectiveTokens = computeEffectiveTokens({
-    uncachedInput: uncachedInputTokens,
-    cachedInput: cachedInputTokens,
-    output: outputTokens,
-  });
+  const effectiveTokens =
+    modelMap.size > 0
+      ? effectiveTokensSum
+      : computeEffectiveTokens({
+          uncachedInput: uncachedInputTokens,
+          cachedInput: cachedInputTokens,
+          output: outputTokens,
+        });
 
   return {
     provider: "antigravity",
@@ -360,6 +575,348 @@ export function parseAntigravitySessionDir(sessionDir) {
     outputTokens,
     rawTotalTokens,
     effectiveTokens,
+    firstTurnContextTokens,
+    modelSwitchCount,
+    modelSwitchZeroCacheCount,
+    modelSwitchUncachedTokens,
+    byModel,
+  };
+}
+
+/**
+ * Claude Code CLI 세션의 cwd·프로젝트 디렉터리명·초기 프롬프트로 역할을 분류한다.
+ * @param {string} cwd
+ * @param {string} filePath
+ * @param {string} firstUserText
+ * @returns {string}
+ */
+export function classifyClaudeRole(cwd, filePath = "", firstUserText = "") {
+  const normCwd = String(cwd || "");
+  const parentDirName = path.basename(path.dirname(String(filePath || "")));
+  const text = String(firstUserText || "");
+
+  if (
+    normCwd.includes("/.orca/bots/dev-reviewer") ||
+    parentDirName.includes("dev-reviewer") ||
+    text.includes("bot:dev-reviewer") ||
+    text.includes("독립 교차 감사")
+  ) {
+    return "worker:dev-reviewer";
+  }
+  if (
+    normCwd.includes("/.orca/bots/decision-arbiter") ||
+    parentDirName.includes("decision-arbiter") ||
+    text.includes("Panelist A") ||
+    text.includes("Panelist B")
+  ) {
+    return "worker:decision-arbiter";
+  }
+  if (normCwd.includes("/.orca/bots/")) {
+    const botDir = normCwd.split("/.orca/bots/")[1]?.split("/")[0] || "unknown-bot";
+    return `worker:${botDir}`;
+  }
+  const encodedBotMatch = parentDirName.match(/-orca-bots-([a-z0-9_-]+)/i);
+  if (encodedBotMatch) {
+    return `worker:${encodedBotMatch[1]}`;
+  }
+  if (normCwd.includes("/orca/workspaces/")) {
+    const projSlug = normCwd.split("/orca/workspaces/")[1]?.split("/")[0] || "unknown";
+    return `worker:${projSlug}-claude`;
+  }
+  if (normCwd.includes("/orca/projects/")) {
+    const projSlug = normCwd.split("/orca/projects/")[1]?.split("/")[0] || "unknown";
+    return `worker:${projSlug}-claude`;
+  }
+  if (normCwd.includes("/llm-projects/")) {
+    const projSlug = normCwd.split("/llm-projects/")[1]?.split("/")[0] || "unknown";
+    return `worker:${projSlug}-claude`;
+  }
+  if (normCwd.includes("/dev/")) {
+    const projSlug = normCwd.split("/dev/")[1]?.split("/")[0] || "dev";
+    return `worker:${projSlug}-claude`;
+  }
+  const encodedProjMatch = parentDirName.match(
+    /(?:orca-workspaces|orca-projects|llm-projects)-([a-z0-9._-]+)/i
+  );
+  if (encodedProjMatch) {
+    return `worker:${encodedProjMatch[1]}-claude`;
+  }
+  return "other:claude";
+}
+
+/**
+ * Claude JSONL 메시지에서 오류 판별용 텍스트 조각만 안전하게 추출한다(외부 미노출).
+ * @param {any} obj
+ * @returns {string}
+ */
+function extractClaudeTextForClassification(obj) {
+  const parts = [];
+  if (typeof obj?.error === "string") parts.push(obj.error);
+  else if (obj?.error && typeof obj.error === "object") parts.push(JSON.stringify(obj.error));
+  if (typeof obj?.errorMessage === "string") parts.push(obj.errorMessage);
+  const content = obj?.message?.content ?? obj?.content;
+  if (typeof content === "string") {
+    parts.push(content);
+  } else if (Array.isArray(content)) {
+    for (const item of content) {
+      if (typeof item === "string") parts.push(item);
+      else if (item && typeof item.text === "string") parts.push(item.text);
+    }
+  }
+  return parts.join(" ").slice(0, 1200);
+}
+
+/**
+ * 단일 Claude Code CLI JSONL 세션 파일을 저메모리 동기 스트리밍으로 집계한다.
+ * - `message.id || uuid` 기준 마지막 유효 사용량 스냅샷 1건만 채택(스트리밍 중복 제거)
+ * - `model === "<synthetic>"` 또는 `isApiErrorMessage === true`는 별도 오류 카운터로 분리하고
+ *   정상 토큰·`firstTurnContextTokens`·`coldStartBloatWarnings`에서 제외한다.
+ *
+ * @param {string} filePath
+ * @param {{ cutoffMs?: number }} [options]
+ */
+export function parseClaudeSessionFile(filePath, options = {}) {
+  if (!existsSync(filePath)) return null;
+
+  const cutoffMs =
+    typeof options?.cutoffMs === "number" && Number.isFinite(options.cutoffMs)
+      ? options.cutoffMs
+      : null;
+
+  let cwd = "";
+  let firstUserText = "";
+  let userMessages = 0;
+
+  /**
+   * @type {Map<string, {
+   *   model: string,
+   *   input: number,
+   *   cacheCreation: number,
+   *   cacheCreation5m: number,
+   *   cacheCreation1h: number,
+   *   cacheRead: number,
+   *   output: number,
+   * }>}
+   */
+  const normalTurnsById = new Map();
+  /** @type {Map<string, { subscription: boolean }>} */
+  const syntheticErrorsById = new Map();
+
+  forEachJsonlLineSync(filePath, (line, lineIndex) => {
+    if (!line.trim()) return;
+    let obj;
+    try {
+      obj = JSON.parse(line);
+    } catch {
+      return;
+    }
+
+    if (typeof obj?.cwd === "string" && obj.cwd) {
+      cwd = obj.cwd;
+    }
+
+    const msg = obj?.message && typeof obj.message === "object" ? obj.message : null;
+    const isUserLine = obj?.type === "user" || msg?.role === "user";
+    if (isUserLine && !firstUserText) {
+      firstUserText = extractClaudeTextForClassification(obj).slice(0, 600);
+    }
+
+    const tsMs = parseTimestampMs(obj?.timestamp ?? obj?.created_at);
+    if (cutoffMs !== null && tsMs !== null && tsMs < cutoffMs) {
+      return;
+    }
+
+    if (isUserLine) {
+      userMessages += 1;
+      return;
+    }
+
+    const rawModel =
+      typeof msg?.model === "string"
+        ? msg.model.trim()
+        : typeof obj?.model === "string"
+          ? obj.model.trim()
+          : "";
+    const isSyntheticOrApiError = rawModel === "<synthetic>" || obj?.isApiErrorMessage === true;
+
+    if (isSyntheticOrApiError) {
+      const errKey =
+        (typeof msg?.id === "string" && msg.id) ||
+        (typeof obj?.uuid === "string" && obj.uuid) ||
+        `err:${lineIndex}`;
+      const prev = syntheticErrorsById.get(errKey) || { subscription: false };
+      const errText = extractClaudeTextForClassification(obj);
+      const isSubErr = prev.subscription || CLAUDE_SUBSCRIPTION_ERROR_RE.test(errText);
+      syntheticErrorsById.set(errKey, { subscription: isSubErr });
+      // 동일 ID가 이전에 정상 턴으로 기록된 경우 오류 턴으로 전환
+      normalTurnsById.delete(errKey);
+      return;
+    }
+
+    const usage =
+      msg?.usage && typeof msg.usage === "object"
+        ? msg.usage
+        : obj?.usage && typeof obj.usage === "object"
+          ? obj.usage
+          : null;
+    if (!usage) return;
+
+    const input = Math.max(0, Number(usage.input_tokens) || 0);
+    const cacheCreation = Math.max(0, Number(usage.cache_creation_input_tokens) || 0);
+    const cacheCreation5m = Math.max(0, Number(usage.cache_creation?.ephemeral_5m_input_tokens) || 0);
+    const cacheCreation1h = Math.max(0, Number(usage.cache_creation?.ephemeral_1h_input_tokens) || 0);
+    const cacheRead = Math.max(0, Number(usage.cache_read_input_tokens) || 0);
+    const output = Math.max(0, Number(usage.output_tokens) || 0);
+
+    if (input + cacheCreation + cacheRead + output === 0) return;
+
+    const msgKey =
+      (typeof msg?.id === "string" && msg.id) ||
+      (typeof obj?.uuid === "string" && obj.uuid) ||
+      `line:${lineIndex}`;
+    if (syntheticErrorsById.has(msgKey)) return;
+
+    const prev = normalTurnsById.get(msgKey);
+    const knownModel = normalizeKnownModel(rawModel) || prev?.model || "unknown";
+    normalTurnsById.set(msgKey, {
+      model: knownModel,
+      input,
+      cacheCreation,
+      cacheCreation5m,
+      cacheCreation1h,
+      cacheRead,
+      output,
+    });
+  });
+
+  const syntheticErrorTurns = syntheticErrorsById.size;
+  let subscriptionErrorTurns = 0;
+  for (const errEntry of syntheticErrorsById.values()) {
+    if (errEntry.subscription) subscriptionErrorTurns += 1;
+  }
+
+  if (normalTurnsById.size === 0 && syntheticErrorTurns === 0) return null;
+
+  /**
+   * @type {Map<string, {
+   *   turns: number,
+   *   freshInputTokens: number,
+   *   cacheCreationTokens: number,
+   *   cacheCreation5mInputTokens: number,
+   *   cacheCreation1hInputTokens: number,
+   *   cachedInputTokens: number,
+   *   outputTokens: number,
+   * }>}
+   */
+  const modelMap = new Map();
+  let freshInputTokens = 0;
+  let cacheCreationTokens = 0;
+  let cacheCreation5mInputTokens = 0;
+  let cacheCreation1hInputTokens = 0;
+  let cachedInputTokens = 0;
+  let outputTokens = 0;
+  let turns = 0;
+  let model = "unknown";
+  let firstTurnContextTokens = 0;
+  let hasFirstTurn = false;
+
+  for (const snap of normalTurnsById.values()) {
+    turns += 1;
+    freshInputTokens += snap.input;
+    cacheCreationTokens += snap.cacheCreation;
+    cacheCreation5mInputTokens += snap.cacheCreation5m;
+    cacheCreation1hInputTokens += snap.cacheCreation1h;
+    cachedInputTokens += snap.cacheRead;
+    outputTokens += snap.output;
+
+    if (!hasFirstTurn) {
+      firstTurnContextTokens = snap.input + snap.cacheCreation + snap.cacheRead;
+      hasFirstTurn = true;
+    }
+
+    if (snap.model !== "unknown") model = snap.model;
+
+    const mBucket = modelMap.get(snap.model) || {
+      turns: 0,
+      freshInputTokens: 0,
+      cacheCreationTokens: 0,
+      cacheCreation5mInputTokens: 0,
+      cacheCreation1hInputTokens: 0,
+      cachedInputTokens: 0,
+      outputTokens: 0,
+    };
+    mBucket.turns += 1;
+    mBucket.freshInputTokens += snap.input;
+    mBucket.cacheCreationTokens += snap.cacheCreation;
+    mBucket.cacheCreation5mInputTokens += snap.cacheCreation5m;
+    mBucket.cacheCreation1hInputTokens += snap.cacheCreation1h;
+    mBucket.cachedInputTokens += snap.cacheRead;
+    mBucket.outputTokens += snap.output;
+    modelMap.set(snap.model, mBucket);
+  }
+
+  /** @type {Record<string, any>} */
+  const byModel = {};
+  let effectiveTokensSum = 0;
+  for (const [mKey, b] of modelMap.entries()) {
+    const mUncached = b.freshInputTokens + b.cacheCreationTokens;
+    const mInput = mUncached + b.cachedInputTokens;
+    const mRaw = mInput + b.outputTokens;
+    const mEff = computeClaudeEffectiveTokens({
+      input: b.freshInputTokens,
+      cacheCreation: b.cacheCreationTokens,
+      cacheRead: b.cachedInputTokens,
+      output: b.outputTokens,
+    });
+    byModel[mKey] = {
+      turns: b.turns,
+      inputTokens: mInput,
+      freshInputTokens: b.freshInputTokens,
+      cacheCreationTokens: b.cacheCreationTokens,
+      cacheCreation5mInputTokens: b.cacheCreation5mInputTokens,
+      cacheCreation1hInputTokens: b.cacheCreation1hInputTokens,
+      cachedInputTokens: b.cachedInputTokens,
+      uncachedInputTokens: mUncached,
+      outputTokens: b.outputTokens,
+      rawTotalTokens: mRaw,
+      effectiveTokens: mEff,
+    };
+    effectiveTokensSum += mEff;
+  }
+
+  const uncachedInputTokens = freshInputTokens + cacheCreationTokens;
+  const inputTokens = uncachedInputTokens + cachedInputTokens;
+  const rawTotalTokens = inputTokens + outputTokens;
+  const effectiveTokens =
+    modelMap.size > 0
+      ? effectiveTokensSum
+      : computeClaudeEffectiveTokens({
+          input: freshInputTokens,
+          cacheCreation: cacheCreationTokens,
+          cacheRead: cachedInputTokens,
+          output: outputTokens,
+        });
+
+  return {
+    provider: "claude",
+    role: classifyClaudeRole(cwd, filePath, firstUserText),
+    model,
+    turns,
+    userMessages,
+    inputTokens,
+    freshInputTokens,
+    cacheCreationTokens,
+    cacheCreation5mInputTokens,
+    cacheCreation1hInputTokens,
+    cachedInputTokens,
+    uncachedInputTokens,
+    outputTokens,
+    rawTotalTokens,
+    effectiveTokens,
+    firstTurnContextTokens,
+    syntheticErrorTurns,
+    subscriptionErrorTurns,
+    byModel,
   };
 }
 
@@ -376,14 +933,13 @@ export function auditDecisionLedgers(decisionsDir = DEFAULT_DECISIONS_DIR) {
   const prShaSeen = new Map();
 
   for (const fp of files) {
-    const lines = readFileSync(fp, "utf8").split("\n");
-    for (const line of lines) {
-      if (!line.trim()) continue;
+    forEachJsonlLineSync(fp, (line) => {
+      if (!line.trim()) return;
       let rec;
       try {
         rec = JSON.parse(line);
       } catch {
-        continue;
+        return;
       }
       totalRecords += 1;
       const isAdv = Boolean(rec.advisoryOnly ?? rec.advisory_only);
@@ -407,7 +963,8 @@ export function auditDecisionLedgers(decisionsDir = DEFAULT_DECISIONS_DIR) {
         }
       }
       const textHint = `${rec.caseId || ""} ${rec.case_id || ""} ${rec.subject || ""} ${rec.prRef || ""}`;
-      const hasPrTextHint = /(?:#\d+|\bpr[_-\s#]*\d+)/i.test(textHint) && !/item\d+-stage/i.test(String(rec.caseId || ""));
+      const hasPrTextHint =
+        /(?:#\d+|\bpr[_-\s#]*\d+)/i.test(textHint) && !/item\d+-stage/i.test(String(rec.caseId || ""));
 
       if (isAdv && extracted.length === 0 && !hasPrTextHint) {
         advisoryWithoutPrCount += 1;
@@ -441,7 +998,7 @@ export function auditDecisionLedgers(decisionsDir = DEFAULT_DECISIONS_DIR) {
       for (const internalKey of rowPrShaKeys) {
         prShaSeen.set(internalKey, (prShaSeen.get(internalKey) || 0) + 1);
       }
-    }
+    });
   }
 
   const duplicatePrShaKeys = [...prShaSeen.entries()]
@@ -510,32 +1067,83 @@ export function auditBotPromptSizes(botsDir = DEFAULT_BOTS_DIR, memoryWarnBytes 
 }
 
 /**
- * 전체 토큰 및 컨텍스트 위생 감사를 실행한다.
+ * 전체 토큰 및 컨텍스트 위생 감사를 실행한다(동기 반환 계약 유지).
  * @param {{
  *   days?: number,
- *   codexDir?: string,
- *   agyBrainDir?: string,
+ *   codexDir?: string | null,
+ *   agyBrainDir?: string | null,
+ *   orcaAgySessionsDir?: string | null,
+ *   claudeProjectsDir?: string | null,
  *   botsDir?: string,
  *   decisionsDir?: string,
  *   coordinatorMsgWarn?: number,
  *   memoryWarnBytes?: number,
+ *   coldStartWarnTokens?: number,
  * }} [options]
  */
 export function runTokenAudit(options = {}) {
   const days = typeof options.days === "number" && options.days > 0 ? options.days : 7;
   const cutoffMs = Date.now() - days * 24 * 60 * 60 * 1000;
-  const codexDir = options.codexDir ?? DEFAULT_CODEX_DIR;
-  const agyBrainDir = options.agyBrainDir ?? DEFAULT_AGY_BRAIN_DIR;
+
+  const hasCustomSource =
+    "codexDir" in options ||
+    "agyBrainDir" in options ||
+    "orcaAgySessionsDir" in options ||
+    "claudeProjectsDir" in options;
+
+  const codexDir =
+    options.codexDir === null
+      ? null
+      : options.codexDir === undefined
+        ? DEFAULT_CODEX_DIR
+        : options.codexDir;
+  const agyBrainDir =
+    options.agyBrainDir === null
+      ? null
+      : options.agyBrainDir === undefined
+        ? DEFAULT_AGY_BRAIN_DIR
+        : options.agyBrainDir;
+  const orcaAgySessionsDir =
+    options.orcaAgySessionsDir === null
+      ? null
+      : options.orcaAgySessionsDir === undefined
+        ? hasCustomSource
+          ? null
+          : DEFAULT_ORCA_AGY_SESSIONS_DIR
+        : options.orcaAgySessionsDir;
+  const claudeProjectsDir =
+    options.claudeProjectsDir === null
+      ? null
+      : options.claudeProjectsDir === undefined
+        ? hasCustomSource
+          ? null
+          : DEFAULT_CLAUDE_PROJECTS_DIR
+        : options.claudeProjectsDir;
+
   const botsDir = options.botsDir ?? DEFAULT_BOTS_DIR;
   const decisionsDir = options.decisionsDir ?? DEFAULT_DECISIONS_DIR;
   const coordinatorMsgWarn = options.coordinatorMsgWarn ?? 12;
   const memoryWarnBytes = options.memoryWarnBytes ?? 3000;
+  const coldStartWarnTokens = options.coldStartWarnTokens ?? 50000;
 
   /** @type {Map<string, any>} */
   const buckets = new Map();
+  /** @type {Map<string, any>} */
+  const modelBuckets = new Map();
   const coordinatorBloatWarnings = [];
+  const modelSwitchZeroCacheWarnings = [];
+  const coldStartBloatWarnings = [];
+  let claudeSyntheticErrorCount = 0;
+  let claudeSubscriptionErrorCount = 0;
 
   const addRecord = (rec) => {
+    if (rec.provider === "claude") {
+      claudeSyntheticErrorCount += rec.syntheticErrorTurns || 0;
+      claudeSubscriptionErrorCount += rec.subscriptionErrorTurns || 0;
+      // synthetic/API 오류 전용 세션은 정상 토큰·세션 수·콜드스타트 경보에서 제외
+      if (!rec.turns || rec.turns <= 0) return;
+    }
+
     const key = `${rec.provider}|${rec.role}`;
     const cur = buckets.get(key) || {
       provider: rec.provider,
@@ -548,6 +1156,13 @@ export function runTokenAudit(options = {}) {
       outputTokens: 0,
       rawTotalTokens: 0,
       effectiveTokens: 0,
+      ...(rec.provider === "claude"
+        ? {
+            cacheCreationTokens: 0,
+            cacheCreation5mInputTokens: 0,
+            cacheCreation1hInputTokens: 0,
+          }
+        : {}),
     };
     cur.sessions += 1;
     cur.turns += rec.turns;
@@ -557,7 +1172,70 @@ export function runTokenAudit(options = {}) {
     cur.outputTokens += rec.outputTokens;
     cur.rawTotalTokens += rec.rawTotalTokens;
     cur.effectiveTokens += rec.effectiveTokens;
+    if (rec.provider === "claude") {
+      cur.cacheCreationTokens += rec.cacheCreationTokens || 0;
+      cur.cacheCreation5mInputTokens += rec.cacheCreation5mInputTokens || 0;
+      cur.cacheCreation1hInputTokens += rec.cacheCreation1hInputTokens || 0;
+    }
     buckets.set(key, cur);
+
+    const byModelEntries =
+      rec.byModel && typeof rec.byModel === "object"
+        ? Object.entries(rec.byModel)
+        : [
+            [
+              rec.model || "unknown",
+              {
+                turns: rec.turns,
+                inputTokens: rec.inputTokens,
+                cachedInputTokens: rec.cachedInputTokens,
+                uncachedInputTokens: rec.uncachedInputTokens,
+                outputTokens: rec.outputTokens,
+                rawTotalTokens: rec.rawTotalTokens,
+                effectiveTokens: rec.effectiveTokens,
+                cacheCreationTokens: rec.cacheCreationTokens || 0,
+                cacheCreation5mInputTokens: rec.cacheCreation5mInputTokens || 0,
+                cacheCreation1hInputTokens: rec.cacheCreation1hInputTokens || 0,
+              },
+            ],
+          ];
+
+    for (const [mName, mStats] of byModelEntries) {
+      const mKey = `${rec.provider}|${mName}`;
+      const mCur = modelBuckets.get(mKey) || {
+        provider: rec.provider,
+        model: mName,
+        sessions: 0,
+        turns: 0,
+        inputTokens: 0,
+        cachedInputTokens: 0,
+        uncachedInputTokens: 0,
+        outputTokens: 0,
+        rawTotalTokens: 0,
+        effectiveTokens: 0,
+        ...(rec.provider === "claude"
+          ? {
+              cacheCreationTokens: 0,
+              cacheCreation5mInputTokens: 0,
+              cacheCreation1hInputTokens: 0,
+            }
+          : {}),
+      };
+      mCur.sessions += 1;
+      mCur.turns += mStats.turns;
+      mCur.inputTokens += mStats.inputTokens;
+      mCur.cachedInputTokens += mStats.cachedInputTokens;
+      mCur.uncachedInputTokens += mStats.uncachedInputTokens;
+      mCur.outputTokens += mStats.outputTokens;
+      mCur.rawTotalTokens += mStats.rawTotalTokens;
+      mCur.effectiveTokens += mStats.effectiveTokens;
+      if (rec.provider === "claude") {
+        mCur.cacheCreationTokens += mStats.cacheCreationTokens || 0;
+        mCur.cacheCreation5mInputTokens += mStats.cacheCreation5mInputTokens || 0;
+        mCur.cacheCreation1hInputTokens += mStats.cacheCreation1hInputTokens || 0;
+      }
+      modelBuckets.set(mKey, mCur);
+    }
 
     if (rec.role.startsWith("coordinator:") && rec.userMessages >= coordinatorMsgWarn) {
       coordinatorBloatWarnings.push({
@@ -568,28 +1246,101 @@ export function runTokenAudit(options = {}) {
         effectiveTokens: rec.effectiveTokens,
       });
     }
+
+    if (rec.modelSwitchZeroCacheCount > 0) {
+      modelSwitchZeroCacheWarnings.push({
+        provider: rec.provider,
+        role: rec.role,
+        model: rec.model,
+        modelSwitchCount: rec.modelSwitchCount,
+        modelSwitchZeroCacheCount: rec.modelSwitchZeroCacheCount,
+        modelSwitchUncachedTokens: rec.modelSwitchUncachedTokens,
+        turns: rec.turns,
+        effectiveTokens: rec.effectiveTokens,
+      });
+    }
+
+    if (
+      typeof rec.firstTurnContextTokens === "number" &&
+      rec.firstTurnContextTokens >= coldStartWarnTokens
+    ) {
+      coldStartBloatWarnings.push({
+        provider: rec.provider,
+        role: rec.role,
+        model: rec.model,
+        firstTurnContextTokens: rec.firstTurnContextTokens,
+        limitTokens: coldStartWarnTokens,
+        turns: rec.turns,
+        effectiveTokens: rec.effectiveTokens,
+      });
+    }
   };
 
   // 1. Codex
-  const codexFiles = walkFiles(codexDir, (_f, name) => name.endsWith(".jsonl"));
-  for (const cf of codexFiles) {
-    try {
-      if (statSync(cf).mtimeMs < cutoffMs) continue;
-      const parsed = parseCodexSessionFile(cf);
-      if (parsed) addRecord(parsed);
-    } catch {
-      // 손상·회전 중인 파일 무시
+  if (codexDir) {
+    const codexFiles = walkFiles(codexDir, (_f, name) => name.endsWith(".jsonl"));
+    for (const cf of codexFiles) {
+      try {
+        if (statSync(cf).mtimeMs < cutoffMs) continue;
+        const parsed = parseCodexSessionFile(cf);
+        if (parsed) addRecord(parsed);
+      } catch {
+        // 손상·회전 중인 파일 무시
+      }
     }
   }
 
-  // 2. Antigravity
-  if (existsSync(agyBrainDir)) {
+  // 2. Antigravity (agyBrainDir + orcaAgySessionsDir/<sid>/brain/<cid>, realpath 중복 차단)
+  /** @type {Set<string>} */
+  const seenTranscriptFiles = new Set();
+
+  const scanAgySessionDir = (sdir) => {
+    const tfPath = path.join(sdir, ".system_generated/logs/transcript.jsonl");
+    if (!existsSync(tfPath)) return;
+    try {
+      if (statSync(tfPath).mtimeMs < cutoffMs) return;
+      const canonical = realpathSync(tfPath);
+      if (seenTranscriptFiles.has(canonical)) return;
+      seenTranscriptFiles.add(canonical);
+      const parsed = parseAntigravitySessionDir(sdir, { cutoffMs });
+      if (parsed) addRecord(parsed);
+    } catch {
+      // 무시
+    }
+  };
+
+  if (agyBrainDir && existsSync(agyBrainDir)) {
     for (const ent of readdirSync(agyBrainDir, { withFileTypes: true })) {
       if (!ent.isDirectory()) continue;
-      const sdir = path.join(agyBrainDir, ent.name);
+      scanAgySessionDir(path.join(agyBrainDir, ent.name));
+    }
+  }
+
+  if (orcaAgySessionsDir && existsSync(orcaAgySessionsDir)) {
+    for (const sidEnt of readdirSync(orcaAgySessionsDir, { withFileTypes: true })) {
+      if (!sidEnt.isDirectory()) continue;
+      const brainDir = path.join(orcaAgySessionsDir, sidEnt.name, "brain");
+      if (!existsSync(brainDir)) continue;
+      let cidEntries;
       try {
-        if (statSync(sdir).mtimeMs < cutoffMs) continue;
-        const parsed = parseAntigravitySessionDir(sdir);
+        cidEntries = readdirSync(brainDir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const cidEnt of cidEntries) {
+        if (!cidEnt.isDirectory()) continue;
+        scanAgySessionDir(path.join(brainDir, cidEnt.name));
+      }
+    }
+  }
+
+  // 3. Claude Code CLI (~/.claude/projects/**/*.jsonl)
+  if (claudeProjectsDir) {
+    const claudeFiles = walkFiles(claudeProjectsDir, (_f, name) => name.endsWith(".jsonl"));
+    for (const clf of claudeFiles) {
+      try {
+        if (statSync(clf).mtimeMs < cutoffMs) continue;
+        const parsed = parseClaudeSessionFile(clf, { cutoffMs });
         if (parsed) addRecord(parsed);
       } catch {
         // 무시
@@ -606,6 +1357,14 @@ export function runTokenAudit(options = {}) {
     }))
     .sort((a, b) => b.effectiveTokens - a.effectiveTokens);
 
+  const modelBreakdown = [...modelBuckets.values()]
+    .map((m) => ({
+      ...m,
+      cacheHitRate:
+        m.inputTokens > 0 ? Number(((m.cachedInputTokens / m.inputTokens) * 100).toFixed(1)) : 0,
+    }))
+    .sort((a, b) => b.effectiveTokens - a.effectiveTokens);
+
   const totalsByProvider = {};
   for (const b of roleBreakdown) {
     const p = totalsByProvider[b.provider] || {
@@ -616,6 +1375,13 @@ export function runTokenAudit(options = {}) {
       outputTokens: 0,
       rawTotalTokens: 0,
       effectiveTokens: 0,
+      ...(b.provider === "claude"
+        ? {
+            cacheCreationTokens: 0,
+            cacheCreation5mInputTokens: 0,
+            cacheCreation1hInputTokens: 0,
+          }
+        : {}),
     };
     p.sessions += b.sessions;
     p.turns += b.turns;
@@ -624,6 +1390,11 @@ export function runTokenAudit(options = {}) {
     p.outputTokens += b.outputTokens;
     p.rawTotalTokens += b.rawTotalTokens;
     p.effectiveTokens += b.effectiveTokens;
+    if (b.provider === "claude") {
+      p.cacheCreationTokens += b.cacheCreationTokens || 0;
+      p.cacheCreation5mInputTokens += b.cacheCreation5mInputTokens || 0;
+      p.cacheCreation1hInputTokens += b.cacheCreation1hInputTokens || 0;
+    }
     totalsByProvider[b.provider] = p;
   }
 
@@ -634,11 +1405,22 @@ export function runTokenAudit(options = {}) {
     ok: true,
     windowDays: days,
     formula: "effectiveTokens = uncachedInput + 0.1 * cachedInput + output",
+    providerFormulas: {
+      antigravity: "effectiveTokens = Math.round(uncachedInput + 0.1 * cachedInput + output)",
+      codex: "effectiveTokens = Math.round(uncachedInput + 0.1 * cachedInput + output)",
+      claude:
+        "estimated effectiveTokens = Math.round(input + 1.25 * cacheCreation + 0.1 * cacheRead + output) (5m 1.25x 추정; cacheCreation5mInputTokens · cacheCreation1hInputTokens 별도 보존)",
+    },
     totalsByProvider,
     roleBreakdown,
+    modelBreakdown,
     hygiene: {
       memoryWarnings: promptAudit.memoryWarnings,
       coordinatorBloatWarnings,
+      modelSwitchZeroCacheWarnings,
+      coldStartBloatWarnings,
+      claudeSyntheticErrorCount,
+      claudeSubscriptionErrorCount,
       ledgerAudit,
     },
     botPromptSizes: promptAudit.bots,
@@ -671,8 +1453,10 @@ function main() {
       JSON.stringify({
         ok: report.ok,
         windowDays: report.windowDays,
+        providerFormulas: report.providerFormulas,
         totalsByProvider: report.totalsByProvider,
         topRoles: report.roleBreakdown.slice(0, 8),
+        topModels: report.modelBreakdown.slice(0, 8),
         hygiene: report.hygiene,
       })
     );
@@ -683,7 +1467,15 @@ function main() {
 
 const isDirectRun =
   Boolean(process.argv[1]) &&
-  pathToFileURL((() => { try { return realpathSync(process.argv[1]); } catch { return path.resolve(process.argv[1]); } })()).href === import.meta.url;
+  pathToFileURL(
+    (() => {
+      try {
+        return realpathSync(process.argv[1]);
+      } catch {
+        return path.resolve(process.argv[1]);
+      }
+    })()
+  ).href === import.meta.url;
 
 if (isDirectRun) {
   main();
