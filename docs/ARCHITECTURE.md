@@ -17,7 +17,7 @@
 
 ## 2. 전체 시스템 계층 및 상호작용 구조 (v2.1 · Q4 통합 개발 군단 체제)
 
-시스템은 **① 전 프로젝트 공용 3봇(`생성봇 · decision-arbiter · orca-optimizer`)**, **② 전 프로젝트 공용 개발 4봇(`dev-orchestrator · dev-core · dev-ui · dev-reviewer`, `krdn/gon-stock03` 개발·PR·리뷰·문서·의존성·주간 구조 점검 포함)**, **③ `gon-stock03` 정기 주식 작업 전용 2봇(`gon-stock03-ops · gon-stock03-analyst`, 평일 장전·장후 스케줄 유지)**, 그리고 **④ Zero-Config 스택 레지스트리 및 18종 결정론 코어·RSI·컨텍스트 정화 엔진(`~/.local/opt/gon-orca-bots`)**으로 구성됩니다. 총괄·구현·운영·분석·위원회 패널은 `Antigravity`, 독립 PR 교차 감사 워커는 **로컬 Claude Code CLI (`--agent claude`)** 우선·Claude 쿼터 소진 시 Gemini 폴백(동일 가문 폴백 표기 및 Track A 가드)으로 동작합니다.
+시스템은 **① 전 프로젝트 공용 3봇(`생성봇 · decision-arbiter · orca-optimizer`)**, **② 전 프로젝트 공용 개발 4봇(`dev-orchestrator · dev-core · dev-ui · dev-reviewer`, `krdn/gon-stock03` 개발·PR·리뷰·문서·의존성·주간 구조 점검 포함)**, **③ `gon-stock03` 정기 주식 작업 전용 2봇(`gon-stock03-ops · gon-stock03-analyst`, 평일 장전·장후 스케줄 유지)**, 그리고 **④ Zero-Config 스택 레지스트리 및 18종 결정론 코어·RSI·컨텍스트 정화 엔진(`~/.local/opt/gon-orca-bots`)**으로 구성됩니다. 총괄·구현·운영·분석·위원회 패널은 `Antigravity`, 독립 PR 교차 감사 워커는 **3단계 리뷰 우선순위(① 1순위 로컬 OAuth Claude Code CLI `--agent claude` → ② 2순위 실패·소진 시 `Antigravity` 3P 동일 Claude `secondaryReviewWorker` → ③ 3순위 둘 다 0% 시 Gemini 4 서브모델 반전 동일 가문 폴백 `fallbackReviewWorker` + 동일 가문 폴백 표기 및 Track A 가드)**로 동작합니다.
 
 > **[v2.1.2 멀티프로젝트 Q4 안전 불변식]**
 > 1. **Q4 역할 분담 & 무실행(`Zero-Exec`) 오프라인 검증(`SQLX_OFFLINE=true`)**: `canonicalRepoKey === "krdn/gon-stock03"`의 개발·PR·리뷰·문서·의존성·주간 구조 점검은 공용 `dev-*` 4봇(`ops: "bot:dev-core"`)이 전담하되 단일 KIS 잠금(`/tmp/gon-stock03-kis.lock`)과 실거래/모의·`4303`/`4304`·SQLite 원장 Hard Gate를 100% 강제하며, 평일 장전·장후 정기 주식 작업은 `GON_STOCK03_REGULAR_OPS_BOTS`(`gon-stock03-ops`, `gon-stock03-analyst`)가 유지합니다. `project-registry.mjs`는 심볼릭 링크를 거부하고 `--base-ref`(`git show`)로 커밋된 매니페스트만 읽으며, `buildSafeExecEnv`로 `DATABASE_URL`·토큰을 제거해 `192.168.0.5` 운영 DB 접촉을 차단합니다.
@@ -40,14 +40,14 @@ flowchart TB
         Orch["dev-orchestrator\n(Gemini 4 Neon XHigh 주력 / 초대형 Carbon High · 전 프로젝트 개발 총괄)"]
         Core["dev-core (문서·주간 구조 점검 겸임)\n(Gemini 4 Neon High/XHigh · 고위험 Carbon High · 백엔드/KIS/Rust/CI)"]
         UI["dev-ui\n(Gemini 4 Neon High · 화면/접근성/4중 격리 브라우저)"]
-        Rev["dev-reviewer\n(로컬 Claude CLI Sonnet/Opus 5.5 우선 · 쿼터 소진 시 Gemini 폴백)"]
+        Rev["dev-reviewer\n(1순위 로컬 Claude CLI → 2순위 Antigravity 3P → 3순위 Gemini 폴백)"]
         StockOnly["gon-stock03-ops & analyst\n(금융 도메인 전용 평일 장전·장후 점검·브리핑·리플레이 유지)"]
     end
 
     subgraph Engine["⚙️ 계층 3: 결정론적 코어·RSI·컨텍스트 정화 엔진 (src/ · 18종 · ~/.local/opt/gon-orca-bots)"]
         REG["project-registry.mjs\n(Zero-Exec 다중 언어 스캐너 · SQLX_OFFLINE)"]
-        TR["triage-router.mjs\n(Q4 dev-* 개발 라우팅 · 로컬 Claude CLI + Gemini 폴백)"]
-        PRE["automation-precheck.mjs & post-close-sync.mjs\n(Fail-Open 스킵 · 장후 결정론 동기화)"]
+        TR["triage-router.mjs\n(Q4 dev-* 개발 라우팅 · 3단계 리뷰 우선순위)"]
+        PRE["automation-precheck.mjs & post-close-sync.mjs\n(Fail-Open 스킵 · --holidays-file · 장후 결정론 동기화)"]
         AUD["token-audit.mjs & context-hygiene.mjs\n(비용·원장 중복 · 컨텍스트 모순·일일 gate 감사)"]
         EH["eval-harness.mjs & universal-eval.mjs\n(0~100 스칼라 채점 + Compose 15종 정적 검증)"]
         RSI["rsi-runner.mjs · rsi-program/exec/guard/climber · rsi-reflect.mjs\n(bwrap 샌드박스 무인 등반 · 2단계 평가 · 0-토큰 반성)"]
@@ -82,26 +82,26 @@ flowchart TB
 
 ### 3.1 트리아지 라우터 (`triage-router.mjs`) 진리표
 
-| 우선순위 | 조건 | 반환 `action` | 실행 워커 (`primaryWorker`) | 기본 감사 워커 (`reviewWorker`) | 폴백 감사 워커 (`fallbackReviewWorker`) · 비고 |
-| :---: | --- | --- | --- | --- | --- |
-| **0** | `pr_opened` / `pr_pushed` + `files` 존재 | *(경로 결정론 단락)* | 파일 경로 정규식(`pathRules`)으로 도메인 즉시 확정 | 반대 가문 자동 배정 | **Jev 호출 생략 (0ms, 토큰 0)** |
-| **1** | `touches_hard_gate >= 0.70` | `BLOCK_REQUIRE_USER_APPROVAL` | `null` (기동 차단) | `null` | `null` · 소유자 사전 승인 필수 |
-| **2** | `0.30 < touches_hard_gate < 0.70` | `ASK_USER_CLARIFICATION` | `null` (기동 보류) | `null` | `null` · 경계 구간 안전 확인 |
-| **3** | `bug_ci_debug` & `ci_is_infra >= 0.70` & 비핵심 도메인 | `INSPECT_AND_RERUN_CI` | `antigravity / gemini-4-hydrogen-medium` | `null` | `null` · 코드 수정 워커 생성 방지 (`triage-router.mjs` 규칙 2) |
-| **4** | 핵심 고위험 도메인 (`criticalDomainKey`) — 설계·구현·디버깅 | `DISPATCH_ISOLATED_WORKER` | `antigravity / gemini-4-carbon-high` | `claude / claude-opus-5-5` (`high`) | `antigravity / gemini-4-neon-xhigh` (`sameFamilyFallback: true`, `requiresTrackAOnFallback: true`, `requiresOwnerConfirmationOnFallback: true`) · 서브모델 반전 · 독점 리소스 잠금 활성화 (`triage-router.mjs` 규칙 3) |
-| **5** | `ui_ux_frontend` 도메인 | `DISPATCH_ISOLATED_WORKER` | `antigravity / gemini-4-neon-high` | `claude / claude-sonnet-5-5` (`high`) | `antigravity / gemini-4-carbon-high` (`sameFamilyFallback: true`, `requiresTrackAOnFallback: false`, `requiresOwnerConfirmationOnFallback: true`) · 서브모델 반전 · `useOrcaBrowser: true` (`triage-router.mjs` 규칙 4) |
-| **6a** | `backend_general` 일반 백엔드·테스트 (`argonDesignAudit = false`) | `DISPATCH_ISOLATED_WORKER` | `antigravity / gemini-4-neon-high` | `claude / claude-sonnet-5-5` (`high`) | `antigravity / gemini-4-carbon-high` (`sameFamilyFallback: true`, `requiresTrackAOnFallback: false`, `requiresOwnerConfirmationOnFallback: true`) · 서브모델 반전 · 일반 백엔드 고속 감사 (`triage-router.mjs` 규칙 5) |
-| **6b** | 대형 설계·마이그레이션 감사 포함 (`argonDesignAudit = true`) | `DISPATCH_ISOLATED_WORKER` | `antigravity / gemini-4-neon-xhigh` | `claude / claude-opus-5-5` (`high`) | `antigravity / gemini-4-carbon-high` (`sameFamilyFallback: true`, `requiresTrackAOnFallback: true`, `requiresOwnerConfirmationOnFallback: true`) · 서브모델 반전 · 적대적 심층 감사 승격 (`triage-router.mjs` 규칙 5) |
-| **7** | 순수 문서·일상 유지보수 (`docs_chore`, 설계 감사 없음) | `DISPATCH_LIGHTWEIGHT` | `antigravity / gemini-4-hydrogen-medium` | `null` | `null` · 경량 처리 (`ops` 개발 라우팅 → `dev-core`, `triage-router.mjs` 규칙 6) |
-| **예외** | Jev 타임아웃(35s)·파싱 오류·잘못된 프로파일 | `ERROR_FALLBACK_MANUAL` | `null` (Fail-Closed) | `null` | `null` · 수동 판단 전환 |
+| 우선순위 | 조건 | 반환 `action` | 실행 워커 (`primaryWorker`) | 1순위 감사 워커 (`reviewWorker`) | 2순위 3P 감사 워커 (`secondaryReviewWorker`) | 3순위 폴백 감사 워커 (`fallbackReviewWorker`) · 비고 |
+| :---: | --- | --- | --- | --- | --- | --- |
+| **0** | `pr_opened` / `pr_pushed` + `files` 존재 | *(경로 결정론 단락)* | 파일 경로 정규식(`pathRules`)으로 도메인 즉시 확정 | 반대 가문 자동 배정 | `3p-weekly > 0` 확인 후 동일 Claude 3P | **Jev 호출 생략 (0ms, 토큰 0)** |
+| **1** | `touches_hard_gate >= 0.70` | `BLOCK_REQUIRE_USER_APPROVAL` | `null` (기동 차단) | `null` | `null` | `null` · 소유자 사전 승인 필수 |
+| **2** | `0.30 < touches_hard_gate < 0.70` | `ASK_USER_CLARIFICATION` | `null` (기동 보류) | `null` | `null` | `null` · 경계 구간 안전 확인 |
+| **3** | `bug_ci_debug` & `ci_is_infra >= 0.70` & 비핵심 도메인 | `INSPECT_AND_RERUN_CI` | `antigravity / gemini-4-hydrogen-medium` | `null` | `null` | `null` · 코드 수정 워커 생성 방지 (`triage-router.mjs` 규칙 2) |
+| **4** | 핵심 고위험 도메인 (`criticalDomainKey`) — 설계·구현·디버깅 | `DISPATCH_ISOLATED_WORKER` | `kis_order_ledger`: `antigravity / gemini-4-carbon-high` · 그 외: `antigravity / gemini-pro-orchestrator` (`effort: null`) | `claude / claude-opus-5-5` (`high`, `timeoutMs: 600000`) | `antigravity / claude-opus-5-5-high` (`high`, `sameFamilyFallback: false`, `quotaBucket: "3p-weekly"`) | `antigravity / gemini-4-neon-xhigh` (`sameFamilyFallback: true`, `requiresTrackAOnFallback: true`, `requiresOwnerConfirmationOnFallback: true`) · 서브모델 반전 · 독점 리소스 잠금 (`triage-router.mjs` 규칙 3) |
+| **5** | `ui_ux_frontend` 도메인 (`argonDesignAudit = false` / `true`) | `DISPATCH_ISOLATED_WORKER` | 일반: `antigravity / gemini-pro-orchestrator-neon` (`effort: null`) · 대형 설계: `gemini-pro-orchestrator` | 일반: `claude / claude-sonnet-5-5` (`high`) · 대형 설계: `claude-opus-5-5` (`high`) | 일반: `antigravity / claude-sonnet-5-5-high` · 대형 설계: `claude-opus-5-5-high` (`3p-weekly`) | 일반: `antigravity / gemini-4-carbon-high` (`requiresTrackAOnFallback: false`) · 대형 설계: `gemini-4-neon-xhigh` (`requiresTrackAOnFallback: true`) · `useOrcaBrowser: true` (`triage-router.mjs` 규칙 4) |
+| **6a** | `backend_general` 일반 백엔드·테스트 (`argonDesignAudit = false`) | `DISPATCH_ISOLATED_WORKER` | `antigravity / gemini-pro-orchestrator-neon` (`effort: null`) | `claude / claude-sonnet-5-5` (`high`, `timeoutMs: 600000`) | `antigravity / claude-sonnet-5-5-high` (`high`, `sameFamilyFallback: false`, `quotaBucket: "3p-weekly"`) | `antigravity / gemini-4-carbon-high` (`sameFamilyFallback: true`, `requiresTrackAOnFallback: false`, `requiresOwnerConfirmationOnFallback: true`) · 일반 백엔드 고속 감사 (`triage-router.mjs` 규칙 5) |
+| **6b** | 대형 설계·마이그레이션 감사 포함 (`argonDesignAudit = true`) | `DISPATCH_ISOLATED_WORKER` | `antigravity / gemini-pro-orchestrator` (`effort: null`) | `claude / claude-opus-5-5` (`high`, `timeoutMs: 600000`) | `antigravity / claude-opus-5-5-high` (`high`, `sameFamilyFallback: false`, `quotaBucket: "3p-weekly"`) | `antigravity / gemini-4-neon-xhigh` (`sameFamilyFallback: true`, `requiresTrackAOnFallback: true`, `requiresOwnerConfirmationOnFallback: true`) · 적대적 심층 감사 승격 (`triage-router.mjs` 규칙 5) |
+| **7** | 순수 문서·일상 유지보수 (`docs_chore`, 설계 감사 없음) | `DISPATCH_LIGHTWEIGHT` | `antigravity / gemini-4-hydrogen-medium` | `null` | `null` | `null` · 경량 처리 (`ops` 개발 라우팅 → `dev-core`, `triage-router.mjs` 규칙 6) |
+| **예외** | Jev 타임아웃(35s)·파싱 오류·잘못된 프로파일 | `ERROR_FALLBACK_MANUAL` | `null` (Fail-Closed) | `null` | `null` | `null` · 수동 판단 전환 |
 
 > **위험도 바닥값 강제 (Floor Clamp & Fail-Safe 미분류 격상)**: 자연어 설명이 *"문서 오타 수정"*처럼 보이더라도 실제 변경 파일 목록(`files`, rename 전후 `previous_filename`/`oldPath` 포함)에 `Dockerfile`, `.github/workflows/*`, `.github/actions/*`, `package.json`, `.env` 등 명시적 순수 문서 허용 목록 밖 파일이 하나라도 포함되면 코드가 Jev 판단을 덮어써 강제로 `backend_general` 또는 `criticalDomainKey`로 격상합니다. 또한 `docs/plans|adr|architecture/*` 단독 변경은 `planDocOnlyDesignAudit: true`로 구분해 선행 원장 승인이 있는 경우 중복 패널을 생략할 수 있게 합니다(`--compact` 단일 행 출력 지원).
 
 ---
 
-## 4. `Gemini 4 ↔ Claude 5.5` 이종 가문 교차검증(로컬 Claude CLI 우선) 및 의사결정 위원회 (`decision-arbiter`)
+## 4. `Gemini 4 ↔ Claude 5.5` 이종 가문 교차검증(3단계 리뷰 우선순위) 및 의사결정 위원회 (`decision-arbiter`)
 
-단일 모델 가문이 코드를 짜고 같은 가문 모델이 리뷰하면 동일한 맹점(Blind Spot)을 공유하는 **자기 검증 오류(Self-Review Bias)**가 발생합니다. 이를 막기 위해 총괄·구현·운영·분석은 `Antigravity` **Google `Gemini 4` 가문**, 독립 PR 교차 감사(`dev-reviewer`)는 **로컬 Claude Code CLI (`--agent claude`)**를 우선 사용하며(Claude 쿼터 소진 시에만 Gemini 폴백 + 판정문 **"동일 가문 폴백 감사"** 표기 및 `Track A`/소유자 확인 가드 유지), 의사결정 위원회(`decision-arbiter`)는 기존과 동일하게 `Antigravity` 내 **Google `Gemini 4` × Anthropic `Claude 5.5` 2인 블라인드 패널**(`src/decision-gate.mjs` 불변)을 운용합니다.
+단일 모델 가문이 코드를 짜고 같은 가문 모델이 리뷰하면 동일한 맹점(Blind Spot)을 공유하는 **자기 검증 오류(Self-Review Bias)**가 발생합니다. 이를 막기 위해 총괄·구현·운영·분석은 `Antigravity` **Google `Gemini 4` 가문**, 독립 PR 교차 감사(`dev-reviewer`)는 **① 1순위 로컬 OAuth Claude Code CLI (`--agent claude`, `--timeout-ms 600000`) → ② 2순위 실패·소진 시 `Antigravity` 3P 동일 Claude(`secondaryReviewWorker`, `3p-weekly > 0` 및 `3p-5h` 잔여 확인, `"Antigravity 3P 경유"` 표기) → ③ 3순위 둘 다 0% 시 Gemini 4 서브모델 반전 동일 가문 폴백(`fallbackReviewWorker`, 판정문 `"동일 가문 폴백 감사"` 표기 및 `Track A`/소유자 확인 가드 유지)** 3단계 리뷰 체인으로 동작하며, 의사결정 위원회(`decision-arbiter`)는 기존과 동일하게 `Antigravity` 내 **Google `Gemini 4` × Anthropic `Claude 5.5` 2인 블라인드 패널**(`src/decision-gate.mjs` 불변)을 운용합니다.
 
 ### 4.1 3단계 의사결정 파이프라인 (`Phase 3 — Delegated TIER_1`)
 
@@ -134,7 +134,7 @@ flowchart TB
    - 총괄(`orchestrator`), 백엔드(`core`), UI(`ui`), 운영(`ops`), 분석(`analyst`), 위원회 본체(`decision-arbiter`) 및 `Panelist A`가 이 버킷을 역할별 적정 티어(`Hydrogen` / `Neon` / `Carbon`)로 분담합니다.
 2. **`Claude & GPT` 파트너 3P 독립 버킷 (`3p-5h` + `3p-weekly` · Anthropic 가문)**:
    - 동일한 `Antigravity` 런타임에서 실행되지만 `Gemini` 버킷을 **0% 소모**합니다.
-   - 독립 PR 감사(`reviewer`: 일반 `Claude Sonnet 5.5 High` · 고위험/설계 `Claude Opus 5.5 High`)와 의사결정 위원회 `Panelist B`(`Claude Opus 5.5 High` / `Sonnet 5.5 High`)를 전담해 **이종 모델 가문 교차검증**과 **쿼터 풀 격리**를 동시에 보장합니다. 반대로 `Claude 5.5`가 폴백 구현을 수행한 PR은 `Gemini 4 Carbon/Neon`이 반전 감사합니다.
+   - 독립 PR 2순위 폴백 감사(`secondaryReviewWorker`: `Antigravity` 3P `Claude Sonnet/Opus 5.5 High`, `sameFamilyFallback: false`, `quotaBucket: "3p-weekly"`)와 의사결정 위원회 `Panelist B`(`Claude Opus 5.5 High` / `Sonnet 5.5 High`)를 전담해 **이종 모델 가문 교차검증**과 **쿼터 풀 격리**를 동시에 보장합니다. 로컬 OAuth `Claude Code CLI`와 3P 버킷이 모두 0%로 소진된 경우에만 3순위 `fallbackReviewWorker`(`Gemini 4 Carbon/Neon` 서브모델 반전)로 폴백하며, 반대로 `Claude 5.5`가 폴백 구현을 수행한 PR은 `Gemini 4 Carbon/Neon`이 반전 감사합니다.
 
 > **코디네이터 단일 추론 모델 채택 근거 (`Orchestrator` 이원화 모드 지양)**: `Orchestrator (Neon/Carbon)` 2-Phase 모드는 `exit_plan_mode` 이후 경량 실행기로 제어권을 위임하며 실측 스텝의 59%가 강등 구간에서 실행됩니다. 다중 봇 코디네이터처럼 Hard Gate, 브랜치 보호, 정교한 `orca` CLI 플래그 제어가 필수인 역할에서는 강등 구간의 제약 누락과 플래너 역핸드오프 루프로 오히려 총 토큰이 증가하므로, **모든 Orca 코디네이터·감사·패널 워커는 단일 추론 모델(`Neon XHigh`, `Carbon High`, `Hydrogen High`, `Claude Opus/Sonnet 5.5 High`) 직접 지정을 원칙**으로 합니다.  
 > 현역 19종 모델 카탈로그, 단종 8종 대응, Antigravity 런타임 실측 통계 및 역할별 상세 폴백 체인은 **[모델 정밀 분석 및 최적 선택 가이드 (`docs/MODEL_SELECTION_GUIDE.md`)](./MODEL_SELECTION_GUIDE.md)**를 참조하세요.
@@ -220,5 +220,5 @@ sequenceDiagram
 2. **스택 PR 1회 `Track A` · 원장 멱등 캐시(`--ledger`) · `planDocOnly` 중복 면제**: 스택 PR은 전체 CI green + `reviewer` PASS 후 1회만 `Track A`를 수행하고, `decision-gate.mjs --ledger`가 `patchId`/`headSha` 일치 시 `CACHED_ADVISORY_LOCKED`로 패널 재기동을 차단합니다. `triage-router.mjs`가 판별한 `planDocOnlyDesignAudit` 변경은 선행 `TIER_1` 만장일치 원장 승인이 있으면 중복 패널을 생략합니다.
 3. **3단 컨텍스트 라우팅 · 다중 세션 무경합 분리 & `MEMORY.md` 3KB 상한 (`v1.3.1`)**: 평시 총괄 `Home Chat`만 하위 봇 `Home Chat`에 직접 발송하고, 총괄 보조 세션(`chat:<id>`)의 병렬 안건은 처음부터 `--chat new`로 전용 채팅을 생성합니다. 하위 봇·위원회 `Home Chat`도 미결 Item이 열린 중 새 요청이 들어오면 `--chat new`로 자기 분기하고 임시 파일은 `scratch/<caseId>/`로 격리하며, 완료 이력은 `memory/journal/YYYY-MM.md`로 아카이빙해 `MEMORY.md`를 3KB 이하로 유지합니다.
 4. **복귀 주소 `--item <n>` 일원화 & 안전 정리**: 총괄 봇이 `new-chat`으로 문맥을 교체하더라도 하위 봇 보고가 유실되지 않도록 모든 결과 회신 주소는 채팅 ID 대신 **총괄 봇 소유 `--item <n>`**으로 고정하며, PR 병합 직후 메인 체크아웃에는 `git pull` 대신 `git fetch origin main`만 수행하고 3중 확인(`MERGED` & `HEAD === headRefOid` & 활성 워커 0 & clean) 후에만 자식 워크트리를 정리합니다.
-5. **Fail-Open 사전 검사(`automation-precheck.mjs`) · 원자적 장후 동기화(`post-close-sync.mjs`) & 원장 내결함성 (`v1.3.1`)**: 휴장일·무변경 주간 점검은 쉘 레벨에서 스킵(`exit 1`)하고, `post-close-sync.mjs`는 `tmp+rename` 원자적 상태 저장과 정확한 `startedRunId` 매칭을 강제하며 `taste-ledger.mjs`는 동시 기록 중 손상된 JSONL 행이 섞여도 나머지 유효 행을 안전하게 적재합니다.
+5. **Fail-Open 사전 검사(`automation-precheck.mjs`) · 원자적 장후 동기화(`post-close-sync.mjs`) & 원장 내결함성 (`v1.3.1`)**: 휴장일(`--mode krx-trading-day`, 구형 단일 파일 및 신형 2파일 달력 `--calendar-file`·`--holidays-file` 옵션 지원)·무변경 주간 점검은 쉘 레벨에서 스킵(`exit 1`)하고, `post-close-sync.mjs`는 `tmp+rename` 원자적 상태 저장과 정확한 `startedRunId` 매칭을 강제하며 `taste-ledger.mjs`는 동시 기록 중 손상된 JSONL 행이 섞여도 나머지 유효 행을 안전하게 적재합니다.
 6. **실시간 0-토큰 실효 비용·위생 감사 (`token-audit.mjs`)**: LLM 호출 없이 `effectiveTokens = uncachedInput + 0.1 * cachedInput + output` 실효 비용, 캐시 적중률, `MEMORY.md` 비대화, `advisoryOnly` 오용·중복 `PR@SHA` 원장 위생을 상시 점검합니다.

@@ -11,15 +11,28 @@ import {
   DEFAULT_MAX_WAIT_MS,
   DEFAULT_MORNING_TIMEOUT_MS,
   DEFAULT_SYNC_LIMIT,
+  FINAL_POLL_MIN_TIMEOUT_MS,
   MAX_MAX_WAIT_MS,
   MAX_RESPONSE_BYTES,
   MAX_STATE_RESPONSE_BYTES,
   MIN_MAX_WAIT_MS,
+  POLL_REQUEST_MAX_TIMEOUT_MS,
+  computeFinalPollTimeoutMs,
+  computePollTimeoutMs,
   parseCliArgs,
   parseMaxWaitMsArg,
   runPostCloseSync,
   sanitizeErrorText,
 } from "../src/post-close-sync.mjs";
+
+async function waitForCondition(predicate, timeoutMs = 2_000, stepMs = 20) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (predicate()) return true;
+    await new Promise((resolve) => setTimeout(resolve, stepMs));
+  }
+  return predicate();
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1084,13 +1097,18 @@ test("10. [Major 3 · Minor 2·3 · Nit 1·2] 폴링 타임아웃(SYNC_TIMEOUT),
     const stateFile = path.join(tmpDir, "state.json");
 
     // 10-a) 폴링 타임아웃 → SYNC_TIMEOUT (ok: false, escalateToOrchestrator: true, /api/morning* 0회)
+    let pollTimeoutClockMs = 1_000_000;
     const resPollTimeout = await runPostCloseSync({
       baseUrl: serverRunningTimeout.baseUrl,
       stateFile,
       isoDate: "2026-12-09",
       now: new Date("2026-12-09T15:40:00+09:00"),
-      pollIntervalMs: 10,
-      maxWaitMs: 45,
+      pollIntervalMs: 250,
+      maxWaitMs: 1_000,
+      nowMsImpl: () => pollTimeoutClockMs,
+      sleepImpl: async (ms) => {
+        pollTimeoutClockMs += ms;
+      },
     });
     assert.equal(resPollTimeout.ok, false);
     assert.equal(resPollTimeout.status, "SYNC_TIMEOUT");
@@ -1388,6 +1406,111 @@ test("12. [item:535 PR-2] 기본 limit=35·maxWaitMs=180_000 정렬 및 명시�
     assert.equal(helpProc.stdout.includes("--limit 35"), true);
     assert.equal(helpProc.stdout.includes("--max-wait-ms 180000"), true);
     server.assertNoForbiddenCalls();
+
+    // 5) runPostCloseSync 런타임 기본 maxWaitMs(180_000ms) 동작 검증 (가상 시계·sleep)
+    let fakeNowTimeout = 0;
+    const timeoutSleeps = [];
+    const mockRunningFetch = async (url, init = {}) => {
+      const u = String(url);
+      if (u.endsWith("/api/state")) {
+        return new Response(JSON.stringify({ connection: { configured: true, balance: { ok: true } } }), {
+          status: 200,
+        });
+      }
+      if (u.endsWith("/api/data/sync") && init.method === "POST") {
+        return new Response(JSON.stringify({ runId: "run_default_wait_timeout" }), { status: 202 });
+      }
+      if (u.includes("/api/data/sync?limit=5")) {
+        return new Response(
+          JSON.stringify({
+            active: { runId: "run_default_wait_timeout", status: "running" },
+            runs: [{ runId: "run_default_wait_timeout", status: "running" }],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response("not found", { status: 404 });
+    };
+    const resDefaultRuntimeTimeout = await runPostCloseSync({
+      stateFile: path.join(tmpDir, "runtime-default-timeout-state.json"),
+      isoDate: "2026-12-10",
+      now: new Date("2026-12-10T15:40:00+09:00"),
+      pollIntervalMs: 60_000,
+      fetchImpl: mockRunningFetch,
+      nowMsImpl: () => fakeNowTimeout,
+      sleepImpl: async (ms) => {
+        timeoutSleeps.push(ms);
+        fakeNowTimeout += ms;
+      },
+    });
+    assert.deepEqual(timeoutSleeps, [60_000, 60_000, 60_000]);
+    assert.equal(fakeNowTimeout, 180_000);
+    assert.equal(resDefaultRuntimeTimeout.ok, false);
+    assert.equal(resDefaultRuntimeTimeout.status, "SYNC_TIMEOUT");
+    assert.match(resDefaultRuntimeTimeout.reason, /180000ms/);
+
+    // 6) maxWaitMs 생략 시 t = 179_500에 완료되는 작업은 기존 60s/90s가 아닌 180s까지 대기해 성공 수거
+    let fakeNowLateSuccess = 0;
+    const mockLateSuccessFetch = async (url, init = {}) => {
+      const u = String(url);
+      if (u.endsWith("/api/state")) {
+        return new Response(JSON.stringify({ connection: { configured: true, balance: { ok: true } } }), {
+          status: 200,
+        });
+      }
+      if (u.endsWith("/api/data/sync") && init.method === "POST") {
+        return new Response(JSON.stringify({ runId: "run_default_wait_ok" }), { status: 202 });
+      }
+      if (u.includes("/api/data/sync?limit=5")) {
+        if (fakeNowLateSuccess < 179_500) {
+          return new Response(
+            JSON.stringify({
+              active: { runId: "run_default_wait_ok", status: "running" },
+              runs: [{ runId: "run_default_wait_ok", status: "running" }],
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            active: null,
+            runs: [
+              {
+                runId: "run_default_wait_ok",
+                status: "succeeded",
+                targetDate: "2026-12-10",
+                masterRefreshed: true,
+                calendarVerified: true,
+                totalSymbols: 35,
+                succeededSymbols: 35,
+                failedSymbols: 0,
+                reasonCode: null,
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (u.includes("/api/morning")) {
+        return new Response(JSON.stringify(buildMorningPayload()), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    };
+    const resDefaultRuntimeOk = await runPostCloseSync({
+      stateFile: path.join(tmpDir, "runtime-default-ok-state.json"),
+      isoDate: "2026-12-10",
+      now: new Date("2026-12-10T15:40:00+09:00"),
+      pollIntervalMs: 59_900,
+      fetchImpl: mockLateSuccessFetch,
+      nowMsImpl: () => fakeNowLateSuccess,
+      sleepImpl: async (ms) => {
+        fakeNowLateSuccess += ms;
+      },
+    });
+    assert.equal(fakeNowLateSuccess, 179_700);
+    assert.equal(resDefaultRuntimeOk.ok, true);
+    assert.equal(resDefaultRuntimeOk.status, "succeeded");
+    assert.equal(resDefaultRuntimeOk.runId, "run_default_wait_ok");
   } finally {
     await server.close();
     await rm(tmpDir, { recursive: true, force: true });
@@ -1436,18 +1559,75 @@ test("13. [item:535 PR-2] --max-wait-ms 정상 파싱과 형식·범위 오류 �
     );
   }
 
-  // 3) 프로그래밍 API runPostCloseSync의 잘못된 maxWaitMs(0, 음수, NaN, Infinity) 거부 검증
-  for (const badMaxWaitMs of [0, -100, Number.NaN, Number.POSITIVE_INFINITY]) {
+  // 3) 프로그래밍 API runPostCloseSync의 잘못된 maxWaitMs(범위 미달·초과·0·음수·NaN·Infinity·비숫자) 거부 및 경계 허용 검증
+  let rejectedFetchCalls = 0;
+  for (const badMaxWaitMs of [
+    999,
+    1_800_001,
+    0,
+    -1,
+    -100,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+    "1000",
+  ]) {
     await assert.rejects(
       () =>
         runPostCloseSync({
           maxWaitMs: badMaxWaitMs,
           fetchImpl: async () => {
+            rejectedFetchCalls += 1;
             throw new Error("should not call fetch");
           },
         }),
-      (err) => err instanceof Error && err.code === "INVALID_MAX_WAIT_MS"
+      (err) => err instanceof Error && err.code === "INVALID_MAX_WAIT_MS",
+      `잘못된 API maxWaitMs(${String(badMaxWaitMs)})는 INVALID_MAX_WAIT_MS로 거부되어야 함`
     );
+  }
+  assert.equal(rejectedFetchCalls, 0);
+
+  const tmpBoundaryDir = await mkdtemp(path.join(os.tmpdir(), "post-close-sync-bounds-"));
+  try {
+    for (const validBoundaryMs of [MIN_MAX_WAIT_MS, MAX_MAX_WAIT_MS]) {
+      const resBoundary = await runPostCloseSync({
+        stateFile: path.join(tmpBoundaryDir, `state-${validBoundaryMs}.json`),
+        isoDate: "2026-12-10",
+        now: new Date("2026-12-10T15:40:00+09:00"),
+        maxWaitMs: validBoundaryMs,
+        fetchImpl: async (url, init = {}) => {
+          const u = String(url);
+          if (u.endsWith("/api/state")) {
+            return new Response(JSON.stringify({ connection: { configured: true, balance: { ok: true } } }), {
+              status: 200,
+            });
+          }
+          if (u.endsWith("/api/data/sync") && init.method === "POST") {
+            return new Response(
+              JSON.stringify({ run: { runId: `run_b_${validBoundaryMs}`, status: "succeeded" } }),
+              { status: 200 }
+            );
+          }
+          if (u.includes("/api/data/sync?limit=5")) {
+            return new Response(
+              JSON.stringify({
+                active: null,
+                runs: [{ runId: `run_b_${validBoundaryMs}`, status: "succeeded" }],
+              }),
+              { status: 200 }
+            );
+          }
+          if (u.includes("/api/morning")) {
+            return new Response(JSON.stringify(buildMorningPayload()), { status: 200 });
+          }
+          return new Response("not found", { status: 404 });
+        },
+      });
+      assert.equal(resBoundary.ok, true);
+      assert.equal(resBoundary.status, "succeeded");
+    }
+  } finally {
+    await rm(tmpBoundaryDir, { recursive: true, force: true });
   }
 
   // 4) 실제 CLI 하위 프로세스: 잘못된 --max-wait-ms 입력 시 비정상 종료(exit 1)·명확한 에러·HTTP 0회·시크릿 마스킹
@@ -1539,20 +1719,25 @@ test("14. [item:535 PR-2 · 체크리스트 #6] SYNC_TIMEOUT은 클라이언트 
     };
   };
 
-  const apiMock = await createAsyncSyncServer("run_async_bg_api", 180);
-  const cliMock = await createAsyncSyncServer("run_async_bg_cli", 1_250);
+  const apiMock = await createAsyncSyncServer("run_async_bg_api", 150);
+  const cliMock = await createAsyncSyncServer("run_async_bg_cli", 2_000);
 
   try {
     const stateFile = path.join(tmpDir, "state.json");
 
-    // 1) 프로그래밍 API: 클라이언트 45ms 타임아웃 시 SYNC_TIMEOUT + 서버 비동기 계속 진행 안내 검증
+    // 1) 프로그래밍 API: 유효 maxWaitMs(1000ms) + 가상 시계로 ~5ms 내 SYNC_TIMEOUT 반환 + 서버 비동기 계속 진행 검증
+    let apiClockMs = 0;
     const resTimeout = await runPostCloseSync({
       baseUrl: apiMock.server.baseUrl,
       stateFile,
       isoDate: "2026-12-10",
       now: new Date("2026-12-10T15:40:00+09:00"),
-      pollIntervalMs: 10,
-      maxWaitMs: 45,
+      pollIntervalMs: 250,
+      maxWaitMs: 1_000,
+      nowMsImpl: () => apiClockMs,
+      sleepImpl: async (ms) => {
+        apiClockMs += ms;
+      },
     });
     assert.equal(resTimeout.ok, false);
     assert.equal(resTimeout.status, "SYNC_TIMEOUT");
@@ -1578,8 +1763,11 @@ test("14. [item:535 PR-2 · 체크리스트 #6] SYNC_TIMEOUT은 클라이언트 
     apiMock.server.assertNoForbiddenCalls();
 
     // 클라이언트 타임아웃 반환 이후 서버 비동기 작업이 중단 없이 독립 완료되는지 실측 확인
-    await new Promise((resolve) => setTimeout(resolve, 220));
-    assert.equal(apiMock.isCompleted(), true, "클라이언트 타임아웃 이후에도 서버 비동기 작업이 완료되어야 함");
+    assert.equal(
+      await waitForCondition(() => apiMock.isCompleted(), 2_000),
+      true,
+      "클라이언트 타임아웃 이후에도 서버 비동기 작업이 완료되어야 함"
+    );
     const afterRes = await fetch(`${apiMock.server.baseUrl}/api/data/sync?limit=5`);
     const afterBody = await afterRes.json();
     assert.equal(afterBody.active, null);
@@ -1614,9 +1802,12 @@ test("14. [item:535 PR-2 · 체크리스트 #6] SYNC_TIMEOUT은 클라이언트 
     assert.match(cliJson.morningClose.reason, /중단되지 않고/);
     assert.equal(cliMock.isCompleted(), false, "CLI 타임아웃 종료 직후 서버 작업은 계속 실행 중이어야 함");
 
-    // CLI 종료 후 서버 백그라운드 작업 독립 완료 확인
-    await new Promise((resolve) => setTimeout(resolve, 400));
-    assert.equal(cliMock.isCompleted(), true);
+    // CLI 종료 후 서버 백그라운드 작업 독립 완료 확인 (조건 대기 폴링으로 CI 타이밍 플레이크 제거)
+    assert.equal(
+      await waitForCondition(() => cliMock.isCompleted(), 3_000),
+      true,
+      "CLI 타임아웃 이후에도 서버 백그라운드 작업이 완료되어야 함"
+    );
     const cliAfterRes = await fetch(`${cliMock.server.baseUrl}/api/data/sync?limit=5`);
     const cliAfterBody = await cliAfterRes.json();
     assert.equal(cliAfterBody.active, null);
@@ -1625,6 +1816,330 @@ test("14. [item:535 PR-2 · 체크리스트 #6] SYNC_TIMEOUT은 클라이언트 
     cliMock.server.assertNoForbiddenCalls();
   } finally {
     await Promise.all([apiMock.cleanup(), cliMock.cleanup()]);
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("15. [#18 Minor 1] pollIntervalMs > maxWaitMs 클램핑 sleep 직후 +1ms 지터·정각 경계 1회 최종 폴링 성공 및 불필요한 중복 호출 금지를 검증한다", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "post-close-sync-m1-"));
+  try {
+    const createMockFetch = (behavior) => {
+      let pollCount = 0;
+      const fetchImpl = async (url, init = {}) => {
+        const u = String(url);
+        if (u.endsWith("/api/state")) {
+          return new Response(JSON.stringify({ connection: { configured: true, balance: { ok: true } } }), {
+            status: 200,
+          });
+        }
+        if (u.endsWith("/api/data/sync") && init.method === "POST") {
+          return new Response(JSON.stringify({ runId: "run_m1_test" }), { status: 202 });
+        }
+        if (u.includes("/api/data/sync?limit=5")) {
+          pollCount += 1;
+          return behavior(pollCount);
+        }
+        if (u.includes("/api/morning")) {
+          return new Response(JSON.stringify(buildMorningPayload()), { status: 200 });
+        }
+        return new Response("not found", { status: 404 });
+      };
+      return { fetchImpl, getPollCount: () => pollCount };
+    };
+
+    // 15-a) pollIntervalMs(5000) > maxWaitMs(1000) 클램핑 sleep 후 +1ms 지터로 deadline 초과 시 1회 최종 폴링으로 성공 수거
+    let nowJitter = 10_000;
+    const sleepsJitter = [];
+    const mockJitter = createMockFetch((pollCount) => {
+      if (pollCount === 1) {
+        return new Response(
+          JSON.stringify({
+            active: { runId: "run_m1_test", status: "running" },
+            runs: [{ runId: "run_m1_test", status: "running" }],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          active: null,
+          runs: [{ runId: "run_m1_test", status: "succeeded", targetDate: "2026-12-10" }],
+        }),
+        { status: 200 }
+      );
+    });
+    const resJitter = await runPostCloseSync({
+      stateFile: path.join(tmpDir, "s-a.json"),
+      isoDate: "2026-12-10",
+      now: new Date("2026-12-10T15:40:00+09:00"),
+      pollIntervalMs: 5_000,
+      maxWaitMs: 1_000,
+      fetchImpl: mockJitter.fetchImpl,
+      nowMsImpl: () => nowJitter,
+      sleepImpl: async (ms) => {
+        sleepsJitter.push(ms);
+        nowJitter += ms + 1;
+      },
+    });
+    assert.deepEqual(sleepsJitter, [1_000]);
+    assert.equal(nowJitter, 11_001);
+    assert.equal(mockJitter.getPollCount(), 2);
+    assert.equal(resJitter.ok, true);
+    assert.equal(resJitter.status, "succeeded");
+
+    // 15-b) 정각(0ms 지터, now === deadline) 도착 시에도 1회 최종 폴링으로 성공 수거하고 중복 호출 없음
+    let nowExact = 20_000;
+    const sleepsExact = [];
+    const mockExact = createMockFetch((pollCount) => {
+      if (pollCount === 1) {
+        return new Response(
+          JSON.stringify({
+            active: { runId: "run_m1_test", status: "running" },
+            runs: [{ runId: "run_m1_test", status: "running" }],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          active: null,
+          runs: [{ runId: "run_m1_test", status: "succeeded", targetDate: "2026-12-10" }],
+        }),
+        { status: 200 }
+      );
+    });
+    const resExact = await runPostCloseSync({
+      stateFile: path.join(tmpDir, "s-b.json"),
+      isoDate: "2026-12-10",
+      now: new Date("2026-12-10T15:40:00+09:00"),
+      pollIntervalMs: 5_000,
+      maxWaitMs: 1_000,
+      fetchImpl: mockExact.fetchImpl,
+      nowMsImpl: () => nowExact,
+      sleepImpl: async (ms) => {
+        sleepsExact.push(ms);
+        nowExact += ms;
+      },
+    });
+    assert.deepEqual(sleepsExact, [1_000]);
+    assert.equal(nowExact, 21_000);
+    assert.equal(mockExact.getPollCount(), 2);
+    assert.equal(resExact.ok, true);
+    assert.equal(resExact.status, "succeeded");
+
+    // 15-c) 첫 폴링 도중 remainingMs <= 0이 되어 sleep을 전혀 수행하지 않은 경우 불필요한 최종 폴링 금지
+    let nowNoSleep = 30_000;
+    const sleepsNone = [];
+    const mockNoSleep = createMockFetch(() => {
+      nowNoSleep += 1_050;
+      return new Response(
+        JSON.stringify({
+          active: { runId: "run_m1_test", status: "running" },
+          runs: [{ runId: "run_m1_test", status: "running" }],
+        }),
+        { status: 200 }
+      );
+    });
+    const resNoSleep = await runPostCloseSync({
+      stateFile: path.join(tmpDir, "s-c.json"),
+      isoDate: "2026-12-10",
+      now: new Date("2026-12-10T15:40:00+09:00"),
+      pollIntervalMs: 5_000,
+      maxWaitMs: 1_000,
+      fetchImpl: mockNoSleep.fetchImpl,
+      nowMsImpl: () => nowNoSleep,
+      sleepImpl: async (ms) => {
+        sleepsNone.push(ms);
+        nowNoSleep += ms;
+      },
+    });
+    assert.deepEqual(sleepsNone, []);
+    assert.equal(mockNoSleep.getPollCount(), 1);
+    assert.equal(resNoSleep.ok, false);
+    assert.equal(resNoSleep.status, "SYNC_TIMEOUT");
+
+    // 15-d) 첫 폴링에서 이미 완료된 경우 추가 폴링·sleep 미호출
+    const sleepsImmediate = [];
+    const mockImmediate = createMockFetch(() => {
+      return new Response(
+        JSON.stringify({
+          active: null,
+          runs: [{ runId: "run_m1_test", status: "succeeded", targetDate: "2026-12-10" }],
+        }),
+        { status: 200 }
+      );
+    });
+    const resImmediate = await runPostCloseSync({
+      stateFile: path.join(tmpDir, "s-d.json"),
+      isoDate: "2026-12-10",
+      now: new Date("2026-12-10T15:40:00+09:00"),
+      pollIntervalMs: 5_000,
+      maxWaitMs: 1_000,
+      fetchImpl: mockImmediate.fetchImpl,
+      nowMsImpl: () => 40_000,
+      sleepImpl: async (ms) => {
+        sleepsImmediate.push(ms);
+      },
+    });
+    assert.deepEqual(sleepsImmediate, []);
+    assert.equal(mockImmediate.getPollCount(), 1);
+    assert.equal(resImmediate.ok, true);
+    assert.equal(resImmediate.status, "succeeded");
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("16. [#18 Minor 2] 폴링 HTTP 요청 timeoutMs의 잔여 데드라인 클램핑과 최종 폴링 짧은 상한 적용을 검증한다", async () => {
+  // 16-a) 단위 계산기 검증
+  assert.equal(POLL_REQUEST_MAX_TIMEOUT_MS, 8_000);
+  assert.equal(FINAL_POLL_MIN_TIMEOUT_MS, 250);
+  assert.equal(computePollTimeoutMs(180_000), 8_000);
+  assert.equal(computePollTimeoutMs(8_000), 8_000);
+  assert.equal(computePollTimeoutMs(3_500), 3_500);
+  assert.equal(computePollTimeoutMs(80), 80);
+  assert.equal(computePollTimeoutMs(1), 1);
+  assert.equal(computePollTimeoutMs(0), 1);
+  assert.equal(computePollTimeoutMs(-10), 1);
+
+  assert.equal(computeFinalPollTimeoutMs(10, 1_000), 250);
+  assert.equal(computeFinalPollTimeoutMs(2_000, 180_000), 2_000);
+  assert.equal(computeFinalPollTimeoutMs(5_000, 1_000), 1_000);
+  assert.equal(computeFinalPollTimeoutMs(15_000, 180_000), 8_000);
+
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "post-close-sync-m2-"));
+  try {
+    // 16-b) 런타임 루프 내 잔여 데드라인(80ms) 클램핑으로 8000ms 매달림 없이 abort됨을 실측 검증
+    let nowLoopClamp = 0;
+    let pollCountLoop = 0;
+    let poll2Aborted = false;
+    let poll2ElapsedMs = 0;
+    const resLoopClamp = await runPostCloseSync({
+      stateFile: path.join(tmpDir, "clamp-loop.json"),
+      isoDate: "2026-12-10",
+      now: new Date("2026-12-10T15:40:00+09:00"),
+      pollIntervalMs: 100,
+      maxWaitMs: 1_000,
+      nowMsImpl: () => nowLoopClamp,
+      sleepImpl: async (ms) => {
+        nowLoopClamp += ms;
+      },
+      fetchImpl: async (url, init = {}) => {
+        const u = String(url);
+        if (u.endsWith("/api/state")) {
+          return new Response(JSON.stringify({ connection: { configured: true, balance: { ok: true } } }), {
+            status: 200,
+          });
+        }
+        if (u.endsWith("/api/data/sync") && init.method === "POST") {
+          return new Response(JSON.stringify({ runId: "run_clamp_loop" }), { status: 202 });
+        }
+        if (u.includes("/api/data/sync?limit=5")) {
+          pollCountLoop += 1;
+          if (pollCountLoop === 1) {
+            nowLoopClamp = 820;
+            return new Response(
+              JSON.stringify({
+                active: { runId: "run_clamp_loop", status: "running" },
+                runs: [{ runId: "run_clamp_loop", status: "running" }],
+              }),
+              { status: 200 }
+            );
+          }
+          if (pollCountLoop === 2) {
+            const started = Date.now();
+            return new Promise((_resolve, reject) => {
+              const onAbort = () => {
+                poll2Aborted = true;
+                poll2ElapsedMs = Date.now() - started;
+                const err = new Error("aborted");
+                err.name = "AbortError";
+                reject(err);
+              };
+              if (init.signal?.aborted) {
+                onAbort();
+                return;
+              }
+              init.signal?.addEventListener("abort", onAbort, { once: true });
+            });
+          }
+          return new Response(
+            JSON.stringify({
+              active: { runId: "run_clamp_loop", status: "running" },
+              runs: [{ runId: "run_clamp_loop", status: "running" }],
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    assert.equal(poll2Aborted, true, "잔여 80ms 시점의 Poll 2는 8000ms 대기 없이 Abort되어야 함");
+    assert.ok(poll2ElapsedMs < 1_000, `Poll 2 클램핑 타임아웃이 1000ms 미만이어야 함(실측=${poll2ElapsedMs}ms)`);
+    assert.equal(resLoopClamp.ok, false);
+    assert.equal(resLoopClamp.status, "SYNC_TIMEOUT");
+
+    // 16-c) 런타임 최종 1회 확인 폴링도 finalPollTimeoutMs(250ms) 상한으로 클램핑되어 8000ms 매달림 없이 종료
+    let nowFinalClamp = 0;
+    let pollCountFinal = 0;
+    let finalPollAborted = false;
+    const finalStart = Date.now();
+    const resFinalClamp = await runPostCloseSync({
+      stateFile: path.join(tmpDir, "clamp-final.json"),
+      isoDate: "2026-12-10",
+      now: new Date("2026-12-10T15:40:00+09:00"),
+      pollIntervalMs: 50,
+      maxWaitMs: 1_000,
+      nowMsImpl: () => nowFinalClamp,
+      sleepImpl: async (ms) => {
+        nowFinalClamp += ms + 1;
+      },
+      fetchImpl: async (url, init = {}) => {
+        const u = String(url);
+        if (u.endsWith("/api/state")) {
+          return new Response(JSON.stringify({ connection: { configured: true, balance: { ok: true } } }), {
+            status: 200,
+          });
+        }
+        if (u.endsWith("/api/data/sync") && init.method === "POST") {
+          return new Response(JSON.stringify({ runId: "run_clamp_final" }), { status: 202 });
+        }
+        if (u.includes("/api/data/sync?limit=5")) {
+          pollCountFinal += 1;
+          if (pollCountFinal === 1) {
+            nowFinalClamp = 990;
+            return new Response(
+              JSON.stringify({
+                active: { runId: "run_clamp_final", status: "running" },
+                runs: [{ runId: "run_clamp_final", status: "running" }],
+              }),
+              { status: 200 }
+            );
+          }
+          return new Promise((_resolve, reject) => {
+            const onAbort = () => {
+              finalPollAborted = true;
+              const err = new Error("aborted");
+              err.name = "AbortError";
+              reject(err);
+            };
+            if (init.signal?.aborted) {
+              onAbort();
+              return;
+            }
+            init.signal?.addEventListener("abort", onAbort, { once: true });
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    const finalElapsedMs = Date.now() - finalStart;
+    assert.equal(pollCountFinal, 2);
+    assert.equal(finalPollAborted, true, "최종 1회 폴링도 finalPollTimeoutMs(250ms) 상한에서 Abort되어야 함");
+    assert.ok(finalElapsedMs < 1_500, `최종 폴링 전체 시간이 1500ms 미만이어야 함(실측=${finalElapsedMs}ms)`);
+    assert.equal(resFinalClamp.ok, false);
+    assert.equal(resFinalClamp.status, "SYNC_TIMEOUT");
+  } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }
 });
