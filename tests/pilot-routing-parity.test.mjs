@@ -638,3 +638,35 @@ test("pilot-parity-7. program.md 계약 한도(25줄/2048B, 260자), EVAL_BOOTST
   assert.equal(flagged.clean, false);
   assert.ok(flagged.violations.length >= 1);
 });
+
+test("pilot-parity-8. [PR #25 R1 Nit-1] MAX_TRIAGE_PATH_LENGTH 검사를 .trim() 전 원문 길이에 대해 classifyFilesByPath와 대칭 적용한다", () => {
+  const rawProfile = BUILTIN_PROFILES["standard-web-docker"];
+  const normalized = loadProfile(rawProfile);
+  const compiled = {
+    critical: compileAndGuardRules(rawProfile.pathRules.critical),
+    backend: compileAndGuardRules(rawProfile.pathRules.backend),
+    ui: compileAndGuardRules(rawProfile.pathRules.ui),
+  };
+  assert.ok(compiled.critical && compiled.backend && compiled.ui);
+
+  // 앞뒤 공백 포함 1025자 (.trim() 후 1023자 <= 1024) -> 양쪽 모두 critical (Fail-Closed)
+  const over1025Padded = ` docs/${"a".repeat(1015)}.md `;
+  assert.equal(over1025Padded.length, 1025);
+  assert.equal(over1025Padded.trim().length, 1023);
+
+  const routerOver = classifyFilesByPath([over1025Padded], normalized);
+  assert.equal(routerOver?.domain, "security_infra_db");
+  assert.equal(routerOver?.failClosed, true);
+  assert.equal(routerOver?.failClosedReason, "MAX_TRIAGE_PATH_LENGTH_EXCEEDED");
+  assert.equal(classifyRoutingPath(over1025Padded, compiled), "critical");
+
+  // 앞뒤 공백 포함 1024자 (.trim() 후 1022자 <= 1024) -> 양쪽 모두 docs_chore / docs
+  const valid1024Padded = ` docs/${"a".repeat(1014)}.md `;
+  assert.equal(valid1024Padded.length, 1024);
+  assert.equal(valid1024Padded.trim().length, 1022);
+
+  const routerOk = classifyFilesByPath([valid1024Padded], normalized);
+  assert.equal(routerOk?.domain, "docs_chore");
+  assert.equal(routerOk?.failClosed, undefined);
+  assert.equal(classifyRoutingPath(valid1024Padded, compiled), "docs");
+});

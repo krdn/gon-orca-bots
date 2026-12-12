@@ -614,7 +614,11 @@ function loadNamedProfileFromDirs(safeName, candidateDirs, options = {}) {
 
     try {
       const parsed = JSON.parse(readFileSync(safeFile, "utf8"));
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("프로파일 파일 내용이 JSON 객체가 아닙니다.");
+      }
       return normalizeProfile({
+        ...(options.contextOverrides || {}),
         ...parsed,
         profileLoadSource: "file",
         profileLoadDegraded: false,
@@ -642,6 +646,7 @@ function loadNamedProfileFromDirs(safeName, candidateDirs, options = {}) {
       console.warn(warning);
     }
     return normalizeProfile({
+      ...(options.contextOverrides || {}),
       ...fallbackRaw,
       profileLoadSource: "embedded_fallback_fail_closed",
       profileLoadDegraded: true,
@@ -813,11 +818,12 @@ function getDomainRankMap(profile) {
 
 /**
  * 순수 문서·텍스트 파일로만 인정할 명시적 허용 정규식.
- * `.github/` 하위 워크플로·액션·설정, 도트파일(`.md`), 코드 확장자(`license.ts`, `README.js`, `changelog.py`, `docs/helper.ts`)는
- * 절대 순수 문서로 취급하지 않는다.
+ * 모든 경로 세그먼트의 선행 `.`(숨김 도트 디렉터리 `.github/`, `.claude/`, `.agents/`, `.cursor/`, `.husky/` 등 및
+ * 도트파일 `.md`, 상대·트래버설 경로 `./`, `../`, 백슬래시 경로)와 코드 확장자(`license.ts`, `README.js`,
+ * `changelog.py`, `docs/helper.ts`)는 절대 순수 문서로 취급하지 않는다.
  */
 export const PURE_DOC_ALLOW_PATTERN =
-  /^(?!\.github\/)(?:(?:.*\/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS|COPYING)|(?:.*\/)?[^/.][^/]*\.(?:md|mdx|markdown|txt|rst|adoc|asciidoc))$/i;
+  /^(?!.*(?:^|[\\/])\.)(?:[^\\]*\/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS|COPYING|[^\\/.][^\\/]*\.(?:md|mdx|markdown|txt|rst|adoc|asciidoc))$/i;
 
 /** 계획·아키텍처 마크다운 문서 경로 패턴 */
 const PLAN_DOC_PATH_PATTERN = /^docs\/(?:plans|adr|architecture)\/.*\.(?:md|mdx|txt)$/i;
@@ -2082,6 +2088,7 @@ export function runTriage(inputState, options = {}) {
         profile: options.profile,
         configPath: options.configPath,
         profilesDir: options.profilesDir,
+        silent: options.silent,
       });
     } else {
       const resolvedCtx = resolveProjectContext(inputState, {
@@ -2125,30 +2132,35 @@ export function runTriage(inputState, options = {}) {
       }
 
       if (!resolvedCtx.explicit || resolvedCtx.canonicalRepoKey === "krdn/gon-stock03") {
-        profile = loadProfile({ profile: "gon-stock03", profilesDir: options.profilesDir });
+        profile = loadProfile({
+          profile: "gon-stock03",
+          profilesDir: options.profilesDir,
+          silent: options.silent,
+        });
       } else {
-        // 사용자 정의 profiles/<slug>.json 파일이 있으면 우선 사용한다(단, 동명 외부 저장소가 gon-stock03.json을 읽지 못하도록 차단).
+        // 사용자 정의 profiles/<slug>.json 또는 내장 프로파일(standard-web-docker/minimal-3bot)은
+        // loadNamedProfileFromDirs로 통합해 profilesDir 격리와 로드 실패 Fail-Closed를 100% 동일하게 보장한다.
+        // (단, 동명 외부 저장소가 gon-stock03.json을 읽지 못하도록 차단)
         let customLoaded = null;
         if (resolvedCtx.slug !== "gon-stock03") {
-          const candidateDirs = [
-            ...(options.profilesDir ? [path.resolve(options.profilesDir)] : []),
-            path.resolve(__dirname, "..", "profiles"),
-            path.resolve(__dirname, "profiles"),
-          ];
-          for (const dir of candidateDirs) {
-            const safeFile = resolveSafeProfileFile(
-              path.join(dir, `${resolvedCtx.slug}.json`),
-              dir
+          const candidateDirs = options.profilesDir
+            ? [path.resolve(options.profilesDir)]
+            : [path.resolve(__dirname, "..", "profiles"), path.resolve(__dirname, "profiles")];
+          const safeSlug = validateProjectSlug(resolvedCtx.slug);
+          const isBuiltinSlug = Object.prototype.hasOwnProperty.call(BUILTIN_PROFILES, safeSlug);
+          const hasCandidateFile =
+            isBuiltinSlug ||
+            candidateDirs.some((dir) =>
+              Boolean(resolveSafeProfileFile(path.join(dir, `${safeSlug}.json`), dir))
             );
-            if (safeFile) {
-              const rawJson = JSON.parse(readFileSync(safeFile, "utf8"));
-              customLoaded = normalizeProfile({
+          if (hasCandidateFile) {
+            customLoaded = loadNamedProfileFromDirs(safeSlug, candidateDirs, {
+              silent: Boolean(options.silent),
+              contextOverrides: {
                 canonicalRepoKey: resolvedCtx.canonicalRepoKey,
                 repoPath: resolvedCtx.repoPath,
-                ...rawJson,
-              });
-              break;
-            }
+              },
+            });
           }
         }
 

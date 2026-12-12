@@ -6707,3 +6707,290 @@ test("ch-50. [#11 Minor-2 CH002 동일 서브모델 폴백] 위반 6종·미해�
     await rm(tmp, { recursive: true, force: true });
   }
 });
+
+test("ch-51. [PR #25 R1 Major-1 회귀] 복합 ! 조건·중간 객체 변수·삼항 반환·비단축 자기식별자·모듈 호이스팅 단축 속성 및 if/else 정상 반전을 검증한다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "gon-ch-51-"));
+  const Q4_HEADER =
+    "export const BUILTIN_PROFILES = Object.freeze({ 'gon-stock03': Object.freeze({ bots: Object.freeze({ orchestrator: 'bot:dev-orchestrator', core: 'bot:dev-core', ui: 'bot:dev-ui', reviewer: 'bot:dev-reviewer', ops: 'bot:dev-core' }) }) });";
+  const CLAUDE_OPUS = '{ agent: "claude", model: "claude-opus-5-5", effort: "high" }';
+  const CARBON = '{ agent: "antigravity", model: "gemini-4-carbon-high", effort: "high" }';
+  const NEON = '{ agent: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh" }';
+  const FB_CARBON =
+    '{ agent: "antigravity", model: "gemini-4-carbon-high", effort: "high", sameFamilyFallback: true }';
+  const FB_NEON =
+    '{ agent: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh", sameFamilyFallback: true }';
+
+  const scanRouter = async (tag, bodyLines) => {
+    const ws = await createSyntheticWorkspace(path.join(tmp, tag), {
+      q4Compliant: true,
+      triageRouterText: [Q4_HEADER, ...bodyLines, ""].join("\n"),
+    });
+    const c = collectSources({ homeDir: ws.homeDir, repoRoot: ws.repoRoot, layers: ["docs"] });
+    const s = scanDocuments({ documents: c.documents, asOfMs: AS_OF_MS });
+    const { report } = buildReport({
+      asOf: AS_OF,
+      sources: c.sources,
+      analyzerStatuses: s.analyzerStatuses,
+      fileHashes: c.fileHashes,
+      findings: s.findings,
+      units: s.units,
+    });
+    return { s, report };
+  };
+
+  try {
+    // 1) 미탐 4유형 + if/else 동분기 위반 탐지
+    const expectedViolations = [
+      [
+        "compound-not-or",
+        2,
+        [
+          "export function decideRoute(answers) {",
+          `  const primaryWorker = (!answers.a || answers.b) ? ${CARBON} : ${NEON};`,
+          `  const reviewWorker = ${CLAUDE_OPUS};`,
+          `  const fallbackReviewWorker = (answers.a || answers.b) ? ${FB_CARBON} : ${FB_NEON};`,
+          "  return { primaryWorker, reviewWorker, fallbackReviewWorker };",
+          "}",
+        ],
+      ],
+      [
+        "compound-not-and",
+        2,
+        [
+          "export function decideRoute(answers) {",
+          `  const primaryWorker = (!answers.a && answers.b) ? ${NEON} : ${CARBON};`,
+          `  const reviewWorker = ${CLAUDE_OPUS};`,
+          `  const fallbackReviewWorker = (answers.a && answers.b) ? ${FB_NEON} : ${FB_CARBON};`,
+          "  return { primaryWorker, reviewWorker, fallbackReviewWorker };",
+          "}",
+        ],
+      ],
+      [
+        "intermediate-decision-var",
+        1,
+        [
+          "export function decideRoute() {",
+          "  const withMeta = (b) => ({ ...b, ok: true });",
+          "  const decision = {",
+          `    primaryWorker: ${CARBON},`,
+          `    reviewWorker: ${CLAUDE_OPUS},`,
+          `    fallbackReviewWorker: ${FB_CARBON},`,
+          "  };",
+          "  return withMeta(decision);",
+          "}",
+        ],
+      ],
+      [
+        "ternary-return-objects",
+        1,
+        [
+          "export function decideRoute(answers) {",
+          "  return answers.cond",
+          `    ? { primaryWorker: ${CARBON}, reviewWorker: ${CLAUDE_OPUS}, fallbackReviewWorker: ${FB_CARBON} }`,
+          `    : { primaryWorker: ${NEON}, reviewWorker: ${CLAUDE_OPUS}, fallbackReviewWorker: ${FB_CARBON} };`,
+          "}",
+        ],
+      ],
+      [
+        "non-shorthand-self-primary",
+        1,
+        [
+          "export function decideRoute() {",
+          `  const primaryWorker = ${CARBON};`,
+          `  const reviewWorker = ${CLAUDE_OPUS};`,
+          `  const fallbackReviewWorker = ${FB_CARBON};`,
+          "  return { primaryWorker: primaryWorker, reviewWorker, fallbackReviewWorker };",
+          "}",
+        ],
+      ],
+      [
+        "non-shorthand-self-fallback",
+        1,
+        [
+          "export function decideRoute() {",
+          `  const primaryWorker = ${CARBON};`,
+          `  const reviewWorker = ${CLAUDE_OPUS};`,
+          `  const fallbackReviewWorker = ${FB_CARBON};`,
+          "  return { primaryWorker, reviewWorker, fallbackReviewWorker: fallbackReviewWorker };",
+          "}",
+        ],
+      ],
+      [
+        "if-else-same-branch-violation",
+        1,
+        [
+          "export function decideRoute(answers) {",
+          "  let primaryWorker;",
+          "  let fallbackReviewWorker;",
+          `  const reviewWorker = ${CLAUDE_OPUS};`,
+          "  if (answers.design) {",
+          `    primaryWorker = ${CARBON};`,
+          `    fallbackReviewWorker = ${FB_CARBON};`,
+          "  } else {",
+          `    primaryWorker = ${NEON};`,
+          `    fallbackReviewWorker = ${FB_CARBON};`,
+          "  }",
+          "  return { primaryWorker, reviewWorker, fallbackReviewWorker };",
+          "}",
+        ],
+      ],
+    ];
+
+    for (const [tag, expectedCount, bodyLines] of expectedViolations) {
+      const { s } = await scanRouter(tag, bodyLines);
+      const ch002 = s.findings.filter((f) => f.ruleId === "CH002" && f.layer === "routing");
+      assert.equal(
+        ch002.length,
+        expectedCount,
+        `${tag}: CH002 ${expectedCount}건 탐지 필수 (실제=${JSON.stringify(ch002)})`
+      );
+      for (const finding of ch002) {
+        assert.equal(finding.severity, "high", `${tag}: severity high 필수`);
+        assert.equal(
+          finding.messageKey,
+          "FALLBACK_REVIEWER_SAME_SUBMODEL_AS_PRIMARY",
+          `${tag}: messageKey 불일치`
+        );
+      }
+    }
+
+    // 2) Fail-Closed 미해석 4종 (중간 객체 동적 primaryWorker + 모듈 호이스팅 단축 속성 3종)
+    const expectedUnresolved = [
+      [
+        "intermediate-dynamic-primary",
+        [
+          "export function decideRoute(answers) {",
+          "  const withMeta = (b) => ({ ...b, ok: true });",
+          "  const decision = {",
+          "    primaryWorker: resolveDynamicPrimary(answers),",
+          `    reviewWorker: ${CLAUDE_OPUS},`,
+          `    fallbackReviewWorker: ${FB_NEON},`,
+          "  };",
+          "  return withMeta(decision);",
+          "}",
+        ],
+      ],
+      [
+        "hoisted-shorthand-fallback",
+        [
+          `const fallbackReviewWorker = ${FB_NEON};`,
+          "export function decideRoute() {",
+          `  const primaryWorker = ${CARBON};`,
+          `  const reviewWorker = ${CLAUDE_OPUS};`,
+          "  return { primaryWorker, reviewWorker, fallbackReviewWorker };",
+          "}",
+        ],
+      ],
+      [
+        "hoisted-shorthand-review",
+        [
+          `const reviewWorker = ${CLAUDE_OPUS};`,
+          "export function decideRoute() {",
+          "  return { reviewWorker };",
+          "}",
+        ],
+      ],
+      [
+        "hoisted-shorthand-secondary",
+        [
+          'const secondaryReviewWorker = { agent: "antigravity", model: "claude-opus-5-5-high", effort: "high", sameFamilyFallback: false };',
+          "export function decideRoute() {",
+          `  const reviewWorker = ${CLAUDE_OPUS};`,
+          "  return { reviewWorker, secondaryReviewWorker };",
+          "}",
+        ],
+      ],
+    ];
+
+    for (const [tag, bodyLines] of expectedUnresolved) {
+      const { report } = await scanRouter(tag, bodyLines);
+      assert.equal(report.complete, false, `${tag}: complete:false Fail-Closed 필수`);
+      assert.equal(
+        report.sources.find((x) => x.id === "analyzer:triage-router-review-worker")?.reason,
+        "STATIC_UNRESOLVED_VALUE",
+        `${tag}: STATIC_UNRESOLVED_VALUE 필수`
+      );
+    }
+
+    // 3) 정상 무오탐 4종 (전체 괄호 부정 !(a || b), 정상 반전 삼항 반환, let + if/else, let + if/else if/else)
+    const expectedClean = [
+      [
+        "clean-paren-negated-or",
+        [
+          "export function decideRoute(answers) {",
+          `  const primaryWorker = !(answers.a || answers.b) ? ${CARBON} : ${NEON};`,
+          `  const reviewWorker = ${CLAUDE_OPUS};`,
+          `  const fallbackReviewWorker = (answers.a || answers.b) ? ${FB_CARBON} : ${FB_NEON};`,
+          "  return { primaryWorker, reviewWorker, fallbackReviewWorker };",
+          "}",
+        ],
+      ],
+      [
+        "clean-ternary-return",
+        [
+          "export function decideRoute(answers) {",
+          "  return answers.cond",
+          `    ? { primaryWorker: ${CARBON}, reviewWorker: ${CLAUDE_OPUS}, fallbackReviewWorker: ${FB_NEON} }`,
+          `    : { primaryWorker: ${NEON}, reviewWorker: ${CLAUDE_OPUS}, fallbackReviewWorker: ${FB_CARBON} };`,
+          "}",
+        ],
+      ],
+      [
+        "clean-let-if-else",
+        [
+          "export function decideRoute(answers) {",
+          "  let primaryWorker;",
+          "  let fallbackReviewWorker;",
+          `  const reviewWorker = ${CLAUDE_OPUS};`,
+          "  if (answers.design) {",
+          `    primaryWorker = ${CARBON};`,
+          `    fallbackReviewWorker = ${FB_NEON};`,
+          "  } else {",
+          `    primaryWorker = ${NEON};`,
+          `    fallbackReviewWorker = ${FB_CARBON};`,
+          "  }",
+          "  return { primaryWorker, reviewWorker, fallbackReviewWorker };",
+          "}",
+        ],
+      ],
+      [
+        "clean-let-if-elseif-else",
+        [
+          "export function decideRoute(answers) {",
+          "  let primaryWorker;",
+          "  let fallbackReviewWorker;",
+          `  const reviewWorker = ${CLAUDE_OPUS};`,
+          "  if (answers.kis) {",
+          `    primaryWorker = ${CARBON};`,
+          `    fallbackReviewWorker = ${FB_NEON};`,
+          "  } else if (answers.ui) {",
+          `    primaryWorker = ${NEON};`,
+          `    fallbackReviewWorker = ${FB_CARBON};`,
+          "  } else {",
+          `    primaryWorker = ${CARBON};`,
+          `    fallbackReviewWorker = ${FB_NEON};`,
+          "  }",
+          "  return { primaryWorker, reviewWorker, fallbackReviewWorker };",
+          "}",
+        ],
+      ],
+    ];
+
+    for (const [tag, bodyLines] of expectedClean) {
+      const { report } = await scanRouter(tag, bodyLines);
+      assert.equal(report.complete, true, `${tag}: complete:true 필수`);
+      assert.equal(
+        report.sources.find((x) => x.id === "analyzer:triage-router-review-worker")?.status,
+        "ok",
+        `${tag}: analyzer status ok 필수`
+      );
+      assert.deepEqual(
+        report.findings.filter((f) => f.ruleId === "CH002"),
+        [],
+        `${tag}: CH002 위양성 0건 필수`
+      );
+    }
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});

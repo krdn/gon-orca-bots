@@ -132,7 +132,7 @@ node ./src/triage-router.mjs \
 ### 1.4 주요 Export 함수 및 상수
 
 - `MAX_TRIAGE_PATH_LENGTH` (`1024`), `MAX_TRIAGE_FILES` (`500`): 정규식 매칭 전 ReDoS Fail-Closed 입력 상한(초과 시 절단·`docs_chore` 하향·리뷰 생략 없이 보수적 `criticalDomainKey` + `designAudit: true` + `failClosed: true` 반환)
-- `PURE_DOC_ALLOW_PATTERN`: 순수 문서 확장자(`.md`, `.mdx`, `.markdown`, `.txt`, `.rst`, `.adoc`, `.asciidoc`) 및 확장자 없는 표준 문서명(`README`, `CHANGELOG`, `CONTRIBUTING`, `LICENSE`, `NOTICE`, `AUTHORS`, `COPYING`)만 허용(`.github/*`, 도트파일, `license.ts`/`README.js`/`changelog.py`/`docs/helper.ts` 등 코드 확장자 배제)
+- `PURE_DOC_ALLOW_PATTERN`: 순수 문서 확장자(`.md`, `.mdx`, `.markdown`, `.txt`, `.rst`, `.adoc`, `.asciidoc`) 및 확장자 없는 표준 문서명(`README`, `CHANGELOG`, `CONTRIBUTING`, `LICENSE`, `NOTICE`, `AUTHORS`, `COPYING`)만 허용(숨김 도트 디렉터리 `.github/*`·`.claude/*`·`.agents/*`·`.husky/*`, 도트파일, 상대·트래버설 경로 `./*`·`../*`, 백슬래시 경로, `license.ts`/`README.js`/`changelog.py`/`docs/helper.ts` 등 코드 확장자 배제)
 - `EMBEDDED_STANDARD_WEB_DOCKER_PROFILE`, `loadBundledStandardWebDockerProfile(options?)`, `BUNDLED_STANDARD_WEB_DOCKER_STATUS`: 초기화 시 `profiles/standard-web-docker.json`을 SSOT로 로드하며, 로드 실패 시 명시적 경고와 보수적 리뷰 강제(`failClosedForceReview: true`)를 수행하는 내장 SSOT 폴백 제공
 - `runTriage(inputState, options?)`: 전체 트리아지 실행 (`options`: `{ profile, configPath, profilesDir, jevBin, timeoutMs }`)
 - `classifyFilesByPath(files, profile?)`: 변경 파일 경로 목록으로부터 결정론적 도메인과 설계 감사 필요 여부 계산

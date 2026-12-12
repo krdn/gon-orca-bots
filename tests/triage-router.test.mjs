@@ -1618,6 +1618,18 @@ test("28. [#7 PURE_DOC_ALLOW_PATTERN 정밀화] 코드 확장자(license.ts·REA
     "authors.cjs",
     ".github/LICENSE",
     ".github/README.md",
+    ".github/workflows/ci.yml",
+    "packages/sub/.github/README.md",
+    ".claude/commands/deploy.md",
+    ".agents/skills/foo/SKILL.md",
+    ".cursor/rules/policy.md",
+    ".husky/README",
+    "./.github/PULL_REQUEST_TEMPLATE.md",
+    "a/../.github/README.md",
+    "../README.md",
+    ".github\\README.md",
+    "a\\..\\.github\\README.md",
+    "src\\auth\\prompts\\system.md",
     ".md",
     "docs/.md",
   ];
@@ -1661,6 +1673,7 @@ test("28. [#7 PURE_DOC_ALLOW_PATTERN 정밀화] 코드 확장자(license.ts·REA
     "COPYING",
     "packages/foo/LICENSE",
     "docs/README.MD",
+    "docs/v1.2/guide.md",
   ];
 
   for (const filePath of pureDocPaths) {
@@ -1671,5 +1684,124 @@ test("28. [#7 PURE_DOC_ALLOW_PATTERN 정밀화] 코드 확장자(license.ts·REA
     );
     const cls = classifyFilesByPath([filePath], "standard-web-docker");
     assert.equal(cls?.domain, "docs_chore", `순수 문서 '${filePath}'는 docs_chore여야 함`);
+  }
+});
+
+test("29. [PR #25 R1 Major-2] 무인자 프로파일(state.project / --require-explicit-project)의 로드 실패 Fail-Closed 및 options.profilesDir 격리를 검증한다", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "triage-noarg-profile-failclosed-"));
+  try {
+    const stdOnlyDir = path.join(tmpDir, "std-only");
+    const emptyDir = path.join(tmpDir, "empty-dir");
+    const corruptDir = path.join(tmpDir, "corrupt-dir");
+    const standaloneMinMissingDir = path.join(tmpDir, "standalone-min-missing");
+    await mkdir(stdOnlyDir, { recursive: true });
+    await mkdir(emptyDir, { recursive: true });
+    await mkdir(corruptDir, { recursive: true });
+    await mkdir(path.join(standaloneMinMissingDir, "profiles"), { recursive: true });
+
+    await copyFile(
+      path.join(REPO_ROOT, "profiles/standard-web-docker.json"),
+      path.join(stdOnlyDir, "standard-web-docker.json")
+    );
+    await writeFile(path.join(corruptDir, "standard-web-docker.json"), "{ invalid-json", "utf8");
+    await copyFile(
+      path.join(REPO_ROOT, "src/triage-router.mjs"),
+      path.join(standaloneMinMissingDir, "triage-router.mjs")
+    );
+    await copyFile(
+      path.join(REPO_ROOT, "src/project-registry.mjs"),
+      path.join(standaloneMinMissingDir, "project-registry.mjs")
+    );
+    await copyFile(
+      path.join(REPO_ROOT, "profiles/standard-web-docker.json"),
+      path.join(standaloneMinMissingDir, "profiles/standard-web-docker.json")
+    );
+
+    const captureWarnTriage = (state, opts) => {
+      const originalWarn = console.warn;
+      /** @type {string[]} */
+      const warnings = [];
+      console.warn = (...args) => {
+        warnings.push(args.map(String).join(" "));
+      };
+      try {
+        return { res: runTriage(state, opts), warnings };
+      } finally {
+        console.warn = originalWarn;
+      }
+    };
+
+    // 1) standard-web-docker.json만 있고 minimal-3bot.json이 누락된 profilesDir -> minimal-3bot 내장 SSOT 폴백 + 경고 + 보수적 리뷰 강제
+    const minRes = captureWarnTriage(
+      { project: "minimal-3bot", event: "pr_opened", files: ["README.md"] },
+      { profilesDir: stdOnlyDir, jevBin: "/nonexistent/jev" }
+    );
+    assert.ok(minRes.warnings.length >= 1, "minimal-3bot 누락 시 명시적 경고 필수");
+    assert.match(minRes.warnings[0], /minimal-3bot/);
+    assert.equal(minRes.res.ok, true);
+    assert.equal(minRes.res.profile, "minimal-3bot");
+    assert.equal(minRes.res.profileLoadDegraded, true);
+    assert.equal(minRes.res.decision.action, "DISPATCH_ISOLATED_WORKER");
+    assert.equal(minRes.res.decision.targetBot, "bot:minimal-3bot-core");
+    assert.equal(minRes.res.decision.reviewBot, "bot:minimal-3bot-reviewer");
+    assert.equal(minRes.res.decision.reviewWorker?.agent, "claude");
+    assert.equal(minRes.res.decision.reviewWorker?.model, "claude-opus-5-5");
+    assert.equal(minRes.res.decision.fallbackReviewWorker?.requiresTrackAOnFallback, true);
+    assert.equal(minRes.res.decision.failClosed, true);
+    assert.equal(minRes.res.decision.failClosedReason, "PROFILE_LOAD_FALLBACK_FAIL_CLOSED");
+
+    // 2) 빈 profilesDir -> 저장소 ../profiles 우회 차단 및 Fail-Closed
+    const emptyRes = captureWarnTriage(
+      { project: "standard-web-docker", event: "pr_opened", files: ["README.md"] },
+      { profilesDir: emptyDir, jevBin: "/nonexistent/jev" }
+    );
+    assert.ok(emptyRes.warnings.length >= 1, "빈 profilesDir 시 명시적 경고 필수");
+    assert.equal(emptyRes.res.ok, true);
+    assert.equal(emptyRes.res.profile, "standard-web-docker");
+    assert.equal(emptyRes.res.profileLoadDegraded, true);
+    assert.equal(emptyRes.res.decision.action, "DISPATCH_ISOLATED_WORKER");
+    assert.equal(emptyRes.res.decision.failClosed, true);
+    assert.equal(emptyRes.res.decision.failClosedReason, "PROFILE_LOAD_FALLBACK_FAIL_CLOSED");
+
+    // 3) 손상된 standard-web-docker.json -> --profile 명시 경로와 100% 동일 계약
+    const corruptNoArg = captureWarnTriage(
+      { project: "standard-web-docker", event: "pr_opened", files: ["README.md"] },
+      { profilesDir: corruptDir, jevBin: "/nonexistent/jev" }
+    );
+    const corruptExplicit = captureWarnTriage(
+      { event: "pr_opened", files: ["README.md"] },
+      { profile: "standard-web-docker", profilesDir: corruptDir, jevBin: "/nonexistent/jev" }
+    );
+    assert.ok(corruptNoArg.warnings.length >= 1);
+    assert.equal(corruptNoArg.res.ok, true);
+    assert.equal(corruptNoArg.res.profileLoadDegraded, true);
+    assert.equal(corruptNoArg.res.decision.action, corruptExplicit.res.decision.action);
+    assert.equal(corruptNoArg.res.decision.reviewWorker?.model, corruptExplicit.res.decision.reviewWorker?.model);
+    assert.equal(corruptNoArg.res.decision.failClosed, true);
+    assert.equal(corruptNoArg.res.decision.failClosedReason, "PROFILE_LOAD_FALLBACK_FAIL_CLOSED");
+
+    // 4) 단독 서브프로세스 --require-explicit-project + minimal-3bot 누락 시 stderr 경고 및 Fail-Closed 확인
+    const proc = spawnSync(
+      process.execPath,
+      [
+        path.join(standaloneMinMissingDir, "triage-router.mjs"),
+        "--require-explicit-project",
+        "--compact",
+        "--state",
+        JSON.stringify({ project: "minimal-3bot", event: "pr_opened", files: ["README.md"] }),
+      ],
+      { encoding: "utf8", env: { ...process.env, JEV_BIN: "/nonexistent/jev" } }
+    );
+    assert.equal(proc.status, 0, `stderr=${proc.stderr}`);
+    assert.match(proc.stderr, /경고:.*minimal-3bot/, "서브프로세스 stderr 경고 필수");
+    const out = JSON.parse(proc.stdout.trim());
+    assert.equal(out.ok, true);
+    assert.equal(out.profile, "minimal-3bot");
+    assert.equal(out.profileLoadDegraded, true);
+    assert.equal(out.decision.action, "DISPATCH_ISOLATED_WORKER");
+    assert.equal(out.decision.failClosed, true);
+    assert.equal(out.decision.failClosedReason, "PROFILE_LOAD_FALLBACK_FAIL_CLOSED");
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
   }
 });
