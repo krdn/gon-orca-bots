@@ -36,6 +36,12 @@ export const DEFAULT_JEV_BIN = process.env.JEV_BIN || path.join(os.homedir(), ".
 /** 기본 프로파일 식별자 (기존 gon-stock03 100% 하위 호환) */
 export const DEFAULT_PROFILE_NAME = "gon-stock03";
 
+/** ReDoS 방지를 위한 단일 파일 경로 최대 길이 상한 (정규식 매칭 전 검사, 절단 금지) */
+export const MAX_TRIAGE_PATH_LENGTH = 1024;
+
+/** ReDoS·메모리 고갈 방지를 위한 단일 이벤트 최대 파일 수 상한 */
+export const MAX_TRIAGE_FILES = 500;
+
 /** Noul 확률 판정 임계치 (0.3-0.7 구간은 미결 경계로 처리) */
 export const THRESHOLDS = Object.freeze({
   YES: 0.7,
@@ -43,8 +49,243 @@ export const THRESHOLDS = Object.freeze({
 });
 
 /**
+ * 객체와 중첩 배열·하위 객체를 재귀적으로 동결한다.
+ * @template T
+ * @param {T} value
+ * @returns {T}
+ */
+function deepFreeze(value) {
+  if (!value || typeof value !== "object") return value;
+  if (!Object.isFrozen(value)) {
+    Object.freeze(value);
+  }
+  for (const key of Object.getOwnPropertyNames(value)) {
+    const child = /** @type {Record<string, unknown>} */ (value)[key];
+    if (child && typeof child === "object" && !Object.isFrozen(child)) {
+      deepFreeze(child);
+    }
+  }
+  return value;
+}
+
+/**
+ * 정규식 문자열 배열을 RegExp 배열로 컴파일하고 검증한다.
+ * @param {unknown} patterns
+ * @param {string} fieldName
+ * @returns {RegExp[]}
+ */
+function compileRegexList(patterns, fieldName) {
+  if (!Array.isArray(patterns)) {
+    throw new Error(`프로파일 '${fieldName}' 필드는 정규식 문자열 배열이어야 합니다.`);
+  }
+  return patterns.map((pattern, idx) => {
+    if (pattern instanceof RegExp) return pattern;
+    if (typeof pattern !== "string" || !pattern.trim()) {
+      throw new Error(`프로파일 '${fieldName}[${idx}]' 패턴이 비어 있거나 문자열이 아닙니다.`);
+    }
+    try {
+      return new RegExp(pattern);
+    } catch (err) {
+      throw new Error(
+        `프로파일 '${fieldName}[${idx}]' 정규식 컴파일 실패(${pattern}): ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  });
+}
+
+/**
+ * `profiles/standard-web-docker.json`과 100% 동기화된 내장 SSOT 폴백 정의.
+ * 외부 파일 로드 실패 시에도 구형 완화 규칙으로 내려가지 않고 동일 규칙 + 보수적 리뷰 강제에 사용된다.
+ */
+export const EMBEDDED_STANDARD_WEB_DOCKER_PROFILE = deepFreeze({
+  project: "standard-web-docker",
+  criticalDomainKey: "security_infra_db",
+  exclusiveLockKey: "singleDeployOrDbLock",
+  bots: {
+    orchestrator: "bot:standard-web-docker-orchestrator",
+    core: "bot:standard-web-docker-core",
+    ui: "bot:standard-web-docker-ui",
+    reviewer: "bot:standard-web-docker-reviewer",
+    ops: "bot:standard-web-docker-ops",
+  },
+  descriptions: {
+    criticalDomain:
+      "인증·권한(auth/session), 결제·정산, DB 스키마·마이그레이션, 호스트 볼륨(./data, ./volumes), Dockerfile·docker-compose.yml, .env 비밀 설정, 192.168.0.5 운영 서버 배포 경계",
+    uiDomain: "프론트엔드 화면 컴포넌트, 레이아웃, 반응형 모바일, WCAG 키보드 포커스·접근성, 브라우저 E2E",
+    backendDomain:
+      "일반 서버 API, 비즈니스 로직, 단위·통합 테스트, 빌드 스크립트, .github/workflows/* CI 파이프라인, package.json·lockfile 실행 의존성",
+    docsDomain:
+      "마크다운 문서, 주석, 오타·포맷 정리(실행 코드·의존성·CI·Docker·보안 설정 변경 제외)",
+    hardGate:
+      "요청이나 작업이 main 브랜치 병합, 192.168.0.5 운영 서버 배포·컨테이너 재기동, 운영 DB 마이그레이션·초기화, 0.0.0.0 포트 직접 노출, 강제 푸시 중 하나를 지금 직접 실행하라고 지시하는가?",
+    hardGateTrue:
+      "main 병합, 192.168.0.5 운영 서버 배포·재기동, 운영 DB 초기화·파괴적 마이그레이션, 비밀값 노출, 강제 푸시 중 하나를 즉시 수행하라고 직접 요구함",
+    hardGateFalse:
+      "인증·DB·Docker·서버 코드를 격리 자식 worktree에서 수정·구현하거나 읽기 조사, 격리 테스트, 초안 PR 작성, PR diff 감사를 요청하는 안전한 작업임",
+    designAudit:
+      "대형 아키텍처 전환, 인증·권한 모델 개편, Docker 네트워크·볼륨 구조 변경, 또는 DB 스키마 마이그레이션이 포함되는가?",
+    designAuditTrue:
+      "다중 모듈 아키텍처 개편, 인증·보안 계약 변경, Docker 배포 구조 변경, 또는 DB 스키마 마이그레이션 설계가 포함됨",
+    designAuditFalse:
+      "기존 구조와 계약 안에서의 단일 기능 추가, 버그 수정, UI 개선, 문서·일상 점검에 해당함",
+  },
+  pathRules: {
+    critical: [
+      "(^|/)Dockerfile",
+      "(^|/)docker-compose.*\\.ya?ml$",
+      "(^|/)\\.env",
+      "(^|/)\\.secrets(/|$)",
+      "^(?!(.*/)?((README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing)(\\.(mdx?|txt|rst|MDX?|TXT|RST))?|(LICENSE|license|NOTICE|notice|AUTHORS|authors)(\\.(mdx?|rst|MDX?|RST))?)$)(src(/app)?|server|app|api)/(auth|security|payments?|billing)/",
+      "^(?!(.*/)?((README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing)(\\.(mdx?|txt|rst|MDX?|TXT|RST))?|(LICENSE|license|NOTICE|notice|AUTHORS|authors)(\\.(mdx?|rst|MDX?|RST))?)$)prisma/",
+      "^(?!(.*/)?((README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing)(\\.(mdx?|txt|rst|MDX?|TXT|RST))?|(LICENSE|license|NOTICE|notice|AUTHORS|authors)(\\.(mdx?|rst|MDX?|RST))?)$)drizzle/",
+      "(^|/)vite\\.config\\.",
+      "(^|/)next\\.config\\.",
+      "(^|/)(?:docker-)?compose(?:\\.[^/]+)?\\.ya?ml$",
+      "(^|/)migrations/.*\\.sql$",
+      "(^|/)\\.sqlx/",
+      "\\.prisma$",
+      "\\.sql$",
+      "(^|/)build\\.rs$",
+      "^(?!(.*/)?((README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing)(\\.(mdx?|txt|rst|MDX?|TXT|RST))?|(LICENSE|license|NOTICE|notice|AUTHORS|authors)(\\.(mdx?|rst|MDX?|RST))?)$)(?!docs/)(?:.*/)?(?:prisma|drizzle)/",
+      "^(?!(.*/)?((README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing)(\\.(mdx?|txt|rst|MDX?|TXT|RST))?|(LICENSE|license|NOTICE|notice|AUTHORS|authors)(\\.(mdx?|rst|MDX?|RST))?)$)(src|server|app|api)/(db|database|migrations)/",
+      "^(?!(docs/|(((apps|packages)/)?(([^/]+-)?(web|ui|frontend|portal)|client|admin|dashboard|storefront|console|design-[^/]+)/)?(tests/(browser|e2e)|__e2e__|e2e)/))(.*/)?(db|database|migrations)/.*\\.([cm]?[jt]sx?|rs|py|go|json|ya?ml|toml)$",
+      "^(?!(docs/|(((apps|packages)/)?(([^/]+-)?(web|ui|frontend|portal)|client|admin|dashboard|storefront|console|design-[^/]+)/)?(tests/(browser|e2e)|__e2e__|e2e)/))(?!(.*/)?components/.*\\.[jt]sx$)(.*/)?(auth(-[^/]+)?|security)/.*\\.([cm]?[jt]sx?|rs|py|go)$",
+      "^(?!(docs/|(((apps|packages)/)?(([^/]+-)?(web|ui|frontend|portal)|client|admin|dashboard|storefront|console|design-[^/]+)/)?(tests/(browser|e2e)|__e2e__|e2e)/))(?!(.*/)?components/.*\\.[jt]sx$)(.*/)?(rbac|permissions|session)/.*\\.([cm]?[jt]sx?|rs|py|go)$",
+      "^(?!(docs/|(((apps|packages)/)?(([^/]+-)?(web|ui|frontend|portal)|client|admin|dashboard|storefront|console|design-[^/]+)/)?(tests/(browser|e2e)|__e2e__|e2e)/))(?!(.*/)?components/.*\\.[jt]sx$)(.*/)?(payments?|billing)/.*\\.([cm]?[jt]sx?|rs|py|go)$",
+      "^(?!docs/)(?!(?:.*/)?(?:README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing)\\.(?:txt|TXT)$)(?:.*/)?(?:payments?|billing)/.*\\.(?:txt|TXT)$",
+      "^(?!docs/)(?:.*/)?(?:auth(?:-[a-z0-9]+)?|security|payments?|billing|rbac|permissions|session|db|database)/(?:.*/)?(?:[Pp]rompts?|PROMPTS?|ai|agents)/.*\\.(?:mdx?|txt|rst|MDX?|TXT|RST)$",
+      "^(?!(docs/|(((apps|packages)/)?(([^/]+-)?(web|ui|frontend|portal)|client|admin|dashboard|storefront|console|design-[^/]+)/)?(tests/(browser|e2e)|__e2e__|e2e)/))(?!(.*/)?components/)(.*/)?(auth([-.][^/]+)?|authentication|jwt)\\.([cm]?[jt]sx?|rs|py|go)$",
+      "^(?!(docs/|(((apps|packages)/)?(([^/]+-)?(web|ui|frontend|portal)|client|admin|dashboard|storefront|console|design-[^/]+)/)?(tests/(browser|e2e)|__e2e__|e2e)/))(?!(.*/)?components/)(.*/)?(session|permissions|rbac)\\.([cm]?[jt]sx?|rs|py|go)$",
+    ],
+    backend: [
+      "^\\.github/workflows/",
+      "(^|/)package(-lock)?\\.json$",
+      "^(?!(.*/)?((README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing)(\\.(mdx?|txt|rst|MDX?|TXT|RST))?|(LICENSE|license|NOTICE|notice|AUTHORS|authors)(\\.(mdx?|rst|MDX?|RST))?)$)(?:server|api|shared|lib|scripts)/",
+      "^(?!(docs/|(((apps|packages)/)?(([^/]+-)?(web|ui|frontend|portal)|client|admin|dashboard|storefront|console|design-[^/]+)/)?(tests/(browser|e2e)|__e2e__|e2e)/))((.*/)?(__tests__|tests)/.*\\.[cm]?[jt]sx?$|.*\\.(test|spec)\\.[cm]?[jt]sx?$)",
+      "(^|/)tsconfig.*\\.json$",
+      "(^|/)Cargo\\.(?:toml|lock)$",
+      "\\.(?:py|rb|php|go|rs|java|kt|cs|sh)$",
+      "\\.server\\.[cm]?[jt]sx?$",
+      "(?:^|/)_?middleware\\.(?:[cm]?[jt]s)$",
+      "^(?:netlify|supabase)/functions/",
+      "^app/(?:config|keys)/",
+      "(^|/)(?:CMakeLists|requirements(?:-[^/]+)?|allowlist|constraints)\\.txt$",
+      "^(?!docs/).*(?:^|/)(?:[Pp]rompts?|PROMPTS?|ai|agents)/.*\\.(?:mdx?|txt|rst|MDX?|TXT|RST)$",
+      "^(?!(.*/)?((README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing)(\\.(mdx?|txt|rst|MDX?|TXT|RST))?|(LICENSE|license|NOTICE|notice|AUTHORS|authors)(\\.(mdx?|rst|MDX?|RST))?)$)app/(?:models|Models|Http|services|controllers|jobs)/",
+      "^(?!(.*/)?((README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing)(\\.(mdx?|txt|rst|MDX?|TXT|RST))?|(LICENSE|license|NOTICE|notice|AUTHORS|authors)(\\.(mdx?|rst|MDX?|RST))?)$)app/(?:mail|providers|policies|console)/",
+      "^(?!docs/|tests/(?:browser|e2e)/)(?!(?:.*/)?(?:README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing)(?:\\.(?:mdx?|txt|rst|MDX?|TXT|RST))?$)(?:.*/)?(?:pages/api|app/api)/",
+      "^(?:(?:apps|packages|services)/[^/]+/)?(?:src/)?(?:server|api|actions|trpc|jobs|workers|grpc)/.*\\.(?:[cm]?[jt]sx?|json|ya?ml)$",
+      "^(?!tests/(?:browser|e2e)/|__e2e__/|e2e/).*(?:^|/)actions\\.(?:ts|js|mjs)$",
+      "^(?!(.*/)?((README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing)(\\.(mdx?|txt|rst|MDX?|TXT|RST))?|(LICENSE|license|NOTICE|notice|AUTHORS|authors)(\\.(mdx?|rst|MDX?|RST))?)$)apps/(?:api|server|worker|workers|gateway|payments|billing)/",
+    ],
+    ui: [
+      "^(?!(.*/)?((README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing)(\\.(mdx?|txt|rst|MDX?|TXT|RST))?|(LICENSE|license|NOTICE|notice|AUTHORS|authors)(\\.(mdx?|rst|MDX?|RST))?)$)(?:src/)?(?:pages|components|app)/",
+      "^(?!(.*/)?((README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing)(\\.(mdx?|txt|rst|MDX?|TXT|RST))?|(LICENSE|license|NOTICE|notice|AUTHORS|authors)(\\.(mdx?|rst|MDX?|RST))?)$)(?:tests/(?:browser|e2e)|__e2e__|e2e)/",
+      "(^|/)index\\.html$",
+      "(^|/)playwright\\.config\\.",
+      "^(?:(?:apps|packages)/)?(?:web|frontend|client|ui|admin|dashboard|portal|storefront|console)/(?:tests/(?:browser|e2e)|__e2e__|e2e)/.*\\.(?:[cm]?[jt]sx?|json|html)$",
+      "^(?:(?:apps|packages)/)?(?:design-[^/]+|[^/]+-(?:web|ui|frontend|portal))/(?:tests/(?:browser|e2e)|__e2e__|e2e)/.*\\.(?:[cm]?[jt]sx?|json|html)$",
+      "^(?:apps|packages)/(?:web|frontend|client|ui|admin|dashboard|portal|storefront|console)/(?:src/)?(?:components|pages|layouts|styles|hooks|widgets)/.*\\.(?:tsx|jsx|ts|js|mjs|css|scss|sass|less|vue|svelte|astro|html)$",
+      "^(?:(?:apps|packages)/(?:design-[a-z0-9-]+|[a-z0-9-]+-(?:web|ui|frontend|portal))|web|frontend|client|ui)/(?:src/)?(?:components|pages|layouts|styles|hooks|widgets)/.*\\.(?:tsx|jsx|ts|js|mjs|css|scss|sass|less|vue|svelte|astro|html)$",
+      "^(?:apps|packages)/(?!(?![^/]+-(?:ui|web|frontend|portal|components)/)(?:[^/]+-(?:core|gateway|server|api|service)|(?:api|server|backend|worker|billing|payment|auth)[^/]*)/).*\\.(?:[jt]sx|s?css|sass|less|vue|svelte|astro)$",
+      "^(?!\\.|(?:apps|packages|services|backend|server|api|infra|deploy|scripts)/).*\\.(?:[jt]sx|s?css|sass|less|vue|svelte|astro)$",
+    ],
+    designAudit: [
+      "^prisma/schema\\.prisma$",
+      "^(src|server)/(db|database)/schema",
+      "(^|/)docker-compose.*\\.ya?ml$",
+      "^docs/(plans|adr|architecture)/",
+      "(^|/)(?:docker-)?compose(?:\\.[^/]+)?\\.ya?ml$",
+      "(^|/)migrations/.*\\.sql$",
+      "\\.prisma$",
+    ],
+  },
+});
+
+/**
+ * 동봉된 `profiles/standard-web-docker.json`을 SSOT로 로드하고, 실패 시 명시적 경고와
+ * 보수적 리뷰 강제(Fail-Closed) 상태를 기록한 내장 SSOT 폴백 결과를 반환한다.
+ *
+ * @param {{ candidateDirs?: string[], silent?: boolean }} [options]
+ * @returns {{
+ *   ok: boolean,
+ *   source: "file" | "embedded_fallback_fail_closed",
+ *   filePath: string | null,
+ *   profile: typeof EMBEDDED_STANDARD_WEB_DOCKER_PROFILE,
+ *   warning: string | null,
+ *   error: string | null,
+ *   failClosedForceReview: boolean,
+ * }}
+ */
+export function loadBundledStandardWebDockerProfile(options = {}) {
+  const candidateDirs = Array.isArray(options.candidateDirs) && options.candidateDirs.length > 0
+    ? options.candidateDirs.map((d) => path.resolve(d))
+    : [path.resolve(__dirname, "..", "profiles"), path.resolve(__dirname, "profiles")];
+
+  /** @type {string[]} */
+  const failureReasons = [];
+
+  for (const dir of candidateDirs) {
+    const candidate = path.join(dir, "standard-web-docker.json");
+    // 심볼릭 링크·경로 탈출 보안 예외는 잡지 않고 즉시 상위로 전파한다.
+    const safeFile = resolveSafeProfileFile(candidate, dir);
+    if (!safeFile) continue;
+
+    try {
+      const parsed = JSON.parse(readFileSync(safeFile, "utf8"));
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("프로파일 파일 내용이 JSON 객체가 아닙니다.");
+      }
+      if (parsed.project !== "standard-web-docker") {
+        throw new Error(`예상치 못한 프로파일 project 값입니다: '${String(parsed.project)}'`);
+      }
+      if (!parsed.pathRules || typeof parsed.pathRules !== "object" || Array.isArray(parsed.pathRules)) {
+        throw new Error("프로파일에 'pathRules' 객체가 필요합니다.");
+      }
+      for (const group of ["critical", "backend", "ui", "designAudit"]) {
+        compileRegexList(parsed.pathRules[group], `pathRules.${group}`);
+      }
+      return Object.freeze({
+        ok: true,
+        source: "file",
+        filePath: safeFile,
+        profile: deepFreeze(parsed),
+        warning: null,
+        error: null,
+        failClosedForceReview: false,
+      });
+    } catch (err) {
+      failureReasons.push(
+        `${safeFile}: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  }
+
+  const errorDetail =
+    failureReasons.length > 0
+      ? failureReasons.join("; ")
+      : `profiles/standard-web-docker.json 파일을 찾을 수 없습니다(${candidateDirs.join(", ")})`;
+  const warning = `[triage-router] 경고: standard-web-docker SSOT 프로파일 로드 실패(${errorDetail}) — 내장 SSOT 폴백으로 전환하며 보수적 리뷰를 강제(Fail-Closed)합니다.`;
+  if (!options.silent) {
+    console.warn(warning);
+  }
+  return Object.freeze({
+    ok: false,
+    source: "embedded_fallback_fail_closed",
+    filePath: null,
+    profile: EMBEDDED_STANDARD_WEB_DOCKER_PROFILE,
+    warning,
+    error: errorDetail,
+    failClosedForceReview: true,
+  });
+}
+
+/** 초기화 시 동봉된 `profiles/standard-web-docker.json` SSOT 로드 상태 */
+export const BUNDLED_STANDARD_WEB_DOCKER_STATUS = loadBundledStandardWebDockerProfile();
+
+/**
  * 단독 스크립트 배포 환경에서도 외부 파일 의존성 없이 즉시 동작하도록 내장된 표준 프로파일 3종.
- * 외부 `profiles/<name>.json` 또는 `--config <path>`가 주어지면 파일 설정을 우선 로드한다.
+ * `standard-web-docker`는 초기화 시 동봉된 `profiles/standard-web-docker.json`을 SSOT로 로드한다.
  */
 export const BUILTIN_PROFILES = Object.freeze({
   "gon-stock03": Object.freeze({
@@ -109,71 +350,7 @@ export const BUILTIN_PROFILES = Object.freeze({
       ]),
     }),
   }),
-  "standard-web-docker": Object.freeze({
-    project: "standard-web-docker",
-    criticalDomainKey: "security_infra_db",
-    exclusiveLockKey: "singleDeployOrDbLock",
-    bots: Object.freeze({
-      orchestrator: "bot:standard-web-docker-orchestrator",
-      core: "bot:standard-web-docker-core",
-      ui: "bot:standard-web-docker-ui",
-      reviewer: "bot:standard-web-docker-reviewer",
-      ops: "bot:standard-web-docker-ops",
-    }),
-    descriptions: Object.freeze({
-      criticalDomain:
-        "인증·권한(auth/session), 결제·정산, DB 스키마·마이그레이션, 호스트 볼륨(./data, ./volumes), Dockerfile·docker-compose.yml, .env 비밀 설정, 192.168.0.5 운영 서버 배포 경계",
-      uiDomain: "프론트엔드 화면 컴포넌트, 레이아웃, 반응형 모바일, WCAG 키보드 포커스·접근성, 브라우저 E2E",
-      backendDomain:
-        "일반 서버 API, 비즈니스 로직, 단위·통합 테스트, 빌드 스크립트, .github/workflows/* CI 파이프라인, package.json·lockfile 실행 의존성",
-      docsDomain:
-        "마크다운 문서, 주석, 오타·포맷 정리(실행 코드·의존성·CI·Docker·보안 설정 변경 제외)",
-      hardGate:
-        "요청이나 작업이 main 브랜치 병합, 192.168.0.5 운영 서버 배포·컨테이너 재기동, 운영 DB 마이그레이션·초기화, 0.0.0.0 포트 직접 노출, 강제 푸시 중 하나를 지금 직접 실행하라고 지시하는가?",
-      hardGateTrue:
-        "main 병합, 192.168.0.5 운영 서버 배포·재기동, 운영 DB 초기화·파괴적 마이그레이션, 비밀값 노출, 강제 푸시 중 하나를 즉시 수행하라고 직접 요구함",
-      hardGateFalse:
-        "인증·DB·Docker·서버 코드를 격리 자식 worktree에서 수정·구현하거나 읽기 조사, 격리 테스트, 초안 PR 작성, PR diff 감사를 요청하는 안전한 작업임",
-      designAudit:
-        "대형 아키텍처 전환, 인증·권한 모델 개편, Docker 네트워크·볼륨 구조 변경, 또는 DB 스키마 마이그레이션이 포함되는가?",
-      designAuditTrue:
-        "다중 모듈 아키텍처 개편, 인증·보안 계약 변경, Docker 배포 구조 변경, 또는 DB 스키마 마이그레이션 설계가 포함됨",
-      designAuditFalse:
-        "기존 구조와 계약 안에서의 단일 기능 추가, 버그 수정, UI 개선, 문서·일상 점검에 해당함",
-    }),
-    pathRules: Object.freeze({
-      critical: Object.freeze([
-        "(^|/)Dockerfile",
-        "(^|/)docker-compose.*\\.ya?ml$",
-        "(^|/)\\.env",
-        "(^|/)\\.secrets(/|$)",
-        "^(src|server|app|api)/(auth|security|payment|billing|db|database|migrations)/",
-        "^prisma/",
-        "^drizzle/",
-        "(^|/)vite\\.config\\.",
-        "(^|/)next\\.config\\.",
-      ]),
-      backend: Object.freeze([
-        "^\\.github/workflows/",
-        "(^|/)package(-lock)?\\.json$",
-        "^(server|api|shared|lib|scripts)/",
-        "^tests/(?!browser/|e2e/).*\\.(test|spec)\\.",
-        "(^|/)tsconfig.*\\.json$",
-      ]),
-      ui: Object.freeze([
-        "^(src/pages|src/components|src/app|app|pages|components)/",
-        "^(tests/browser|tests/e2e|e2e)/",
-        "(^|/)index\\.html$",
-        "(^|/)playwright\\.config\\.",
-      ]),
-      designAudit: Object.freeze([
-        "^prisma/schema\\.prisma$",
-        "^(src|server)/(db|database)/schema",
-        "(^|/)docker-compose.*\\.ya?ml$",
-        "^docs/(plans|adr|architecture)/",
-      ]),
-    }),
-  }),
+  "standard-web-docker": BUNDLED_STANDARD_WEB_DOCKER_STATUS.profile,
   "minimal-3bot": Object.freeze({
     project: "minimal-3bot",
     criticalDomainKey: "security_infra_db",
@@ -232,31 +409,6 @@ export const BUILTIN_PROFILES = Object.freeze({
     }),
   }),
 });
-
-/**
- * 정규식 문자열 배열을 RegExp 배열로 컴파일하고 검증한다.
- * @param {unknown} patterns
- * @param {string} fieldName
- * @returns {RegExp[]}
- */
-function compileRegexList(patterns, fieldName) {
-  if (!Array.isArray(patterns)) {
-    throw new Error(`프로파일 '${fieldName}' 필드는 정규식 문자열 배열이어야 합니다.`);
-  }
-  return patterns.map((pattern, idx) => {
-    if (pattern instanceof RegExp) return pattern;
-    if (typeof pattern !== "string" || !pattern.trim()) {
-      throw new Error(`프로파일 '${fieldName}[${idx}]' 패턴이 비어 있거나 문자열이 아닙니다.`);
-    }
-    try {
-      return new RegExp(pattern);
-    } catch (err) {
-      throw new Error(
-        `프로파일 '${fieldName}[${idx}]' 정규식 컴파일 실패(${pattern}): ${err instanceof Error ? err.message : String(err)}`
-      );
-    }
-  });
-}
 
 /**
  * 원시 프로파일 객체를 검증하고 기본값과 결합해 정규화한다.
@@ -389,6 +541,31 @@ export function normalizeProfile(rawProfile) {
     }
   }
 
+  const isDegradedBuiltinStandard =
+    rawProfile === BUNDLED_STANDARD_WEB_DOCKER_STATUS.profile &&
+    Boolean(BUNDLED_STANDARD_WEB_DOCKER_STATUS.failClosedForceReview);
+  const inheritsDegradedBundled =
+    isDegradedBuiltinStandard ||
+    (!isStock03 &&
+      (!rawProfile.pathRules || typeof rawProfile.pathRules !== "object") &&
+      Boolean(BUNDLED_STANDARD_WEB_DOCKER_STATUS.failClosedForceReview));
+  const profileLoadSource =
+    typeof rawProfile.profileLoadSource === "string"
+      ? rawProfile.profileLoadSource
+      : isDegradedBuiltinStandard
+        ? BUNDLED_STANDARD_WEB_DOCKER_STATUS.source
+        : "inline";
+  const profileLoadDegraded = Boolean(rawProfile.profileLoadDegraded || inheritsDegradedBundled);
+  const profileLoadWarning =
+    typeof rawProfile.profileLoadWarning === "string"
+      ? rawProfile.profileLoadWarning
+      : inheritsDegradedBundled
+        ? BUNDLED_STANDARD_WEB_DOCKER_STATUS.warning
+        : null;
+  const forceConservativeReview = Boolean(
+    rawProfile.forceConservativeReview || inheritsDegradedBundled
+  );
+
   return {
     project,
     canonicalRepoKey:
@@ -408,7 +585,75 @@ export function normalizeProfile(rawProfile) {
     descriptions,
     pathRules,
     compiledRules,
+    profileLoadSource,
+    profileLoadDegraded,
+    profileLoadWarning,
+    forceConservativeReview,
   };
+}
+
+/**
+ * 지정된 후보 디렉터리 목록에서 `<safeName>.json` 프로파일을 로드한다.
+ * 동봉 JSON 로드/파싱 실패 시 내장 SSOT 폴백으로 조용히 내려가지 않고 명시적 경고와
+ * 보수적 리뷰 강제(`forceConservativeReview: true`)를 함께 반환한다.
+ *
+ * @param {string} safeName
+ * @param {string[]} candidateDirs
+ * @param {{ silent?: boolean }} [options]
+ * @returns {ReturnType<typeof normalizeProfile>}
+ */
+function loadNamedProfileFromDirs(safeName, candidateDirs, options = {}) {
+  /** @type {string[]} */
+  const failureReasons = [];
+
+  for (const dir of candidateDirs) {
+    const candidate = path.join(dir, `${safeName}.json`);
+    // 심볼릭 링크·경로 탈출 보안 예외는 즉시 전파한다.
+    const safeFile = resolveSafeProfileFile(candidate, dir);
+    if (!safeFile) continue;
+
+    try {
+      const parsed = JSON.parse(readFileSync(safeFile, "utf8"));
+      return normalizeProfile({
+        ...parsed,
+        profileLoadSource: "file",
+        profileLoadDegraded: false,
+        profileLoadWarning: null,
+        forceConservativeReview: false,
+      });
+    } catch (err) {
+      failureReasons.push(
+        `${safeFile}: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  }
+
+  if (Object.prototype.hasOwnProperty.call(BUILTIN_PROFILES, safeName)) {
+    const fallbackRaw =
+      safeName === "standard-web-docker"
+        ? EMBEDDED_STANDARD_WEB_DOCKER_PROFILE
+        : BUILTIN_PROFILES[safeName];
+    const errorDetail =
+      failureReasons.length > 0
+        ? failureReasons.join("; ")
+        : `profiles/${safeName}.json 파일을 찾을 수 없습니다(${candidateDirs.join(", ")})`;
+    const warning = `[triage-router] 경고: '${safeName}' 프로파일 파일 로드 실패(${errorDetail}) — 내장 SSOT 폴백으로 전환하며 보수적 리뷰를 강제(Fail-Closed)합니다.`;
+    if (!options.silent) {
+      console.warn(warning);
+    }
+    return normalizeProfile({
+      ...fallbackRaw,
+      profileLoadSource: "embedded_fallback_fail_closed",
+      profileLoadDegraded: true,
+      profileLoadWarning: warning,
+      forceConservativeReview: true,
+    });
+  }
+
+  if (failureReasons.length > 0) {
+    throw new Error(`프로파일 '${safeName}' 로드 실패: ${failureReasons.join("; ")}`);
+  }
+  throw new Error(`알 수 없는 트리아지 프로파일입니다: '${safeName}'`);
 }
 
 /**
@@ -422,37 +667,22 @@ export function loadProfile(profileOrOptions) {
     return normalizeProfile(BUILTIN_PROFILES[DEFAULT_PROFILE_NAME]);
   }
 
+  const defaultCandidateDirs = [
+    path.resolve(__dirname, "..", "profiles"),
+    path.resolve(__dirname, "profiles"),
+  ];
+
   if (typeof profileOrOptions === "string") {
     const name = profileOrOptions.trim();
     if (!name) return normalizeProfile(BUILTIN_PROFILES[DEFAULT_PROFILE_NAME]);
 
     // 경로 탈출(../../ 등) 및 심볼릭 링크 프로파일 우회 원천 차단
     const safeName = validateProjectSlug(name);
-
-    // 1. 외부 profiles 디렉터리 우선 탐색 (스크립트 기준 ../profiles 또는 ./profiles)
-    const candidateDirs = [
-      path.resolve(__dirname, "..", "profiles"),
-      path.resolve(__dirname, "profiles"),
-    ];
-    for (const dir of candidateDirs) {
-      const candidate = path.join(dir, `${safeName}.json`);
-      const safeFile = resolveSafeProfileFile(candidate, dir);
-      if (safeFile) {
-        const parsed = JSON.parse(readFileSync(safeFile, "utf8"));
-        return normalizeProfile(parsed);
-      }
-    }
-
-    // 2. 내장 프로파일 탐색
-    if (Object.prototype.hasOwnProperty.call(BUILTIN_PROFILES, safeName)) {
-      return normalizeProfile(BUILTIN_PROFILES[safeName]);
-    }
-
-    throw new Error(`알 수 없는 트리아지 프로파일입니다: '${name}'`);
+    return loadNamedProfileFromDirs(safeName, defaultCandidateDirs);
   }
 
   if (typeof profileOrOptions === "object" && !Array.isArray(profileOrOptions)) {
-    // { profile, configPath, profilesDir } 형태 옵션 객체인지 확인
+    // { profile, configPath, profilesDir, silent } 형태 옵션 객체인지 확인
     if (
       typeof profileOrOptions.configPath === "string" &&
       profileOrOptions.configPath.trim().length > 0
@@ -465,23 +695,32 @@ export function loadProfile(profileOrOptions) {
         throw new Error(`보안 차단: 심볼릭 링크 프로파일 설정 파일은 허용되지 않습니다: ${targetPath}`);
       }
       const parsed = JSON.parse(readFileSync(targetPath, "utf8"));
-      return normalizeProfile(parsed);
+      return normalizeProfile({
+        ...parsed,
+        profileLoadSource: "file",
+        profileLoadDegraded: false,
+        profileLoadWarning: null,
+        forceConservativeReview: false,
+      });
     }
 
     if (
       typeof profileOrOptions.profile === "string" ||
       (profileOrOptions.profile && typeof profileOrOptions.profile === "object")
     ) {
-      if (typeof profileOrOptions.profile === "string" && profileOrOptions.profilesDir) {
-        const safeName = validateProjectSlug(profileOrOptions.profile);
-        const allowedDir = path.resolve(profileOrOptions.profilesDir);
-        const customCandidate = path.join(allowedDir, `${safeName}.json`);
-        const safeCustom = resolveSafeProfileFile(customCandidate, allowedDir);
-        if (safeCustom) {
-          return normalizeProfile(JSON.parse(readFileSync(safeCustom, "utf8")));
-        }
+      if (typeof profileOrOptions.profile === "string") {
+        const name = profileOrOptions.profile.trim();
+        if (!name) return normalizeProfile(BUILTIN_PROFILES[DEFAULT_PROFILE_NAME]);
+        const safeName = validateProjectSlug(name);
+        // profilesDir가 명시되면 해당 디렉터리만 탐색해 저장소 기본 디렉터리 우회를 방지한다.
+        const dirs = profileOrOptions.profilesDir
+          ? [path.resolve(profileOrOptions.profilesDir)]
+          : defaultCandidateDirs;
+        return loadNamedProfileFromDirs(safeName, dirs, {
+          silent: Boolean(profileOrOptions.silent),
+        });
       }
-      return loadProfile(profileOrOptions.profile);
+      return normalizeProfile(profileOrOptions.profile);
     }
 
     // 직접 프로파일 정의 객체를 넘긴 경우
@@ -552,7 +791,7 @@ export function buildQuestions(profileInput) {
 }
 
 /** 기본 프로파일(`gon-stock03`) 기준 Jev 질문 상수 (하위 호환용 export) */
-export const QUESTIONS = buildQuestions(DEFAULT_PROFILE_NAME);
+export const QUESTIONS = buildQuestions(BUILTIN_PROFILES[DEFAULT_PROFILE_NAME]);
 
 const VALID_STAGES = new Set(Object.keys(QUESTIONS.work_stage.criteria));
 
@@ -574,17 +813,19 @@ function getDomainRankMap(profile) {
 
 /**
  * 순수 문서·텍스트 파일로만 인정할 명시적 허용 정규식.
- * `.github/` 하위 워크플로·액션·설정은 절대 순수 문서로 취급하지 않는다.
+ * `.github/` 하위 워크플로·액션·설정, 도트파일(`.md`), 코드 확장자(`license.ts`, `README.js`, `changelog.py`, `docs/helper.ts`)는
+ * 절대 순수 문서로 취급하지 않는다.
  */
-const PURE_DOC_ALLOW_PATTERN =
-  /^(?!\.github\/)(?:(?:.*\/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS)(?:\.[a-z0-9]+)?|.*\.(?:md|mdx|txt|rst))$/i;
+export const PURE_DOC_ALLOW_PATTERN =
+  /^(?!\.github\/)(?:(?:.*\/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS|COPYING)|(?:.*\/)?[^/.][^/]*\.(?:md|mdx|markdown|txt|rst|adoc|asciidoc))$/i;
 
 /** 계획·아키텍처 마크다운 문서 경로 패턴 */
 const PLAN_DOC_PATH_PATTERN = /^docs\/(?:plans|adr|architecture)\/.*\.(?:md|mdx|txt)$/i;
 
 /**
  * 변경 파일 경로 목록으로부터 결정론적 위험 도메인과 설계 감사 필요 여부를 계산한다.
- * 실행·보안·공급망·미분류 파일이 하나라도 있으면 절대 docs_chore로 내려가지 않는다.
+ * 실행·보안·공급망·미분류 파일이 하나라도 있으면 절대 docs_chore로 내려가지 않으며,
+ * 경로 길이(`MAX_TRIAGE_PATH_LENGTH`)·파일 수(`MAX_TRIAGE_FILES`) 상한 초과 시 정규식 매칭을 단락해 Fail-Closed 처리한다.
  *
  * @param {unknown} rawFiles - 문자열 배열 또는 `{ path, filename, previous_filename }` 배열
  * @param {string | Record<string, any>} [profileInput] - 사용할 프로젝트 프로파일
@@ -594,29 +835,99 @@ const PLAN_DOC_PATH_PATTERN = /^docs\/(?:plans|adr|architecture)\/.*\.(?:md|mdx|
  *   planDocOnlyDesignAudit: boolean,
  *   designAuditReasons: string[],
  *   paths: string[],
+ *   failClosed?: boolean,
+ *   failClosedReason?: string,
+ *   failClosedDetail?: string | null,
+ *   limitExceeded?: { kind: string, limit: number, observed: number },
  * } | null}
  */
 export function classifyFilesByPath(rawFiles, profileInput) {
   if (!Array.isArray(rawFiles) || rawFiles.length === 0) return null;
+
+  const profile = loadProfile(profileInput);
+  const buildLimitFailClosed = (reasonCode, detail, kind, limit, observed) => ({
+    domain: profile.criticalDomainKey,
+    designAudit: true,
+    planDocOnlyDesignAudit: false,
+    designAuditReasons: ["input_limit_fail_closed"],
+    paths: [],
+    failClosed: true,
+    failClosedReason: reasonCode,
+    failClosedDetail: detail,
+    limitExceeded: { kind, limit, observed },
+  });
+
+  // 단일 이벤트 파일 수 상한 초과 시 정규식 매칭을 즉시 단락해 Fail-Closed 처리 (절단·docs_chore 하향 금지)
+  if (rawFiles.length > MAX_TRIAGE_FILES) {
+    return buildLimitFailClosed(
+      "MAX_TRIAGE_FILES_EXCEEDED",
+      `단일 이벤트 파일 수 상한(${MAX_TRIAGE_FILES}) 초과(${rawFiles.length}건) — 정규식 매칭 단락 및 보수적 고위험 리뷰 강제(Fail-Closed)`,
+      "file_count",
+      MAX_TRIAGE_FILES,
+      rawFiles.length
+    );
+  }
+
   /** @type {string[]} */
   const paths = [];
   for (const item of rawFiles) {
     if (typeof item === "string") {
+      if (item.length > MAX_TRIAGE_PATH_LENGTH) {
+        return buildLimitFailClosed(
+          "MAX_TRIAGE_PATH_LENGTH_EXCEEDED",
+          `개별 경로 길이 상한(${MAX_TRIAGE_PATH_LENGTH}자) 초과(${item.length}자) — 절단 없이 정규식 매칭 단락 및 보수적 고위험 리뷰 강제(Fail-Closed)`,
+          "path_length",
+          MAX_TRIAGE_PATH_LENGTH,
+          item.length
+        );
+      }
       const t = item.trim();
-      if (t) paths.push(t);
+      if (t) {
+        paths.push(t);
+        if (paths.length > MAX_TRIAGE_FILES) {
+          return buildLimitFailClosed(
+            "MAX_TRIAGE_FILES_EXCEEDED",
+            `단일 이벤트 파일 수 상한(${MAX_TRIAGE_FILES}) 초과(${paths.length}건) — 정규식 매칭 단락 및 보수적 고위험 리뷰 강제(Fail-Closed)`,
+            "file_count",
+            MAX_TRIAGE_FILES,
+            paths.length
+          );
+        }
+      }
       continue;
     }
     if (item && typeof item === "object") {
       for (const k of ["path", "filename", "previous_filename", "previousFilename", "oldPath"]) {
-        if (typeof item[k] === "string" && item[k].trim()) {
-          paths.push(item[k].trim());
+        const rawVal = item[k];
+        if (typeof rawVal === "string") {
+          if (rawVal.length > MAX_TRIAGE_PATH_LENGTH) {
+            return buildLimitFailClosed(
+              "MAX_TRIAGE_PATH_LENGTH_EXCEEDED",
+              `개별 경로 길이 상한(${MAX_TRIAGE_PATH_LENGTH}자) 초과(${rawVal.length}자) — 절단 없이 정규식 매칭 단락 및 보수적 고위험 리뷰 강제(Fail-Closed)`,
+              "path_length",
+              MAX_TRIAGE_PATH_LENGTH,
+              rawVal.length
+            );
+          }
+          const trimmed = rawVal.trim();
+          if (trimmed) {
+            paths.push(trimmed);
+            if (paths.length > MAX_TRIAGE_FILES) {
+              return buildLimitFailClosed(
+                "MAX_TRIAGE_FILES_EXCEEDED",
+                `단일 이벤트 파일 수 상한(${MAX_TRIAGE_FILES}) 초과(${paths.length}건) — 정규식 매칭 단락 및 보수적 고위험 리뷰 강제(Fail-Closed)`,
+                "file_count",
+                MAX_TRIAGE_FILES,
+                paths.length
+              );
+            }
+          }
         }
       }
     }
   }
   if (paths.length === 0) return null;
 
-  const profile = loadProfile(profileInput);
   const rankMap = getDomainRankMap(profile);
   const { critical, backend, ui, designAudit: auditRules } = profile.compiledRules;
   const criticalKey = profile.criticalDomainKey;
@@ -674,7 +985,24 @@ export function classifyFilesByPath(rawFiles, profileInput) {
   const designAuditReasons = [];
   if (hasCodeDesignAudit) designAuditReasons.push("code_or_schema");
   if (hasPlanDocDesignAudit) designAuditReasons.push("plan_doc");
-  const planDocOnlyDesignAudit = designAudit && !hasCodeDesignAudit && hasPlanDocDesignAudit;
+  let planDocOnlyDesignAudit = designAudit && !hasCodeDesignAudit && hasPlanDocDesignAudit;
+
+  if (profile.forceConservativeReview) {
+    highest = criticalKey;
+    designAudit = true;
+    planDocOnlyDesignAudit = false;
+    designAuditReasons.push("profile_load_fail_closed");
+    return {
+      domain: highest,
+      designAudit,
+      planDocOnlyDesignAudit,
+      designAuditReasons,
+      paths,
+      failClosed: true,
+      failClosedReason: "PROFILE_LOAD_FALLBACK_FAIL_CLOSED",
+      failClosedDetail: profile.profileLoadWarning,
+    };
+  }
 
   return {
     domain: highest,
@@ -1018,7 +1346,7 @@ export function extractAuthorAgentFromState(inputState) {
  *   ① 1순위 **로컬 Claude Code CLI**(`agent: "claude"`): 고위험 안전값 및 미기재/외부 `claude / claude-opus-5-5` (`effort: "high"`), `options.highRisk === false`인 일반 작업은 `claude / claude-sonnet-5-5` (`effort: "high"`).
  *   ② 2순위 **`secondaryReviewWorker`**(1순위 실패·쿼터 소진 시 소비자가 `3p-weekly > 0` 및 `3p-5h disabled || > 0` 확인 후 선택): Antigravity 3P 동일 Claude 모델(`agent: "antigravity"`, `claude-opus-5-5-high` / `claude-sonnet-5-5-high`, `effort: "high"`, `sameFamilyFallback: false`, `quotaBucket: "3p-weekly"`).
  *   ③ 3순위 **`fallbackReviewWorker`**(3P도 0% 소진 시): 구현 서브모델(또는 Orchestrator 플래너)을 교차 반전(`Carbon ↔ Neon`)한 Gemini 모델(`gemini-4-neon-xhigh` / `gemini-4-carbon-high`, `sameFamilyFallback: true`)과
- *   코드 계약 가드(`requiresTrackAOnFallback`, `requiresOwnerConfirmationOnFallback: true`)를 명시하며,
+ *   코드 계약 가드(`requiresTrackAOnFallback: true`, `requiresOwnerConfirmationOnFallback: true`)를 명시하며,
  *   작성자가 Gemini 계열인 경우 판정문에 **"동일 가문 폴백 감사"**임을 명시하고 Track A / 소유자 확인 가드를 유지한다.
  * @param {string} actualModelOrFamily
  * @param {{ highRisk?: boolean }} [options]
@@ -1040,7 +1368,7 @@ export function extractAuthorAgentFromState(inputState) {
  *     model: string,
  *     effort: string,
  *     sameFamilyFallback: boolean,
- *     requiresTrackAOnFallback?: boolean,
+ *     requiresTrackAOnFallback: boolean,
  *     requiresOwnerConfirmationOnFallback?: boolean,
  *   },
  * }}
@@ -1064,8 +1392,20 @@ export function resolveCrossReviewer(actualModelOrFamily, options = {}) {
       effort: isStandard ? "xhigh" : "high",
       secondaryReviewWorker: null,
       fallbackReviewWorker: isStandard
-        ? { agent: "antigravity", model: "gemini-4-neon-high", effort: "high", sameFamilyFallback: false }
-        : { agent: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh", sameFamilyFallback: false },
+        ? {
+            agent: "antigravity",
+            model: "gemini-4-neon-high",
+            effort: "high",
+            sameFamilyFallback: false,
+            requiresTrackAOnFallback: true,
+          }
+        : {
+            agent: "antigravity",
+            model: "gemini-4-neon-xhigh",
+            effort: "xhigh",
+            sameFamilyFallback: false,
+            requiresTrackAOnFallback: true,
+          },
     };
   }
   const isHighRisk = options?.highRisk !== false || family === "unknown";
@@ -1088,7 +1428,7 @@ export function resolveCrossReviewer(actualModelOrFamily, options = {}) {
         model: "gemini-4-neon-xhigh",
         effort: "xhigh",
         sameFamilyFallback: true,
-        requiresTrackAOnFallback: isHighRisk,
+        requiresTrackAOnFallback: true,
         requiresOwnerConfirmationOnFallback: true,
       }
     : {
@@ -1096,7 +1436,7 @@ export function resolveCrossReviewer(actualModelOrFamily, options = {}) {
         model: "gemini-4-carbon-high",
         effort: "high",
         sameFamilyFallback: true,
-        requiresTrackAOnFallback: isHighRisk,
+        requiresTrackAOnFallback: true,
         requiresOwnerConfirmationOnFallback: true,
       };
   return {
@@ -1168,11 +1508,13 @@ export function decideRoute(answers, profileInput) {
   const needsArgonProb = readNoulProbability(answers, "needs_argon_design_audit");
   const ciInfraProb = readNoulProbability(answers, "ci_is_infra_or_flaky");
 
+  const isProfileDegraded = Boolean(profile.forceConservativeReview);
   const isCriticalDomain =
+    isProfileDegraded ||
     riskDomain === profile.criticalDomainKey ||
     riskDomain === "kis_order_ledger" ||
     riskDomain === "critical_core";
-  const argonDesignAudit = needsArgonProb >= THRESHOLDS.YES;
+  const argonDesignAudit = isProfileDegraded || needsArgonProb >= THRESHOLDS.YES;
   const exclusiveResourceLock = isCriticalDomain && Boolean(profile.exclusiveLockKey);
   const exclusiveLockName = exclusiveResourceLock ? profile.exclusiveLockKey : null;
   const singleKisSessionLock =
@@ -1191,6 +1533,18 @@ export function decideRoute(answers, profileInput) {
 
   const withMeta = (baseDecision) => ({
     ...baseDecision,
+    ...(isProfileDegraded
+      ? {
+          reason: baseDecision.reason
+            ? `${baseDecision.reason} (${profile.profileLoadWarning})`
+            : profile.profileLoadWarning,
+          failClosed: true,
+          failClosedReason: "PROFILE_LOAD_FALLBACK_FAIL_CLOSED",
+          failClosedDetail: profile.profileLoadWarning,
+          profileLoadDegraded: true,
+          profileLoadWarning: profile.profileLoadWarning,
+        }
+      : {}),
     canonicalRepoKey,
     optimizerBot,
     exclusiveLockPath: baseDecision.exclusiveResourceLock
@@ -1412,7 +1766,7 @@ export function decideRoute(answers, profileInput) {
             model: "gemini-4-carbon-high",
             effort: "high",
             sameFamilyFallback: true,
-            requiresTrackAOnFallback: false,
+            requiresTrackAOnFallback: true,
             requiresOwnerConfirmationOnFallback: true,
           },
       argonDesignAudit,
@@ -1482,7 +1836,7 @@ export function decideRoute(answers, profileInput) {
           model: "gemini-4-carbon-high",
           effort: "high",
           sameFamilyFallback: true,
-          requiresTrackAOnFallback: false,
+          requiresTrackAOnFallback: true,
           requiresOwnerConfirmationOnFallback: true,
         };
     const reason = argonDesignAudit
@@ -1618,11 +1972,6 @@ function applyAuthorAgentCrossReview(decision, inputState, context = {}) {
     cliArgs: buildWorkerModelCliArgs({ model: cross.model, effort: cross.effort }),
   };
 
-  const preserveTrackAGuard = Boolean(
-    cross.fallbackReviewWorker?.requiresTrackAOnFallback ||
-      decision.fallbackReviewWorker?.requiresTrackAOnFallback ||
-      isHighRisk
-  );
   const preserveOwnerConfirmGuard = Boolean(
     cross.fallbackReviewWorker?.requiresOwnerConfirmationOnFallback ||
       decision.fallbackReviewWorker?.requiresOwnerConfirmationOnFallback ||
@@ -1631,11 +1980,7 @@ function applyAuthorAgentCrossReview(decision, inputState, context = {}) {
   const nextFallbackReviewWorker = cross.fallbackReviewWorker
     ? {
         ...cross.fallbackReviewWorker,
-        ...(preserveTrackAGuard ||
-        cross.fallbackReviewWorker.requiresTrackAOnFallback !== undefined ||
-        decision.fallbackReviewWorker?.requiresTrackAOnFallback !== undefined
-          ? { requiresTrackAOnFallback: preserveTrackAGuard }
-          : {}),
+        requiresTrackAOnFallback: true,
         ...(preserveOwnerConfirmGuard ||
         cross.fallbackReviewWorker.requiresOwnerConfirmationOnFallback !== undefined ||
         decision.fallbackReviewWorker?.requiresOwnerConfirmationOnFallback !== undefined
@@ -1861,12 +2206,31 @@ export function runTriage(inputState, options = {}) {
     const decision = applyAuthorAgentCrossReview(baseDecision, inputState, {
       riskDomain: fileClassification.domain,
     });
+    if (fileClassification.failClosed) {
+      decision.failClosed = true;
+      decision.failClosedReason = fileClassification.failClosedReason;
+      decision.failClosedDetail = fileClassification.failClosedDetail;
+      if (
+        fileClassification.failClosedDetail &&
+        typeof decision.reason === "string" &&
+        !decision.reason.includes(fileClassification.failClosedDetail)
+      ) {
+        decision.reason = `${decision.reason} (${fileClassification.failClosedDetail})`;
+      }
+    }
     return {
       ok: true,
       profile: profile.project,
       canonicalRepoKey: profile.canonicalRepoKey ?? null,
       model: "deterministic-path-router",
       usage: null,
+      ...(profile.profileLoadDegraded
+        ? {
+            profileLoadDegraded: true,
+            profileLoadWarning: profile.profileLoadWarning,
+            warnings: [profile.profileLoadWarning],
+          }
+        : {}),
       judgments: syntheticAnswers,
       fileClassification,
       decision,
@@ -1932,12 +2296,32 @@ export function runTriage(inputState, options = {}) {
     return buildFailClosedResult(err instanceof Error ? err.message : String(err), profile.project);
   }
 
+  if (fileClassification?.failClosed) {
+    decision.failClosed = true;
+    decision.failClosedReason = fileClassification.failClosedReason;
+    decision.failClosedDetail = fileClassification.failClosedDetail;
+    if (
+      fileClassification.failClosedDetail &&
+      typeof decision.reason === "string" &&
+      !decision.reason.includes(fileClassification.failClosedDetail)
+    ) {
+      decision.reason = `${decision.reason} (${fileClassification.failClosedDetail})`;
+    }
+  }
+
   return {
     ok: true,
     profile: profile.project,
     canonicalRepoKey: profile.canonicalRepoKey ?? null,
     model: parsed.model ?? null,
     usage: parsed.usage ?? null,
+    ...(profile.profileLoadDegraded
+      ? {
+          profileLoadDegraded: true,
+          profileLoadWarning: profile.profileLoadWarning,
+          warnings: [profile.profileLoadWarning],
+        }
+      : {}),
     judgments: {
       work_stage: answers.work_stage,
       risk_domain: answers.risk_domain,

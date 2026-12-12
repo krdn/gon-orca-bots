@@ -5643,13 +5643,13 @@ test("ch-44. PR-B CH002: 로컬 Claude CLI 우선 + 쿼터 소진 시 Gemini 폴
         "  if (answers.critical) {",
         '    const primaryWorker = { agent: "antigravity", model: "gemini-4-carbon-high", effort: "high" };',
         '    const reviewWorker = { agent: "claude", model: "claude-opus-5-5", effort: "high" };',
-        '    const fallbackReviewWorker = { agent: "antigravity", model: "gemini-4-carbon-high", effort: "high", sameFamilyFallback: true };',
+        '    const fallbackReviewWorker = { agent: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh", sameFamilyFallback: true };',
         "    return withMeta({ primaryWorker, reviewWorker, fallbackReviewWorker });",
         "  }",
         "  return withMeta({",
         '    primaryWorker: { agent: "antigravity", model: "gemini-4-neon-high", effort: "high" },',
         '    reviewWorker: { agent: "claude", model: "claude-sonnet-5-5", effort: "high" },',
-        '    fallbackReviewWorker: { agent: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh", sameFamilyFallback: true },',
+        '    fallbackReviewWorker: { agent: "antigravity", model: "gemini-4-carbon-high", effort: "high", sameFamilyFallback: true },',
         "  });",
         "}",
         "",
@@ -6513,6 +6513,196 @@ test("ch-49. [#13 CH002-SOUL] 동일 문장 내 1순위 무조건 Antigravity �
       [],
       "정상 1순위 로컬 Claude CLI → 2순위 Antigravity 3P → 3순위 Gemini 4 폴백 문장은 CH002 0건 필수"
     );
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ch-50. [#11 Minor-2 CH002 동일 서브모델 폴백] 위반 6종·미해석 Fail-Closed 및 정상 반전·실제 라우터 위양성 0건을 검증한다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "gon-ch-50-"));
+  const Q4_HEADER =
+    "export const BUILTIN_PROFILES = Object.freeze({ 'gon-stock03': Object.freeze({ bots: Object.freeze({ orchestrator: 'bot:dev-orchestrator', core: 'bot:dev-core', ui: 'bot:dev-ui', reviewer: 'bot:dev-reviewer', ops: 'bot:dev-core' }) }) });";
+  try {
+    // 1) 실제 저장소의 src/triage-router.mjs 정적 스캔 -> CH002 0건 & status: "ok" (위양성 0건 확인)
+    const wsReal = await createSyntheticWorkspace(path.join(tmp, "real-router"), {
+      q4Compliant: true,
+      triageRouterText: readFileSync(path.join(REPO_ROOT, "src/triage-router.mjs"), "utf8"),
+    });
+    const cReal = collectSources({ homeDir: wsReal.homeDir, repoRoot: wsReal.repoRoot, layers: ["docs"] });
+    const sReal = scanDocuments({ documents: cReal.documents, asOfMs: AS_OF_MS });
+    const { report: repReal } = buildReport({
+      asOf: AS_OF,
+      sources: cReal.sources,
+      analyzerStatuses: sReal.analyzerStatuses,
+      fileHashes: cReal.fileHashes,
+      findings: sReal.findings,
+      units: sReal.units,
+    });
+    assert.equal(repReal.complete, true, "실제 triage-router.mjs 스캔은 complete:true 필수");
+    assert.equal(
+      repReal.sources.find((x) => x.id === "analyzer:triage-router-review-worker")?.status,
+      "ok"
+    );
+    assert.deepEqual(
+      repReal.findings.filter((f) => f.ruleId === "CH002"),
+      [],
+      "실제 프로덕션 src/triage-router.mjs에서 CH002 위양성 0건 필수"
+    );
+
+    // 2) 동일 모델·동일 서브모델 폴백 위반 6종 -> 모두 CH002 high (FALLBACK_REVIEWER_SAME_SUBMODEL_AS_PRIMARY)
+    const sameSubmodelViolations = [
+      [
+        "exact-var-carbon",
+        [
+          "export function decideRoute() {",
+          '  const primaryWorker = { agent: "antigravity", model: "gemini-4-carbon-high", effort: "high" };',
+          '  const reviewWorker = { agent: "claude", model: "claude-opus-5-5", effort: "high" };',
+          '  const fallbackReviewWorker = { agent: "antigravity", model: "gemini-4-carbon-high", effort: "high", sameFamilyFallback: true };',
+          "  return { primaryWorker, reviewWorker, fallbackReviewWorker };",
+          "}",
+        ],
+      ],
+      [
+        "exact-inline-neon",
+        [
+          "export function decideRoute() {",
+          "  return {",
+          '    primaryWorker: { agent: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh" },',
+          '    reviewWorker: { agent: "claude", model: "claude-opus-5-5", effort: "high" },',
+          '    fallbackReviewWorker: { agent: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh", sameFamilyFallback: true },',
+          "  };",
+          "}",
+        ],
+      ],
+      [
+        "same-submodel-diff-effort",
+        [
+          "export function decideRoute() {",
+          '  const primaryWorker = { agent: "antigravity", model: "gemini-4-neon-high", effort: "high" };',
+          '  const reviewWorker = { agent: "claude", model: "claude-sonnet-5-5", effort: "high" };',
+          '  const fallbackReviewWorker = { agent: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh", sameFamilyFallback: true };',
+          "  return { primaryWorker, reviewWorker, fallbackReviewWorker };",
+          "}",
+        ],
+      ],
+      [
+        "orchestrator-carbon-vs-carbon",
+        [
+          "export function decideRoute() {",
+          '  const primaryWorker = { agent: "antigravity", model: "gemini-pro-orchestrator", effort: null };',
+          '  const reviewWorker = { agent: "claude", model: "claude-opus-5-5", effort: "high" };',
+          '  const fallbackReviewWorker = { agent: "antigravity", model: "gemini-4-carbon-high", effort: "high", sameFamilyFallback: true };',
+          "  return { primaryWorker, reviewWorker, fallbackReviewWorker };",
+          "}",
+        ],
+      ],
+      [
+        "orchestrator-neon-vs-neon",
+        [
+          "export function decideRoute() {",
+          '  const primaryWorker = { agent: "antigravity", model: "gemini-pro-orchestrator-neon", effort: null };',
+          '  const reviewWorker = { agent: "claude", model: "claude-sonnet-5-5", effort: "high" };',
+          '  const fallbackReviewWorker = { agent: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh", sameFamilyFallback: true };',
+          "  return { primaryWorker, reviewWorker, fallbackReviewWorker };",
+          "}",
+        ],
+      ],
+      [
+        "ternary-one-branch-same-submodel",
+        [
+          "export function decideRoute(answers) {",
+          '  const primaryWorker = answers.design ? { agent: "antigravity", model: "gemini-pro-orchestrator", effort: null } : { agent: "antigravity", model: "gemini-pro-orchestrator-neon", effort: null };',
+          '  const reviewWorker = { agent: "claude", model: "claude-opus-5-5", effort: "high" };',
+          '  const fallbackReviewWorker = answers.design ? { agent: "antigravity", model: "gemini-4-carbon-high", effort: "high", sameFamilyFallback: true } : { agent: "antigravity", model: "gemini-4-carbon-high", effort: "high", sameFamilyFallback: true };',
+          "  return { primaryWorker, reviewWorker, fallbackReviewWorker };",
+          "}",
+        ],
+      ],
+    ];
+
+    for (const [tag, bodyLines] of sameSubmodelViolations) {
+      const ws = await createSyntheticWorkspace(path.join(tmp, tag), {
+        q4Compliant: true,
+        triageRouterText: [Q4_HEADER, ...bodyLines, ""].join("\n"),
+      });
+      const c = collectSources({ homeDir: ws.homeDir, repoRoot: ws.repoRoot, layers: ["docs"] });
+      const s = scanDocuments({ documents: c.documents, asOfMs: AS_OF_MS });
+      const ch002 = s.findings.filter((f) => f.ruleId === "CH002" && f.layer === "routing");
+      assert.equal(ch002.length, 1, `${tag}: 동일 서브모델 폴백 CH002 1건 탐지 필수 (실제=${JSON.stringify(ch002)})`);
+      assert.equal(ch002[0].severity, "high");
+      assert.equal(ch002[0].messageKey, "FALLBACK_REVIEWER_SAME_SUBMODEL_AS_PRIMARY");
+    }
+
+    // 3) primaryWorker 미해석 + fallbackReviewWorker 조합 -> Fail-Closed (complete: false, STATIC_UNRESOLVED_VALUE)
+    const wsUnres = await createSyntheticWorkspace(path.join(tmp, "unres-primary"), {
+      q4Compliant: true,
+      triageRouterText: [
+        Q4_HEADER,
+        "export function decideRoute(answers) {",
+        "  const primaryWorker = resolveDynamicPrimary(answers);",
+        '  const reviewWorker = { agent: "claude", model: "claude-opus-5-5", effort: "high" };',
+        '  const fallbackReviewWorker = { agent: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh", sameFamilyFallback: true };',
+        "  return { primaryWorker, reviewWorker, fallbackReviewWorker };",
+        "}",
+        "",
+      ].join("\n"),
+    });
+    const cUnres = collectSources({ homeDir: wsUnres.homeDir, repoRoot: wsUnres.repoRoot, layers: ["docs"] });
+    const sUnres = scanDocuments({ documents: cUnres.documents, asOfMs: AS_OF_MS });
+    const { report: repUnres } = buildReport({
+      asOf: AS_OF,
+      sources: cUnres.sources,
+      analyzerStatuses: sUnres.analyzerStatuses,
+      fileHashes: cUnres.fileHashes,
+      findings: sUnres.findings,
+      units: sUnres.units,
+    });
+    assert.equal(repUnres.complete, false);
+    assert.equal(
+      repUnres.sources.find((x) => x.id === "analyzer:triage-router-review-worker")?.reason,
+      "STATIC_UNRESOLVED_VALUE"
+    );
+
+    // 4) 정상 상이 서브모델 반전(단일 · 삼항 · Orchestrator 반전) -> CH002 0건 & complete: true
+    const wsClean = await createSyntheticWorkspace(path.join(tmp, "clean-inverted"), {
+      q4Compliant: true,
+      triageRouterText: [
+        Q4_HEADER,
+        "export function decideRoute(answers) {",
+        "  const withMeta = (b) => ({ ...b, ok: true });",
+        "  if (answers.kis) {",
+        "    return withMeta({",
+        '      primaryWorker: { agent: "antigravity", model: "gemini-4-carbon-high", effort: "high" },',
+        '      reviewWorker: { agent: "claude", model: "claude-opus-5-5", effort: "high" },',
+        '      fallbackReviewWorker: { agent: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh", sameFamilyFallback: true },',
+        "    });",
+        "  }",
+        "  const primaryWorker = answers.design",
+        '    ? { agent: "antigravity", model: "gemini-pro-orchestrator", effort: null }',
+        '    : { agent: "antigravity", model: "gemini-pro-orchestrator-neon", effort: null };',
+        "  const reviewWorker = answers.design",
+        '    ? { agent: "claude", model: "claude-opus-5-5", effort: "high" }',
+        '    : { agent: "claude", model: "claude-sonnet-5-5", effort: "high" };',
+        "  const fallbackReviewWorker = answers.design",
+        '    ? { agent: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh", sameFamilyFallback: true }',
+        '    : { agent: "antigravity", model: "gemini-4-carbon-high", effort: "high", sameFamilyFallback: true };',
+        "  return withMeta({ primaryWorker, reviewWorker, fallbackReviewWorker });",
+        "}",
+        "",
+      ].join("\n"),
+    });
+    const cClean = collectSources({ homeDir: wsClean.homeDir, repoRoot: wsClean.repoRoot, layers: ["docs"] });
+    const sClean = scanDocuments({ documents: cClean.documents, asOfMs: AS_OF_MS });
+    const { report: repClean } = buildReport({
+      asOf: AS_OF,
+      sources: cClean.sources,
+      analyzerStatuses: sClean.analyzerStatuses,
+      fileHashes: cClean.fileHashes,
+      findings: sClean.findings,
+      units: sClean.units,
+    });
+    assert.equal(repClean.complete, true);
+    assert.deepEqual(repClean.findings.filter((f) => f.ruleId === "CH002"), []);
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }

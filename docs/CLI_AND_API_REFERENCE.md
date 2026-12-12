@@ -108,7 +108,7 @@ node ./src/triage-router.mjs \
   - `primaryWorker`: `{ "agent": "antigravity", "model": "gemini-pro-orchestrator-neon", "effort": null }` (대형 설계 `needs_argon_design_audit >= 0.70`일 때는 `{ "agent": "antigravity", "model": "gemini-pro-orchestrator", "effort": null }` 구현 + `claude / claude-opus-5-5` 감사로 승격)
   - `reviewWorker`: `{ "agent": "claude", "model": "claude-sonnet-5-5", "effort": "high", "timeoutMs": 600000 }` (대형 설계 및 작성 가문 미기재·외부 PR은 `claude-opus-5-5` 승격)
   - `secondaryReviewWorker`: `{ "agent": "antigravity", "model": "claude-sonnet-5-5-high", "effort": "high", "sameFamilyFallback": false, "quotaBucket": "3p-weekly" }` (대형 설계 시 `claude-opus-5-5-high`; 소비자가 1순위 실패·소진 후 `3p-weekly > 0` 및 `3p-5h disabled || > 0` 확인 시 선택, `reviewWorker === null` 경로는 `null`)
-  - `fallbackReviewWorker`: `{ "agent": "antigravity", "model": "gemini-4-carbon-high", "effort": "high", "sameFamilyFallback": true, "requiresTrackAOnFallback": false, "requiresOwnerConfirmationOnFallback": true }` (대형 설계 `argonDesignAudit: true` 시 `gemini-4-neon-xhigh`/`effort: "xhigh"` + `requiresTrackAOnFallback: true`; 작성자가 Gemini 계열이면 판정문에 **"동일 가문 폴백 감사"** 표기 및 `Track A` / 소유자 확인 가드 유지; 상세는 [`docs/MODEL_SELECTION_GUIDE.md`](./MODEL_SELECTION_GUIDE.md) 참조)
+  - `fallbackReviewWorker`: `{ "agent": "antigravity", "model": "gemini-4-carbon-high", "effort": "high", "sameFamilyFallback": true, "requiresTrackAOnFallback": true, "requiresOwnerConfirmationOnFallback": true }` (대형 설계 `argonDesignAudit: true` 시 `gemini-4-neon-xhigh`/`effort: "xhigh"` + `requiresTrackAOnFallback: true`; 작성자가 Gemini 계열이면 판정문에 **"동일 가문 폴백 감사"** 표기 및 전 경로 `Track A` / 소유자 확인 가드 유지; 상세는 [`docs/MODEL_SELECTION_GUIDE.md`](./MODEL_SELECTION_GUIDE.md) 참조)
 
 #### `decision` 리뷰 워커 출력 필드
 
@@ -116,7 +116,7 @@ node ./src/triage-router.mjs \
 | --- | :---: | --- | --- |
 | `reviewWorker` | 1순위 | `object \| null` | 로컬 OAuth Claude Code CLI(`agent: "claude"`, `claude-opus-5-5` / `claude-sonnet-5-5`, `effort: "high"`, `timeoutMs: 600000`). 비리뷰·차단 경로는 `null` |
 | `secondaryReviewWorker` | 2순위 | `object \| null` | 1순위 실패·쿼터 소진 시 소비자가 `3p-weekly > 0` 및 `3p-5h disabled \|\| > 0` 확인 후 선택하는 Antigravity 3P 동일 Claude(`agent: "antigravity"`, `claude-opus-5-5-high` / `claude-sonnet-5-5-high`, `effort: "high"`, `sameFamilyFallback: false`, `quotaBucket: "3p-weekly"`). `reviewWorker === null` 및 Claude 작성 반전 경로는 `null` |
-| `fallbackReviewWorker` | 3순위 | `object \| null` | 1·2순위 모두 0% 소진 시 서브모델 반전(`Carbon ↔ Neon`) Gemini 동일 가문 폴백(`sameFamilyFallback: true`, `requiresTrackAOnFallback`, `requiresOwnerConfirmationOnFallback: true`). 비리뷰 경로는 `null` |
+| `fallbackReviewWorker` | 3순위 | `object \| null` | 1·2순위 모두 0% 소진 시 서브모델 반전(`Carbon ↔ Neon`) Gemini 동일 가문 폴백(`sameFamilyFallback: true`, `requiresTrackAOnFallback: true`, `requiresOwnerConfirmationOnFallback: true`). 비리뷰 경로는 `null` |
 
 ### 1.3 프로파일 JSON 작성 명세 (`profiles/<project>.json`)
 
@@ -129,8 +129,11 @@ node ./src/triage-router.mjs \
 | `descriptions` | `object` | Jev 질문에 동적 주입될 도메인 설명 (`criticalDomain`, `uiDomain`, `backendDomain`, `docsDomain`, `hardGate`, `hardGateTrue`, `hardGateFalse`, `designAudit`, `designAuditTrue`, `designAuditFalse`) |
 | `pathRules` | `object` | 파일 경로 정규식 문자열 배열 4종 (`critical`, `backend`, `ui`, `designAudit`) |
 
-### 1.4 주요 Export 함수
+### 1.4 주요 Export 함수 및 상수
 
+- `MAX_TRIAGE_PATH_LENGTH` (`1024`), `MAX_TRIAGE_FILES` (`500`): 정규식 매칭 전 ReDoS Fail-Closed 입력 상한(초과 시 절단·`docs_chore` 하향·리뷰 생략 없이 보수적 `criticalDomainKey` + `designAudit: true` + `failClosed: true` 반환)
+- `PURE_DOC_ALLOW_PATTERN`: 순수 문서 확장자(`.md`, `.mdx`, `.markdown`, `.txt`, `.rst`, `.adoc`, `.asciidoc`) 및 확장자 없는 표준 문서명(`README`, `CHANGELOG`, `CONTRIBUTING`, `LICENSE`, `NOTICE`, `AUTHORS`, `COPYING`)만 허용(`.github/*`, 도트파일, `license.ts`/`README.js`/`changelog.py`/`docs/helper.ts` 등 코드 확장자 배제)
+- `EMBEDDED_STANDARD_WEB_DOCKER_PROFILE`, `loadBundledStandardWebDockerProfile(options?)`, `BUNDLED_STANDARD_WEB_DOCKER_STATUS`: 초기화 시 `profiles/standard-web-docker.json`을 SSOT로 로드하며, 로드 실패 시 명시적 경고와 보수적 리뷰 강제(`failClosedForceReview: true`)를 수행하는 내장 SSOT 폴백 제공
 - `runTriage(inputState, options?)`: 전체 트리아지 실행 (`options`: `{ profile, configPath, profilesDir, jevBin, timeoutMs }`)
 - `classifyFilesByPath(files, profile?)`: 변경 파일 경로 목록으로부터 결정론적 도메인과 설계 감사 필요 여부 계산
 - `decideRoute(answers, profile?)`: Jev 응답 객체를 라우팅 결정 객체로 변환
@@ -140,11 +143,11 @@ node ./src/triage-router.mjs \
 - `extractAuthorAgentFromState(inputState)`: `authorAgent` 필드 및 PR 본문 `Author-Agent:` 행·`isExternalAuthor` 추출
 - `resolveCrossReviewer(actualModelOrFamily, options?)`: 실제 구현을 수행한 모델 가문과 반대되는 이종 가문 감사 워커 스펙(`{ agent, model, fallbackModel, effort, timeoutMs?, secondaryReviewWorker, fallbackReviewWorker }`)을 대칭 반환 (`"unknown"` 미기재/외부는 `options.highRisk === false`여도 고위험 `claude-opus-5-5` 승격)
   - `Claude` 가문 구현물(소문자 정규화 후 `"claude"` 포함, 예: `"claude"`, `"claude-opus-5-5"`, `"claude-opus-5-5-high"`, `"antigravity|claude-sonnet-5-5-high"`):
-    - 기본 고위험 안전값(`options.highRisk !== false`): `{ agent: "antigravity", model: "gemini-4-carbon-high", fallbackModel: "gemini-4-neon-xhigh", effort: "high", secondaryReviewWorker: null, fallbackReviewWorker: { agent: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh", sameFamilyFallback: false } }`
-    - 일반 작업(`options.highRisk === false`): `{ agent: "antigravity", model: "gemini-4-neon-xhigh", fallbackModel: "gemini-4-neon-high", effort: "xhigh", secondaryReviewWorker: null, fallbackReviewWorker: { agent: "antigravity", model: "gemini-4-neon-high", effort: "high", sameFamilyFallback: false } }`
+    - 기본 고위험 안전값(`options.highRisk !== false`): `{ agent: "antigravity", model: "gemini-4-carbon-high", fallbackModel: "gemini-4-neon-xhigh", effort: "high", secondaryReviewWorker: null, fallbackReviewWorker: { agent: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh", sameFamilyFallback: false, requiresTrackAOnFallback: true } }`
+    - 일반 작업(`options.highRisk === false`): `{ agent: "antigravity", model: "gemini-4-neon-xhigh", fallbackModel: "gemini-4-neon-high", effort: "xhigh", secondaryReviewWorker: null, fallbackReviewWorker: { agent: "antigravity", model: "gemini-4-neon-high", effort: "high", sameFamilyFallback: false, requiresTrackAOnFallback: true } }`
   - `Google Gemini` 가문 구현물(`"gemini"`, `"antigravity"`, `"gemini-4-*"`, `"gemini-pro-orchestrator*"`, `"Orchestrator (Neon/Carbon)"` 등) 및 미기재/외부(`"unknown"`):
     - 고위험 안전값(`options.highRisk !== false`) 및 `"unknown"` 미기재·외부: `Carbon` 플래너(`gemini-pro-orchestrator` / `gemini-4-carbon-high`)·미특정은 `{ agent: "claude", model: "claude-opus-5-5", fallbackModel: "gemini-4-neon-xhigh", effort: "high", timeoutMs: 600000, secondaryReviewWorker: { agent: "antigravity", model: "claude-opus-5-5-high", effort: "high", sameFamilyFallback: false, quotaBucket: "3p-weekly" }, fallbackReviewWorker: { agent: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh", sameFamilyFallback: true, requiresTrackAOnFallback: true, requiresOwnerConfirmationOnFallback: true } }` (`Neon`·`Orchestrator (Neon)` 고위험 시 `gemini-4-carbon-high`/`effort: "high"` 반전)
-    - 일반 작업(`options.highRisk === false`, `"google"` 가문 확인 시): `Neon`·`Orchestrator (Neon)`·미특정은 `{ agent: "claude", model: "claude-sonnet-5-5", fallbackModel: "gemini-4-carbon-high", effort: "high", timeoutMs: 600000, secondaryReviewWorker: { agent: "antigravity", model: "claude-sonnet-5-5-high", effort: "high", sameFamilyFallback: false, quotaBucket: "3p-weekly" }, fallbackReviewWorker: { agent: "antigravity", model: "gemini-4-carbon-high", effort: "high", sameFamilyFallback: true, requiresTrackAOnFallback: false, requiresOwnerConfirmationOnFallback: true } }` (`Carbon`·`gemini-pro-orchestrator` 작성 시 `gemini-4-neon-xhigh`/`effort: "xhigh"` 반전)
+    - 일반 작업(`options.highRisk === false`, `"google"` 가문 확인 시): `Neon`·`Orchestrator (Neon)`·미특정은 `{ agent: "claude", model: "claude-sonnet-5-5", fallbackModel: "gemini-4-carbon-high", effort: "high", timeoutMs: 600000, secondaryReviewWorker: { agent: "antigravity", model: "claude-sonnet-5-5-high", effort: "high", sameFamilyFallback: false, quotaBucket: "3p-weekly" }, fallbackReviewWorker: { agent: "antigravity", model: "gemini-4-carbon-high", effort: "high", sameFamilyFallback: true, requiresTrackAOnFallback: true, requiresOwnerConfirmationOnFallback: true } }` (`Carbon`·`gemini-pro-orchestrator` 작성 시 `gemini-4-neon-xhigh`/`effort: "xhigh"` 반전)
 - `loadProfile(profileOrOptions)`: 내장·외부 프로파일 로드 및 정규식 유효성 검증
 
 ---

@@ -269,7 +269,7 @@ test("install-3. 격리된 타 계정 HOME 환경변수 하위 프로세스에�
       model: "gemini-4-carbon-high",
       effort: "high",
       sameFamilyFallback: true,
-      requiresTrackAOnFallback: false,
+      requiresTrackAOnFallback: true,
       requiresOwnerConfirmationOnFallback: true,
     });
     assert.notEqual(

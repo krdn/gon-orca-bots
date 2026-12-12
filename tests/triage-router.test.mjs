@@ -1,10 +1,19 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { PURE_DOC_ALLOW_PATTERN as SCORER_PURE_DOC_ALLOW_PATTERN } from "../examples/rsi/pilot-web-profile/eval/score-routing.mjs";
 import {
   BUILTIN_PROFILES,
+  BUNDLED_STANDARD_WEB_DOCKER_STATUS,
+  EMBEDDED_STANDARD_WEB_DOCKER_PROFILE,
+  MAX_TRIAGE_FILES,
+  MAX_TRIAGE_PATH_LENGTH,
+  PURE_DOC_ALLOW_PATTERN,
   buildJevPayload,
   buildQuestions,
   buildWorkerModelCliArgs,
@@ -13,11 +22,16 @@ import {
   detectAuthorModelFamily,
   extractAuthorAgentFromState,
   isOrchestratorModel,
+  loadBundledStandardWebDockerProfile,
   loadProfile,
   parseCliArgs,
   resolveCrossReviewer,
   runTriage,
 } from "../src/triage-router.mjs";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const REPO_ROOT = path.resolve(__dirname, "..");
 
 /**
  * 테스트용 Jev 응답 객체를 조립하는 헬퍼.
@@ -211,7 +225,7 @@ test("6. ui_ux_frontend 이면 Orchestrator(Neon) 구현, 로컬 Claude Sonnet 5
     model: "gemini-4-carbon-high",
     effort: "high",
     sameFamilyFallback: true,
-    requiresTrackAOnFallback: false,
+    requiresTrackAOnFallback: true,
     requiresOwnerConfirmationOnFallback: true,
   });
   assert.notEqual(decision.fallbackReviewWorker.model, decision.primaryWorker.model);
@@ -319,7 +333,7 @@ test("9. resolveCrossReviewer는 로컬 Claude CLI 우선·Antigravity 3P 2순�
     },
   });
 
-  // 일반 Neon/미특정 Gemini 작성물 -> 2순위 Antigravity 3P Sonnet, 3순위 폴백은 Carbon High로 서브모델 반전 + requiresTrackAOnFallback: false + 소유자 확인 가드
+  // 일반 Neon/미특정 Gemini 작성물 -> 2순위 Antigravity 3P Sonnet, 3순위 폴백은 Carbon High로 서브모델 반전 + requiresTrackAOnFallback: true + 소유자 확인 가드
   const forGeminiStandard = resolveCrossReviewer("gemini", { highRisk: false });
   assert.deepEqual(forGeminiStandard, {
     agent: "claude",
@@ -339,7 +353,7 @@ test("9. resolveCrossReviewer는 로컬 Claude CLI 우선·Antigravity 3P 2순�
       model: "gemini-4-carbon-high",
       effort: "high",
       sameFamilyFallback: true,
-      requiresTrackAOnFallback: false,
+      requiresTrackAOnFallback: true,
       requiresOwnerConfirmationOnFallback: true,
     },
   });
@@ -359,7 +373,7 @@ test("9. resolveCrossReviewer는 로컬 Claude CLI 우선·Antigravity 3P 2순�
     model: "gemini-4-neon-xhigh",
     effort: "xhigh",
     sameFamilyFallback: true,
-    requiresTrackAOnFallback: false,
+    requiresTrackAOnFallback: true,
     requiresOwnerConfirmationOnFallback: true,
   });
 
@@ -375,6 +389,7 @@ test("9. resolveCrossReviewer는 로컬 Claude CLI 우선·Antigravity 3P 2순�
       model: "gemini-4-neon-xhigh",
       effort: "xhigh",
       sameFamilyFallback: false,
+      requiresTrackAOnFallback: true,
     },
   });
 
@@ -390,6 +405,7 @@ test("9. resolveCrossReviewer는 로컬 Claude CLI 우선·Antigravity 3P 2순�
       model: "gemini-4-neon-high",
       effort: "high",
       sameFamilyFallback: false,
+      requiresTrackAOnFallback: true,
     },
   });
 
@@ -692,7 +708,7 @@ test("17. backend_general 일반 작업은 Orchestrator(Neon)·로컬 Claude Son
     model: "gemini-4-carbon-high",
     effort: "high",
     sameFamilyFallback: true,
-    requiresTrackAOnFallback: false,
+    requiresTrackAOnFallback: true,
     requiresOwnerConfirmationOnFallback: true,
   });
   assert.notEqual(standardBackend.fallbackReviewWorker.model, standardBackend.primaryWorker.model);
@@ -932,7 +948,7 @@ test("19. Author-Agent 작성 모델 가문 판별(gemini-pro-orchestrator*) 및
   assert.equal(neonStd.timeoutMs, 600000);
   assert.equal(neonStd.secondaryReviewWorker?.model, "claude-sonnet-5-5-high");
   assert.equal(neonStd.fallbackReviewWorker.model, "gemini-4-carbon-high");
-  assert.equal(neonStd.fallbackReviewWorker.requiresTrackAOnFallback, false);
+  assert.equal(neonStd.fallbackReviewWorker.requiresTrackAOnFallback, true);
 
   const neonHigh = resolveCrossReviewer("antigravity|gemini-pro-orchestrator-neon", { highRisk: true });
   assert.equal(neonHigh.model, "claude-opus-5-5");
@@ -1307,5 +1323,353 @@ test("24. [m2·n1 회귀 5] primaryWorker.cliArgs는 Orchestrator에 --effort를
   }
   for (const invalid of ["Orchestrator (Claude)", "Orchestrator (Unknown)", "Orchestrator ()"]) {
     assert.equal(isOrchestratorModel(invalid), false, `비유효 Orchestrator 표시명 오인식: ${invalid}`);
+  }
+});
+
+test("25. [#11 Minor-1] 고위험·일반 백엔드·UI·문서(대형설계)·resolveCrossReviewer 전 경로에서 fallbackReviewWorker.requiresTrackAOnFallback === true를 통일 보장한다", () => {
+  const routes = [
+    ["kis_order_ledger", makeAnswers({ risk_domain: { choice: "kis_order_ledger" }, needs_argon_design_audit: { noul: 0.1 } })],
+    ["security_infra_db", makeAnswers({ risk_domain: { choice: "security_infra_db" }, needs_argon_design_audit: { noul: 0.1 } }), "standard-web-docker"],
+    ["backend_std", makeAnswers({ risk_domain: { choice: "backend_general" }, needs_argon_design_audit: { noul: 0.1 } })],
+    ["backend_design", makeAnswers({ risk_domain: { choice: "backend_general" }, needs_argon_design_audit: { noul: 0.9 } })],
+    ["ui_std", makeAnswers({ risk_domain: { choice: "ui_ux_frontend" }, needs_argon_design_audit: { noul: 0.1 } })],
+    ["ui_design", makeAnswers({ risk_domain: { choice: "ui_ux_frontend" }, needs_argon_design_audit: { noul: 0.9 } })],
+    ["docs_design", makeAnswers({ risk_domain: { choice: "docs_chore" }, needs_argon_design_audit: { noul: 0.9 } })],
+  ];
+
+  for (const [label, answers, profileName] of routes) {
+    const decision = decideRoute(answers, profileName);
+    assert.ok(decision.fallbackReviewWorker, `${label}: fallbackReviewWorker 필수`);
+    assert.equal(
+      decision.fallbackReviewWorker.requiresTrackAOnFallback,
+      true,
+      `${label}: requiresTrackAOnFallback === true 필수`
+    );
+    assert.equal(
+      decision.fallbackReviewWorker.requiresOwnerConfirmationOnFallback,
+      true,
+      `${label}: requiresOwnerConfirmationOnFallback === true 필수`
+    );
+  }
+
+  // 저위험 docs_chore는 리뷰 및 폴백 워커가 null
+  const docsLight = decideRoute(
+    makeAnswers({ risk_domain: { choice: "docs_chore" }, needs_argon_design_audit: { noul: 0.1 } })
+  );
+  assert.equal(docsLight.fallbackReviewWorker, null);
+
+  // resolveCrossReviewer 전 가문·위험도 조합 검증
+  for (const [author, opts] of [
+    ["antigravity|gemini-pro-orchestrator-neon", { highRisk: false }],
+    ["antigravity|gemini-pro-orchestrator", { highRisk: true }],
+    ["gemini-4-carbon-high", { highRisk: false }],
+    ["gemini-4-neon-high", { highRisk: true }],
+    ["claude-sonnet-5-5-high", { highRisk: false }],
+    ["claude-opus-5-5", { highRisk: true }],
+    ["unknown-bot", { highRisk: false }],
+  ]) {
+    const cr = resolveCrossReviewer(author, opts);
+    assert.equal(
+      cr.fallbackReviewWorker.requiresTrackAOnFallback,
+      true,
+      `resolveCrossReviewer(${author}, ${JSON.stringify(opts)}) requiresTrackAOnFallback === true 필수`
+    );
+  }
+
+  // runTriage PR 이벤트 일반 백엔드/UI/문서설계/고위험 전 경로 검증
+  for (const [label, files, authorAgent] of [
+    ["pr_backend", ["src/lib/worker.ts"], "antigravity|gemini-pro-orchestrator-neon"],
+    ["pr_ui", ["src/components/Card.tsx"], "antigravity|gemini-pro-orchestrator-neon"],
+    ["pr_docs_plan", ["docs/plans/roadmap.md"], "antigravity|gemini-pro-orchestrator"],
+    ["pr_critical_claude", ["docker-compose.yml"], "claude-opus-5-5"],
+  ]) {
+    const res = runTriage(
+      {
+        repo: "krdn/gon-orca-bots",
+        event: "pr_opened",
+        files,
+        isCrossRepository: false,
+        isExternalAuthor: false,
+        authorAgent,
+      },
+      { profile: "standard-web-docker", jevBin: "/nonexistent/jev" }
+    );
+    assert.equal(res.ok, true, `${label}: runTriage 성공 필수`);
+    assert.equal(
+      res.decision.fallbackReviewWorker?.requiresTrackAOnFallback,
+      true,
+      `${label}: runTriage fallbackReviewWorker.requiresTrackAOnFallback === true 필수`
+    );
+  }
+});
+
+test("26. [#7 ReDoS Fail-Closed] 초장문(4KB/16KB/64KB) 및 과다 파일 수 입력은 정규식 전 단락으로 20ms 이내에 보수적 고위험 리뷰(Fail-Closed)를 반환한다", () => {
+  assert.equal(MAX_TRIAGE_PATH_LENGTH, 1024);
+  assert.equal(MAX_TRIAGE_FILES, 500);
+
+  // 1) 4KB · 16KB · 64KB 적대적 반복 입력("db/ai/".repeat(...))
+  for (const [label, repeatCount] of [
+    ["4KB", 700],
+    ["16KB", 2800],
+    ["64KB", 11000],
+  ]) {
+    const hostilePath = `${"db/ai/".repeat(repeatCount)}README.md`;
+    assert.ok(hostilePath.length > MAX_TRIAGE_PATH_LENGTH);
+
+    const t0 = performance.now();
+    const cls = classifyFilesByPath([hostilePath], "standard-web-docker");
+    const clsMs = performance.now() - t0;
+    assert.ok(clsMs < 20, `${label} classifyFilesByPath 실행 시간 상한(20ms) 초과: ${clsMs.toFixed(2)}ms`);
+    assert.equal(cls?.domain, "security_infra_db", `${label}: docs_chore 하향 금지, criticalDomainKey 유지 필수`);
+    assert.equal(cls?.designAudit, true);
+    assert.equal(cls?.failClosed, true);
+    assert.equal(cls?.failClosedReason, "MAX_TRIAGE_PATH_LENGTH_EXCEEDED");
+    assert.deepEqual(cls?.paths, []);
+
+    const t1 = performance.now();
+    const triaged = runTriage(
+      { event: "pr_opened", files: [hostilePath] },
+      { profile: "standard-web-docker", jevBin: "/nonexistent/jev" }
+    );
+    const triageMs = performance.now() - t1;
+    assert.ok(triageMs < 20, `${label} runTriage 실행 시간 상한(20ms) 초과: ${triageMs.toFixed(2)}ms`);
+    assert.equal(triaged.ok, true);
+    assert.equal(triaged.decision.action, "DISPATCH_ISOLATED_WORKER");
+    assert.notEqual(triaged.decision.reviewBot, null);
+    assert.equal(triaged.decision.reviewWorker?.agent, "claude");
+    assert.equal(triaged.decision.reviewWorker?.model, "claude-opus-5-5");
+    assert.equal(triaged.decision.fallbackReviewWorker?.requiresTrackAOnFallback, true);
+    assert.equal(triaged.decision.failClosed, true);
+    assert.equal(triaged.decision.failClosedReason, "MAX_TRIAGE_PATH_LENGTH_EXCEEDED");
+  }
+
+  // 2) 길이 경계값: 1024자 순수 문서 허용 vs 1025자 Fail-Closed, 객체 previous_filename 초과 차단
+  const doc1024 = `${"a".repeat(1024 - "docs/.md".length + 1)}`;
+  const valid1024Path = `docs/${"d".repeat(1024 - "docs/".length - ".md".length)}.md`;
+  assert.equal(valid1024Path.length, 1024);
+  assert.ok(doc1024.length > 0);
+  const res1024 = classifyFilesByPath([valid1024Path], "standard-web-docker");
+  assert.equal(res1024?.domain, "docs_chore");
+  assert.equal(res1024?.failClosed, undefined);
+
+  const over1025Path = `docs/${"d".repeat(1025 - "docs/".length - ".md".length)}.md`;
+  assert.equal(over1025Path.length, 1025);
+  const res1025 = classifyFilesByPath([over1025Path], "standard-web-docker");
+  assert.equal(res1025?.domain, "security_infra_db");
+  assert.equal(res1025?.failClosed, true);
+  assert.equal(res1025?.failClosedReason, "MAX_TRIAGE_PATH_LENGTH_EXCEEDED");
+
+  const objPrevOver = classifyFilesByPath(
+    [{ filename: "README.md", previous_filename: "db/ai/".repeat(700) }],
+    "gon-stock03"
+  );
+  assert.equal(objPrevOver?.domain, "kis_order_ledger");
+  assert.equal(objPrevOver?.failClosed, true);
+  assert.equal(objPrevOver?.failClosedReason, "MAX_TRIAGE_PATH_LENGTH_EXCEEDED");
+
+  // 3) 파일 수 상한 경계값: 500건 허용 vs 501건 및 300쌍 rename 객체(600경로) Fail-Closed
+  const docs500 = Array.from({ length: 500 }, (_, i) => `docs/file-${i}.md`);
+  const res500 = classifyFilesByPath(docs500, "standard-web-docker");
+  assert.equal(res500?.domain, "docs_chore");
+  assert.equal(res500?.failClosed, undefined);
+
+  const docs501 = Array.from({ length: 501 }, (_, i) => `docs/file-${i}.md`);
+  const tCount = performance.now();
+  const res501 = classifyFilesByPath(docs501, "standard-web-docker");
+  const countMs = performance.now() - tCount;
+  assert.ok(countMs < 20, `501건 상한 단락 시간 초과: ${countMs.toFixed(2)}ms`);
+  assert.equal(res501?.domain, "security_infra_db");
+  assert.equal(res501?.failClosed, true);
+  assert.equal(res501?.failClosedReason, "MAX_TRIAGE_FILES_EXCEEDED");
+
+  const rename300 = Array.from({ length: 300 }, (_, i) => ({
+    path: `docs/new-${i}.md`,
+    previous_filename: `docs/old-${i}.md`,
+  }));
+  const resRename300 = runTriage(
+    { event: "pr_opened", files: rename300 },
+    { profile: "standard-web-docker", jevBin: "/nonexistent/jev" }
+  );
+  assert.equal(resRename300.decision.action, "DISPATCH_ISOLATED_WORKER");
+  assert.notEqual(resRename300.decision.reviewWorker, null);
+  assert.equal(resRename300.decision.failClosed, true);
+  assert.equal(resRename300.decision.failClosedReason, "MAX_TRIAGE_FILES_EXCEEDED");
+});
+
+test("27. [#7 SSOT·로드 실패 Fail-Closed] BUILTIN_PROFILES와 profiles/*.json 100% 동등성 및 로드 실패 시 경고·보수적 리뷰 강제를 검증한다", async () => {
+  // 1) standard-web-docker · gon-stock03 · minimal-3bot JSON SSOT 동등성 검증
+  const diskStd = JSON.parse(readFileSync(path.join(REPO_ROOT, "profiles/standard-web-docker.json"), "utf8"));
+  const diskStock = JSON.parse(readFileSync(path.join(REPO_ROOT, "profiles/gon-stock03.json"), "utf8"));
+  const diskMin = JSON.parse(readFileSync(path.join(REPO_ROOT, "profiles/minimal-3bot.json"), "utf8"));
+
+  assert.equal(BUNDLED_STANDARD_WEB_DOCKER_STATUS.ok, true);
+  assert.equal(BUNDLED_STANDARD_WEB_DOCKER_STATUS.source, "file");
+  assert.equal(BUNDLED_STANDARD_WEB_DOCKER_STATUS.failClosedForceReview, false);
+  assert.deepEqual(EMBEDDED_STANDARD_WEB_DOCKER_PROFILE, diskStd);
+  assert.deepEqual(BUILTIN_PROFILES["standard-web-docker"], diskStd);
+  assert.deepEqual(BUILTIN_PROFILES["gon-stock03"], diskStock);
+  assert.deepEqual(BUILTIN_PROFILES["minimal-3bot"], diskMin);
+
+  // 2) 프로파일 파일 누락 / JSON 손상 시 명시적 경고 + 보수적 리뷰 강제(Fail-Closed)
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "triage-ssot-failclosed-"));
+  try {
+    const emptyDir = path.join(tmpDir, "empty-profiles");
+    const corruptDir = path.join(tmpDir, "corrupt-profiles");
+    const standaloneDir = path.join(tmpDir, "standalone");
+    const standaloneCorruptDir = path.join(tmpDir, "standalone-corrupt");
+    await mkdir(emptyDir, { recursive: true });
+    await mkdir(corruptDir, { recursive: true });
+    await mkdir(standaloneDir, { recursive: true });
+    await mkdir(path.join(standaloneCorruptDir, "profiles"), { recursive: true });
+    await writeFile(path.join(corruptDir, "standard-web-docker.json"), "{ invalid-json", "utf8");
+
+    for (const badDir of [emptyDir, corruptDir]) {
+      const status = loadBundledStandardWebDockerProfile({ candidateDirs: [badDir], silent: true });
+      assert.equal(status.ok, false);
+      assert.equal(status.source, "embedded_fallback_fail_closed");
+      assert.equal(status.failClosedForceReview, true);
+      assert.ok(typeof status.warning === "string" && status.warning.includes("경고"));
+      assert.deepEqual(status.profile, EMBEDDED_STANDARD_WEB_DOCKER_PROFILE);
+
+      const originalWarn = console.warn;
+      /** @type {string[]} */
+      const capturedWarnings = [];
+      console.warn = (...args) => {
+        capturedWarnings.push(args.map(String).join(" "));
+      };
+      let triaged;
+      try {
+        triaged = runTriage(
+          { event: "pr_opened", files: ["README.md"] },
+          { profile: "standard-web-docker", profilesDir: badDir, jevBin: "/nonexistent/jev" }
+        );
+      } finally {
+        console.warn = originalWarn;
+      }
+
+      assert.ok(capturedWarnings.length >= 1, "로드 실패 시 명시적 경고 출력 필수");
+      assert.equal(triaged.ok, true);
+      assert.equal(triaged.profileLoadDegraded, true);
+      assert.ok(Array.isArray(triaged.warnings) && triaged.warnings.length >= 1);
+      assert.equal(triaged.decision.action, "DISPATCH_ISOLATED_WORKER", "docs_chore 완화 금지");
+      assert.notEqual(triaged.decision.reviewBot, null);
+      assert.equal(triaged.decision.reviewWorker?.agent, "claude");
+      assert.equal(triaged.decision.reviewWorker?.model, "claude-opus-5-5");
+      assert.equal(triaged.decision.fallbackReviewWorker?.requiresTrackAOnFallback, true);
+      assert.equal(triaged.decision.failClosed, true);
+      assert.equal(triaged.decision.failClosedReason, "PROFILE_LOAD_FALLBACK_FAIL_CLOSED");
+    }
+
+    // 3) 단독 스크립트 서브프로세스 시뮬레이션(profiles/ 누락 및 손상 JSON)
+    for (const [label, targetDir, withCorruptFile] of [
+      ["missing-profiles", standaloneDir, false],
+      ["corrupt-profiles", standaloneCorruptDir, true],
+    ]) {
+      await copyFile(path.join(REPO_ROOT, "src/triage-router.mjs"), path.join(targetDir, "triage-router.mjs"));
+      await copyFile(path.join(REPO_ROOT, "src/project-registry.mjs"), path.join(targetDir, "project-registry.mjs"));
+      if (withCorruptFile) {
+        await writeFile(
+          path.join(targetDir, "profiles/standard-web-docker.json"),
+          "{ broken",
+          "utf8"
+        );
+      }
+
+      const proc = spawnSync(
+        process.execPath,
+        [
+          path.join(targetDir, "triage-router.mjs"),
+          "--profile",
+          "standard-web-docker",
+          "--compact",
+          "--state",
+          JSON.stringify({ event: "pr_opened", files: ["README.md"] }),
+        ],
+        { encoding: "utf8", env: { ...process.env, JEV_BIN: "/nonexistent/jev" } }
+      );
+      assert.equal(proc.status, 0, `${label} stderr=${proc.stderr}`);
+      assert.match(proc.stderr, /경고:.*standard-web-docker/, `${label}: stderr 경고 필수`);
+      const out = JSON.parse(proc.stdout.trim());
+      assert.equal(out.ok, true);
+      assert.equal(out.profileLoadDegraded, true);
+      assert.equal(out.decision.action, "DISPATCH_ISOLATED_WORKER");
+      assert.notEqual(out.decision.reviewWorker, null);
+      assert.equal(out.decision.failClosed, true);
+      assert.equal(out.decision.failClosedReason, "PROFILE_LOAD_FALLBACK_FAIL_CLOSED");
+    }
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("28. [#7 PURE_DOC_ALLOW_PATTERN 정밀화] 코드 확장자(license.ts·README.js·changelog.py·docs/helper.ts)를 배제하고 순수 문서·표준 파일명만 허용한다", () => {
+  assert.equal(PURE_DOC_ALLOW_PATTERN.source, SCORER_PURE_DOC_ALLOW_PATTERN.source);
+  assert.equal(PURE_DOC_ALLOW_PATTERN.flags, SCORER_PURE_DOC_ALLOW_PATTERN.flags);
+
+  const nonDocPaths = [
+    "license.ts",
+    "README.js",
+    "changelog.py",
+    "docs/helper.ts",
+    "docs/license.ts",
+    "docs/README.js",
+    "contributing.sh",
+    "notice.json",
+    "authors.cjs",
+    ".github/LICENSE",
+    ".github/README.md",
+    ".md",
+    "docs/.md",
+  ];
+
+  for (const filePath of nonDocPaths) {
+    assert.equal(
+      PURE_DOC_ALLOW_PATTERN.test(filePath),
+      false,
+      `비-문서 파일이 PURE_DOC_ALLOW_PATTERN에 매칭되면 안 됨: ${filePath}`
+    );
+    for (const profileName of ["gon-stock03", "standard-web-docker", "minimal-3bot"]) {
+      const cls = classifyFilesByPath([filePath], profileName);
+      assert.notEqual(
+        cls?.domain,
+        "docs_chore",
+        `[${profileName}] 코드/설정 파일 '${filePath}'가 docs_chore로 오분류됨`
+      );
+      const triaged = runTriage(
+        { event: "pr_opened", files: [filePath] },
+        { profile: profileName, jevBin: "/nonexistent/jev" }
+      );
+      assert.equal(triaged.ok, true);
+      assert.notEqual(triaged.decision.reviewWorker, null, `[${profileName}] '${filePath}' 리뷰 생략 금지`);
+    }
+  }
+
+  const pureDocPaths = [
+    "README.md",
+    "docs/guide.mdx",
+    "docs/guide.markdown",
+    "docs/guide.txt",
+    "docs/guide.rst",
+    "docs/guide.adoc",
+    "docs/guide.asciidoc",
+    "LICENSE",
+    "README",
+    "CHANGELOG",
+    "CONTRIBUTING",
+    "NOTICE",
+    "AUTHORS",
+    "COPYING",
+    "packages/foo/LICENSE",
+    "docs/README.MD",
+  ];
+
+  for (const filePath of pureDocPaths) {
+    assert.equal(
+      PURE_DOC_ALLOW_PATTERN.test(filePath),
+      true,
+      `순수 문서 파일이 PURE_DOC_ALLOW_PATTERN에서 누락됨: ${filePath}`
+    );
+    const cls = classifyFilesByPath([filePath], "standard-web-docker");
+    assert.equal(cls?.domain, "docs_chore", `순수 문서 '${filePath}'는 docs_chore여야 함`);
   }
 });
