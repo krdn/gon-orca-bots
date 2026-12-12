@@ -12,12 +12,12 @@
 
 | 계층 | 수행 주체 · 시점 | 입력 소스 | 역할 |
 | --- | --- | --- | --- |
-| **1계층: 수집·분석 스냅샷 (`collect`)** | 전용 봇 `model-advisor` 또는 소유자가 필요 시 1회 실행 | `agy models`, `agy usage --json`, `orca account list`, `claude auth status`, `codex login status`, `~/.codex/config.toml`, `~/.codex/sessions/**/*.jsonl`, `opencode auth list`, `opencode models` | OAuth 적격 공급자·모델 카탈로그·요금제(`missingPlanTiers` 식별)·기존 정책/가드레일 병합 후 `profile.json` 저장 |
-| **2계층: 0-토큰 실시간 보정 (`applyLiveOverlay` · `recommend`)** | 기존 봇·라우터(`recommend`) 또는 상태 확인(`status --live`) 시 호출 | 저장된 `profile.json` + `cooldowns.json` + 실시간 `agy usage --json` + 최근 `~/.codex/sessions/**/*.jsonl` `rate_limits` | LLM 호출 `0 토큰`으로 현재 시점 가용성·쿨다운·3P 한도·Option A 가드레일을 계산해 추천 체인 즉시 반환 |
+| **1계층: 수집·분석 스냅샷 (`collect`)** | 전용 봇 `model-advisor` 또는 소유자가 필요 시 1회 실행 | `agy models`, `agy usage --json`, `orca account list`, `claude auth status`, `codex login status`, `~/.codex/config.toml`, `~/.codex/sessions/**/*.jsonl`, `opencode auth list`, `opencode models`, **Artificial Analysis (`api_v2` → `public_leaderboard` → `cached_snapshot`/`static_fallback`)** | OAuth 적격 공급자·모델 카탈로그·요금제(`missingPlanTiers` 식별)·AA 역량/단가 매칭(`artificialAnalysis`)·기존 정책/가드레일 병합 후 `profile.json` 저장 |
+| **2계층: 0-토큰 실시간 보정 (`applyLiveOverlay` · `recommend`)** | 기존 봇·라우터(`recommend`) 또는 상태 확인(`status --live`) 시 호출 | 저장된 `profile.json`(AA 스냅샷 포함) + `cooldowns.json` + 실시간 `agy usage --json` + 최근 `~/.codex/sessions/**/*.jsonl` `rate_limits` | LLM 호출 `0 토큰`·외부 HTTP `0회`로 현재 시점 가용성·쿨다운·3P 한도·Option A 가드레일·AA 작업별 순위(`evaluationBasis`, `policyBlockedTopCandidates`)를 계산해 추천 체인 즉시 반환 |
 
-- **의존성 격리**: `src/model-advisor.mjs`는 Node.js 내장 모듈(`node:child_process`, `node:crypto`, `node:fs`, `node:os`, `node:path`, `node:url`)과 `./rsi-guard.mjs`(`readRegularFileNoFollow`, `sha256Hex`)만 import한다. `scripts/install.mjs`는 import하지 않는다.
-- **공개 ESM Export (14종)**:
-  `PROFILE_SCHEMA`, `COOLDOWNS_SCHEMA`, `RECOMMENDATION_SCHEMA`, `DEFAULT_ADVISOR_POLICY`, `DEFAULT_COOLDOWN_REASONS`, `resolveStateDir`, `loadProfileSafe`, `collectOAuthProfile`, `applyLiveOverlay`, `recommendModels`, `updateProviderPolicy`, `updateCooldown`, `formatStatusMarkdown`, `main`.
+- **의존성 격리**: `src/model-advisor.mjs`는 Node.js 내장 모듈(`node:child_process`, `node:crypto`, `node:fs`, `node:os`, `node:path`, `node:url`, 내장 `fetch`, `AbortSignal.timeout`)과 `./rsi-guard.mjs`(`readRegularFileNoFollow`, `sha256Hex`)만 import한다. `scripts/install.mjs`는 import하지 않는다.
+- **공개 ESM Export (20종)**:
+  `PROFILE_SCHEMA`, `COOLDOWNS_SCHEMA`, `RECOMMENDATION_SCHEMA`, `DEFAULT_ADVISOR_POLICY`, `DEFAULT_COOLDOWN_REASONS`, `ARTIFICIAL_ANALYSIS_URLS`, `DEFAULT_AA_TASK_WEIGHTS`, `resolveStateDir`, `loadProfileSafe`, `collectOAuthProfile`, `applyLiveOverlay`, `recommendModels`, `updateProviderPolicy`, `updateCooldown`, `formatStatusMarkdown`, `parseArtificialAnalysisLeaderboardHtml`, `fetchArtificialAnalysisBenchmarks`, `matchArtificialAnalysisModel`, `computeArtificialAnalysisTaskScores`, `main`.
 
 ---
 
@@ -29,6 +29,20 @@
 - **최상위 필드**:
   - `schema`: `"model-advisor-profile/1"`
   - `collectedAt`: 수집 시각 ISO-8601 (초기 정책만 선저장 시 `null`)
+  - `benchmarkSource`:
+    ```json
+    {
+      "provider": "Artificial Analysis",
+      "homepage": "https://artificialanalysis.ai",
+      "leaderboardUrl": "https://artificialanalysis.ai/leaderboards/models",
+      "apiUrl": "https://artificialanalysis.ai/api/v2/language/models",
+      "mode": "api_v2 | public_leaderboard | cached_snapshot | static_fallback",
+      "fetchedAt": "2026-12-12T...",
+      "totalCatalogModels": 301,
+      "matchedLocalModels": 14,
+      "warnings": []
+    }
+    ```
   - `policies`: `{ antigravity: "enabled"|"emergency_only"|"disabled", claude: ..., codex: ..., opencode: ... }`
     (기본값: `antigravity: "enabled"`, `claude: "enabled"`, `codex: "disabled"`, `opencode: "disabled"`)
   - `manualPlanOverrides`: `{ [provider]: string }` (재수집 시 보존·병합)
@@ -43,7 +57,7 @@
     ```
   - `missingPlanTiers`: OAuth 적격이나 `effectivePlanTier`가 미확인인 공급자 목록 (`string[]`)
   - `excludedNonOauthSummary`: 제외된 비OAuth 항목 요약 (`totalExcludedCount`, `standaloneGeminiCliExcluded: true`, `opencodeNonOauthPrefixes`, `opencodeNonOauthCredentials`, `codexExcludedSources`)
-  - `providers`: `antigravity`, `claude`, `codex`, `opencode`별 OAuth 적격 여부·모델 카탈로그·할당량 스냅샷
+  - `providers`: `antigravity`, `claude`, `codex`, `opencode`별 OAuth 적격 여부·모델 카탈로그·할당량 스냅샷 및 모델별 `artificialAnalysis` 매칭 맵(`matched`, `aaId`, `releaseSlug`, `shortName`, `effort`, `sourceUrl`, `sourceKind`, `fetchedAt`, `intelligenceIndex`, `terminalBench41`, `frontierCode2`, `nonHallucination`, `longContextReasoning`, `contextWindowTokens`, `price1mInputTokens`, `price1mOutputTokens`, `blendedPrice1m`; `gemini-pro-orchestrator*`는 `wrapperModel: true, excludedFromAdvisoryPool: true`)
   - `warnings`: 비식별 수집 경고 목록 (`string[]`)
 
 ### 2-2. `model-advisor-cooldowns/1` (`cooldowns.json`)
@@ -66,9 +80,13 @@
   - `fallbackToStaticDefaults`: `profile.json` 누락·손상 시 `true`
   - `liveOverlayApplied`, `liveOverlayWarnings`
   - `subscriptionErrorBlocked`: 로컬 `claude`의 `billing_error`/`auth_error` 쿨다운으로 3P 우회 차단 시 `true`
+  - `evaluationBasis`: `{ primarySource: "Artificial Analysis (https://artificialanalysis.ai)", sourceMode, fetchedAt, riskMode: "quality_first" | "efficiency_adjusted", formula, weights }`
+  - `policyBlockedTopCandidates`: 정책상 `disabled`이지만 로컬 OAuth에 존재하고 AA 점수가 산출된 상위 후보 최대 5건(`{ provider, model, policyMode: "disabled", aaScore, intelligenceIndex, sourceUrl }` — 자동 추천 슬롯에는 절대 편입하지 않음)
   - `guardrails`, `reasons`, `warnings`
+- **후보 객체 공통 AA 확장 필드**:
+  - 모든 추천 후보(`selected`, `primary`, `secondary`, `fallback`, `panelistA`, `panelistB`, `counterpart`)는 `provider`, `agent`, `model`, `effort`, `timeoutMs`, `cliArgs`, `family`, `availableNow`, `blockedReason`, `sameFamilyFallback` 외에 `aaScore`(유한 숫자 또는 `null`), `aaMetrics`(`{ intelligenceIndex, frontierCode2, terminalBench41, nonHallucination, blendedPrice1m }` 또는 `null`), `sourceUrl`(`https://artificialanalysis.ai/models/<releaseSlug>` 또는 `null`)을 포함한다.
 - **작업별 전용 필드**:
-  - `pr_review`: `authorAgent`, `authorFamily`, `sameFamilyFallback`, `requiresTrackAOnFallback`, `requiresOwnerConfirmationOnFallback`, `selected`, `primary`, `secondary`, `fallback` (각 후보는 `provider`, `agent`, `model`, `effort`, `timeoutMs`, `cliArgs`, `family`, `availableNow`, `blockedReason`, `sameFamilyFallback` 포함)
+  - `pr_review`: `authorAgent`, `authorFamily`, `sameFamilyFallback`, `requiresTrackAOnFallback`, `requiresOwnerConfirmationOnFallback`, `selected`, `primary`, `secondary`, `fallback`
   - `decision_panel`: `panelistA`, `panelistB`, `crossFamilyDegraded`, `sameFamilyFallback`, `requiresTrackAOnFallback`, `requiresOwnerConfirmationOnFallback`, `panel: { panelistA, panelistB, crossFamilyDegraded }`
   - `design_consult`: `primary`, `counterpart`, `reasons`, `warnings`
 
@@ -78,7 +96,7 @@
 
 ```text
 model-advisor collect   [--as-of <ISO>] [--home <dir>] [--plan-override <p=tier>...]
-                        [--write-summary] [--dry-run] [--compact]
+                        [--write-summary] [--dry-run] [--skip-benchmarks] [--offline] [--compact]
 
 model-advisor recommend --task <pr_review|decision_panel|design_consult>
                         [--risk <standard|high>] [--author-agent <str>]
@@ -101,13 +119,14 @@ model-advisor cooldown  --provider <antigravity|claude|codex|opencode>
 | **`0`** | 정상 완료 | `recommend`에서 프로파일 미존재/손상 시에도 정적 기본 폴백(`fallbackToStaticDefaults: true`)과 함께 `0` 반환 |
 | **`2`** | 인자·형식·보안 경계 오류 | 잘못된 `--task`/`--provider`/`--until` 형식, 경로 탈출(`..`), 심볼릭 링크 거부 시 `stderr` JSON 에러 후 `2` |
 
-- `status`는 `collectedAt`으로부터 `7일`(`staleProfileDays`)을 초과하면 `staleWarning: true`를 표시한다.
+- `status`는 `collectedAt`으로부터 `7일`(`staleProfileDays`)을 초과하면 `staleWarning: true`를 표시하고, `status --format md` 및 `profile-summary.md` 상단에 `Artificial Analysis (https://artificialanalysis.ai)` 출처·수집 모드·시각·매칭 수와 모델별 `AAII`, `FrontierCode 2.0`, `Terminal-Bench 4.1`, `비환각률`, `3:1 단가($/1M)`, `출처 URL` 표를 출력한다.
 - `collect --dry-run`은 상태 디렉터리에 어떤 파일도 쓰지 않고 결과 JSON만 출력한다.
+- `collect --skip-benchmarks` 또는 `collect --offline`은 외부 HTTP 호출 0회로 로컬 CLI만 수집하고 기존 캐시 보존 또는 `static_fallback`을 수행한다.
 - `collect --write-summary`는 `profile.json`과 함께 한국어 요약 파일 `profile-summary.md`를 원자적으로 저장한다.
 
 ---
 
-## 4. OAuth 전용 수집 규약 & 무비밀·경로 감옥 보안
+## 4. OAuth 전용 수집 · Artificial Analysis 통합 · 보안 가드
 
 ### 4-1. 공급자별 OAuth 수집 및 API 종량제 제외 규칙
 1. **`antigravity`** (기본 `enabled`):
@@ -125,7 +144,21 @@ model-advisor cooldown  --provider <antigravity|claude|codex|opencode>
    - `opencode models`에서도 검증된 OAuth 공급자 접두사 모델만 포함하고 비OAuth/무료 프리셋(`amazon-bedrock/*`, `openrouter/*`, `opencode/*` 등)은 제외한다.
 5. **독립 `gemini` CLI**: Orca 미지원 독립 `gemini` CLI는 호출·수집 대상에서 영구 제외한다.
 
-### 4-2. 무비밀·무PII & 경로 감옥(`0700`/`0600`·원자적 교체)
+### 4-2. Artificial Analysis(`https://artificialanalysis.ai`) 3단계 수집 · 정규화 · 보안 가드
+1. **고정 URL(`ARTIFICIAL_ANALYSIS_URLS`) 및 SSRF·응답 상한 가드**:
+   - 허용 호스트는 단일 `https://artificialanalysis.ai` (`homepage`, `apiModels`, `leaderboardModels`, `modelBase`)만 허용한다.
+   - `redirect: "manual"`로 `3xx` `Location` 및 최종 `res.url` 호스트를 재검증하여 외부 도메인 이탈을 차단(`SSRF_URL_FORBIDDEN` / `SSRF_REDIRECT_FORBIDDEN`)하며, 요청당 타임아웃 `10000ms`(`10s`) 및 응답 본문 `8MB`(`8 * 1024 * 1024` bytes, `Content-Length` + 스트림 누적 검사 병행) 상한을 강제한다.
+   - `ARTIFICIAL_ANALYSIS_API_KEY`는 `x-api-key` 요청 헤더에만 사용하고 `profile.json`, `benchmarkSource`, 로그, 경고/예외 메시지 어디에도 저장·노출하지 않는다(API v2 및 공개 리더보드 결과 출력 시 `Artificial Analysis (https://artificialanalysis.ai)` Attribution 필수 표기).
+2. **3단계 수집 우선순위 (`fetchArtificialAnalysisBenchmarks`)**:
+   - **1순위 공식 Data API v2 (`mode: "api_v2"`)**: API 키가 있을 때만 `/api/v2/language/models?page=<n>&page_size=100` (최대 10페이지) 순회. 401/429/5xx/타임아웃/파싱 실패 시 경고 기록 후 2순위 자동 폴백.
+   - **2순위 공개 리더보드 스냅샷 (`mode: "public_leaderboard"`)**: `/leaderboards/models` HTML에서 `self.__next_f.push([1,"..."])` RSC 청크를 선형 추출·결합한 뒤 `"release":{"slug":` 및 `"intelligenceIndex"`를 포함하는 모델 배열을 괄호 균형 스캐너로 파싱(`parseArtificialAnalysisLeaderboardHtml`).
+   - **3순위 Fail-Open 캐시/정적 폴백 (`mode: "cached_snapshot"` | `"static_fallback"`)**: `--skip-benchmarks`/`--offline` 또는 1·2순위 모두 실패 시 기존 `profile.json`의 유효 스냅샷을 보존하거나 `static_fallback`(`totalCatalogModels: 0`)으로 안전 폴백.
+3. **슬러그·effort 정규화 및 래퍼 제외 (`matchArtificialAnalysisModel`)**:
+   - `gemini-pro-orchestrator*` 2-Phase 래퍼는 `{ matched: false, wrapperModel: true, excludedFromAdvisoryPool: true }`로 제외한다.
+   - 공급자 접두사(`openai/`, `anthropic/` 등) 제거, 소문자화, 점(`.`)→하이픈(`-`) 치환(`gpt-6.3-astra` → `gpt-6-3-astra`, `gpt-6.2-sol` → `gpt-6-2-sol`), 끝 effort 토큰(`-(max|xhigh|high|medium|low|persistent)$`) 분리.
+   - AA 측 `suffix`/`shortName`의 `"High, Default Fallback"` → `"high"`, `"Max, Default Fallback"` → `"max"`, `"Claude Sonnet 5.5 (high)"` → `"high"` 정규화 후 로컬 effort 일치(없으면 `preferredEffort` → `high → xhigh → max → medium → persistent` 순) 선택.
+
+### 4-3. 무비밀·무PII & 경로 감옥(`0700`/`0600`·원자적 교체)
 - `~/.claude/.credentials.json`, `~/.codex/auth.json`, `~/.local/share/opencode/auth.json` 원본 자격증명 파일은 절대 열지 않는다.
 - 모든 외부 CLI는 고정 화이트리스트 7종만 `spawnSync(..., { shell: false })`로 실행한다.
 - 모든 저장·출력 텍스트/객체는 토큰 패턴(`sk-`, `ghp_`, `gho_`, `AIza`, `Bearer `, JWT `eyJ...`) 및 이메일 레닥션(`redactDeep`)을 거친다.
@@ -140,16 +173,25 @@ model-advisor cooldown  --provider <antigravity|claude|codex|opencode>
 - `min3pWeeklyFraction: 0.10`: `3p-weekly <= 0.10`이면 3P 후보를 비가용(`quota:3p-weekly_below_threshold`)으로 차단한다.
 - `blockOnSubscriptionError: true`: 로컬 `claude`에 `billing_error` 또는 `auth_error` 활성 쿨다운이 등록되어 있으면 3P 우회를 차단(`subscriptionErrorBlocked: true`, `secondary: null`)한다. 반면 `usage_limit` 쿨다운일 때는 3P 할당량이 가드 기준을 넘으면 정상적으로 2순위 3P로 전환한다.
 
-### 5-2. 작업별 추천 규칙
+### 5-2. 작업별 AA 점수화 (`DEFAULT_AA_TASK_WEIGHTS` · 3:1 효율 공식) & 추천 규칙
+- **작업별 가중치 (`DEFAULT_AA_TASK_WEIGHTS`)**:
+  - `pr_review`: `intelligenceIndex: 0.35`, `frontierCode2: 0.30`, `terminalBench41: 0.25`, `nonHallucination: 0.10`
+  - `decision_panel`: `intelligenceIndex: 0.50`, `frontierCode2: 0.20`, `terminalBench41: 0.15`, `nonHallucination: 0.15`
+  - `design_consult`: `intelligenceIndex: 0.50`, `nonHallucination: 0.25`, `frontierCode2: 0.25`
+- **결측치 정규화 & 3:1 단가 효율 공식 (`computeArtificialAnalysisTaskScores`)**:
+  - `intelligenceIndex`는 원점수(`0~100`), 비율 지표(`frontierCode2`, `terminalBench41`, `nonHallucination`)는 `* 100` 스케일로 통일하고, Free API v2처럼 일부 지표가 결측이면 가용 지표 가중치 합으로 나눠 `0~100` `aaQualityScore`를 계산한다.
+  - `blendedPrice1m = (3 * price1mInputTokens + price1mOutputTokens) / 4`가 `> 0`이면 `aaEfficiencyScore = aaQualityScore - 12 * log2(max(1, blendedPrice1m / 4))` (미만/null 시 페널티 `0`).
+  - `risk === "high"`는 `aaQualityScore` 내림차순(`terminalBench41` → `intelligenceIndex` → 정적 티어), `risk === "standard"`는 `aaEfficiencyScore` 내림차순(`aaQualityScore` → `intelligenceIndex` → 정적 티어)으로 허용 후보 풀을 정렬한다. 전체 미매칭(`static_fallback`) 시 기존 정적 티어 순서로 폴백한다.
+
 1. **`pr_review`**:
    - `authorAgent`에서 가문(`google` / `anthropic` / `openai` / `unknown`)을 판별하며 `unknown`은 `effectiveRisk: "high"`로 승격한다.
-   - `anthropic` 작성물 → 반대 가문 `antigravity` `gemini-4-carbon-high`(high) / `gemini-4-neon-xhigh`(standard).
-   - `google` / `unknown` 작성물 → ① 로컬 `claude` (`claude-opus-5-5` 또는 `claude-sonnet-5-5`, `effort: "high"`, `timeoutMs: 600000`) → ② Option A 가드 통과 시 `antigravity` 3P(`claude-sonnet-5-5-high`) → ③ 정책상 허용(`enabled` / `emergency_only`)된 이종 가문(`codex` / 비-google `opencode`) 우선 확인, 없으면 작성자 서브모델 반전(`Carbon ↔ Neon`) Gemini (`gemini-4-neon-xhigh` / `gemini-4-carbon-high`, `sameFamilyFallback: true`, `requiresTrackAOnFallback: true`, `requiresOwnerConfirmationOnFallback: true`).
+   - `anthropic` 작성물 → 반대 가문 `antigravity` Gemini 풀 내 AA 점수 정렬 1순위(`gemini-4-carbon-high` vs `gemini-4-neon-xhigh`/`high`).
+   - `google` / `unknown` 작성물 → ① 로컬 `claude` 풀(`claude-opus-5-5` / `claude-sonnet-5-5`, `effort: "high"`, `timeoutMs: 600000`) → ② Option A 가드 통과 시 `antigravity` 3P(`allow3pOpus: false` 시 Sonnet 상한 내 정렬) → ③ 정책상 허용(`enabled` / `emergency_only`)된 이종 가문(`codex` 해금 시 `gpt-6.3-astra` vs `gpt-6.2-sol` 등 AA 정렬 / 비-google `opencode`) 우선 확인, 없으면 작성자 서브모델 반전(`Carbon ↔ Neon`) Gemini (`sameFamilyFallback: true`, `requiresTrackAOnFallback: true`, `requiresOwnerConfirmationOnFallback: true`).
 2. **`decision_panel`**:
-   - `panelistA`: Google 가문 `antigravity` (`gemini-4-carbon-high` / `gemini-4-neon-xhigh`).
-   - `panelistB`: ① 로컬 `claude` → ② Option A 통과 `antigravity` 3P → ③ 정책 허용 이종 가문(`codex` / `opencode`) → ④ 모두 불가 시 서브모델 반전 Gemini + `crossFamilyDegraded: true` 경고.
+   - `panelistA`: Google 가문 `antigravity` 풀 AA 정렬 1위.
+   - `panelistB`: ① `enabled` 이종 가문(로컬 `claude` 및 `enabled` `codex`/`opencode` 중 AA 정렬 1위) → ② Option A 통과 `antigravity` 3P → ③ `emergency_only` 허용 이종 가문 → ④ 모두 불가 시 서브모델 반전 Gemini + `crossFamilyDegraded: true` 경고.
 3. **`design_consult`**:
-   - `primary` 최적 설계 모델 + 반대 관점 검증용 `counterpart`(이종 가문 불가 시 `null`) + 요금제·할당량 근거(`reasons`) 및 경고(`warnings`)를 반환한다.
+   - 허용된 `enabled` 전체 OAuth 풀에서 AA 정렬 1위 `primary` + 반대 가문 `counterpart`(로컬 `claude` → Option A 3P → 허용 이종, 불가 시 `null`) + `evaluationBasis` + `policyBlockedTopCandidates` + `reasons` 및 `warnings`를 반환한다.
 
 ---
 

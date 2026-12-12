@@ -8,16 +8,22 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  ARTIFICIAL_ANALYSIS_URLS,
   COOLDOWNS_SCHEMA,
+  DEFAULT_AA_TASK_WEIGHTS,
   DEFAULT_ADVISOR_POLICY,
   DEFAULT_COOLDOWN_REASONS,
   PROFILE_SCHEMA,
   RECOMMENDATION_SCHEMA,
   applyLiveOverlay,
   collectOAuthProfile,
+  computeArtificialAnalysisTaskScores,
+  fetchArtificialAnalysisBenchmarks,
   formatStatusMarkdown,
   loadProfileSafe,
   main,
+  matchArtificialAnalysisModel,
+  parseArtificialAnalysisLeaderboardHtml,
   recommendModels,
   resolveStateDir,
   updateCooldown,
@@ -302,7 +308,7 @@ test("ma-1. OAuth 전용 필터링 및 API 종량제·codex API 키·독립 gemi
   try {
     const home = setupMockHome(tmp);
     const { runner, calls } = createMockRunner();
-    const res = collectOAuthProfile({ home, asOf: AS_OF, runner });
+    const res = await collectOAuthProfile({ home, asOf: AS_OF, skipBenchmarks: true, runner });
 
     assert.equal(res.ok, true);
     assert.equal(res.schema, PROFILE_SCHEMA);
@@ -330,7 +336,7 @@ test("ma-1. OAuth 전용 필터링 및 API 종량제·codex API 키·독립 gemi
 
     // codex API 키 로그인 차단 검증
     const apiKeyMock = createMockRunner({ codexStatusStderr: "Logged in using API key" });
-    const res2 = collectOAuthProfile({ home, asOf: AS_OF, dryRun: true, runner: apiKeyMock.runner });
+    const res2 = await collectOAuthProfile({ home, asOf: AS_OF, dryRun: true, skipBenchmarks: true, runner: apiKeyMock.runner });
     assert.equal(res2.profile.providers.codex.oauthEligible, false);
     assert.equal(res2.profile.providers.codex.authMethod, "api_key_excluded");
     assert.equal(res2.profile.providers.codex.models.length, 0);
@@ -351,7 +357,7 @@ test("ma-2. 무비밀·무PII 저장, 원본 0000 자격증명 파일 미접근 
       path.join(home, ".local/share/opencode/auth.json")
     );
     const { runner } = createMockRunner();
-    const res = collectOAuthProfile({ home, asOf: AS_OF, writeSummary: true, runner });
+    const res = await collectOAuthProfile({ home, asOf: AS_OF, writeSummary: true, skipBenchmarks: true, runner });
     assert.equal(res.ok, true);
 
     const stateDir = resolveStateDir({ home });
@@ -408,7 +414,7 @@ test("ma-3. codex·opencode 기본 disabled, policy 즉시 해금 및 재수집 
     const { runner } = createMockRunner();
 
     // 1차 수집: codex/opencode 기본 disabled, codex·antigravity·opencode 요금제 미확인
-    const first = collectOAuthProfile({ home, asOf: AS_OF, runner });
+    const first = await collectOAuthProfile({ home, asOf: AS_OF, skipBenchmarks: true, runner });
     assert.deepEqual(first.profile.policies, {
       antigravity: "enabled",
       claude: "enabled",
@@ -437,10 +443,11 @@ test("ma-3. codex·opencode 기본 disabled, policy 즉시 해금 및 재수집 
     assert.equal(pol.missingPlanTiers.includes("codex"), false);
 
     // 2차 재수집: 기존 정책·수동 요금제·가드레일 보존 + --plan-override 추가 병합
-    const second = collectOAuthProfile({
+    const second = await collectOAuthProfile({
       home,
       asOf: AS_OF,
       planOverrides: { antigravity: "ultra" },
+      skipBenchmarks: true,
       runner,
     });
     assert.equal(second.profile.policies.codex, "emergency_only");
@@ -460,7 +467,7 @@ test("ma-4. 2계층 실시간 보정(applyLiveOverlay), --offline 및 프로브 
   try {
     const home = setupMockHome(tmp);
     const initialMock = createMockRunner();
-    const collected = collectOAuthProfile({ home, asOf: AS_OF, runner: initialMock.runner });
+    const collected = await collectOAuthProfile({ home, asOf: AS_OF, skipBenchmarks: true, runner: initialMock.runner });
 
     // 만료된 쿨다운 1건 + 활성 쿨다운 1건 등록
     updateCooldown({
@@ -553,7 +560,7 @@ test("ma-5. pr_review·decision_panel·design_consult 작업별 추천 체인 �
   try {
     const home = setupMockHome(tmp);
     const { runner } = createMockRunner();
-    collectOAuthProfile({ home, asOf: AS_OF, runner });
+    await collectOAuthProfile({ home, asOf: AS_OF, skipBenchmarks: true, runner });
 
     // 1) pr_review: Gemini 작성 standard -> 로컬 Claude Sonnet 5.5
     const revGemStd = recommendModels({
@@ -644,7 +651,7 @@ test("ma-6. PR #26 Option A 호환 가드(3P Sonnet 상한, 0.10 임계, 결제�
   try {
     const home = setupMockHome(tmp);
     const { runner } = createMockRunner();
-    collectOAuthProfile({ home, asOf: AS_OF, runner });
+    await collectOAuthProfile({ home, asOf: AS_OF, skipBenchmarks: true, runner });
 
     // A) 로컬 claude usage_limit 시 2순위 Antigravity 3P 전환 (high여도 allow3pOpus: false -> claude-sonnet-5-5-high 상한)
     updateCooldown({
@@ -867,7 +874,7 @@ test("ma-8. 경로 감옥(.. 탈출·외부 stateDir·심볼릭 링크 거부) �
     assert.throws(() => resolveStateDir({ home, stateDir: path.join(tmp, "outside") }), /경계/);
 
     // 정상 쓰기 후 권한 검증 (디렉터리 0700, 모든 파일 0600)
-    collectOAuthProfile({ home, asOf: AS_OF, writeSummary: true, runner });
+    await collectOAuthProfile({ home, asOf: AS_OF, writeSummary: true, skipBenchmarks: true, runner });
     updateCooldown({
       home,
       asOf: AS_OF,
@@ -915,10 +922,10 @@ test("ma-9. CLI 서브커맨드 종료 코드, 7일 노후 경고 Markdown, 및 
     const home = setupMockHome(tmp);
     const { runner } = createMockRunner();
 
-    const invoke = (argv) => {
+    const invoke = async (argv) => {
       let stdout = "";
       let stderr = "";
-      const exitCode = main(argv, {
+      const exitCode = await main(argv, {
         runner,
         stdout: (s) => {
           stdout += s;
@@ -931,7 +938,7 @@ test("ma-9. CLI 서브커맨드 종료 코드, 7일 노후 경고 Markdown, 및 
     };
 
     // collect --dry-run (파일 미생성)
-    const dry = invoke(["collect", "--home", home, "--as-of", AS_OF, "--dry-run", "--compact"]);
+    const dry = await invoke(["collect", "--home", home, "--as-of", AS_OF, "--dry-run", "--skip-benchmarks", "--compact"]);
     assert.equal(dry.exitCode, 0);
     const dryJson = JSON.parse(dry.stdout);
     assert.equal(dryJson.dryRun, true);
@@ -939,18 +946,18 @@ test("ma-9. CLI 서브커맨드 종료 코드, 7일 노후 경고 Markdown, 및 
     assert.equal(existsSync(path.join(resolveStateDir({ home }), "profile.json")), false);
 
     // collect --write-summary
-    const col = invoke(["collect", "--home", home, "--as-of", AS_OF, "--write-summary", "--compact"]);
+    const col = await invoke(["collect", "--home", home, "--as-of", AS_OF, "--write-summary", "--skip-benchmarks", "--compact"]);
     assert.equal(col.exitCode, 0);
     assert.equal(JSON.parse(col.stdout).summaryPath, "~/.local/state/gon-orca-bots/model-advisor/profile-summary.md");
 
     // status --format md (8일 경과 시 staleWarning: true)
     const staleAsOf = "2026-12-20T16:00:00+09:00";
-    const stJsonRun = invoke(["status", "--home", home, "--as-of", staleAsOf, "--compact"]);
+    const stJsonRun = await invoke(["status", "--home", home, "--as-of", staleAsOf, "--compact"]);
     assert.equal(stJsonRun.exitCode, 0);
     const stJson = JSON.parse(stJsonRun.stdout);
     assert.equal(stJson.staleWarning, true);
 
-    const stMdRun = invoke(["status", "--home", home, "--as-of", staleAsOf, "--format", "md"]);
+    const stMdRun = await invoke(["status", "--home", home, "--as-of", staleAsOf, "--format", "md"]);
     assert.equal(stMdRun.exitCode, 0);
     assert.ok(stMdRun.stdout.includes("노후 경고(7일 초과)"));
     assert.ok(stMdRun.stdout.includes("| antigravity |"));
@@ -959,11 +966,11 @@ test("ma-9. CLI 서브커맨드 종료 코드, 7일 노후 경고 Markdown, 및 
     assert.ok(formatStatusMarkdown({ collected: false }).includes("미수집"));
 
     // policy + cooldown --set / --clear + recommend
-    const polRun = invoke(["policy", "--home", home, "--as-of", AS_OF, "--provider", "codex", "--mode", "enabled", "--plan", "pro", "--compact"]);
+    const polRun = await invoke(["policy", "--home", home, "--as-of", AS_OF, "--provider", "codex", "--mode", "enabled", "--plan", "pro", "--compact"]);
     assert.equal(polRun.exitCode, 0);
     assert.equal(JSON.parse(polRun.stdout).policies.codex, "enabled");
 
-    const cdSet = invoke([
+    const cdSet = await invoke([
       "cooldown",
       "--home",
       home,
@@ -981,7 +988,7 @@ test("ma-9. CLI 서브커맨드 종료 코드, 7일 노후 경고 Markdown, 및 
     assert.equal(cdSet.exitCode, 0);
     assert.equal(JSON.parse(cdSet.stdout).schema, COOLDOWNS_SCHEMA);
 
-    const recRun = invoke([
+    const recRun = await invoke([
       "recommend",
       "--home",
       home,
@@ -999,17 +1006,17 @@ test("ma-9. CLI 서브커맨드 종료 코드, 7일 노후 경고 Markdown, 및 
     assert.equal(recRun.exitCode, 0);
     assert.equal(JSON.parse(recRun.stdout).selected.model, "claude-sonnet-5-5-high");
 
-    const cdClear = invoke(["cooldown", "--home", home, "--as-of", AS_OF, "--provider", "claude", "--clear", "--compact"]);
+    const cdClear = await invoke(["cooldown", "--home", home, "--as-of", AS_OF, "--provider", "claude", "--clear", "--compact"]);
     assert.equal(cdClear.exitCode, 0);
     assert.equal(JSON.parse(cdClear.stdout).entries.length, 0);
 
     // 잘못된 인자 -> exitCode 2
-    assert.equal(invoke(["recommend", "--home", home, "--task", "invalid_task"]).exitCode, 2);
+    assert.equal((await invoke(["recommend", "--home", home, "--task", "invalid_task"])).exitCode, 2);
     assert.equal(
-      invoke(["cooldown", "--home", home, "--provider", "claude", "--set", "--reason", "manual", "--until", "2026-12-12T10:00:00"]).exitCode,
+      (await invoke(["cooldown", "--home", home, "--provider", "claude", "--set", "--reason", "manual", "--until", "2026-12-12T10:00:00"])).exitCode,
       2
     );
-    assert.equal(invoke(["unknown-cmd"]).exitCode, 2);
+    assert.equal((await invoke(["unknown-cmd"])).exitCode, 2);
 
     // 실제 서브프로세스 실행 검증 (--help)
     const child = spawnSync("node", [CLI_PATH, "--help"], { encoding: "utf8", shell: false });
@@ -1024,4 +1031,707 @@ test("ma-9. CLI 서브커맨드 종료 코드, 7일 노후 경고 Markdown, 및 
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }
+});
+
+/**
+ * 테스트용 Next.js RSC(`self.__next_f.push`) 리더보드 HTML 픽스처를 생성한다.
+ * @param {Array<any>} models
+ */
+function buildMockLeaderboardHtml(models) {
+  const payload = JSON.stringify({
+    decoy: [{ id: "decoy-1", name: "not a model array" }],
+    quoteExample: 'escaped "quote" test',
+    rows: models,
+  });
+  const splitAt = Math.floor(payload.length / 2);
+  const c1 = JSON.stringify(`0:${payload.slice(0, splitAt)}`);
+  const c2 = JSON.stringify(payload.slice(splitAt));
+  return [
+    "<!doctype html><html><head><title>Leaderboard</title></head><body>",
+    `<script>self.__next_f.push([1,${c1}])</script>`,
+    `<script>self.__next_f.push([1,${c2}])</script>`,
+    "</body></html>",
+  ].join("");
+}
+
+/**
+ * 표준 Artificial Analysis 모델 카탈로그 픽스처를 생성한다.
+ */
+function buildMockAaRawModels() {
+  return [
+    {
+      id: "aa-gem-carbon-high",
+      release: { slug: "gemini-4-carbon", name: "Gemini 4 Carbon" },
+      name: "Gemini 4 Carbon (High)",
+      shortName: "Gemini 4 Carbon (high)",
+      suffix: "High",
+      modelCreatorName: "Google",
+      intelligenceIndex: 60.13,
+      contextWindowTokens: 1000000,
+      price1mInputTokens: 4,
+      price1mOutputTokens: 20,
+      scores: {
+        "terminalbench-4-1": 0.662,
+        "frontiercode-2-0": 0.406,
+        "omniscience-non-hallucination": 0.886,
+        "artificial-analysis-long-context-reasoning": 0.82,
+      },
+    },
+    {
+      id: "aa-gem-neon-xhigh",
+      release: { slug: "gemini-4-neon", name: "Gemini 4 Neon" },
+      name: "Gemini 4 Neon (Xhigh)",
+      shortName: "Gemini 4 Neon (xhigh)",
+      suffix: "Xhigh",
+      modelCreatorName: "Google",
+      intelligenceIndex: 62.5,
+      contextWindowTokens: 1000000,
+      price1mInputTokens: 6,
+      price1mOutputTokens: 30,
+      scores: {
+        "terminalbench-4-1": 0.68,
+        "frontiercode-2-0": 0.46,
+        "omniscience-non-hallucination": 0.87,
+        "artificial-analysis-long-context-reasoning": 0.81,
+      },
+    },
+    {
+      id: "aa-gem-neon-high",
+      release: { slug: "gemini-4-neon", name: "Gemini 4 Neon" },
+      name: "Gemini 4 Neon (High)",
+      shortName: "Gemini 4 Neon (high)",
+      suffix: "High",
+      modelCreatorName: "Google",
+      intelligenceIndex: 59.82,
+      contextWindowTokens: 1000000,
+      price1mInputTokens: 3,
+      price1mOutputTokens: 15,
+      scores: {
+        "terminalbench-4-1": 0.636,
+        "frontiercode-2-0": 0.433,
+        "omniscience-non-hallucination": 0.861,
+      },
+    },
+    {
+      id: "aa-gem-hydrogen-high",
+      release: { slug: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" },
+      name: "Gemini 4 Hydrogen (High)",
+      shortName: "Gemini 4 Hydrogen (high)",
+      suffix: "High",
+      modelCreatorName: "Google",
+      intelligenceIndex: 55.5,
+      contextWindowTokens: 1000000,
+      price1mInputTokens: 1.5,
+      price1mOutputTokens: 7.5,
+      scores: {
+        "terminalbench-4-1": 0.59,
+        "frontiercode-2-0": 0.42,
+        "omniscience-non-hallucination": 0.92,
+      },
+    },
+    {
+      id: "aa-claude-opus-max",
+      release: { slug: "claude-opus-5-5", name: "Claude Opus 5.5" },
+      name: "Claude Opus 5.5 (Max, Default Fallback)",
+      shortName: "Claude Opus 5.5 (max)",
+      suffix: "Max, Default Fallback",
+      modelCreatorName: "Anthropic",
+      intelligenceIndex: 59.12,
+      contextWindowTokens: 1000000,
+      price1mInputTokens: 4,
+      price1mOutputTokens: 20,
+      scores: {
+        "terminalbench-4-1": 0.591,
+        "frontiercode-2-0": 0.469,
+        "omniscience-non-hallucination": 0.497,
+      },
+    },
+    {
+      id: "aa-claude-opus-high",
+      release: { slug: "claude-opus-5-5", name: "Claude Opus 5.5" },
+      name: "Claude Opus 5.5 (High, Default Fallback)",
+      shortName: "Claude Opus 5.5 (high)",
+      suffix: "High, Default Fallback",
+      modelCreatorName: "Anthropic",
+      intelligenceIndex: 54.8,
+      contextWindowTokens: 1000000,
+      price1mInputTokens: 4,
+      price1mOutputTokens: 20,
+      scores: {
+        "terminalbench-4-1": 0.561,
+        "frontiercode-2-0": 0.359,
+        "omniscience-non-hallucination": 0.361,
+      },
+    },
+    {
+      id: "aa-claude-sonnet-high",
+      release: { slug: "claude-sonnet-5-5", name: "Claude Sonnet 5.5" },
+      name: "Claude Sonnet 5.5 (High, Default Fallback)",
+      shortName: "Claude Sonnet 5.5 (high)",
+      suffix: "High, Default Fallback",
+      modelCreatorName: "Anthropic",
+      intelligenceIndex: 53.2,
+      contextWindowTokens: 1000000,
+      price1mInputTokens: 2,
+      price1mOutputTokens: 10,
+      scores: {
+        "terminalbench-4-1": 0.52,
+        "frontiercode-2-0": 0.35,
+        "omniscience-non-hallucination": 0.55,
+      },
+    },
+    {
+      id: "aa-gpt-6-3-astra-high",
+      release: { slug: "gpt-6-3-astra", name: "GPT-6.3 Astra" },
+      name: "GPT-6.3 Astra (High)",
+      shortName: "GPT-6.3 Astra (high)",
+      suffix: "High",
+      modelCreatorName: "OpenAI",
+      intelligenceIndex: 63.0,
+      contextWindowTokens: 1000000,
+      price1mInputTokens: 12,
+      price1mOutputTokens: 60,
+      scores: {
+        "terminalbench-4-1": 0.65,
+        "frontiercode-2-0": 0.48,
+        "omniscience-non-hallucination": 0.5,
+      },
+    },
+    {
+      id: "aa-gpt-6-3-astra-medium",
+      release: { slug: "gpt-6-3-astra", name: "GPT-6.3 Astra" },
+      name: "GPT-6.3 Astra (Medium)",
+      shortName: "GPT-6.3 Astra (medium)",
+      suffix: "Medium",
+      modelCreatorName: "OpenAI",
+      intelligenceIndex: 57.2,
+      contextWindowTokens: 1000000,
+      price1mInputTokens: 12,
+      price1mOutputTokens: 60,
+      scores: {
+        "terminalbench-4-1": 0.61,
+        "frontiercode-2-0": 0.45,
+        "omniscience-non-hallucination": 0.5,
+      },
+    },
+    {
+      id: "aa-gpt-6-2-sol-high",
+      release: { slug: "gpt-6-2-sol", name: "GPT-6.2 Sol" },
+      name: "GPT-6.2 Sol (High)",
+      shortName: "GPT-6.2 Sol (high)",
+      suffix: "High",
+      modelCreatorName: "OpenAI",
+      intelligenceIndex: 56.8,
+      contextWindowTokens: 1000000,
+      price1mInputTokens: 2,
+      price1mOutputTokens: 10,
+      scores: {
+        "terminalbench-4-1": 0.59,
+        "frontiercode-2-0": 0.42,
+        "omniscience-non-hallucination": 0.45,
+      },
+    },
+  ];
+}
+
+test("ma-10. API v2 2페이지 페이지네이션, 무비밀 키 가드 및 실패 시 공개 리더보드 자동 폴백을 검증한다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "ma-t10-"));
+  try {
+    const home = setupMockHome(tmp);
+    const { runner } = createMockRunner();
+    const secretApiKey = "aa_secret_test_key_987654321";
+    /** @type {Array<{ url: string, apiKeyHeader: string | null }>} */
+    const fetchCalls = [];
+
+    const apiMockFetch = async (url, init = {}) => {
+      const headers = init.headers || {};
+      fetchCalls.push({ url: String(url), apiKeyHeader: headers["x-api-key"] || null });
+      const u = new URL(String(url));
+      const page = Number(u.searchParams.get("page") || "1");
+      if (u.pathname === "/api/v2/language/models") {
+        const body =
+          page === 1
+            ? {
+                pagination: { page: 1, page_size: 100, total_pages: 2, has_more: true },
+                data: [
+                  {
+                    id: "api-gem-carbon-high",
+                    slug: "gemini-4-carbon-high",
+                    name: "Gemini 4 Carbon (High)",
+                    model_creator: { name: "Google" },
+                    context_window_tokens: 1000000,
+                    evaluations: { artificial_analysis_intelligence_index: 60.1 },
+                    pricing: { price_1m_input_tokens: 4, price_1m_output_tokens: 20 },
+                  },
+                ],
+              }
+            : {
+                pagination: { page: 2, page_size: 100, total_pages: 2, has_more: false },
+                data: [
+                  {
+                    id: "api-claude-opus",
+                    slug: "claude-opus-5-5",
+                    name: "Claude Opus 5.5 (High)",
+                    model_creator: { name: "Anthropic" },
+                    context_window_tokens: 1000000,
+                    evaluations: { artificial_analysis_intelligence_index: 54.5 },
+                    pricing: { price_1m_input_tokens: 4, price_1m_output_tokens: 20 },
+                  },
+                ],
+              };
+        return new Response(JSON.stringify(body), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      throw new Error(`예기치 않은 URL 호출: ${url}`);
+    };
+
+    const collected = await collectOAuthProfile({
+      home,
+      asOf: AS_OF,
+      apiKey: secretApiKey,
+      writeSummary: true,
+      runner,
+      fetchFn: apiMockFetch,
+    });
+
+    assert.equal(fetchCalls.length, 2);
+    assert.equal(fetchCalls[0].apiKeyHeader, secretApiKey);
+    assert.equal(fetchCalls[1].apiKeyHeader, secretApiKey);
+    assert.equal(collected.profile.benchmarkSource.mode, "api_v2");
+    assert.equal(collected.profile.benchmarkSource.totalCatalogModels, 2);
+    assert.ok(collected.profile.benchmarkSource.matchedLocalModels >= 2);
+    assert.equal(
+      collected.profile.providers.antigravity.artificialAnalysis["gemini-4-carbon-high"].intelligenceIndex,
+      60.1
+    );
+
+    const stateDir = resolveStateDir({ home });
+    const profileRaw = readFileSync(path.join(stateDir, "profile.json"), "utf8");
+    const summaryRaw = readFileSync(path.join(stateDir, "profile-summary.md"), "utf8");
+    const serializedRes = JSON.stringify(collected);
+    for (const text of [profileRaw, summaryRaw, serializedRes]) {
+      assert.equal(text.includes(secretApiKey), false, "API 키가 저장 파일 또는 출력에 노출되었습니다.");
+    }
+
+    // API v2가 429 실패 + 에러에 키가 포함된 상황에서도 공개 리더보드로 자동 폴백하며 키를 노출하지 않음
+    const leaderboardHtml = buildMockLeaderboardHtml(buildMockAaRawModels());
+    const fallbackFetch = async (url) => {
+      const u = new URL(String(url));
+      if (u.pathname === "/api/v2/language/models") {
+        return new Response(`rate limited for ${secretApiKey}`, { status: 429 });
+      }
+      if (u.pathname === "/leaderboards/models") {
+        return new Response(leaderboardHtml, { status: 200, headers: { "content-type": "text/html" } });
+      }
+      throw new Error(`unexpected ${url}`);
+    };
+
+    const fbBench = await fetchArtificialAnalysisBenchmarks({
+      asOf: AS_OF,
+      apiKey: secretApiKey,
+      fetchFn: fallbackFetch,
+    });
+    assert.equal(fbBench.mode, "public_leaderboard");
+    assert.equal(fbBench.catalog.length, buildMockAaRawModels().length);
+    assert.ok(fbBench.benchmarkSource.warnings.some((w) => w.includes("AA_API_HTTP_ERROR")));
+    assert.equal(JSON.stringify(fbBench).includes(secretApiKey), false);
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ma-11. 공개 리더보드 Next.js RSC 파싱, 슬러그·suffix 정규화 및 2-Phase 오케스트레이터 제외를 검증한다", () => {
+  const html = buildMockLeaderboardHtml(buildMockAaRawModels());
+  const catalog = parseArtificialAnalysisLeaderboardHtml(html, { fetchedAt: AS_OF });
+  assert.equal(catalog.length, buildMockAaRawModels().length);
+
+  // gpt-6.3-astra -> gpt-6-3-astra (점->하이픈 치환, effort 미지정 시 high 우선)
+  const astraHigh = matchArtificialAnalysisModel("gpt-6.3-astra", catalog);
+  assert.equal(astraHigh.matched, true);
+  assert.equal(astraHigh.releaseSlug, "gpt-6-3-astra");
+  assert.equal(astraHigh.effort, "high");
+  assert.equal(astraHigh.sourceUrl, "https://artificialanalysis.ai/models/gpt-6-3-astra");
+  assert.equal(astraHigh.blendedPrice1m, 24);
+
+  const astraMed = matchArtificialAnalysisModel("gpt-6.3-astra", catalog, { preferredEffort: "medium" });
+  assert.equal(astraMed.matched, true);
+  assert.equal(astraMed.effort, "medium");
+
+  // 공급자 접두사 제거 + 점->하이픈
+  const solMatch = matchArtificialAnalysisModel("openai/gpt-6.2-sol", catalog);
+  assert.equal(solMatch.matched, true);
+  assert.equal(solMatch.releaseSlug, "gpt-6-2-sol");
+  assert.equal(solMatch.blendedPrice1m, 4);
+
+  // "High, Default Fallback" / "Max, Default Fallback" suffix 정규화
+  const opusDefault = matchArtificialAnalysisModel("claude-opus-5-5", catalog);
+  assert.equal(opusDefault.matched, true);
+  assert.equal(opusDefault.effort, "high");
+
+  const opusMax = matchArtificialAnalysisModel("claude-opus-5-5", catalog, { preferredEffort: "max" });
+  assert.equal(opusMax.matched, true);
+  assert.equal(opusMax.effort, "max");
+
+  // 2-Phase Orchestrator 래퍼 제외
+  const orch = matchArtificialAnalysisModel("gemini-pro-orchestrator-neon", catalog);
+  assert.deepEqual(orch, {
+    matched: false,
+    wrapperModel: true,
+    excludedFromAdvisoryPool: true,
+    reason: "2-Phase Orchestrator wrapper excluded from review/consult pool",
+  });
+});
+
+test("ma-12. 작업별 AA 점수화, high/standard 순위 전환, policyBlockedTopCandidates 및 Option A 최우선을 검증한다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "ma-t12-"));
+  try {
+    // 1) computeArtificialAnalysisTaskScores: 가중치·결측치 정규화·3:1 단가 효율 공식
+    const freeApiOnlyIi = computeArtificialAnalysisTaskScores(
+      { intelligenceIndex: 58.2, blendedPrice1m: 4 },
+      { task: "pr_review" }
+    );
+    assert.equal(freeApiOnlyIi.hasAaScore, true);
+    assert.deepEqual(freeApiOnlyIi.usedMetrics, ["intelligenceIndex"]);
+    assert.deepEqual(freeApiOnlyIi.normalizedWeights, { intelligenceIndex: 1 });
+    assert.equal(freeApiOnlyIi.aaQualityScore, 58.2);
+    assert.equal(freeApiOnlyIi.aaEfficiencyScore, 58.2);
+
+    const expensiveScores = computeArtificialAnalysisTaskScores({
+      intelligenceIndex: 60,
+      frontierCode2: 0.5,
+      terminalBench41: 0.6,
+      nonHallucination: 0.8,
+      price1mInputTokens: 8,
+      price1mOutputTokens: 40,
+    });
+    assert.equal(expensiveScores.blendedPrice1m, 16);
+    assert.equal(expensiveScores.pr_review.aaQualityScore, 59);
+    // 16 / 4 = 4 => log2(4) = 2 => 59 - 12 * 2 = 35
+    assert.equal(expensiveScores.pr_review.aaEfficiencyScore, 35);
+    assert.equal(
+      DEFAULT_AA_TASK_WEIGHTS.design_consult.intelligenceIndex +
+        DEFAULT_AA_TASK_WEIGHTS.design_consult.nonHallucination +
+        DEFAULT_AA_TASK_WEIGHTS.design_consult.frontierCode2,
+      1
+    );
+
+    // 2) 라이브 모사 카탈로그로 수집 후 recommendModels 순위 검증
+    const home = setupMockHome(tmp);
+    const { runner } = createMockRunner();
+    const html = buildMockLeaderboardHtml(buildMockAaRawModels());
+    const collected = await collectOAuthProfile({
+      home,
+      asOf: AS_OF,
+      writeSummary: true,
+      runner,
+      fetchFn: async () => new Response(html, { status: 200 }),
+    });
+
+    assert.equal(collected.profile.benchmarkSource.mode, "public_leaderboard");
+    const summaryMd = readFileSync(path.join(resolveStateDir({ home }), "profile-summary.md"), "utf8");
+    assert.ok(summaryMd.includes("Artificial Analysis (https://artificialanalysis.ai)"));
+    for (const col of ["AAII", "FrontierCode 2.0", "Terminal-Bench 4.1", "비환각률", "3:1 단가($/1M)", "출처 URL"]) {
+      assert.ok(summaryMd.includes(col), `summary.md에 컬럼 누락: ${col}`);
+    }
+
+    // Claude 작성 PR: high -> gemini-4-neon-xhigh (최고 품질), standard -> gemini-4-hydrogen-high (3:1 단가 효율 최고)
+    const revHigh = recommendModels({
+      home,
+      asOf: AS_OF,
+      task: "pr_review",
+      risk: "high",
+      authorAgent: "claude|claude-opus-5-5",
+      offline: true,
+      runner,
+    });
+    assert.equal(revHigh.evaluationBasis.primarySource, "Artificial Analysis (https://artificialanalysis.ai)");
+    assert.equal(revHigh.evaluationBasis.riskMode, "quality_first");
+    assert.equal(revHigh.selected.model, "gemini-4-neon-xhigh");
+    assert.ok(typeof revHigh.selected.aaScore === "number");
+    assert.equal(revHigh.selected.sourceUrl, "https://artificialanalysis.ai/models/gemini-4-neon");
+    assert.ok(revHigh.policyBlockedTopCandidates.some((c) => c.provider === "codex" && c.policyMode === "disabled"));
+    assert.notEqual(revHigh.selected.provider, "codex");
+
+    const revStd = recommendModels({
+      home,
+      asOf: AS_OF,
+      task: "pr_review",
+      risk: "standard",
+      authorAgent: "claude|claude-opus-5-5",
+      offline: true,
+      runner,
+    });
+    assert.equal(revStd.evaluationBasis.riskMode, "efficiency_adjusted");
+    assert.equal(revStd.selected.model, "gemini-4-hydrogen-high");
+
+    // design_consult: disabled인 codex(gpt-6.3-astra)는 policyBlockedTopCandidates에만, primary/counterpart 미편입
+    const consultDisabled = recommendModels({
+      home,
+      asOf: AS_OF,
+      task: "design_consult",
+      risk: "high",
+      offline: true,
+      runner,
+    });
+    assert.notEqual(consultDisabled.primary.provider, "codex");
+    assert.notEqual(consultDisabled.counterpart?.provider, "codex");
+    assert.ok(consultDisabled.policyBlockedTopCandidates.length > 0);
+
+    // codex 해금(enabled) 후: high에서는 gpt-6.3-astra, standard에서는 gpt-6.2-sol(효율 1위) 편입
+    updateProviderPolicy({ home, asOf: AS_OF, provider: "codex", mode: "enabled" });
+    const panelHighCodex = recommendModels({
+      home,
+      asOf: AS_OF,
+      task: "decision_panel",
+      risk: "high",
+      offline: true,
+      runner,
+    });
+    assert.equal(panelHighCodex.panelistA.model, "gemini-4-neon-xhigh");
+    assert.equal(panelHighCodex.panelistB.provider, "codex");
+    assert.equal(panelHighCodex.panelistB.model, "gpt-6.3-astra");
+
+    const panelStdCodex = recommendModels({
+      home,
+      asOf: AS_OF,
+      task: "decision_panel",
+      risk: "standard",
+      offline: true,
+      runner,
+    });
+    assert.equal(panelStdCodex.panelistB.provider, "codex");
+    assert.equal(panelStdCodex.panelistB.model, "gpt-6.2-sol");
+
+    // Option A 최우선 가드 검증: codex 재차단 + claude usage_limit 시 3P는 allow3pOpus:false 상한(claude-sonnet-5-5-high) 유지
+    updateProviderPolicy({ home, asOf: AS_OF, provider: "codex", mode: "disabled", allow3pOpus: false });
+    updateCooldown({
+      home,
+      asOf: AS_OF,
+      provider: "claude",
+      action: "set",
+      reason: "usage_limit",
+      until: "2026-12-12T22:00:00+09:00",
+    });
+    const optionAGuard = recommendModels({
+      home,
+      asOf: AS_OF,
+      task: "pr_review",
+      risk: "high",
+      authorAgent: "antigravity|gemini-4-carbon-high",
+      offline: true,
+      runner,
+    });
+    assert.equal(optionAGuard.selected.agent, "antigravity");
+    assert.equal(optionAGuard.selected.model, "claude-sonnet-5-5-high");
+
+    // billing_error 시 3P 완전 차단
+    updateCooldown({
+      home,
+      asOf: AS_OF,
+      provider: "claude",
+      action: "set",
+      reason: "billing_error",
+      until: "2026-12-12T22:00:00+09:00",
+    });
+    const billingBlocked = recommendModels({
+      home,
+      asOf: AS_OF,
+      task: "pr_review",
+      risk: "high",
+      authorAgent: "antigravity|gemini-4-carbon-high",
+      offline: true,
+      runner,
+    });
+    assert.equal(billingBlocked.subscriptionErrorBlocked, true);
+    assert.equal(billingBlocked.secondary, null);
+
+    // status --format md 검증
+    let mdOut = "";
+    const statusCode = await main(["status", "--home", home, "--as-of", AS_OF, "--format", "md"], {
+      runner,
+      stdout: (s) => {
+        mdOut += s;
+      },
+    });
+    assert.equal(statusCode, 0);
+    assert.ok(mdOut.includes("Artificial Analysis (https://artificialanalysis.ai)"));
+    assert.ok(mdOut.includes("## 모델별 Artificial Analysis 평가 지표"));
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ma-13. Fail-Open 캐시 보존 -> 정적 폴백 및 recommend 시 0-네트워크(fetch 0회)를 검증한다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "ma-t13-"));
+  const originalFetch = globalThis.fetch;
+  try {
+    const home = setupMockHome(tmp);
+    const { runner } = createMockRunner();
+    const html = buildMockLeaderboardHtml(buildMockAaRawModels());
+
+    // 1) 1차 정상 수집
+    const first = await collectOAuthProfile({
+      home,
+      asOf: AS_OF,
+      runner,
+      fetchFn: async () => new Response(html, { status: 200 }),
+    });
+    assert.equal(first.profile.benchmarkSource.mode, "public_leaderboard");
+
+    // 2) 2차 수집 시 네트워크 오류 -> cached_snapshot 보존
+    const second = await collectOAuthProfile({
+      home,
+      asOf: AS_OF,
+      runner,
+      fetchFn: async () => new Response("upstream error", { status: 503 }),
+    });
+    assert.equal(second.profile.benchmarkSource.mode, "cached_snapshot");
+    assert.ok(second.profile.benchmarkSource.matchedLocalModels > 0);
+    assert.equal(
+      second.profile.providers.antigravity.artificialAnalysis["gemini-4-carbon-high"].sourceKind,
+      "cached_snapshot"
+    );
+
+    // 3) 캐시 없는 새 홈에서 실패 -> static_fallback
+    const emptyHome = path.join(tmp, "empty-home");
+    mkdirSync(emptyHome, { recursive: true });
+    const staticRes = await collectOAuthProfile({
+      home: emptyHome,
+      asOf: AS_OF,
+      runner,
+      fetchFn: async () => new Response("bad html", { status: 500 }),
+    });
+    assert.equal(staticRes.profile.benchmarkSource.mode, "static_fallback");
+    assert.equal(staticRes.profile.benchmarkSource.totalCatalogModels, 0);
+    assert.equal(staticRes.profile.benchmarkSource.matchedLocalModels, 0);
+
+    // 4) recommendModels 및 recommend CLI 호출 시 globalThis.fetch 절대 미호출(0-네트워크)
+    let fetchAttempted = false;
+    globalThis.fetch = async () => {
+      fetchAttempted = true;
+      throw new Error("recommend 단계에서 네트워크 호출이 발생했습니다.");
+    };
+
+    const rec = recommendModels({
+      home,
+      asOf: AS_OF,
+      task: "pr_review",
+      risk: "high",
+      authorAgent: "claude|claude-opus-5-5",
+      runner,
+    });
+    assert.equal(rec.ok, true);
+    assert.equal(fetchAttempted, false);
+
+    let cliOut = "";
+    const cliExit = await main(
+      ["recommend", "--home", home, "--as-of", AS_OF, "--task", "decision_panel", "--compact"],
+      {
+        runner,
+        stdout: (s) => {
+          cliOut += s;
+        },
+      }
+    );
+    assert.equal(cliExit, 0);
+    assert.equal(JSON.parse(cliOut).ok, true);
+    assert.equal(fetchAttempted, false);
+  } finally {
+    globalThis.fetch = originalFetch;
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ma-14. SSRF URL/리다이렉트 차단 및 8MB 응답 크기 상한 보안 가드를 검증한다", async () => {
+  // 1) 허용 호스트 외 URL 즉시 거부 + fetchFn 0회 호출
+  let evilCalled = 0;
+  const spyFetch = async () => {
+    evilCalled += 1;
+    return new Response("ok", { status: 200 });
+  };
+
+  for (const badUrl of [
+    "https://evil.example/leaderboards/models",
+    "http://artificialanalysis.ai/leaderboards/models",
+    "https://artificialanalysis.ai.evil.com/leaderboards/models",
+    "https://user:pass@artificialanalysis.ai/leaderboards/models",
+  ]) {
+    await assert.rejects(
+      () => fetchArtificialAnalysisBenchmarks({ leaderboardUrl: badUrl, fetchFn: spyFetch }),
+      (err) => err?.code === "SSRF_URL_FORBIDDEN"
+    );
+  }
+  assert.equal(evilCalled, 0);
+
+  // 2) 302 외부 리다이렉트 차단
+  /** @type {string[]} */
+  const requestedUrls = [];
+  const redirectFetch = async (url) => {
+    requestedUrls.push(String(url));
+    return {
+      status: 302,
+      ok: false,
+      url: String(url),
+      headers: new Headers({ location: "https://evil.example/steal" }),
+      body: { cancel: async () => {} },
+    };
+  };
+  const redirectRes = await fetchArtificialAnalysisBenchmarks({ asOf: AS_OF, fetchFn: redirectFetch });
+  assert.equal(redirectRes.mode, "static_fallback");
+  assert.deepEqual(requestedUrls, [ARTIFICIAL_ANALYSIS_URLS.leaderboardModels]);
+  assert.ok(redirectRes.benchmarkSource.warnings.some((w) => w.includes("SSRF_REDIRECT_FORBIDDEN")));
+
+  // 3) Content-Length 상한 초과 + 스트림 바이트 상한 초과 차단 (cancel 호출 검증)
+  let clCancelled = false;
+  const clTooLarge = await fetchArtificialAnalysisBenchmarks({
+    asOf: AS_OF,
+    maxBytes: 1024,
+    fetchFn: async () => ({
+      status: 200,
+      ok: true,
+      url: ARTIFICIAL_ANALYSIS_URLS.leaderboardModels,
+      headers: new Headers({ "content-length": "2048" }),
+      body: {
+        cancel: async () => {
+          clCancelled = true;
+        },
+      },
+    }),
+  });
+  assert.equal(clCancelled, true);
+  assert.equal(clTooLarge.mode, "static_fallback");
+  assert.ok(clTooLarge.benchmarkSource.warnings.some((w) => w.includes("RESPONSE_TOO_LARGE")));
+
+  let streamCancelled = false;
+  const streamTooLarge = await fetchArtificialAnalysisBenchmarks({
+    asOf: AS_OF,
+    maxBytes: 512,
+    fetchFn: async () => ({
+      status: 200,
+      ok: true,
+      url: ARTIFICIAL_ANALYSIS_URLS.leaderboardModels,
+      headers: new Headers(),
+      body: {
+        getReader() {
+          let readCount = 0;
+          return {
+            read: async () => {
+              readCount += 1;
+              if (readCount <= 3) return { done: false, value: new Uint8Array(300) };
+              return { done: true, value: undefined };
+            },
+            cancel: async () => {
+              streamCancelled = true;
+            },
+            releaseLock: () => {},
+          };
+        },
+      },
+    }),
+  });
+  assert.equal(streamCancelled, true);
+  assert.equal(streamTooLarge.mode, "static_fallback");
+  assert.ok(streamTooLarge.benchmarkSource.warnings.some((w) => w.includes("RESPONSE_TOO_LARGE")));
 });

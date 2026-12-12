@@ -49,6 +49,31 @@ export const RECOMMENDATION_SCHEMA = "model-advisor-recommendation/1";
 /** 상태 요약 스키마 식별자 */
 const STATUS_SCHEMA = "model-advisor-status/1";
 
+/** Artificial Analysis 공식 평가 출처 고정 URL 목록 (SSRF 방지용 단일 허용 호스트) */
+export const ARTIFICIAL_ANALYSIS_URLS = Object.freeze({
+  homepage: "https://artificialanalysis.ai",
+  apiModels: "https://artificialanalysis.ai/api/v2/language/models",
+  leaderboardModels: "https://artificialanalysis.ai/leaderboards/models",
+  modelBase: "https://artificialanalysis.ai/models",
+});
+
+const AA_ALLOWED_HOST = "artificialanalysis.ai";
+const AA_DEFAULT_TIMEOUT_MS = 10_000;
+const AA_DEFAULT_MAX_BYTES = 8 * 1024 * 1024;
+const AA_MAX_API_PAGES = 10;
+const AA_API_PAGE_SIZE = 100;
+const AA_MAX_REDIRECTS = 3;
+const KNOWN_AA_EFFORTS = new Set(["max", "xhigh", "high", "medium", "low", "persistent"]);
+const DEFAULT_AA_EFFORT_PRIORITY = Object.freeze([
+  "high",
+  "xhigh",
+  "max",
+  "medium",
+  "persistent",
+  null,
+  "low",
+]);
+
 /** 허용 쿨다운 사유 목록 */
 export const DEFAULT_COOLDOWN_REASONS = Object.freeze([
   "usage_limit",
@@ -146,6 +171,7 @@ const SECURITY_ERROR_CODES = new Set([
   "HOME_UNAVAILABLE",
   "INVALID_STATE_FILENAME",
   "COMMAND_NOT_ALLOWED",
+  "SSRF_URL_FORBIDDEN",
 ]);
 
 /**
@@ -167,6 +193,27 @@ function deepFreeze(value) {
   }
   return value;
 }
+
+/** 작업별 Artificial Analysis 평가 지표 기본 가중치 */
+export const DEFAULT_AA_TASK_WEIGHTS = deepFreeze({
+  pr_review: {
+    intelligenceIndex: 0.35,
+    frontierCode2: 0.30,
+    terminalBench41: 0.25,
+    nonHallucination: 0.10,
+  },
+  decision_panel: {
+    intelligenceIndex: 0.50,
+    frontierCode2: 0.20,
+    terminalBench41: 0.15,
+    nonHallucination: 0.15,
+  },
+  design_consult: {
+    intelligenceIndex: 0.50,
+    nonHallucination: 0.25,
+    frontierCode2: 0.25,
+  },
+});
 
 /** 기본 정책 기준선 (Option A 호환 가드 포함) */
 export const DEFAULT_ADVISOR_POLICY = deepFreeze({
@@ -1237,7 +1284,7 @@ function collectCodexProvider(homeReal, runner) {
   const models = [];
   if (oauthEligible) {
     const primaryModel = configMeta.model || "gpt-5.4";
-    for (const m of [primaryModel, "gpt-5.4", "gpt-5.3-codex"]) {
+    for (const m of [primaryModel, "gpt-6.3-astra", "gpt-6.2-sol", "gpt-5.4", "gpt-5.3-codex"]) {
       if (m && !models.includes(m)) models.push(m);
     }
   }
@@ -1590,6 +1637,1274 @@ function buildProviderMarkdownTable(providers, policies, activeCooldowns = null)
 }
 
 /**
+ * 유한 숫자를 반환하고 `null`/`undefined`/빈 문자열/불리언/NaN은 `null`로 반환한다.
+ * (`Number(null) === 0` 오변환 방지)
+ * @param {unknown} raw
+ * @returns {number | null}
+ */
+function finiteNumberOrNull(raw) {
+  if (raw === null || raw === undefined || raw === "" || typeof raw === "boolean") return null;
+  const num = Number(raw);
+  return Number.isFinite(num) ? num : null;
+}
+
+/**
+ * 숫자를 소수점 4자리로 반올림한다.
+ * @param {number} num
+ * @returns {number}
+ */
+function round4(num) {
+  return Math.round(num * 10000) / 10000;
+}
+
+/**
+ * 숫자를 소수점 6자리로 반올림한다.
+ * @param {number} num
+ * @returns {number}
+ */
+function round6(num) {
+  return Math.round(num * 1000000) / 1000000;
+}
+
+/**
+ * `[0, 1]` 비율 지표(또는 `0~100` 백분율)를 `0..1` 범위로 정규화한다.
+ * @param {unknown} raw
+ * @returns {number | null}
+ */
+function normalizeRatioMetric(raw) {
+  const num = finiteNumberOrNull(raw);
+  if (num === null || num < 0) return null;
+  const ratio = num > 1 && num <= 100 ? num / 100 : num;
+  return round6(Math.max(0, Math.min(1, ratio)));
+}
+
+/**
+ * 3:1(입력 3 : 출력 1) 1M 토큰 혼합 단가를 계산한다.
+ * @param {number | null} inputPrice
+ * @param {number | null} outputPrice
+ * @returns {number | null}
+ */
+function computeBlendedPrice1m(inputPrice, outputPrice) {
+  if (
+    inputPrice === null ||
+    outputPrice === null ||
+    !Number.isFinite(inputPrice) ||
+    !Number.isFinite(outputPrice) ||
+    inputPrice < 0 ||
+    outputPrice < 0
+  ) {
+    return null;
+  }
+  return round4((3 * inputPrice + outputPrice) / 4);
+}
+
+/**
+ * 모델 ID가 2-Phase Orchestrator 래퍼 모델(`gemini-pro-orchestrator*`)인지 판별한다.
+ * @param {unknown} modelId
+ * @returns {boolean}
+ */
+function isOrchestratorModel(modelId) {
+  if (typeof modelId !== "string") return false;
+  const raw = modelId.trim().toLowerCase();
+  if (!raw) return false;
+  const slashIdx = raw.indexOf("/");
+  const stripped = slashIdx >= 0 ? raw.slice(slashIdx + 1) : raw;
+  return /^gemini-pro-orchestrator(?:$|-)/.test(stripped) || stripped.includes("orchestrator");
+}
+
+/**
+ * 슬러그 비교를 위해 트림·소문자화 및 점(`.`)→하이픈(`-`) 정규화를 수행한다.
+ * @param {unknown} raw
+ * @returns {string}
+ */
+function normalizeModelSlug(raw) {
+  return String(raw ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/\./g, "-");
+}
+
+/**
+ * Artificial Analysis 카탈로그 항목의 `suffix`/`shortName`/`name`에서 정규화된 effort 토큰을 추출한다.
+ * 예: `"High, Default Fallback"` -> `"high"`, `"Claude Sonnet 5.5 (high)"` -> `"high"`.
+ *
+ * @param {{ effort?: unknown, suffix?: unknown, shortName?: unknown, name?: unknown }} entry
+ * @returns {string | null}
+ */
+function extractAaCatalogEffort(entry) {
+  if (typeof entry?.effort === "string") {
+    const direct = entry.effort.trim().toLowerCase();
+    if (KNOWN_AA_EFFORTS.has(direct)) return direct;
+  }
+  if (typeof entry?.suffix === "string" && entry.suffix.trim()) {
+    const parts = entry.suffix
+      .split(",")
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    if (parts.length > 0 && KNOWN_AA_EFFORTS.has(parts[0])) {
+      return parts[0];
+    }
+    for (const part of parts) {
+      if (KNOWN_AA_EFFORTS.has(part)) return part;
+    }
+  }
+  for (const label of [entry?.shortName, entry?.name]) {
+    if (typeof label !== "string") continue;
+    const parenMatch = /\(([^()]+)\)\s*$/.exec(label.trim());
+    if (!parenMatch) continue;
+    const innerParts = parenMatch[1]
+      .split(",")
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    for (const part of innerParts) {
+      if (KNOWN_AA_EFFORTS.has(part)) return part;
+    }
+  }
+  return null;
+}
+
+/**
+ * 요청 대상 URL이 허용된 `https://artificialanalysis.ai` 단일 호스트인지 SSRF 방지 검증한다.
+ * @param {unknown} rawUrl
+ * @returns {URL}
+ */
+function assertAllowedArtificialAnalysisUrl(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(String(rawUrl ?? ""));
+  } catch {
+    throw makeError("SSRF_URL_FORBIDDEN", "Artificial Analysis URL 형식이 유효하지 않습니다.");
+  }
+  if (
+    parsed.protocol !== "https:" ||
+    parsed.hostname.toLowerCase() !== AA_ALLOWED_HOST ||
+    parsed.port !== "" ||
+    parsed.username !== "" ||
+    parsed.password !== ""
+  ) {
+    throw makeError(
+      "SSRF_URL_FORBIDDEN",
+      `허용되지 않은 외부 URL 요청이 차단되었습니다(허용 호스트: https://${AA_ALLOWED_HOST}).`
+    );
+  }
+  return parsed;
+}
+
+/**
+ * 문자열 내 API 키 원문과 토큰/PII 패턴을 모두 제거한다.
+ * @param {unknown} text
+ * @param {string | null | undefined} secret
+ * @returns {string}
+ */
+function scrubSecretFromText(text, secret) {
+  let out = String(text ?? "");
+  if (typeof secret === "string" && secret.trim().length >= 4) {
+    out = out.split(secret.trim()).join("[REDACTED_API_KEY]");
+  }
+  return redactText(out);
+}
+
+/**
+ * HTTP 응답 본문을 최대 바이트 상한(`maxBytes`) 이내에서 스트림/버퍼 단위로 안전하게 읽는다.
+ * @param {any} res
+ * @param {number} maxBytes
+ * @returns {Promise<string>}
+ */
+async function readResponseTextWithCap(res, maxBytes) {
+  const rawCl = res?.headers?.get?.("content-length");
+  if (rawCl !== null && rawCl !== undefined && String(rawCl).trim() !== "") {
+    const contentLength = Number(rawCl);
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      try {
+        await res?.body?.cancel?.();
+      } catch {
+        // 스트림 취소 실패 무시
+      }
+      throw makeError("RESPONSE_TOO_LARGE", `응답 Content-Length가 허용 상한(${maxBytes}B)을 초과했습니다.`);
+    }
+  }
+
+  if (res?.body && typeof res.body.getReader === "function") {
+    const reader = res.body.getReader();
+    /** @type {Uint8Array[]} */
+    const chunks = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            try {
+              await reader.cancel();
+            } catch {
+              // 스트림 취소 실패 무시
+            }
+            throw makeError("RESPONSE_TOO_LARGE", `응답 스트림 크기가 허용 상한(${maxBytes}B)을 초과했습니다.`);
+          }
+          chunks.push(value);
+        }
+      }
+    } finally {
+      try {
+        reader.releaseLock?.();
+      } catch {
+        // 락 해제 실패 무시
+      }
+    }
+    return Buffer.concat(chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength))).toString("utf8");
+  }
+
+  if (typeof res?.arrayBuffer === "function") {
+    const ab = await res.arrayBuffer();
+    if (ab.byteLength > maxBytes) {
+      throw makeError("RESPONSE_TOO_LARGE", `응답 본문 크기가 허용 상한(${maxBytes}B)을 초과했습니다.`);
+    }
+    return Buffer.from(ab).toString("utf8");
+  }
+
+  if (typeof res?.text === "function") {
+    const text = String(await res.text());
+    if (Buffer.byteLength(text, "utf8") > maxBytes) {
+      throw makeError("RESPONSE_TOO_LARGE", `응답 텍스트 크기가 허용 상한(${maxBytes}B)을 초과했습니다.`);
+    }
+    return text;
+  }
+
+  throw makeError("INVALID_HTTP_RESPONSE", "응답 본문을 읽을 수 없습니다.");
+}
+
+/**
+ * 리다이렉트 도메인 이탈·타임아웃·응답 크기 상한을 강제해 Artificial Analysis HTTPS 요청을 수행한다.
+ * @param {string} rawUrl
+ * @param {{ fetchFn: Function, headers?: Record<string, string>, timeoutMs: number, maxBytes: number }} opts
+ * @returns {Promise<{ status: number, ok: boolean, url: string, text: string }>}
+ */
+async function fetchSafeArtificialAnalysis(rawUrl, opts) {
+  let currentUrl = assertAllowedArtificialAnalysisUrl(rawUrl).toString();
+  let currentHeaders = opts.headers ? { ...opts.headers } : {};
+
+  for (let hop = 0; hop <= AA_MAX_REDIRECTS; hop += 1) {
+    assertAllowedArtificialAnalysisUrl(currentUrl);
+    const res = await opts.fetchFn(currentUrl, {
+      method: "GET",
+      headers: currentHeaders,
+      redirect: "manual",
+      signal: AbortSignal.timeout(opts.timeoutMs),
+    });
+
+    if (!res || typeof res !== "object") {
+      throw makeError("EMPTY_HTTP_RESPONSE", "HTTP 응답 객체가 비어 있습니다.");
+    }
+    if (typeof res.url === "string" && res.url.trim()) {
+      assertAllowedArtificialAnalysisUrl(res.url);
+    }
+
+    const status = Number(res.status ?? 0);
+    if (status >= 300 && status < 400) {
+      const loc = res?.headers?.get?.("location");
+      try {
+        await res?.body?.cancel?.();
+      } catch {
+        // 리다이렉트 본문 취소 무시
+      }
+      if (!loc || typeof loc !== "string" || !loc.trim()) {
+        throw makeError("SSRF_REDIRECT_FORBIDDEN", "리다이렉트 Location 헤더가 누락되어 차단되었습니다.");
+      }
+      let nextParsed;
+      try {
+        nextParsed = new URL(loc.trim(), currentUrl);
+      } catch {
+        throw makeError("SSRF_REDIRECT_FORBIDDEN", "잘못된 리다이렉트 URL이 차단되었습니다.");
+      }
+      try {
+        assertAllowedArtificialAnalysisUrl(nextParsed.toString());
+      } catch {
+        throw makeError("SSRF_REDIRECT_FORBIDDEN", "허용 호스트 외부로의 리다이렉트가 차단되었습니다.");
+      }
+      if (hop === AA_MAX_REDIRECTS) {
+        throw makeError("TOO_MANY_REDIRECTS", "리다이렉트 횟수가 허용 상한을 초과했습니다.");
+      }
+      if (!nextParsed.pathname.startsWith("/api/v2/")) {
+        delete currentHeaders["x-api-key"];
+      }
+      currentUrl = nextParsed.toString();
+      continue;
+    }
+
+    const text = await readResponseTextWithCap(res, opts.maxBytes);
+    const ok = typeof res.ok === "boolean" ? res.ok : status >= 200 && status < 300;
+    return {
+      status,
+      ok,
+      url: typeof res.url === "string" && res.url.trim() ? res.url : currentUrl,
+      text,
+    };
+  }
+
+  throw makeError("TOO_MANY_REDIRECTS", "리다이렉트 처리 상한을 초과했습니다.");
+}
+
+/**
+ * 문자열 내 Next.js RSC 청크(`self.__next_f.push([1,"..."])`)를 선형 시간(`O(n)`)으로 추출·디코드한다.
+ * @param {string} html
+ * @returns {string[]}
+ */
+function extractNextRscChunksLinear(html) {
+  /** @type {string[]} */
+  const chunks = [];
+  const marker = "self.__next_f.push(";
+  let pos = 0;
+
+  while (pos < html.length) {
+    const start = html.indexOf(marker, pos);
+    if (start === -1) break;
+    let cursor = start + marker.length;
+
+    while (cursor < html.length && /\s/.test(html[cursor])) cursor += 1;
+    if (html[cursor] !== "[") {
+      pos = cursor + 1;
+      continue;
+    }
+    cursor += 1;
+    while (cursor < html.length && /\s/.test(html[cursor])) cursor += 1;
+    if (html[cursor] !== "1") {
+      pos = cursor + 1;
+      continue;
+    }
+    cursor += 1;
+    while (cursor < html.length && /\s/.test(html[cursor])) cursor += 1;
+    if (html[cursor] !== ",") {
+      pos = cursor + 1;
+      continue;
+    }
+    cursor += 1;
+    while (cursor < html.length && /\s/.test(html[cursor])) cursor += 1;
+    if (html[cursor] !== '"') {
+      pos = cursor + 1;
+      continue;
+    }
+
+    const strStart = cursor;
+    cursor += 1;
+    let escaped = false;
+    let strEnd = -1;
+    while (cursor < html.length) {
+      const ch = html[cursor];
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        strEnd = cursor;
+        break;
+      }
+      cursor += 1;
+    }
+    if (strEnd === -1) break;
+
+    let closeCursor = strEnd + 1;
+    while (closeCursor < html.length && /\s/.test(html[closeCursor])) closeCursor += 1;
+    if (html[closeCursor] !== "]") {
+      pos = strEnd + 1;
+      continue;
+    }
+    closeCursor += 1;
+    while (closeCursor < html.length && /\s/.test(html[closeCursor])) closeCursor += 1;
+    if (html[closeCursor] !== ")") {
+      pos = strEnd + 1;
+      continue;
+    }
+
+    try {
+      const decoded = JSON.parse(html.slice(strStart, strEnd + 1));
+      if (typeof decoded === "string") {
+        chunks.push(decoded);
+      }
+    } catch {
+      // 손상된 단일 청크는 건너뛰고 다음 청크 탐색
+    }
+    pos = closeCursor + 1;
+  }
+
+  return chunks;
+}
+
+/**
+ * 결합된 RSC 페이로드 문자열에서 괄호 균형(`[`/`]`)을 추적해 JSON 배열 끝 인덱스를 찾는다.
+ * @param {string} text
+ * @param {number} startIdx
+ * @returns {number}
+ */
+function findBalancedJsonArrayEnd(text, startIdx) {
+  let depth = 0;
+  let inStr = false;
+  let escaped = false;
+  for (let i = startIdx; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inStr) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inStr = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+    } else if (ch === "[") {
+      depth += 1;
+    } else if (ch === "]") {
+      depth -= 1;
+      if (depth === 0) return i + 1;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Artificial Analysis 원시 모델 객체를 내부 표준 카탈로그 엔트리로 정규화한다.
+ * @param {any} raw
+ * @param {"api_v2" | "public_leaderboard"} sourceKind
+ * @param {string} fetchedAt
+ * @returns {any | null}
+ */
+function normalizeAaCatalogEntry(raw, sourceKind, fetchedAt) {
+  if (!raw || typeof raw !== "object") return null;
+
+  const rawReleaseSlug =
+    typeof raw.release?.slug === "string" && raw.release.slug.trim()
+      ? raw.release.slug.trim()
+      : typeof raw.slug === "string" && raw.slug.trim()
+        ? raw.slug.trim()
+        : null;
+  if (!rawReleaseSlug) return null;
+
+  const normalizedRawSlug = normalizeModelSlug(rawReleaseSlug);
+  let releaseSlug = normalizedRawSlug;
+  let effort = extractAaCatalogEffort(raw);
+
+  // API v2 등 단일 slug 끝에 effort 접미사가 붙은 경우 base releaseSlug·effort 분리
+  if (sourceKind === "api_v2" && !raw.release?.slug) {
+    const effortTail = /^(.*?)-(max|xhigh|high|medium|low|persistent)$/.exec(normalizedRawSlug);
+    if (effortTail && effortTail[1]) {
+      if (!effort) effort = effortTail[2];
+      releaseSlug = effortTail[1];
+    }
+  }
+
+  const evals = raw.evaluations && typeof raw.evaluations === "object" ? raw.evaluations : {};
+  const scores = raw.scores && typeof raw.scores === "object" ? raw.scores : {};
+  const pricing = raw.pricing && typeof raw.pricing === "object" ? raw.pricing : {};
+
+  const intelligenceIndex = finiteNumberOrNull(
+    raw.intelligenceIndex ??
+      evals.artificial_analysis_intelligence_index ??
+      evals.intelligence_index ??
+      evals.intelligenceIndex
+  );
+  const terminalBench41 = normalizeRatioMetric(
+    scores["terminalbench-4-1"] ??
+      evals["terminalbench-4-1"] ??
+      evals.terminalbench_4_1 ??
+      evals.terminal_bench_4_1
+  );
+  const frontierCode2 = normalizeRatioMetric(
+    scores["frontiercode-2-0"] ??
+      evals["frontiercode-2-0"] ??
+      evals.frontiercode_2_0 ??
+      evals.frontier_code_2_0
+  );
+  const nonHallucination = normalizeRatioMetric(
+    scores["omniscience-non-hallucination"] ??
+      evals["omniscience-non-hallucination"] ??
+      evals.omniscience_non_hallucination ??
+      evals.non_hallucination
+  );
+  const longContextReasoning = normalizeRatioMetric(
+    scores["artificial-analysis-long-context-reasoning"] ??
+      evals["artificial-analysis-long-context-reasoning"] ??
+      evals.artificial_analysis_long_context_reasoning ??
+      evals.long_context_reasoning
+  );
+  const contextWindowTokens = finiteNumberOrNull(
+    raw.contextWindowTokens ?? raw.context_window_tokens
+  );
+  const price1mInputTokens = finiteNumberOrNull(
+    raw.price1mInputTokens ?? pricing.price_1m_input_tokens ?? pricing.price1mInputTokens
+  );
+  const price1mOutputTokens = finiteNumberOrNull(
+    raw.price1mOutputTokens ?? pricing.price_1m_output_tokens ?? pricing.price1mOutputTokens
+  );
+  const blendedPrice1m = computeBlendedPrice1m(price1mInputTokens, price1mOutputTokens);
+
+  const name = typeof raw.name === "string" && raw.name.trim() ? redactText(raw.name.trim()) : releaseSlug;
+  const shortName =
+    typeof raw.shortName === "string" && raw.shortName.trim()
+      ? redactText(raw.shortName.trim())
+      : typeof raw.short_name === "string" && raw.short_name.trim()
+        ? redactText(raw.short_name.trim())
+        : name;
+  const suffix = typeof raw.suffix === "string" && raw.suffix.trim() ? redactText(raw.suffix.trim()) : null;
+  const modelCreatorName =
+    typeof raw.modelCreatorName === "string" && raw.modelCreatorName.trim()
+      ? redactText(raw.modelCreatorName.trim())
+      : typeof raw.model_creator?.name === "string" && raw.model_creator.name.trim()
+        ? redactText(raw.model_creator.name.trim())
+        : null;
+
+  return {
+    id: raw.id != null ? String(raw.id) : `${releaseSlug}${effort ? `:${effort}` : ""}`,
+    releaseSlug,
+    name,
+    shortName,
+    suffix,
+    effort,
+    modelCreatorName,
+    intelligenceIndex,
+    terminalBench41,
+    frontierCode2,
+    nonHallucination,
+    longContextReasoning,
+    contextWindowTokens,
+    price1mInputTokens,
+    price1mOutputTokens,
+    blendedPrice1m,
+    sourceUrl: `${ARTIFICIAL_ANALYSIS_URLS.modelBase}/${releaseSlug}`,
+    sourceKind,
+    fetchedAt,
+  };
+}
+
+/**
+ * Artificial Analysis 공개 리더보드 HTML(`self.__next_f.push`)에서 모델 카탈로그 배열을 파싱·정규화한다.
+ *
+ * @param {string} html
+ * @param {{ fetchedAt?: string }} [options]
+ * @returns {Array<any>}
+ */
+export function parseArtificialAnalysisLeaderboardHtml(html, options = {}) {
+  if (typeof html !== "string" || !html.trim()) {
+    throw makeError("AA_INVALID_HTML", "Artificial Analysis 리더보드 HTML 문자열이 비어 있습니다.");
+  }
+  const fetchedAt = sanitizeIsoOrNull(options.fetchedAt) || new Date().toISOString();
+  const chunks = extractNextRscChunksLinear(html);
+  if (chunks.length === 0) {
+    throw makeError("AA_RSC_CHUNKS_NOT_FOUND", "리더보드 HTML에서 Next.js RSC 청크를 찾지 못했습니다.");
+  }
+  const combined = chunks.join("");
+
+  let pos = 0;
+  while (pos < combined.length) {
+    const idx = combined.indexOf('[{"id":"', pos);
+    if (idx === -1) break;
+    const end = findBalancedJsonArrayEnd(combined, idx);
+    if (end !== -1) {
+      const slice = combined.slice(idx, end);
+      if (slice.includes('"release":{"slug":') && slice.includes('"intelligenceIndex"')) {
+        try {
+          const parsed = JSON.parse(slice);
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            const entries = [];
+            for (const item of parsed) {
+              const normalized = normalizeAaCatalogEntry(item, "public_leaderboard", fetchedAt);
+              if (normalized) entries.push(normalized);
+            }
+            if (entries.length > 0) {
+              return entries;
+            }
+          }
+        } catch {
+          // 잘못된 후보 배열은 건너뛰고 다음 후보 탐색
+        }
+      }
+    }
+    pos = idx + 1;
+  }
+
+  throw makeError(
+    "AA_LEADERBOARD_ARRAY_NOT_FOUND",
+    "리더보드 RSC 페이로드에서 유효한 모델 배열을 찾지 못했습니다."
+  );
+}
+
+/**
+ * 기존 `profile.json`에서 유효한 Artificial Analysis 모델별 스냅샷 맵을 추출한다.
+ * @param {any} cachedProfile
+ * @returns {Record<string, Record<string, any>> | null}
+ */
+function extractCachedAaSnapshots(cachedProfile) {
+  if (!cachedProfile || typeof cachedProfile !== "object") return null;
+  const providers = cachedProfile.providers;
+  if (!providers || typeof providers !== "object") return null;
+
+  /** @type {Record<string, Record<string, any>>} */
+  const byProvider = {};
+  let totalMatched = 0;
+  for (const pName of VALID_PROVIDERS) {
+    const pObj = providers[pName];
+    if (!pObj || typeof pObj !== "object") continue;
+    /** @type {Record<string, any>} */
+    const modelMap = {};
+    if (pObj.artificialAnalysis && typeof pObj.artificialAnalysis === "object") {
+      for (const [modelId, snap] of Object.entries(pObj.artificialAnalysis)) {
+        if (snap && typeof snap === "object" && snap.matched === true) {
+          modelMap[modelId] = { ...structuredClone(snap), sourceKind: "cached_snapshot" };
+          totalMatched += 1;
+        }
+      }
+    }
+    if (pName === "antigravity" && Array.isArray(pObj.models)) {
+      for (const m of pObj.models) {
+        if (
+          m &&
+          typeof m === "object" &&
+          typeof m.id === "string" &&
+          !modelMap[m.id] &&
+          m.artificialAnalysis?.matched === true
+        ) {
+          modelMap[m.id] = { ...structuredClone(m.artificialAnalysis), sourceKind: "cached_snapshot" };
+          totalMatched += 1;
+        }
+      }
+    }
+    if (Object.keys(modelMap).length > 0) {
+      byProvider[pName] = modelMap;
+    }
+  }
+  const hasValidSource =
+    cachedProfile.benchmarkSource &&
+    typeof cachedProfile.benchmarkSource === "object" &&
+    cachedProfile.benchmarkSource.mode !== "static_fallback";
+  return totalMatched > 0 || hasValidSource ? byProvider : null;
+}
+
+/**
+ * 3단계 우선순위(공식 Data API v2 -> 공개 리더보드 스냅샷 -> Fail-Open 캐시/정적 폴백)로
+ * Artificial Analysis 벤치마크 카탈로그를 수집한다.
+ *
+ * @param {{
+ *   fetchFn?: Function,
+ *   apiKey?: string,
+ *   skipBenchmarks?: boolean,
+ *   offline?: boolean,
+ *   cachedProfile?: any,
+ *   asOf?: string,
+ *   timeoutMs?: number,
+ *   maxBytes?: number,
+ *   apiUrl?: string,
+ *   leaderboardUrl?: string,
+ * }} [options]
+ * @returns {Promise<{
+ *   ok: boolean,
+ *   mode: "api_v2" | "public_leaderboard" | "cached_snapshot" | "static_fallback",
+ *   fetchedAt: string | null,
+ *   catalog: Array<any>,
+ *   cachedSnapshots: Record<string, Record<string, any>> | null,
+ *   benchmarkSource: {
+ *     provider: string,
+ *     homepage: string,
+ *     leaderboardUrl: string,
+ *     apiUrl: string,
+ *     mode: string,
+ *     fetchedAt: string | null,
+ *     totalCatalogModels: number,
+ *     matchedLocalModels: number,
+ *     warnings: string[],
+ *   }
+ * }>}
+ */
+export async function fetchArtificialAnalysisBenchmarks(options = {}) {
+  const apiUrl = options.apiUrl || ARTIFICIAL_ANALYSIS_URLS.apiModels;
+  const leaderboardUrl = options.leaderboardUrl || ARTIFICIAL_ANALYSIS_URLS.leaderboardModels;
+  assertAllowedArtificialAnalysisUrl(apiUrl);
+  assertAllowedArtificialAnalysisUrl(leaderboardUrl);
+
+  const asOfIso = options.asOf
+    ? parseStrictIsoWithTz(options.asOf, "--as-of").iso
+    : new Date().toISOString();
+  const timeoutMs =
+    Number.isFinite(Number(options.timeoutMs)) && Number(options.timeoutMs) > 0
+      ? Number(options.timeoutMs)
+      : AA_DEFAULT_TIMEOUT_MS;
+  const maxBytes =
+    Number.isFinite(Number(options.maxBytes)) && Number(options.maxBytes) > 0
+      ? Number(options.maxBytes)
+      : AA_DEFAULT_MAX_BYTES;
+  const fetchFn = typeof options.fetchFn === "function" ? options.fetchFn : globalThis.fetch;
+  const rawApiKey =
+    options.apiKey !== undefined ? options.apiKey : process.env.ARTIFICIAL_ANALYSIS_API_KEY;
+  const apiKey = typeof rawApiKey === "string" && rawApiKey.trim() ? rawApiKey.trim() : null;
+
+  /** @type {string[]} */
+  const warnings = [];
+
+  const buildFallbackResult = (reasonMsg) => {
+    if (reasonMsg) warnings.push(scrubSecretFromText(reasonMsg, apiKey));
+    const cachedSnapshots = extractCachedAaSnapshots(options.cachedProfile);
+    if (cachedSnapshots) {
+      const prev = options.cachedProfile?.benchmarkSource || {};
+      const fetchedAt = sanitizeIsoOrNull(prev.fetchedAt) || null;
+      const totalCatalogModels =
+        finiteNumberOrNull(prev.totalCatalogModels) !== null
+          ? Math.max(0, Math.trunc(Number(prev.totalCatalogModels)))
+          : 0;
+      const matchedLocalModels = Object.values(cachedSnapshots).reduce(
+        (sum, mMap) => sum + Object.keys(mMap).length,
+        0
+      );
+      return redactDeep({
+        ok: true,
+        mode: "cached_snapshot",
+        fetchedAt,
+        catalog: [],
+        cachedSnapshots,
+        benchmarkSource: {
+          provider: "Artificial Analysis",
+          homepage: ARTIFICIAL_ANALYSIS_URLS.homepage,
+          leaderboardUrl: ARTIFICIAL_ANALYSIS_URLS.leaderboardModels,
+          apiUrl: ARTIFICIAL_ANALYSIS_URLS.apiModels,
+          mode: "cached_snapshot",
+          fetchedAt,
+          totalCatalogModels,
+          matchedLocalModels,
+          warnings,
+        },
+      });
+    }
+    return redactDeep({
+      ok: true,
+      mode: "static_fallback",
+      fetchedAt: null,
+      catalog: [],
+      cachedSnapshots: null,
+      benchmarkSource: {
+        provider: "Artificial Analysis",
+        homepage: ARTIFICIAL_ANALYSIS_URLS.homepage,
+        leaderboardUrl: ARTIFICIAL_ANALYSIS_URLS.leaderboardModels,
+        apiUrl: ARTIFICIAL_ANALYSIS_URLS.apiModels,
+        mode: "static_fallback",
+        fetchedAt: null,
+        totalCatalogModels: 0,
+        matchedLocalModels: 0,
+        warnings,
+      },
+    });
+  };
+
+  if (options.skipBenchmarks || options.offline) {
+    return buildFallbackResult("벤치마크 외부 조회를 생략했습니다(--skip-benchmarks/--offline).");
+  }
+  if (typeof fetchFn !== "function") {
+    return buildFallbackResult("fetch API를 사용할 수 없어 폴백합니다.");
+  }
+
+  // 1순위: 공식 Data API v2 (API 키가 있을 때만 시도)
+  if (apiKey) {
+    try {
+      /** @type {Array<any>} */
+      const catalog = [];
+      for (let page = 1; page <= AA_MAX_API_PAGES; page += 1) {
+        const pageUrl = new URL(apiUrl);
+        pageUrl.searchParams.set("page", String(page));
+        pageUrl.searchParams.set("page_size", String(AA_API_PAGE_SIZE));
+        const res = await fetchSafeArtificialAnalysis(pageUrl.toString(), {
+          fetchFn,
+          headers: {
+            "x-api-key": apiKey,
+            accept: "application/json",
+          },
+          timeoutMs,
+          maxBytes,
+        });
+        if (!res.ok) {
+          throw makeError("AA_API_HTTP_ERROR", `API v2 HTTP ${res.status} 응답`);
+        }
+        let parsed;
+        try {
+          parsed = JSON.parse(res.text);
+        } catch {
+          throw makeError("AA_API_JSON_ERROR", "API v2 JSON 파싱 실패");
+        }
+        const rows = Array.isArray(parsed?.data) ? parsed.data : [];
+        if (rows.length === 0) break;
+        for (const item of rows) {
+          const normalized = normalizeAaCatalogEntry(item, "api_v2", asOfIso);
+          if (normalized) catalog.push(normalized);
+        }
+        const pagination = parsed?.pagination;
+        const hasMore =
+          pagination && typeof pagination.has_more === "boolean"
+            ? pagination.has_more
+            : pagination && Number.isFinite(Number(pagination.total_pages))
+              ? page < Number(pagination.total_pages)
+              : false;
+        if (!hasMore) break;
+      }
+      if (catalog.length === 0) {
+        throw makeError("AA_API_EMPTY", "API v2 응답에 모델 데이터가 없습니다.");
+      }
+      return redactDeep({
+        ok: true,
+        mode: "api_v2",
+        fetchedAt: asOfIso,
+        catalog,
+        cachedSnapshots: null,
+        benchmarkSource: {
+          provider: "Artificial Analysis",
+          homepage: ARTIFICIAL_ANALYSIS_URLS.homepage,
+          leaderboardUrl: ARTIFICIAL_ANALYSIS_URLS.leaderboardModels,
+          apiUrl: ARTIFICIAL_ANALYSIS_URLS.apiModels,
+          mode: "api_v2",
+          fetchedAt: asOfIso,
+          totalCatalogModels: catalog.length,
+          matchedLocalModels: 0,
+          warnings,
+        },
+      });
+    } catch (err) {
+      const code = err && typeof err === "object" && "code" in err ? String(err.code) : "AA_API_FAIL";
+      const msg = err instanceof Error ? err.message : String(err);
+      warnings.push(
+        scrubSecretFromText(
+          `Artificial Analysis API v2 조회 실패(${code})로 공개 리더보드 폴백: ${msg}`,
+          apiKey
+        )
+      );
+    }
+  }
+
+  // 2순위: 공개 리더보드 스냅샷
+  try {
+    const res = await fetchSafeArtificialAnalysis(leaderboardUrl, {
+      fetchFn,
+      headers: {
+        accept: "text/html,application/xhtml+xml",
+      },
+      timeoutMs,
+      maxBytes,
+    });
+    if (!res.ok) {
+      throw makeError("AA_LEADERBOARD_HTTP_ERROR", `공개 리더보드 HTTP ${res.status} 응답`);
+    }
+    const catalog = parseArtificialAnalysisLeaderboardHtml(res.text, { fetchedAt: asOfIso });
+    return redactDeep({
+      ok: true,
+      mode: "public_leaderboard",
+      fetchedAt: asOfIso,
+      catalog,
+      cachedSnapshots: null,
+      benchmarkSource: {
+        provider: "Artificial Analysis",
+        homepage: ARTIFICIAL_ANALYSIS_URLS.homepage,
+        leaderboardUrl: ARTIFICIAL_ANALYSIS_URLS.leaderboardModels,
+        apiUrl: ARTIFICIAL_ANALYSIS_URLS.apiModels,
+        mode: "public_leaderboard",
+        fetchedAt: asOfIso,
+        totalCatalogModels: catalog.length,
+        matchedLocalModels: 0,
+        warnings,
+      },
+    });
+  } catch (err) {
+    const code = err && typeof err === "object" && "code" in err ? String(err.code) : "AA_LB_FAIL";
+    const msg = err instanceof Error ? err.message : String(err);
+    return buildFallbackResult(`Artificial Analysis 공개 리더보드 조회 실패(${code}): ${msg}`);
+  }
+}
+
+/**
+ * 로컬 OAuth 모델 ID를 정규화해 Artificial Analysis 카탈로그 엔트리와 매칭한다.
+ * `gemini-pro-orchestrator*` 2-Phase 래퍼 모델은 평가 풀에서 제외한다.
+ *
+ * @param {string} localModelId
+ * @param {Array<any> | { catalog?: Array<any>, models?: Array<any> }} aaCatalog
+ * @param {{ preferredEffort?: string | null, sourceKind?: string, fetchedAt?: string | null }} [options]
+ * @returns {any}
+ */
+export function matchArtificialAnalysisModel(localModelId, aaCatalog, options = {}) {
+  if (isOrchestratorModel(localModelId)) {
+    return {
+      matched: false,
+      wrapperModel: true,
+      excludedFromAdvisoryPool: true,
+      reason: "2-Phase Orchestrator wrapper excluded from review/consult pool",
+    };
+  }
+  if (typeof localModelId !== "string" || !localModelId.trim()) {
+    return {
+      matched: false,
+      wrapperModel: false,
+      excludedFromAdvisoryPool: false,
+      reason: "invalid_model_id",
+    };
+  }
+
+  const catalog = Array.isArray(aaCatalog)
+    ? aaCatalog
+    : Array.isArray(aaCatalog?.catalog)
+      ? aaCatalog.catalog
+      : Array.isArray(aaCatalog?.models)
+        ? aaCatalog.models
+        : [];
+  if (catalog.length === 0) {
+    return {
+      matched: false,
+      wrapperModel: false,
+      excludedFromAdvisoryPool: false,
+      reason: "empty_catalog",
+    };
+  }
+
+  const raw = localModelId.trim();
+  const slashIdx = raw.indexOf("/");
+  const withoutPrefix = slashIdx >= 0 ? raw.slice(slashIdx + 1) : raw;
+  const fullSlug = normalizeModelSlug(withoutPrefix);
+  const effortMatch = /^(.*?)-(max|xhigh|high|medium|low|persistent)$/.exec(fullSlug);
+
+  let baseSlug = effortMatch && effortMatch[1] ? effortMatch[1] : fullSlug;
+  let localEffort = effortMatch && effortMatch[1] ? effortMatch[2] : null;
+
+  /** @param {string} slug */
+  const findByReleaseSlug = (slug) =>
+    catalog.filter((entry) => {
+      if (!entry || typeof entry !== "object") return false;
+      const entrySlug = normalizeModelSlug(
+        entry.releaseSlug ?? entry.release?.slug ?? entry.slug ?? ""
+      );
+      return entrySlug === slug;
+    });
+
+  let candidates = findByReleaseSlug(baseSlug);
+  if (candidates.length === 0 && fullSlug !== baseSlug) {
+    candidates = findByReleaseSlug(fullSlug);
+    if (candidates.length > 0) {
+      baseSlug = fullSlug;
+      localEffort = null;
+    }
+  }
+  if (candidates.length === 0) {
+    return {
+      matched: false,
+      wrapperModel: false,
+      excludedFromAdvisoryPool: false,
+      reason: "no_matching_release_slug",
+    };
+  }
+
+  const preferredRaw =
+    typeof options.preferredEffort === "string" ? options.preferredEffort.trim().toLowerCase() : null;
+  const preferredEffort = preferredRaw && KNOWN_AA_EFFORTS.has(preferredRaw) ? preferredRaw : null;
+
+  /** @type {Array<string | null>} */
+  const priorityList = [];
+  const pushPriority = (eff) => {
+    if (!priorityList.includes(eff)) priorityList.push(eff);
+  };
+  if (localEffort) {
+    pushPriority(localEffort);
+    pushPriority(null);
+    for (const e of DEFAULT_AA_EFFORT_PRIORITY) pushPriority(e);
+  } else {
+    if (preferredEffort) pushPriority(preferredEffort);
+    for (const e of DEFAULT_AA_EFFORT_PRIORITY) pushPriority(e);
+  }
+
+  const scoredCandidates = candidates.map((entry) => {
+    const effort = extractAaCatalogEffort(entry);
+    const pIdx = priorityList.indexOf(effort);
+    const ii = finiteNumberOrNull(
+      entry.intelligenceIndex ?? entry.evaluations?.artificial_analysis_intelligence_index
+    );
+    const isNonReasoning =
+      typeof entry.suffix === "string" && entry.suffix.toLowerCase().includes("non-reasoning");
+    return {
+      entry,
+      effort,
+      effortRank: pIdx >= 0 ? pIdx : priorityList.length + 1,
+      hasIi: ii !== null ? 0 : 1,
+      reasoningRank: isNonReasoning ? 1 : 0,
+      ii: ii ?? -1,
+    };
+  });
+
+  scoredCandidates.sort(
+    (a, b) =>
+      a.effortRank - b.effortRank ||
+      a.hasIi - b.hasIi ||
+      a.reasoningRank - b.reasoningRank ||
+      b.ii - a.ii ||
+      cmpStr(a.entry.id, b.entry.id)
+  );
+
+  const chosen = scoredCandidates[0].entry;
+  const chosenEffort = scoredCandidates[0].effort;
+  const releaseSlug = normalizeModelSlug(
+    chosen.releaseSlug ?? chosen.release?.slug ?? chosen.slug ?? baseSlug
+  );
+  const price1mInputTokens = finiteNumberOrNull(
+    chosen.price1mInputTokens ?? chosen.pricing?.price_1m_input_tokens
+  );
+  const price1mOutputTokens = finiteNumberOrNull(
+    chosen.price1mOutputTokens ?? chosen.pricing?.price_1m_output_tokens
+  );
+  const blendedPrice1m =
+    finiteNumberOrNull(chosen.blendedPrice1m) ??
+    computeBlendedPrice1m(price1mInputTokens, price1mOutputTokens);
+
+  const terminalBench41 = normalizeRatioMetric(
+    chosen.terminalBench41 ??
+      chosen.scores?.["terminalbench-4-1"] ??
+      chosen.evaluations?.terminalbench_4_1
+  );
+  const frontierCode2 = normalizeRatioMetric(
+    chosen.frontierCode2 ??
+      chosen.scores?.["frontiercode-2-0"] ??
+      chosen.evaluations?.frontiercode_2_0
+  );
+  const nonHallucination = normalizeRatioMetric(
+    chosen.nonHallucination ??
+      chosen.scores?.["omniscience-non-hallucination"] ??
+      chosen.evaluations?.omniscience_non_hallucination
+  );
+  const longContextReasoning = normalizeRatioMetric(
+    chosen.longContextReasoning ??
+      chosen.scores?.["artificial-analysis-long-context-reasoning"] ??
+      chosen.evaluations?.artificial_analysis_long_context_reasoning
+  );
+
+  return {
+    matched: true,
+    aaId: chosen.id != null ? String(chosen.id) : null,
+    releaseSlug,
+    shortName:
+      typeof chosen.shortName === "string" && chosen.shortName.trim()
+        ? redactText(chosen.shortName.trim())
+        : typeof chosen.name === "string" && chosen.name.trim()
+          ? redactText(chosen.name.trim())
+          : releaseSlug,
+    effort: chosenEffort,
+    sourceUrl: `${ARTIFICIAL_ANALYSIS_URLS.modelBase}/${releaseSlug}`,
+    sourceKind: options.sourceKind || chosen.sourceKind || "public_leaderboard",
+    fetchedAt: options.fetchedAt ?? chosen.fetchedAt ?? null,
+    intelligenceIndex: finiteNumberOrNull(
+      chosen.intelligenceIndex ?? chosen.evaluations?.artificial_analysis_intelligence_index
+    ),
+    terminalBench41,
+    frontierCode2,
+    nonHallucination,
+    longContextReasoning,
+    contextWindowTokens: finiteNumberOrNull(
+      chosen.contextWindowTokens ?? chosen.context_window_tokens
+    ),
+    price1mInputTokens,
+    price1mOutputTokens,
+    blendedPrice1m,
+  };
+}
+
+/**
+ * Artificial Analysis 지표(`aaMetrics`)로부터 작업별(`pr_review`, `decision_panel`, `design_consult`)
+ * 결측치 정규화 품질 점수(`aaQualityScore`)와 3:1 단가 효율 점수(`aaEfficiencyScore`)를 계산한다.
+ *
+ * @param {any} aaMetrics
+ * @param {{ task?: "pr_review" | "decision_panel" | "design_consult", weights?: Record<string, number> }} [options]
+ * @returns {any}
+ */
+export function computeArtificialAnalysisTaskScores(aaMetrics, options = {}) {
+  const metrics = aaMetrics && typeof aaMetrics === "object" ? aaMetrics : {};
+  const blendedPrice1m =
+    finiteNumberOrNull(metrics.blendedPrice1m) ??
+    computeBlendedPrice1m(
+      finiteNumberOrNull(metrics.price1mInputTokens),
+      finiteNumberOrNull(metrics.price1mOutputTokens)
+    );
+
+  /** @type {Record<string, number | null>} */
+  const metricValues = {
+    intelligenceIndex: finiteNumberOrNull(metrics.intelligenceIndex),
+    frontierCode2:
+      metrics.frontierCode2 !== undefined && metrics.frontierCode2 !== null
+        ? normalizeRatioMetric(metrics.frontierCode2)
+        : null,
+    terminalBench41:
+      metrics.terminalBench41 !== undefined && metrics.terminalBench41 !== null
+        ? normalizeRatioMetric(metrics.terminalBench41)
+        : null,
+    nonHallucination:
+      metrics.nonHallucination !== undefined && metrics.nonHallucination !== null
+        ? normalizeRatioMetric(metrics.nonHallucination)
+        : null,
+  };
+  if (metricValues.frontierCode2 !== null) metricValues.frontierCode2 *= 100;
+  if (metricValues.terminalBench41 !== null) metricValues.terminalBench41 *= 100;
+  if (metricValues.nonHallucination !== null) metricValues.nonHallucination *= 100;
+
+  /**
+   * @param {Record<string, number>} taskWeights
+   */
+  const scoreSingleTask = (taskWeights) => {
+    /** @type {string[]} */
+    const usedMetrics = [];
+    /** @type {Record<string, number>} */
+    const rawAvailableWeights = {};
+    let weightSum = 0;
+    let weightedSum = 0;
+
+    for (const [metricName, weight] of Object.entries(taskWeights)) {
+      const val = metricValues[metricName];
+      const w = finiteNumberOrNull(weight);
+      if (val === null || w === null || w <= 0) continue;
+      usedMetrics.push(metricName);
+      rawAvailableWeights[metricName] = w;
+      weightSum += w;
+      weightedSum += val * w;
+    }
+
+    if (usedMetrics.length === 0 || weightSum <= 0) {
+      return {
+        hasAaScore: false,
+        aaQualityScore: null,
+        aaEfficiencyScore: null,
+        blendedPrice1m,
+        usedMetrics: [],
+        normalizedWeights: {},
+      };
+    }
+
+    /** @type {Record<string, number>} */
+    const normalizedWeights = {};
+    for (const metricName of usedMetrics) {
+      normalizedWeights[metricName] = round6(rawAvailableWeights[metricName] / weightSum);
+    }
+
+    const aaQualityScore = round4(weightedSum / weightSum);
+    const penalty =
+      blendedPrice1m !== null && blendedPrice1m > 0
+        ? 12 * Math.log2(Math.max(1, blendedPrice1m / 4))
+        : 0;
+    const aaEfficiencyScore = round4(aaQualityScore - penalty);
+
+    return {
+      hasAaScore: true,
+      aaQualityScore,
+      aaEfficiencyScore,
+      blendedPrice1m,
+      usedMetrics,
+      normalizedWeights,
+    };
+  };
+
+  /** @type {Record<string, any>} */
+  const byTask = {};
+  for (const taskName of ["pr_review", "decision_panel", "design_consult"]) {
+    const taskWeights =
+      options.task === taskName && options.weights && typeof options.weights === "object"
+        ? options.weights
+        : DEFAULT_AA_TASK_WEIGHTS[taskName];
+    byTask[taskName] = scoreSingleTask(taskWeights);
+  }
+
+  if (options.task && VALID_TASKS.has(options.task)) {
+    const primary = byTask[options.task];
+    return {
+      task: options.task,
+      hasAaScore: primary.hasAaScore,
+      aaQualityScore: primary.aaQualityScore,
+      aaEfficiencyScore: primary.aaEfficiencyScore,
+      blendedPrice1m: primary.blendedPrice1m,
+      usedMetrics: primary.usedMetrics,
+      normalizedWeights: primary.normalizedWeights,
+      tasks: byTask,
+      pr_review: byTask.pr_review,
+      decision_panel: byTask.decision_panel,
+      design_consult: byTask.design_consult,
+    };
+  }
+
+  const anyScored = Object.values(byTask).some((t) => t.hasAaScore);
+  return {
+    hasAaScore: anyScored,
+    blendedPrice1m,
+    tasks: byTask,
+    pr_review: byTask.pr_review,
+    decision_panel: byTask.decision_panel,
+    design_consult: byTask.design_consult,
+  };
+}
+
+/**
+ * 마크다운 표용 Artificial Analysis 출처 요약 문자열을 생성한다.
+ * @param {any} benchmarkSource
+ * @returns {string}
+ */
+function formatBenchmarkSourceLine(benchmarkSource) {
+  const bs = benchmarkSource && typeof benchmarkSource === "object" ? benchmarkSource : {};
+  const mode = bs.mode || "static_fallback";
+  const fetchedAt = bs.fetchedAt || "미수집";
+  const total = finiteNumberOrNull(bs.totalCatalogModels) ?? 0;
+  const matched = finiteNumberOrNull(bs.matchedLocalModels) ?? 0;
+  return `- **출처**: Artificial Analysis (${ARTIFICIAL_ANALYSIS_URLS.homepage}) · 모드 \`${mode}\` · 기준 시각 ${fetchedAt} · 카탈로그 ${total}종 / 로컬 매칭 ${matched}종`;
+}
+
+/**
+ * 프로파일 내 모델별 Artificial Analysis 지표 마크다운 표 행 배열을 생성한다.
+ * @param {Record<string, any>} providers
+ * @returns {string[]}
+ */
+function buildAaModelsMarkdownTable(providers) {
+  const fmtNum = (val, digits = 2) => {
+    const n = finiteNumberOrNull(val);
+    return n === null ? "-" : n.toFixed(digits);
+  };
+  const fmtPct = (val) => {
+    const n = finiteNumberOrNull(val);
+    return n === null ? "-" : `${(n * 100).toFixed(1)}%`;
+  };
+  const fmtPrice = (val) => {
+    const n = finiteNumberOrNull(val);
+    return n === null ? "-" : `$${n.toFixed(2)}`;
+  };
+
+  /** @type {Array<{ provider: string, model: string, aa: any }>} */
+  const rows = [];
+  for (const pName of ["antigravity", "claude", "codex", "opencode"]) {
+    const p = providers?.[pName];
+    if (!p || typeof p !== "object") continue;
+    const aaMap = p.artificialAnalysis && typeof p.artificialAnalysis === "object" ? p.artificialAnalysis : {};
+    const modelIds = Array.isArray(p.models)
+      ? p.models.map((m) => (typeof m === "string" ? m : m?.id)).filter(Boolean)
+      : [];
+    for (const id of modelIds) {
+      if (isOrchestratorModel(id)) continue;
+      const aa = aaMap[id] || null;
+      if (pName === "opencode" && !aa?.matched) continue;
+      rows.push({ provider: pName, model: id, aa: aa?.matched ? aa : null });
+    }
+  }
+
+  if (rows.length === 0) return [];
+
+  const lines = [
+    "## 모델별 Artificial Analysis 평가 지표",
+    "",
+    "| 공급자 | 모델 | AAII | FrontierCode 2.0 | Terminal-Bench 4.1 | 비환각률 | 3:1 단가($/1M) | 출처 URL |",
+    "| --- | --- | --- | --- | --- | --- | --- | --- |",
+  ];
+  for (const row of rows) {
+    const aa = row.aa;
+    const urlCell = aa?.sourceUrl ? aa.sourceUrl : "-";
+    lines.push(
+      `| ${row.provider} | ${row.model} | ${fmtNum(aa?.intelligenceIndex, 2)} | ${fmtPct(aa?.frontierCode2)} | ${fmtPct(aa?.terminalBench41)} | ${fmtPct(aa?.nonHallucination)} | ${fmtPrice(aa?.blendedPrice1m)} | ${urlCell} |`
+    );
+  }
+  return lines;
+}
+
+/**
  * 수집 프로파일과 가드레일에 대한 한국어 요약 마크다운을 생성한다.
  * @param {any} profile
  * @returns {string}
@@ -1598,6 +2913,7 @@ function formatCollectedProfileMarkdown(profile) {
   const lines = [
     "# OAuth 모델 프로파일 요약 (`model-advisor`)",
     "",
+    formatBenchmarkSourceLine(profile.benchmarkSource),
     `- **수집 시각**: ${profile.collectedAt || "미수집"}`,
     `- **스키마**: \`${profile.schema}\``,
     `- **미확인 요금제 (\`missingPlanTiers\`)**: ${
@@ -1606,14 +2922,20 @@ function formatCollectedProfileMarkdown(profile) {
     `- **제외된 비OAuth 항목**: ${profile.excludedNonOauthSummary?.totalExcludedCount ?? 0}건 (독립 \`gemini\` CLI 미지원·API 종량제 제외)`,
     "",
     ...buildProviderMarkdownTable(profile.providers || {}, profile.policies || {}, null),
-    "",
-    `- **가드레일**: \`allow3pOpus=${String(profile.guardrails?.allow3pOpus)}\`, \`max3pModel=${profile.guardrails?.max3pModel}\`, \`min3pWeeklyFraction=${profile.guardrails?.min3pWeeklyFraction}\`, \`blockOnSubscriptionError=${String(profile.guardrails?.blockOnSubscriptionError)}\``,
   ];
+  const aaTable = buildAaModelsMarkdownTable(profile.providers || {});
+  if (aaTable.length > 0) {
+    lines.push("", ...aaTable);
+  }
+  lines.push(
+    "",
+    `- **가드레일**: \`allow3pOpus=${String(profile.guardrails?.allow3pOpus)}\`, \`max3pModel=${profile.guardrails?.max3pModel}\`, \`min3pWeeklyFraction=${profile.guardrails?.min3pWeeklyFraction}\`, \`blockOnSubscriptionError=${String(profile.guardrails?.blockOnSubscriptionError)}\``
+  );
   return `${redactText(lines.join("\n"))}\n`;
 }
 
 /**
- * 로컬 OAuth AI 모델·요금제·할당량을 수집·분석하여 저장한다(`--dry-run` 시 무저장).
+ * 로컬 OAuth AI 모델·요금제·할당량 및 Artificial Analysis 평가 지표를 수집·분석하여 저장한다(`--dry-run` 시 무저장).
  *
  * @param {{
  *   asOf?: string,
@@ -1623,19 +2945,25 @@ function formatCollectedProfileMarkdown(profile) {
  *   planOverrides?: Record<string, string>,
  *   writeSummary?: boolean,
  *   dryRun?: boolean,
+ *   skipBenchmarks?: boolean,
+ *   offline?: boolean,
+ *   apiKey?: string,
  *   runner?: Function,
+ *   fetchFn?: Function,
+ *   benchmarkFetcher?: Function,
  * }} [options]
- * @returns {any}
+ * @returns {Promise<any>}
  */
-export function collectOAuthProfile(options = {}) {
+export async function collectOAuthProfile(options = {}) {
   const { homeReal } = resolveHomeAndJailRoot(options);
   const asOfInfo = options.asOf
     ? parseStrictIsoWithTz(options.asOf, "--as-of")
     : { iso: new Date().toISOString(), ms: Date.now() };
 
-  // 기존 프로파일이 존재하면 정책·수동 요금제·가드레일 설정을 보존해 병합
+  // 기존 프로파일이 존재하면 정책·수동 요금제·가드레일·캐시 스냅샷을 보존해 병합
   const existingLoad = loadProfileSafe(options);
-  const merged = normalizePolicyConfig(existingLoad.ok ? existingLoad.profile : null);
+  const existingProfile = existingLoad.ok ? existingLoad.profile : null;
+  const merged = normalizePolicyConfig(existingProfile);
 
   if (options.planOverrides && typeof options.planOverrides === "object") {
     for (const [k, v] of Object.entries(options.planOverrides)) {
@@ -1663,11 +2991,116 @@ export function collectOAuthProfile(options = {}) {
   };
   const missingPlanTiers = computeEffectivePlansAndMissing(providers, merged.manualPlanOverrides);
 
+  // Artificial Analysis 1회 벤치마크 수집(테스트 시 benchmarkFetcher 또는 fetchFn DI 지원)
+  const benchmarkRes =
+    typeof options.benchmarkFetcher === "function"
+      ? await options.benchmarkFetcher({
+          asOf: asOfInfo.iso,
+          skipBenchmarks: Boolean(options.skipBenchmarks),
+          offline: Boolean(options.offline),
+          cachedProfile: existingProfile,
+          apiKey: options.apiKey,
+          fetchFn: options.fetchFn,
+        })
+      : await fetchArtificialAnalysisBenchmarks({
+          asOf: asOfInfo.iso,
+          skipBenchmarks: Boolean(options.skipBenchmarks),
+          offline: Boolean(options.offline),
+          cachedProfile: existingProfile,
+          apiKey: options.apiKey,
+          fetchFn: options.fetchFn,
+        });
+
+  const aaMode = benchmarkRes?.mode || "static_fallback";
+  const aaCatalog = Array.isArray(benchmarkRes?.catalog) ? benchmarkRes.catalog : [];
+  const cachedSnapshots =
+    benchmarkRes?.cachedSnapshots && typeof benchmarkRes.cachedSnapshots === "object"
+      ? benchmarkRes.cachedSnapshots
+      : null;
+
+  let matchedLocalModels = 0;
+
+  /**
+   * 공급자의 각 모델 ID를 AA 카탈로그 또는 캐시 스냅샷과 매칭한다.
+   * @param {string} pName
+   * @param {string} modelId
+   * @param {string | null} preferredEffort
+   */
+  const resolveAaForModel = (pName, modelId, preferredEffort) => {
+    if (isOrchestratorModel(modelId)) {
+      return matchArtificialAnalysisModel(modelId, aaCatalog);
+    }
+    if (aaCatalog.length > 0) {
+      const m = matchArtificialAnalysisModel(modelId, aaCatalog, {
+        preferredEffort,
+        sourceKind: aaMode,
+        fetchedAt: benchmarkRes?.fetchedAt || asOfInfo.iso,
+      });
+      if (m.matched) matchedLocalModels += 1;
+      return m;
+    }
+    if (aaMode === "cached_snapshot" && cachedSnapshots?.[pName]?.[modelId]) {
+      const snap = { ...structuredClone(cachedSnapshots[pName][modelId]), sourceKind: "cached_snapshot" };
+      if (snap.matched) matchedLocalModels += 1;
+      return snap;
+    }
+    return null;
+  };
+
+  // Antigravity 모델 매칭
+  /** @type {Record<string, any>} */
+  const agyAaMap = {};
+  for (const mObj of providers.antigravity.models || []) {
+    const resolved = resolveAaForModel("antigravity", mObj.id, null);
+    if (resolved) {
+      agyAaMap[mObj.id] = resolved;
+      mObj.artificialAnalysis = resolved;
+      if (resolved.wrapperModel) {
+        mObj.wrapperModel = true;
+        mObj.excludedFromAdvisoryPool = true;
+      }
+    }
+  }
+  providers.antigravity.artificialAnalysis = agyAaMap;
+
+  // Claude / Codex / OpenCode 매칭 (기존 string[] models 배열 구조 유지)
+  for (const [pName, preferredEffort] of [
+    ["claude", "high"],
+    ["codex", providers.codex.configuredReasoningEffort || "high"],
+    ["opencode", "high"],
+  ]) {
+    /** @type {Record<string, any>} */
+    const aaMap = {};
+    for (const modelId of providers[pName].models || []) {
+      const resolved = resolveAaForModel(pName, modelId, preferredEffort);
+      if (resolved && (resolved.matched || resolved.wrapperModel)) {
+        aaMap[modelId] = resolved;
+      }
+    }
+    providers[pName].artificialAnalysis = aaMap;
+  }
+
+  const benchmarkSource = {
+    provider: "Artificial Analysis",
+    homepage: ARTIFICIAL_ANALYSIS_URLS.homepage,
+    leaderboardUrl: ARTIFICIAL_ANALYSIS_URLS.leaderboardModels,
+    apiUrl: ARTIFICIAL_ANALYSIS_URLS.apiModels,
+    mode: aaMode,
+    fetchedAt: benchmarkRes?.benchmarkSource?.fetchedAt ?? benchmarkRes?.fetchedAt ?? null,
+    totalCatalogModels:
+      finiteNumberOrNull(benchmarkRes?.benchmarkSource?.totalCatalogModels) ?? aaCatalog.length,
+    matchedLocalModels,
+    warnings: Array.isArray(benchmarkRes?.benchmarkSource?.warnings)
+      ? benchmarkRes.benchmarkSource.warnings.map((w) => scrubSecretFromText(w, options.apiKey))
+      : [],
+  };
+
   const allWarnings = [
     ...agyRes.warnings,
     ...claudeRes.warnings,
     ...codexRes.warnings,
     ...opencodeRes.warnings,
+    ...benchmarkSource.warnings,
   ];
 
   const totalExcluded =
@@ -1678,6 +3111,7 @@ export function collectOAuthProfile(options = {}) {
   const profile = redactDeep({
     schema: PROFILE_SCHEMA,
     collectedAt: asOfInfo.iso,
+    benchmarkSource,
     policies: merged.policies,
     manualPlanOverrides: merged.manualPlanOverrides,
     guardrails: merged.guardrails,
@@ -1830,6 +3264,17 @@ function buildStaticFallbackProfile(asOfIso) {
     schema: PROFILE_SCHEMA,
     collectedAt: null,
     generatedFallbackAt: asOfIso,
+    benchmarkSource: {
+      provider: "Artificial Analysis",
+      homepage: ARTIFICIAL_ANALYSIS_URLS.homepage,
+      leaderboardUrl: ARTIFICIAL_ANALYSIS_URLS.leaderboardModels,
+      apiUrl: ARTIFICIAL_ANALYSIS_URLS.apiModels,
+      mode: "static_fallback",
+      fetchedAt: null,
+      totalCatalogModels: 0,
+      matchedLocalModels: 0,
+      warnings: [],
+    },
     policies: { ...DEFAULT_ADVISOR_POLICY.providers },
     manualPlanOverrides: {},
     guardrails: { ...DEFAULT_ADVISOR_POLICY.guardrails },
@@ -2136,55 +3581,431 @@ function makeCandidate(spec) {
   if (spec.requiresOwnerConfirmationOnFallback !== undefined) {
     candidate.requiresOwnerConfirmationOnFallback = Boolean(spec.requiresOwnerConfirmationOnFallback);
   }
+  candidate.aaScore = spec.aaScore ?? null;
+  candidate.aaMetrics = spec.aaMetrics ?? null;
+  candidate.sourceUrl = spec.sourceUrl ?? null;
   return candidate;
 }
 
 /**
- * 작성자와 반대 가문인 허용된 `codex` / `opencode` 이종 후보를 선택한다.
+ * 모델 ID에서 effort 접미사(`high`/`xhigh`/`max`/`medium`/`low`/`persistent`)를 추출한다.
+ * @param {string} modelId
+ * @returns {string | null}
+ */
+function extractLocalModelEffort(modelId) {
+  const m = /-(max|xhigh|high|medium|low|persistent)$/i.exec(String(modelId ?? "").trim());
+  return m ? m[1].toLowerCase() : null;
+}
+
+/**
+ * 저장된 프로파일에서 특정 공급자/모델의 Artificial Analysis 매칭 정보를 조회한다.
+ * @param {any} profile
+ * @param {string} provider
+ * @param {string} modelId
+ * @returns {any | null}
+ */
+function lookupModelAaMetrics(profile, provider, modelId) {
+  const pObj = profile?.providers?.[provider];
+  if (!pObj || typeof pObj !== "object") return null;
+  const fromMap = pObj.artificialAnalysis?.[modelId];
+  if (fromMap && typeof fromMap === "object" && fromMap.matched === true) {
+    return fromMap;
+  }
+  if (provider === "antigravity" && Array.isArray(pObj.models)) {
+    const found = pObj.models.find(
+      (m) => m && typeof m === "object" && m.id === modelId && m.artificialAnalysis?.matched === true
+    );
+    if (found) return found.artificialAnalysis;
+  }
+  return null;
+}
+
+/**
+ * 추천 후보 객체에 `aaScore`, `aaMetrics`, `sourceUrl` 필드를 일관되게 부착한다.
+ * @param {any} candidate
+ * @param {any | null} aaMetrics
+ * @param {"pr_review" | "decision_panel" | "design_consult"} task
+ * @param {"standard" | "high"} effectiveRisk
+ * @returns {any}
+ */
+function attachAaFields(candidate, aaMetrics, task, effectiveRisk) {
+  if (!candidate || typeof candidate !== "object") return candidate;
+  if (!aaMetrics || aaMetrics.matched !== true) {
+    candidate.aaScore = null;
+    candidate.aaMetrics = null;
+    candidate.sourceUrl = null;
+    return candidate;
+  }
+  const scored = computeArtificialAnalysisTaskScores(aaMetrics, { task });
+  const aaScore = scored.hasAaScore
+    ? effectiveRisk === "high"
+      ? scored.aaQualityScore
+      : scored.aaEfficiencyScore
+    : null;
+  candidate.aaScore = aaScore;
+  candidate.aaMetrics = {
+    intelligenceIndex: finiteNumberOrNull(aaMetrics.intelligenceIndex),
+    frontierCode2: finiteNumberOrNull(aaMetrics.frontierCode2),
+    terminalBench41: finiteNumberOrNull(aaMetrics.terminalBench41),
+    nonHallucination: finiteNumberOrNull(aaMetrics.nonHallucination),
+    blendedPrice1m: finiteNumberOrNull(aaMetrics.blendedPrice1m),
+  };
+  candidate.sourceUrl =
+    typeof aaMetrics.sourceUrl === "string" && aaMetrics.sourceUrl.trim()
+      ? aaMetrics.sourceUrl.trim()
+      : aaMetrics.releaseSlug
+        ? `${ARTIFICIAL_ANALYSIS_URLS.modelBase}/${aaMetrics.releaseSlug}`
+        : null;
+  return candidate;
+}
+
+/**
+ * 허용된 후보 목록을 Artificial Analysis 작업별 점수(`high` -> 품질, `standard` -> 3:1 효율)로 정렬한다.
+ * AA 매칭이 없는 후보는 뒤로 배치하며, 전체가 미매칭이면 기존 정적 티어 순서(`staticTierRank`)를 유지한다.
+ *
+ * @param {Array<{ candidate: any, aaMetrics: any | null, staticTierRank: number }>} items
+ * @param {"pr_review" | "decision_panel" | "design_consult"} task
+ * @param {"standard" | "high"} effectiveRisk
+ * @returns {Array<any>}
+ */
+function rankCandidatesByAa(items, task, effectiveRisk) {
+  const enriched = items.map((item) => {
+    const scored = item.aaMetrics?.matched
+      ? computeArtificialAnalysisTaskScores(item.aaMetrics, { task })
+      : null;
+    return {
+      ...item,
+      scored,
+      hasAa: scored?.hasAaScore ? 0 : 1,
+      quality: scored?.aaQualityScore ?? -Infinity,
+      efficiency: scored?.aaEfficiencyScore ?? -Infinity,
+      tb41: finiteNumberOrNull(item.aaMetrics?.terminalBench41) ?? -Infinity,
+      ii: finiteNumberOrNull(item.aaMetrics?.intelligenceIndex) ?? -Infinity,
+    };
+  });
+
+  enriched.sort((a, b) => {
+    if (a.hasAa !== b.hasAa) return a.hasAa - b.hasAa;
+    if (a.hasAa === 0 && b.hasAa === 0) {
+      if (effectiveRisk === "high") {
+        if (b.quality !== a.quality) return b.quality - a.quality;
+        if (b.tb41 !== a.tb41) return b.tb41 - a.tb41;
+        if (b.ii !== a.ii) return b.ii - a.ii;
+      } else {
+        if (b.efficiency !== a.efficiency) return b.efficiency - a.efficiency;
+        if (b.quality !== a.quality) return b.quality - a.quality;
+        if (b.ii !== a.ii) return b.ii - a.ii;
+      }
+    }
+    if (a.staticTierRank !== b.staticTierRank) return a.staticTierRank - b.staticTierRank;
+    return cmpStr(a.candidate.model, b.candidate.model);
+  });
+
+  return enriched.map((entry) => attachAaFields(entry.candidate, entry.aaMetrics, task, effectiveRisk));
+}
+
+/**
+ * Antigravity Google(Gemini) 허용 모델 풀을 AA 점수로 정렬해 반환한다(2-Phase 오케스트레이터 제외).
+ * @param {any} profile
+ * @param {any} avail
+ * @param {"pr_review" | "decision_panel" | "design_consult"} task
+ * @param {"standard" | "high"} effectiveRisk
+ * @param {{ baseStaticRank?: number }} [opts]
+ * @returns {Array<any>}
+ */
+function buildGoogleCandidatePool(profile, avail, task, effectiveRisk, opts = {}) {
+  const baseRank = opts.baseStaticRank ?? 0;
+  const agyP = profile?.providers?.antigravity || {};
+  const rawModels = Array.isArray(agyP.models) ? agyP.models : [];
+  /** @type {string[]} */
+  const modelIds = [];
+  for (const m of rawModels) {
+    const id = typeof m === "string" ? m : m?.id;
+    if (!id || isOrchestratorModel(id)) continue;
+    const fam = typeof m === "object" && m.family ? m.family : id.toLowerCase().startsWith("gemini") ? "google" : "unknown";
+    if (fam === "google" && !modelIds.includes(id)) {
+      modelIds.push(id);
+    }
+  }
+  if (modelIds.length === 0) {
+    modelIds.push("gemini-4-carbon-high", "gemini-4-neon-xhigh", "gemini-4-neon-high");
+  }
+
+  /** @param {string} id */
+  const getStaticRank = (id) => {
+    const lower = id.toLowerCase();
+    if (task === "design_consult" && effectiveRisk === "standard") {
+      if (lower === "gemini-4-neon-high") return 0;
+      if (lower === "gemini-4-neon-xhigh") return 1;
+      if (lower === "gemini-4-carbon-high") return 2;
+      if (lower === "gemini-4-hydrogen-high") return 3;
+    } else if (effectiveRisk === "high") {
+      if (lower === "gemini-4-carbon-high") return 0;
+      if (lower === "gemini-4-neon-xhigh") return 1;
+      if (lower === "gemini-4-neon-high") return 2;
+      if (lower === "gemini-4-carbon-medium") return 3;
+    } else {
+      if (lower === "gemini-4-neon-xhigh") return 0;
+      if (lower === "gemini-4-neon-high") return 1;
+      if (lower === "gemini-4-carbon-high") return 2;
+      if (lower === "gemini-4-hydrogen-high") return 3;
+    }
+    const eff = extractLocalModelEffort(lower);
+    if (eff === "xhigh" || eff === "high" || eff === "max") return 10;
+    if (eff === "medium") return 20;
+    return 30;
+  };
+
+  const items = modelIds.map((modelId) => ({
+    candidate: makeCandidate({
+      provider: "antigravity",
+      agent: "antigravity",
+      model: modelId,
+      effort: extractLocalModelEffort(modelId) || "high",
+      family: "google",
+      availableNow: avail.antigravityGemini.availableNow,
+      blockedReason: avail.antigravityGemini.blockedReason,
+      sameFamilyFallback: false,
+    }),
+    aaMetrics: lookupModelAaMetrics(profile, "antigravity", modelId),
+    staticTierRank: baseRank + getStaticRank(modelId),
+  }));
+
+  return rankCandidatesByAa(items, task, effectiveRisk);
+}
+
+/**
+ * 로컬 OAuth Claude 허용 모델 풀을 AA 점수로 정렬해 반환한다.
+ * @param {any} profile
+ * @param {any} avail
+ * @param {"pr_review" | "decision_panel" | "design_consult"} task
+ * @param {"standard" | "high"} effectiveRisk
+ * @param {{ baseStaticRank?: number }} [opts]
+ * @returns {Array<any>}
+ */
+function buildLocalClaudePool(profile, avail, task, effectiveRisk, opts = {}) {
+  const baseRank = opts.baseStaticRank ?? 0;
+  const claudeP = profile?.providers?.claude || {};
+  const rawModels = Array.isArray(claudeP.models) && claudeP.models.length > 0
+    ? claudeP.models
+    : ["claude-opus-5-5", "claude-sonnet-5-5"];
+
+  /** @type {string[]} */
+  const modelIds = [];
+  for (const m of rawModels) {
+    const id = typeof m === "string" ? m : m?.id;
+    if (id && !isOrchestratorModel(id) && !modelIds.includes(id)) {
+      modelIds.push(id);
+    }
+  }
+  if (modelIds.length === 0) {
+    modelIds.push("claude-opus-5-5", "claude-sonnet-5-5");
+  }
+
+  /** @param {string} id */
+  const getStaticRank = (id) => {
+    const lower = id.toLowerCase();
+    if (effectiveRisk === "high") {
+      if (lower.includes("opus")) return 0;
+      if (lower.includes("sonnet")) return 1;
+      return 5;
+    }
+    if (lower.includes("sonnet")) return 0;
+    if (lower.includes("opus")) return 1;
+    return 5;
+  };
+
+  const items = modelIds.map((modelId) => ({
+    candidate: makeCandidate({
+      provider: "claude",
+      agent: "claude",
+      model: modelId,
+      effort: "high",
+      timeoutMs: 600000,
+      family: "anthropic",
+      availableNow: avail.claude.availableNow,
+      blockedReason: avail.claude.blockedReason,
+      sameFamilyFallback: false,
+    }),
+    aaMetrics: lookupModelAaMetrics(profile, "claude", modelId),
+    staticTierRank: baseRank + getStaticRank(modelId),
+  }));
+
+  return rankCandidatesByAa(items, task, effectiveRisk);
+}
+
+/**
+ * Antigravity 3P 후보 풀을 Option A 가드(`allow3pOpus`, `max3pModel`, `blockOnSubscriptionError`) 준수 하에 정렬 반환한다.
+ * @param {any} profile
+ * @param {any} guardrails
+ * @param {"standard" | "high"} effectiveRisk
+ * @param {any} avail
+ * @param {"pr_review" | "decision_panel" | "design_consult"} task
+ * @returns {Array<any>}
+ */
+function build3pClaudePoolCandidates(profile, guardrails, effectiveRisk, avail, task) {
+  if (avail.subscriptionErrorBlocked) {
+    return [];
+  }
+  const allow3pOpus = guardrails.allow3pOpus === true;
+  const max3pModel = guardrails.max3pModel || DEFAULT_ADVISOR_POLICY.guardrails.max3pModel;
+  const agyP = profile?.providers?.antigravity || {};
+  const rawModels = Array.isArray(agyP.models) ? agyP.models : [];
+
+  /** @type {string[]} */
+  const candidateIds = [];
+  for (const m of rawModels) {
+    const id = typeof m === "string" ? m : m?.id;
+    if (!id || isOrchestratorModel(id)) continue;
+    const is3pAnthropic =
+      typeof m === "object"
+        ? m.is3p === true && m.family === "anthropic"
+        : id.toLowerCase().startsWith("claude-");
+    if (!is3pAnthropic) continue;
+    if (!allow3pOpus && id.toLowerCase().includes("opus")) continue;
+    if (!candidateIds.includes(id)) candidateIds.push(id);
+  }
+  if (candidateIds.length === 0) {
+    candidateIds.push(
+      allow3pOpus && effectiveRisk === "high" ? "claude-opus-5-5-high" : max3pModel
+    );
+  }
+
+  const items = candidateIds.map((modelId) => {
+    const lower = modelId.toLowerCase();
+    let staticTierRank = 10;
+    if (allow3pOpus && effectiveRisk === "high" && lower === "claude-opus-5-5-high") {
+      staticTierRank = 0;
+    } else if (lower === max3pModel.toLowerCase()) {
+      staticTierRank = 1;
+    } else if (lower.includes("high")) {
+      staticTierRank = 3;
+    }
+    return {
+      candidate: makeCandidate({
+        provider: "antigravity",
+        agent: "antigravity",
+        model: modelId,
+        effort: extractLocalModelEffort(modelId) || "high",
+        family: "anthropic",
+        availableNow: avail.antigravity3p.availableNow,
+        blockedReason: avail.antigravity3p.blockedReason,
+        sameFamilyFallback: false,
+        quotaBucket: "3p-weekly",
+        max3pModel,
+        blockOnSubscriptionError: guardrails.blockOnSubscriptionError !== false,
+      }),
+      aaMetrics: lookupModelAaMetrics(profile, "antigravity", modelId),
+      staticTierRank,
+    };
+  });
+
+  return rankCandidatesByAa(items, task, effectiveRisk);
+}
+
+/**
+ * 작성자(또는 주 모델)와 반대 가문인 허용(`enabled`/`emergency_only`) `codex`·`opencode` 풀을 구성한다.
  * @param {any} profile
  * @param {any} avail
  * @param {string} excludeFamily
+ * @param {{ allowedPolicyModes?: Set<string>, baseStaticRank?: number }} [opts]
+ * @returns {Array<{ candidate: any, aaMetrics: any | null, staticTierRank: number }>}
  */
-function pickAllowedCrossFamilyExtra(profile, avail, excludeFamily) {
-  if (excludeFamily !== "openai" && avail.codex.availableNow) {
+function buildAllowedCrossFamilyItems(profile, avail, excludeFamily, opts = {}) {
+  const allowedModes = opts.allowedPolicyModes || VALID_POLICY_MODES;
+  const baseRank = opts.baseStaticRank ?? 0;
+  const policies = profile?.policies || DEFAULT_ADVISOR_POLICY.providers;
+  /** @type {Array<{ candidate: any, aaMetrics: any | null, staticTierRank: number }>} */
+  const items = [];
+
+  if (excludeFamily !== "openai" && avail.codex.availableNow && allowedModes.has(policies.codex)) {
     const codexP = profile.providers.codex || {};
-    const model = codexP.configuredModel || codexP.models?.[0] || "gpt-5.4";
     const effort = codexP.configuredReasoningEffort || "high";
-    return makeCandidate({
-      provider: "codex",
-      agent: "codex",
-      model,
-      effort,
-      family: "openai",
-      availableNow: true,
-      sameFamilyFallback: false,
-      requiresTrackAOnFallback: false,
-      requiresOwnerConfirmationOnFallback: false,
+    const configured = codexP.configuredModel || null;
+    const rawList = Array.isArray(codexP.models) && codexP.models.length > 0
+      ? codexP.models
+      : [configured || "gpt-5.4"];
+    /** @type {string[]} */
+    const codexModels = [];
+    for (const m of rawList) {
+      if (typeof m === "string" && m.trim() && !isOrchestratorModel(m) && !codexModels.includes(m)) {
+        codexModels.push(m);
+      }
+    }
+    codexModels.forEach((modelId, idx) => {
+      const staticTierRank = baseRank + (configured && modelId === configured ? 0 : idx + 1);
+      items.push({
+        candidate: makeCandidate({
+          provider: "codex",
+          agent: "codex",
+          model: modelId,
+          effort,
+          family: "openai",
+          availableNow: true,
+          sameFamilyFallback: false,
+          requiresTrackAOnFallback: false,
+          requiresOwnerConfirmationOnFallback: false,
+        }),
+        aaMetrics: lookupModelAaMetrics(profile, "codex", modelId),
+        staticTierRank,
+      });
     });
   }
-  if (avail.opencode.availableNow) {
+
+  if (avail.opencode.availableNow && allowedModes.has(policies.opencode)) {
     const modelsByPrefix = profile.providers.opencode?.modelsByPrefix || {};
+    let idx = 0;
     for (const prefix of Object.keys(modelsByPrefix).sort(cmpStr)) {
       const fam =
         prefix === "google" ? "google" : prefix === "anthropic" ? "anthropic" : prefix === "openai" ? "openai" : prefix;
       if (fam === excludeFamily) continue;
       const modelList = modelsByPrefix[prefix];
-      if (Array.isArray(modelList) && modelList.length > 0) {
-        return makeCandidate({
-          provider: "opencode",
-          agent: "opencode",
-          model: modelList[0],
-          effort: null,
-          family: fam,
-          availableNow: true,
-          sameFamilyFallback: false,
-          requiresTrackAOnFallback: false,
-          requiresOwnerConfirmationOnFallback: false,
+      if (!Array.isArray(modelList)) continue;
+      for (const modelId of modelList) {
+        if (typeof modelId !== "string" || !modelId.trim() || isOrchestratorModel(modelId)) continue;
+        items.push({
+          candidate: makeCandidate({
+            provider: "opencode",
+            agent: "opencode",
+            model: modelId,
+            effort: null,
+            family: fam,
+            availableNow: true,
+            sameFamilyFallback: false,
+            requiresTrackAOnFallback: false,
+            requiresOwnerConfirmationOnFallback: false,
+          }),
+          aaMetrics: lookupModelAaMetrics(profile, "opencode", modelId),
+          staticTierRank: baseRank + 50 + idx,
         });
+        idx += 1;
       }
     }
   }
-  return null;
+
+  return items;
+}
+
+/**
+ * 작성자와 반대 가문인 허용된 `codex` / `opencode` 이종 후보 1순위를 선택한다.
+ * @param {any} profile
+ * @param {any} avail
+ * @param {string} excludeFamily
+ * @param {"pr_review" | "decision_panel" | "design_consult"} [task]
+ * @param {"standard" | "high"} [effectiveRisk]
+ * @returns {any | null}
+ */
+function pickAllowedCrossFamilyExtra(
+  profile,
+  avail,
+  excludeFamily,
+  task = "pr_review",
+  effectiveRisk = "standard"
+) {
+  const items = buildAllowedCrossFamilyItems(profile, avail, excludeFamily);
+  if (items.length === 0) return null;
+  const ranked = rankCandidatesByAa(items, task, effectiveRisk);
+  return ranked[0] || null;
 }
 
 /**
@@ -2193,8 +4014,17 @@ function pickAllowedCrossFamilyExtra(profile, avail, excludeFamily) {
  * @param {"standard" | "high"} effectiveRisk
  * @param {any} avail
  * @param {boolean} sameFamily
+ * @param {any} [profile]
+ * @param {"pr_review" | "decision_panel" | "design_consult"} [task]
  */
-function buildGeminiInvertedCandidate(authorAgentRaw, effectiveRisk, avail, sameFamily) {
+function buildGeminiInvertedCandidate(
+  authorAgentRaw,
+  effectiveRisk,
+  avail,
+  sameFamily,
+  profile = null,
+  task = "pr_review"
+) {
   const s = String(authorAgentRaw ?? "").trim().toLowerCase();
   const pipeIdx = s.lastIndexOf("|");
   const modelPart = (pipeIdx >= 0 ? s.slice(pipeIdx + 1) : s).trim();
@@ -2204,7 +4034,7 @@ function buildGeminiInvertedCandidate(authorAgentRaw, effectiveRisk, avail, same
 
   const model = invertToNeon ? "gemini-4-neon-xhigh" : "gemini-4-carbon-high";
   const effort = invertToNeon ? "xhigh" : "high";
-  return makeCandidate({
+  const cand = makeCandidate({
     provider: "antigravity",
     agent: "antigravity",
     model,
@@ -2216,35 +4046,116 @@ function buildGeminiInvertedCandidate(authorAgentRaw, effectiveRisk, avail, same
     requiresTrackAOnFallback: sameFamily,
     requiresOwnerConfirmationOnFallback: sameFamily,
   });
+  return attachAaFields(cand, lookupModelAaMetrics(profile, "antigravity", model), task, effectiveRisk);
 }
 
 /**
- * 3P 후보 모델을Option A 가드(`allow3pOpus`, `max3pModel`)에 맞춰 선택한다.
+ * 3P 후보 모델을 Option A 가드(`allow3pOpus`, `max3pModel`)에 맞춰 선택한다.
  * @param {any} guardrails
  * @param {"standard" | "high"} effectiveRisk
  * @param {any} avail
+ * @param {any} [profile]
+ * @param {"pr_review" | "decision_panel" | "design_consult"} [task]
  */
-function build3pClaudeCandidate(guardrails, effectiveRisk, avail) {
-  if (avail.subscriptionErrorBlocked) {
-    return null;
+function build3pClaudeCandidate(
+  guardrails,
+  effectiveRisk,
+  avail,
+  profile = null,
+  task = "pr_review"
+) {
+  const pool = build3pClaudePoolCandidates(profile, guardrails, effectiveRisk, avail, task);
+  return pool[0] || null;
+}
+
+/**
+ * 정책상 `disabled`이지만 로컬 OAuth에 존재하고 AA 점수가 산출된 상위 후보 목록(최대 5개)을 생성한다.
+ * 자동 추천 슬롯에는 절대 편입하지 않고 참고용으로만 반환한다.
+ *
+ * @param {any} profile
+ * @param {"pr_review" | "decision_panel" | "design_consult"} task
+ * @param {"standard" | "high"} effectiveRisk
+ * @returns {Array<{ provider: string, model: string, policyMode: "disabled", aaScore: number, intelligenceIndex: number | null, sourceUrl: string | null }>}
+ */
+function buildPolicyBlockedTopCandidates(profile, task, effectiveRisk) {
+  const policies = profile?.policies || DEFAULT_ADVISOR_POLICY.providers;
+  const providers = profile?.providers || {};
+  /** @type {Array<{ provider: string, model: string, policyMode: "disabled", aaScore: number, quality: number, intelligenceIndex: number | null, sourceUrl: string | null }>} */
+  const candidates = [];
+  const seen = new Set();
+
+  for (const pName of ["codex", "opencode", "claude", "antigravity"]) {
+    if (policies[pName] !== "disabled") continue;
+    const pObj = providers[pName];
+    if (!pObj || pObj.oauthEligible !== true) continue;
+
+    const rawModels = Array.isArray(pObj.models) ? pObj.models : [];
+    for (const m of rawModels) {
+      const modelId = typeof m === "string" ? m : m?.id;
+      if (!modelId || isOrchestratorModel(modelId)) continue;
+      const dedupKey = `${pName}:${modelId}`;
+      if (seen.has(dedupKey)) continue;
+      seen.add(dedupKey);
+
+      const aa = lookupModelAaMetrics(profile, pName, modelId);
+      if (!aa || aa.matched !== true) continue;
+      const scored = computeArtificialAnalysisTaskScores(aa, { task });
+      if (!scored.hasAaScore) continue;
+      const aaScore =
+        effectiveRisk === "high" ? scored.aaQualityScore : scored.aaEfficiencyScore;
+      if (aaScore === null) continue;
+
+      candidates.push({
+        provider: pName,
+        model: modelId,
+        policyMode: "disabled",
+        aaScore,
+        quality: scored.aaQualityScore ?? aaScore,
+        intelligenceIndex: finiteNumberOrNull(aa.intelligenceIndex),
+        sourceUrl:
+          typeof aa.sourceUrl === "string" && aa.sourceUrl.trim()
+            ? aa.sourceUrl.trim()
+            : aa.releaseSlug
+              ? `${ARTIFICIAL_ANALYSIS_URLS.modelBase}/${aa.releaseSlug}`
+              : null,
+      });
+    }
   }
-  const model =
-    guardrails.allow3pOpus === true && effectiveRisk === "high"
-      ? "claude-opus-5-5-high"
-      : guardrails.max3pModel || DEFAULT_ADVISOR_POLICY.guardrails.max3pModel;
-  return makeCandidate({
-    provider: "antigravity",
-    agent: "antigravity",
-    model,
-    effort: "high",
-    family: "anthropic",
-    availableNow: avail.antigravity3p.availableNow,
-    blockedReason: avail.antigravity3p.blockedReason,
-    sameFamilyFallback: false,
-    quotaBucket: "3p-weekly",
-    max3pModel: guardrails.max3pModel || DEFAULT_ADVISOR_POLICY.guardrails.max3pModel,
-    blockOnSubscriptionError: guardrails.blockOnSubscriptionError !== false,
-  });
+
+  candidates.sort(
+    (a, b) =>
+      b.aaScore - a.aaScore ||
+      b.quality - a.quality ||
+      (b.intelligenceIndex ?? -Infinity) - (a.intelligenceIndex ?? -Infinity) ||
+      cmpStr(a.provider, b.provider) ||
+      cmpStr(a.model, b.model)
+  );
+
+  return candidates.slice(0, 5).map(({ quality: _q, ...rest }) => rest);
+}
+
+/**
+ * `recommend` 응답 최상위 `evaluationBasis` 메타 객체를 생성한다.
+ * @param {any} profile
+ * @param {"pr_review" | "decision_panel" | "design_consult"} task
+ * @param {"standard" | "high"} effectiveRisk
+ */
+function buildEvaluationBasis(profile, task, effectiveRisk) {
+  const bs =
+    profile?.benchmarkSource && typeof profile.benchmarkSource === "object"
+      ? profile.benchmarkSource
+      : {};
+  return {
+    primarySource: `Artificial Analysis (${ARTIFICIAL_ANALYSIS_URLS.homepage})`,
+    sourceMode: bs.mode || "static_fallback",
+    fetchedAt: bs.fetchedAt || null,
+    riskMode: effectiveRisk === "high" ? "quality_first" : "efficiency_adjusted",
+    formula:
+      effectiveRisk === "high"
+        ? "normalized_weighted_sum(DEFAULT_AA_TASK_WEIGHTS[task])"
+        : "aaQualityScore - 12 * log2(max(1, blendedPrice1m / 4))",
+    weights: { ...DEFAULT_AA_TASK_WEIGHTS[task] },
+  };
 }
 
 /**
@@ -2320,6 +4231,8 @@ export function recommendModels(options = {}) {
   const authorAgentRaw = typeof options.authorAgent === "string" ? options.authorAgent.trim() : "";
   const authorFamily = detectAuthorFamily(authorAgentRaw);
   const effectiveRisk = task === "pr_review" && authorFamily === "unknown" ? "high" : risk;
+  const evaluationBasis = buildEvaluationBasis(profile, task, effectiveRisk);
+  const policyBlockedTopCandidates = buildPolicyBlockedTopCandidates(profile, task, effectiveRisk);
 
   if (task === "pr_review") {
     let primary = null;
@@ -2327,56 +4240,58 @@ export function recommendModels(options = {}) {
     let fallback = null;
 
     if (authorFamily === "anthropic") {
-      // Claude 작성물 → 반대 가문 Google Gemini 우선
-      primary = makeCandidate({
-        provider: "antigravity",
-        agent: "antigravity",
-        model: effectiveRisk === "high" ? "gemini-4-carbon-high" : "gemini-4-neon-xhigh",
-        effort: effectiveRisk === "high" ? "high" : "xhigh",
-        family: "google",
-        availableNow: avail.antigravityGemini.availableNow,
-        blockedReason: avail.antigravityGemini.blockedReason,
-        sameFamilyFallback: false,
-      });
+      // Claude 작성물 → 반대 가문 Google Gemini 풀에서 AA 점수 순으로 선정
+      const googlePool = buildGoogleCandidatePool(profile, avail, task, effectiveRisk);
+      primary = googlePool[0];
       secondary = null;
-      fallback =
-        pickAllowedCrossFamilyExtra(profile, avail, "anthropic") ||
-        makeCandidate({
-          provider: "antigravity",
-          agent: "antigravity",
-          model: effectiveRisk === "high" ? "gemini-4-neon-xhigh" : "gemini-4-neon-high",
-          effort: effectiveRisk === "high" ? "xhigh" : "high",
-          family: "google",
-          availableNow: avail.antigravityGemini.availableNow,
-          blockedReason: avail.antigravityGemini.blockedReason,
-          sameFamilyFallback: false,
-        });
+      const extraCross = pickAllowedCrossFamilyExtra(profile, avail, "anthropic", task, effectiveRisk);
+      if (extraCross) {
+        fallback = extraCross;
+      } else if (googlePool.length > 1) {
+        fallback = googlePool[1];
+      } else {
+        const fbModel = effectiveRisk === "high" ? "gemini-4-neon-xhigh" : "gemini-4-neon-high";
+        fallback = attachAaFields(
+          makeCandidate({
+            provider: "antigravity",
+            agent: "antigravity",
+            model: fbModel,
+            effort: effectiveRisk === "high" ? "xhigh" : "high",
+            family: "google",
+            availableNow: avail.antigravityGemini.availableNow,
+            blockedReason: avail.antigravityGemini.blockedReason,
+            sameFamilyFallback: false,
+          }),
+          lookupModelAaMetrics(profile, "antigravity", fbModel),
+          task,
+          effectiveRisk
+        );
+      }
       reasons.push("Anthropic(Claude) 작성 PR이므로 반대 가문 Antigravity Gemini 4 모델을 1순위로 배정했습니다.");
     } else {
       // Google Gemini / OpenAI / unknown 작성물 → 1순위 로컬 Claude, 2순위 3P(가드 통과 시), 3순위 허용 이종 또는 반전 Gemini
-      const localModel = effectiveRisk === "high" ? "claude-opus-5-5" : "claude-sonnet-5-5";
-      primary = makeCandidate({
-        provider: "claude",
-        agent: "claude",
-        model: localModel,
-        effort: "high",
-        timeoutMs: 600000,
-        family: "anthropic",
-        availableNow: avail.claude.availableNow,
-        blockedReason: avail.claude.blockedReason,
-        sameFamilyFallback: false,
-      });
+      const localClaudePool = buildLocalClaudePool(profile, avail, task, effectiveRisk);
+      primary = localClaudePool[0];
 
       secondary =
-        authorFamily === "anthropic" ? null : build3pClaudeCandidate(guardrails, effectiveRisk, avail);
+        authorFamily === "anthropic"
+          ? null
+          : build3pClaudeCandidate(guardrails, effectiveRisk, avail, profile, task);
 
-      const extraCross = pickAllowedCrossFamilyExtra(profile, avail, authorFamily);
+      const extraCross = pickAllowedCrossFamilyExtra(profile, avail, authorFamily, task, effectiveRisk);
       if (extraCross) {
         fallback = extraCross;
         reasons.push(`정책으로 허용된 이종 가문(${extraCross.provider}/${extraCross.model})을 대체 폴백으로 배치했습니다.`);
       } else {
         const isSameFamily = authorFamily === "google" || authorFamily === "unknown";
-        fallback = buildGeminiInvertedCandidate(authorAgentRaw, effectiveRisk, avail, isSameFamily);
+        fallback = buildGeminiInvertedCandidate(
+          authorAgentRaw,
+          effectiveRisk,
+          avail,
+          isSameFamily,
+          profile,
+          task
+        );
       }
 
       if (avail.subscriptionErrorBlocked) {
@@ -2419,10 +4334,12 @@ export function recommendModels(options = {}) {
       requiresOwnerConfirmationOnFallback: Boolean(
         selected?.requiresOwnerConfirmationOnFallback ?? fallback?.requiresOwnerConfirmationOnFallback
       ),
+      evaluationBasis,
       selected,
       primary,
       secondary,
       fallback,
+      policyBlockedTopCandidates,
       reasons,
       warnings,
       guardrails,
@@ -2430,37 +4347,47 @@ export function recommendModels(options = {}) {
   }
 
   if (task === "decision_panel") {
-    const panelistA = makeCandidate({
-      provider: "antigravity",
-      agent: "antigravity",
-      model: effectiveRisk === "high" ? "gemini-4-carbon-high" : "gemini-4-neon-xhigh",
-      effort: effectiveRisk === "high" ? "high" : "xhigh",
-      family: "google",
-      availableNow: avail.antigravityGemini.availableNow,
-      blockedReason: avail.antigravityGemini.blockedReason,
-      sameFamilyFallback: false,
-    });
+    const googlePool = buildGoogleCandidatePool(profile, avail, task, effectiveRisk);
+    const panelistA = googlePool[0];
 
-    const localB = makeCandidate({
-      provider: "claude",
-      agent: "claude",
-      model: effectiveRisk === "high" ? "claude-opus-5-5" : "claude-sonnet-5-5",
-      effort: "high",
-      timeoutMs: 600000,
-      family: "anthropic",
-      availableNow: avail.claude.availableNow,
-      blockedReason: avail.claude.blockedReason,
-      sameFamilyFallback: false,
+    const policies = profile.policies || DEFAULT_ADVISOR_POLICY.providers;
+    const localClaudePool = buildLocalClaudePool(profile, avail, task, effectiveRisk);
+    const enabledCrossItems = [];
+    if (avail.claude.availableNow && policies.claude === "enabled") {
+      localClaudePool.forEach((cand, idx) => {
+        enabledCrossItems.push({
+          candidate: cand,
+          aaMetrics: lookupModelAaMetrics(profile, "claude", cand.model),
+          staticTierRank: idx,
+        });
+      });
+    }
+    const enabledExternalItems = buildAllowedCrossFamilyItems(profile, avail, "google", {
+      allowedPolicyModes: new Set(["enabled"]),
+      baseStaticRank: 100,
     });
-    const threePB = build3pClaudeCandidate(guardrails, effectiveRisk, avail);
-    const extraCrossB = pickAllowedCrossFamilyExtra(profile, avail, "google");
-    const degradedGeminiB = buildGeminiInvertedCandidate(panelistA.model, effectiveRisk, avail, true);
+    enabledCrossItems.push(...enabledExternalItems);
+    const rankedPrimaryB = rankCandidatesByAa(enabledCrossItems, task, effectiveRisk);
+    const threePB = build3pClaudeCandidate(guardrails, effectiveRisk, avail, profile, task);
+    const extraCrossB = pickAllowedCrossFamilyExtra(profile, avail, "google", task, effectiveRisk);
+    const degradedGeminiB = buildGeminiInvertedCandidate(
+      panelistA.model,
+      effectiveRisk,
+      avail,
+      true,
+      profile,
+      task
+    );
 
     let panelistB = null;
     let crossFamilyDegraded = false;
-    if (localB.availableNow) {
-      panelistB = localB;
-      reasons.push("패널 B로 로컬 OAuth Claude CLI를 배정했습니다.");
+    if (rankedPrimaryB.length > 0 && rankedPrimaryB[0].availableNow) {
+      panelistB = rankedPrimaryB[0];
+      if (panelistB.provider === "claude") {
+        reasons.push("패널 B로 로컬 OAuth Claude CLI를 배정했습니다.");
+      } else {
+        reasons.push(`패널 B로 정책 허용 이종 가문(${panelistB.provider}/${panelistB.model})을 AA 평가 순위 기반으로 배정했습니다.`);
+      }
     } else if (threePB && threePB.availableNow) {
       panelistB = threePB;
       reasons.push(`로컬 Claude 불가로 Option A 상한 내 Antigravity 3P(${threePB.model})를 패널 B로 배정했습니다.`);
@@ -2493,6 +4420,7 @@ export function recommendModels(options = {}) {
       sameFamilyFallback: Boolean(panelistB?.sameFamilyFallback),
       requiresTrackAOnFallback: Boolean(panelistB?.requiresTrackAOnFallback),
       requiresOwnerConfirmationOnFallback: Boolean(panelistB?.requiresOwnerConfirmationOnFallback),
+      evaluationBasis,
       panelistA,
       panelistB,
       panel: {
@@ -2500,6 +4428,7 @@ export function recommendModels(options = {}) {
         panelistB,
         crossFamilyDegraded,
       },
+      policyBlockedTopCandidates,
       reasons,
       warnings,
       guardrails,
@@ -2507,59 +4436,81 @@ export function recommendModels(options = {}) {
   }
 
   // task === "design_consult"
-  const agyPrimary = makeCandidate({
-    provider: "antigravity",
-    agent: "antigravity",
-    model: effectiveRisk === "high" ? "gemini-4-carbon-high" : "gemini-4-neon-high",
-    effort: "high",
-    family: "google",
-    availableNow: avail.antigravityGemini.availableNow,
-    blockedReason: avail.antigravityGemini.blockedReason,
-    sameFamilyFallback: false,
+  const consultPolicies = profile.policies || DEFAULT_ADVISOR_POLICY.providers;
+  const googleConsultPool = buildGoogleCandidatePool(profile, avail, task, effectiveRisk, { baseStaticRank: 0 });
+  const localClaudeConsultPool = buildLocalClaudePool(profile, avail, task, effectiveRisk, { baseStaticRank: 50 });
+  const enabledConsultExternal = buildAllowedCrossFamilyItems(profile, avail, "__none__", {
+    allowedPolicyModes: new Set(["enabled"]),
+    baseStaticRank: 100,
   });
-  const localClaudeConsult = makeCandidate({
-    provider: "claude",
-    agent: "claude",
-    model: effectiveRisk === "high" ? "claude-opus-5-5" : "claude-sonnet-5-5",
-    effort: "high",
-    timeoutMs: 600000,
-    family: "anthropic",
-    availableNow: avail.claude.availableNow,
-    blockedReason: avail.claude.blockedReason,
-    sameFamilyFallback: false,
-  });
-  const extraCrossConsult = pickAllowedCrossFamilyExtra(profile, avail, "google");
-  const threePConsult = build3pClaudeCandidate(guardrails, effectiveRisk, avail);
+
+  /** @type {Array<{ candidate: any, aaMetrics: any | null, staticTierRank: number }>} */
+  const enabledAvailableConsultItems = [];
+  if (consultPolicies.antigravity === "enabled" && avail.antigravityGemini.availableNow) {
+    googleConsultPool.forEach((cand, idx) => {
+      enabledAvailableConsultItems.push({
+        candidate: cand,
+        aaMetrics: lookupModelAaMetrics(profile, "antigravity", cand.model),
+        staticTierRank: idx,
+      });
+    });
+  }
+  if (consultPolicies.claude === "enabled" && avail.claude.availableNow) {
+    localClaudeConsultPool.forEach((cand, idx) => {
+      enabledAvailableConsultItems.push({
+        candidate: cand,
+        aaMetrics: lookupModelAaMetrics(profile, "claude", cand.model),
+        staticTierRank: 50 + idx,
+      });
+    });
+  }
+  enabledAvailableConsultItems.push(...enabledConsultExternal);
+
+  const rankedConsultPrimary = rankCandidatesByAa(enabledAvailableConsultItems, task, effectiveRisk);
+  const emergencyCrossConsult = pickAllowedCrossFamilyExtra(
+    profile,
+    avail,
+    rankedConsultPrimary[0]?.family || "google",
+    task,
+    effectiveRisk
+  );
+  const threePConsult = build3pClaudeCandidate(guardrails, effectiveRisk, avail, profile, task);
 
   let primaryConsult = null;
   let counterpart = null;
 
-  if (agyPrimary.availableNow) {
-    primaryConsult = agyPrimary;
-    reasons.push(`주 설계 협의 모델로 ${agyPrimary.model}(요금제·잔여 할당량 확인됨)을 선정했습니다.`);
-    if (localClaudeConsult.availableNow) {
-      counterpart = localClaudeConsult;
-      reasons.push("반대 관점 검증용 2순위로 로컬 OAuth Claude CLI를 배정했습니다.");
-    } else if (threePConsult && threePConsult.availableNow) {
+  if (rankedConsultPrimary.length > 0) {
+    primaryConsult = rankedConsultPrimary[0];
+    reasons.push(`주 설계 협의 모델로 ${primaryConsult.model}(요금제·잔여 할당량·AA 기준 확인됨)을 선정했습니다.`);
+
+    const crossEnabled = rankedConsultPrimary.filter((c) => c.family !== primaryConsult.family);
+    if (crossEnabled.length > 0) {
+      counterpart = crossEnabled[0];
+      reasons.push(`반대 관점 검증용 2순위로 ${counterpart.provider}/${counterpart.model}을 배정했습니다.`);
+    } else if (primaryConsult.family !== "anthropic" && threePConsult && threePConsult.availableNow) {
       counterpart = threePConsult;
       reasons.push(`반대 관점 검증용 2순위로 Antigravity 3P(${threePConsult.model})를 배정했습니다.`);
-    } else if (extraCrossConsult) {
-      counterpart = extraCrossConsult;
-      reasons.push(`반대 관점 검증용 2순위로 정책 허용 ${extraCrossConsult.provider}/${extraCrossConsult.model}을 배정했습니다.`);
     } else {
-      warnings.push("설계 협의용 반대 가문(Anthropic/OpenAI) 가용 모델이 없어 단일 가문 주 모델만 반환합니다.");
+      const emergencyOther = pickAllowedCrossFamilyExtra(
+        profile,
+        avail,
+        primaryConsult.family,
+        task,
+        effectiveRisk
+      );
+      if (emergencyOther) {
+        counterpart = emergencyOther;
+        reasons.push(`반대 관점 검증용 2순위로 정책 허용 ${emergencyOther.provider}/${emergencyOther.model}을 배정했습니다.`);
+      } else {
+        warnings.push("설계 협의용 반대 가문 가용 모델이 없어 단일 가문 주 모델만 반환합니다.");
+      }
     }
-  } else if (localClaudeConsult.availableNow) {
-    primaryConsult = localClaudeConsult;
-    counterpart = extraCrossConsult;
-    warnings.push("Antigravity Gemini가 비가용 상태여서 로컬 Claude를 1순위로 전환했습니다.");
-    reasons.push(`Antigravity 비가용(${agyPrimary.blockedReason})으로 로컬 Claude를 주 설계 모델로 배정했습니다.`);
-  } else if (extraCrossConsult) {
-    primaryConsult = extraCrossConsult;
+  } else if (emergencyCrossConsult) {
+    primaryConsult = emergencyCrossConsult;
     counterpart = null;
     warnings.push("Antigravity·Claude 모두 비가용 상태여서 정책 허용 이종 모델을 주 모델로 배정했습니다.");
   } else {
-    primaryConsult = agyPrimary;
+    primaryConsult = googleConsultPool[0];
     warnings.push("모든 설계 협의 모델이 비가용 상태입니다.");
   }
 
@@ -2574,8 +4525,10 @@ export function recommendModels(options = {}) {
     liveOverlayApplied: overlay.liveOverlayApplied,
     liveOverlayWarnings: overlay.liveOverlayWarnings,
     subscriptionErrorBlocked: avail.subscriptionErrorBlocked,
+    evaluationBasis,
     primary: primaryConsult,
     counterpart,
+    policyBlockedTopCandidates,
     reasons,
     warnings,
     guardrails,
@@ -2814,6 +4767,7 @@ function buildStatusReport(options = {}) {
     asOf: asOfInfo.iso,
     ageDays,
     staleWarning,
+    benchmarkSource: profile.benchmarkSource || null,
     liveOverlayApplied: overlay.liveOverlayApplied,
     liveOverlayWarnings: overlay.liveOverlayWarnings,
     activeCooldowns: overlay.activeCooldowns,
@@ -2842,6 +4796,7 @@ export function formatStatusMarkdown(statusReport) {
   const lines = [
     "# OAuth 모델 어드바이저 상태",
     "",
+    formatBenchmarkSourceLine(statusReport.benchmarkSource),
     `- **기준 시각**: ${statusReport.asOf}`,
     `- **수집 시각**: ${statusReport.collectedAt} (${statusReport.ageDays ?? 0}일 경과${statusReport.staleWarning ? " · **노후 경고(7일 초과)**" : ""})`,
     `- **실시간 보정**: ${statusReport.liveOverlayApplied ? "적용됨" : "스냅샷 + 쿨다운만 반영"}`,
@@ -2853,6 +4808,11 @@ export function formatStatusMarkdown(statusReport) {
       statusReport.activeCooldowns || []
     ),
   ];
+
+  const aaTable = buildAaModelsMarkdownTable(statusReport.providers || {});
+  if (aaTable.length > 0) {
+    lines.push("", ...aaTable);
+  }
 
   const g = statusReport.guardrails || DEFAULT_ADVISOR_POLICY.guardrails;
   lines.push(
@@ -2895,7 +4855,7 @@ function getUsageText() {
     "사용법: model-advisor <subcommand> [options]",
     "",
     "서브커맨드:",
-    "  collect    [--as-of <ISO>] [--home <dir>] [--plan-override <p=tier>...] [--write-summary] [--dry-run] [--compact]",
+    "  collect    [--as-of <ISO>] [--home <dir>] [--plan-override <p=tier>...] [--write-summary] [--dry-run] [--skip-benchmarks] [--offline] [--compact]",
     "  recommend  --task <pr_review|decision_panel|design_consult> [--risk <standard|high>] [--author-agent <str>] [--as-of <ISO>] [--home <dir>] [--offline] [--compact]",
     "  status     [--home <dir>] [--as-of <ISO>] [--live] [--format json|md] [--compact]",
     "  policy     --provider <antigravity|claude|codex|opencode> [--mode <enabled|emergency_only|disabled>] [--plan <tier>] [--allow-3p-opus <true|false>] [--min-3p-weekly <0..1>] [--home <dir>] [--as-of <ISO>] [--compact]",
@@ -2908,10 +4868,17 @@ function getUsageText() {
  * CLI 진입점 함수.
  *
  * @param {string[]} [argv]
- * @param {{ runner?: Function, stdout?: (s: string) => void, stderr?: (s: string) => void }} [options]
- * @returns {number} 종료 코드 (`0`: 성공, `2`: 인자/입력/보안 오류)
+ * @param {{
+ *   runner?: Function,
+ *   fetchFn?: Function,
+ *   benchmarkFetcher?: Function,
+ *   apiKey?: string,
+ *   stdout?: (s: string) => void,
+ *   stderr?: (s: string) => void,
+ * }} [options]
+ * @returns {Promise<number>} 종료 코드 (`0`: 성공, `2`: 인자/입력/보안 오류)
  */
-export function main(argv = process.argv.slice(2), options = {}) {
+export async function main(argv = process.argv.slice(2), options = {}) {
   const writeOut = options.stdout || ((s) => process.stdout.write(s));
   const writeErr = options.stderr || ((s) => process.stderr.write(s));
 
@@ -2935,12 +4902,16 @@ export function main(argv = process.argv.slice(2), options = {}) {
       let home;
       let writeSummary = false;
       let dryRun = false;
+      let skipBenchmarks = false;
+      let offline = false;
 
       for (let i = 0; i < rest.length; i += 1) {
         const arg = rest[i];
         if (arg === "--compact") compact = true;
         else if (arg === "--write-summary") writeSummary = true;
         else if (arg === "--dry-run") dryRun = true;
+        else if (arg === "--skip-benchmarks") skipBenchmarks = true;
+        else if (arg === "--offline") offline = true;
         else if (arg === "--as-of") {
           asOf = takeArgValue(rest, i, "--as-of");
           i += 1;
@@ -2960,13 +4931,18 @@ export function main(argv = process.argv.slice(2), options = {}) {
         }
       }
 
-      const res = collectOAuthProfile({
+      const res = await collectOAuthProfile({
         asOf,
         home,
         planOverrides,
         writeSummary,
         dryRun,
+        skipBenchmarks,
+        offline,
+        apiKey: options.apiKey,
         runner: options.runner,
+        fetchFn: options.fetchFn,
+        benchmarkFetcher: options.benchmarkFetcher,
       });
       writeOut(formatJson(res, compact));
       return 0;
@@ -3171,8 +5147,24 @@ export function main(argv = process.argv.slice(2), options = {}) {
   }
 }
 
-const isDirectEntry =
-  typeof process.argv[1] === "string" && import.meta.url === pathToFileURL(process.argv[1]).href;
+const isDirectEntry = (() => {
+  if (typeof process.argv[1] !== "string" || !process.argv[1]) return false;
+  try {
+    return pathToFileURL(realpathSync(process.argv[1])).href === import.meta.url;
+  } catch {
+    return pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+  }
+})();
+
 if (isDirectEntry) {
-  process.exitCode = main(process.argv.slice(2));
+  main(process.argv.slice(2))
+    .then((code) => {
+      process.exitCode = code;
+    })
+    .catch((err) => {
+      const code = err && typeof err === "object" && "code" in err ? String(err.code) : "CLI_ERROR";
+      const message = redactText(err instanceof Error ? err.message : String(err));
+      process.stderr.write(`${JSON.stringify({ ok: false, error: { code, message } })}\n`);
+      process.exitCode = 2;
+    });
 }
