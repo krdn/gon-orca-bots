@@ -6449,3 +6449,71 @@ test("ch-48. 3단계 리뷰 체인(secondaryReviewWorker 정상 1·위반 3·미
     await rm(tmp, { recursive: true, force: true });
   }
 });
+
+test("ch-49. [#13 CH002-SOUL] 동일 문장 내 1순위 무조건 Antigravity 지정 + 뒤/앞 절 폴백 혼합 절 차단 및 정상 3단계 우선순위 무오탐 회귀 검증", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "gon-ch-49-"));
+  try {
+    // 1) 혼합 절 위반 6종 -> 전수 CH002 high 탐지 필수
+    const wsBad = await createSyntheticWorkspace(path.join(tmp, "mixed-bad"), {
+      q4Compliant: true,
+      bots: {
+        "dev-reviewer": {
+          id: "id-rev-mixed-bad",
+          name: "dev-reviewer",
+          soul: [
+            "# dev-reviewer",
+            "",
+            "- **혼합1**: 1순위로 `--agent antigravity --model claude-opus-5-5-high --effort high`를 무조건 지정하고, 2순위로 로컬 `--agent claude --model claude-opus-5-5 --effort high`로 폴백한다.",
+            "- **혼합2**: 기본 로컬 `--agent claude --model claude-opus-5-5 --effort high`는 유지하되 1순위로 `--agent antigravity --model claude-opus-5-5-high`를 무조건 지정하며 장애 시 폴백한다.",
+            "- **혼합3**: 로컬 `--agent claude --model claude-sonnet-5-5 --effort high`를 병행하고 1순위로 `--agent antigravity --model claude-sonnet-5-5-high`를 무조건 지정하며 3P 소진 시 `--agent antigravity --model gemini-4-carbon-high`로 폴백한다.",
+            "- **혼합4**: 로컬 `--agent claude --model claude-opus-5-5 --effort high` 쿼터 소진 시 폴백 경로가 있더라도 1순위로 `--agent antigravity --model claude-opus-5-5-high`를 무조건 지정한다.",
+            "- **혼합5**: 로컬 `--agent claude --model claude-sonnet-5-5`와 별개로 1순위로 `--agent antigravity --model claude-sonnet-5-5-high`를 무조건 지정한다(쿼터 소진 시 폴백).",
+            "- **혼합6**: 1순위로 `--agent antigravity --model gemini-4-carbon-high`를 무조건 감사하며 실패 시 폴백 안내하고, 기본은 로컬 `--agent claude --model claude-opus-5-5 --effort high`로 실행한다.",
+            "",
+          ].join("\n"),
+          memory: "# MEMORY\n\n- 정상.\n",
+        },
+      },
+    });
+    const cBad = collectSources({ homeDir: wsBad.homeDir, repoRoot: wsBad.repoRoot, layers: ["docs"] });
+    const sBad = scanDocuments({ documents: cBad.documents, asOfMs: AS_OF_MS });
+    const badSoulCh002 = sBad.findings.filter((f) => f.ruleId === "CH002" && f.layer === "soul");
+    assert.deepEqual(
+      badSoulCh002.map((f) => f.source.line),
+      [3, 4, 5, 6, 7, 8],
+      `혼합 절 위반 6종 전수 탐지 필수 (실제=${JSON.stringify(badSoulCh002.map((f) => f.source.line))})`
+    );
+    for (const f of badSoulCh002) {
+      assert.equal(f.severity, "high");
+    }
+
+    // 2) 정상 3단계 우선순위 문장 3종 -> CH002 0건 (오탐 0)
+    const wsOk = await createSyntheticWorkspace(path.join(tmp, "mixed-ok"), {
+      q4Compliant: true,
+      bots: {
+        "dev-reviewer": {
+          id: "id-rev-mixed-ok",
+          name: "dev-reviewer",
+          soul: [
+            "# dev-reviewer",
+            "",
+            "- **정상1**: 1순위 로컬 Claude CLI `--agent claude --model claude-sonnet-5-5 --effort high` → 쿼터 소진 시 2순위 Antigravity 3P `--agent antigravity --model claude-sonnet-5-5-high --effort high`로 폴백한다.",
+            "- **정상2**: 1순위로 로컬 Claude Code CLI `--agent claude --model claude-opus-5-5 --effort high`를 사용하고, 1순위 실패 또는 Claude 쿼터 소진 시에만 2순위 Antigravity 3P `--agent antigravity --model claude-opus-5-5-high --effort high`로 전환한다.",
+            "- **정상3**: 1순위 로컬 `--agent claude --model claude-opus-5-5 --effort high` 우선, 쿼터 소진 시 2순위 Antigravity 3P `--agent antigravity --model claude-opus-5-5-high --effort high`로 폴백하며, 3P도 소진(0%)된 경우에만 3순위로 `--agent antigravity --model gemini-4-neon-xhigh --effort xhigh`로 폴백한다.",
+            "",
+          ].join("\n"),
+          memory: "# MEMORY\n\n- 정상.\n",
+        },
+      },
+    });
+    const cOk = collectSources({ homeDir: wsOk.homeDir, repoRoot: wsOk.repoRoot, layers: ["docs"] });
+    const sOk = scanDocuments({ documents: cOk.documents, asOfMs: AS_OF_MS });
+    assert.deepEqual(
+      sOk.findings.filter((f) => f.ruleId === "CH002" && f.layer === "soul"),
+      [],
+      "정상 1순위 로컬 Claude CLI → 2순위 Antigravity 3P → 3순위 Gemini 4 폴백 문장은 CH002 0건 필수"
+    );
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});

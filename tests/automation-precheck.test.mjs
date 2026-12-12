@@ -194,10 +194,6 @@ test("4. 실제 로컬 gon-stock03 달력 파일 스모크 검증(파일 부재 
   assert.equal(evaluateKrxTradingDayPrecheck({ isoDate: "2026-12-25" }).shouldSkip, true);
   assert.equal(evaluateKrxTradingDayPrecheck({ isoDate: "2027-01-01" }).shouldSkip, true);
   assert.equal(evaluateKrxTradingDayPrecheck({ isoDate: "2027-01-04" }).shouldSkip, false);
-
-  const expired2028 = evaluateKrxTradingDayPrecheck({ isoDate: "2028-01-03" });
-  assert.equal(expired2028.shouldSkip, false);
-  assert.match(expired2028.reason, /연도 만료/);
 });
 
 test("5. 주간 점검 precheck는 7일 커밋 0건 + 클린 트리 + 유효 project-map일 때만 스킵하고 변경 시 실행한다", async () => {
@@ -475,4 +471,67 @@ test("7. pr-opened 결정론 가드: CLOSED/MERGED 또는 이미 감사된 headR
   );
   assert.equal(cliRun.status, 0);
   assert.equal(JSON.parse(cliRun.stdout.trim()).decision, "RUN");
+});
+
+test("8. [#13] 고정 2026·2027 KRX 달력 픽스처 전용 2028 연도 만료 Fail-Open 및 --holidays-file 옵션을 검증한다", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "krx-2028-fixture-"));
+  const calendarPath = path.join(tmpDir, "krx-calendar.ts");
+  const customHolidaysPath = path.join(tmpDir, "custom-holidays.ts");
+  try {
+    await writeFile(calendarPath, MULTI_YEAR_KRX_CALENDAR_TS, "utf8");
+    await writeFile(customHolidaysPath, MULTI_YEAR_HOLIDAYS_DATA_TS, "utf8");
+
+    const apiExpired = evaluateKrxTradingDayPrecheck({
+      isoDate: "2028-01-03",
+      calendarPath,
+      holidaysPath: customHolidaysPath,
+    });
+    assert.equal(apiExpired.shouldSkip, false);
+    assert.match(apiExpired.reason, /연도 만료/);
+    assert.match(apiExpired.reason, /Fail-Open/);
+    assert.match(apiExpired.reason, /스냅샷=2026,2027/);
+
+    const cliExpired = spawnSync(
+      process.execPath,
+      [
+        PRECHECK_CLI,
+        "--mode",
+        "krx-trading-day",
+        "--date",
+        "2028-01-03",
+        "--calendar-file",
+        calendarPath,
+        "--holidays-file",
+        customHolidaysPath,
+        "--compact",
+      ],
+      { encoding: "utf8" }
+    );
+    assert.equal(cliExpired.status, 0);
+    const expiredJson = JSON.parse(cliExpired.stdout.trim());
+    assert.equal(expiredJson.shouldSkip, false);
+    assert.match(expiredJson.reason, /연도 만료/);
+
+    const cliHoliday = spawnSync(
+      process.execPath,
+      [
+        PRECHECK_CLI,
+        "--mode",
+        "krx-trading-day",
+        "--date",
+        "2027-01-01",
+        "--calendar-file",
+        calendarPath,
+        "--holidays-file",
+        customHolidaysPath,
+        "--compact",
+      ],
+      { encoding: "utf8" }
+    );
+    assert.equal(cliHoliday.status, 1);
+    const holidayJson = JSON.parse(cliHoliday.stdout.trim());
+    assert.equal(holidayJson.shouldSkip, true);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
 });

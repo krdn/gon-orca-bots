@@ -36,6 +36,38 @@ export const MAX_MAX_WAIT_MS = 1_800_000;
 export const DEFAULT_MORNING_TIMEOUT_MS = 60_000;
 export const MAX_RESPONSE_BYTES = 1024 * 1024;
 export const MAX_STATE_RESPONSE_BYTES = 16 * 1024 * 1024;
+export const POLL_REQUEST_MAX_TIMEOUT_MS = 8_000;
+export const FINAL_POLL_MIN_TIMEOUT_MS = 250;
+
+/**
+ * 루프 내 폴링 HTTP 요청의 `timeoutMs`를 `[1, min(8000, remainingBeforePoll)]`로 클램핑한다.
+ * @param {number} remainingBeforePoll
+ * @returns {number}
+ */
+export function computePollTimeoutMs(remainingBeforePoll) {
+  if (typeof remainingBeforePoll !== "number" || !Number.isFinite(remainingBeforePoll)) {
+    return POLL_REQUEST_MAX_TIMEOUT_MS;
+  }
+  return Math.max(1, Math.min(POLL_REQUEST_MAX_TIMEOUT_MS, Math.floor(remainingBeforePoll)));
+}
+
+/**
+ * 클램핑 sleep 직후 최종 1회 확인 폴링의 `timeoutMs`를 합리적 짧은 상한으로 계산한다.
+ * @param {number} pollIntervalMs
+ * @param {number} [maxWaitMs]
+ * @returns {number}
+ */
+export function computeFinalPollTimeoutMs(pollIntervalMs, maxWaitMs = MAX_MAX_WAIT_MS) {
+  const interval =
+    typeof pollIntervalMs === "number" && Number.isFinite(pollIntervalMs) && pollIntervalMs > 0
+      ? pollIntervalMs
+      : 2000;
+  const waitCap =
+    typeof maxWaitMs === "number" && Number.isFinite(maxWaitMs) && maxWaitMs > 0
+      ? maxWaitMs
+      : POLL_REQUEST_MAX_TIMEOUT_MS;
+  return Math.min(POLL_REQUEST_MAX_TIMEOUT_MS, waitCap, Math.max(FINAL_POLL_MIN_TIMEOUT_MS, interval));
+}
 
 const MAX_REASON_LENGTH = 300;
 const BEARER_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
@@ -527,6 +559,8 @@ export async function runMorningCloseCheck({
  *   calendarPath?: string,
  *   holidaysPath?: string,
  *   fetchImpl?: typeof fetch,
+ *   nowMsImpl?: () => number,
+ *   sleepImpl?: (ms: number) => Promise<void>,
  * }} [options]
  */
 export async function runPostCloseSync(options = {}) {
@@ -537,8 +571,15 @@ export async function runPostCloseSync(options = {}) {
   const limit = options.limit ?? DEFAULT_SYNC_LIMIT;
   const pollIntervalMs = options.pollIntervalMs ?? 2000;
   const maxWaitMs = options.maxWaitMs ?? DEFAULT_MAX_WAIT_MS;
-  if (typeof maxWaitMs !== "number" || !Number.isFinite(maxWaitMs) || maxWaitMs <= 0) {
-    const err = new Error("maxWaitMs는 0보다 큰 유한한 숫자(ms)여야 합니다.");
+  if (
+    typeof maxWaitMs !== "number" ||
+    !Number.isFinite(maxWaitMs) ||
+    maxWaitMs < MIN_MAX_WAIT_MS ||
+    maxWaitMs > MAX_MAX_WAIT_MS
+  ) {
+    const err = new Error(
+      `maxWaitMs는 ${MIN_MAX_WAIT_MS}~${MAX_MAX_WAIT_MS}ms 범위의 유한한 양의 숫자여야 합니다.`
+    );
     err.code = "INVALID_MAX_WAIT_MS";
     throw err;
   }
@@ -547,6 +588,11 @@ export async function runPostCloseSync(options = {}) {
   const stateMaxResponseBytes = options.stateMaxResponseBytes ?? MAX_STATE_RESPONSE_BYTES;
   const checkKrxTradingDay = Boolean(options.checkKrxTradingDay);
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  const nowMsImpl = typeof options.nowMsImpl === "function" ? options.nowMsImpl : Date.now;
+  const sleepImpl =
+    typeof options.sleepImpl === "function"
+      ? options.sleepImpl
+      : (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
   // 0. (선택) KRX 휴장일·주말 내부 사전 가드 — 확정 비거래일이면 API 호출 없이 즉시 스킵
   if (checkKrxTradingDay) {
@@ -786,13 +832,15 @@ export async function runPostCloseSync(options = {}) {
   const startedRunId = trigBody?.run?.runId ?? trigBody?.runId ?? null;
 
   // 4. active === null 및 비-running 종료 상태가 될 때까지 완료 폴링
-  const deadline = Date.now() + maxWaitMs;
+  const deadline = nowMsImpl() + maxWaitMs;
   let latestRun = trigBody?.run || (trigBody?.runId && trigBody?.status ? trigBody : null);
   let pollCompleted = false;
+  let sleptAfterLastPoll = false;
+  const finalPollTimeoutMs = computeFinalPollTimeoutMs(pollIntervalMs, maxWaitMs);
 
-  while (Date.now() <= deadline) {
+  const pollOnce = async (pollTimeoutMs) => {
     const pollRes = await requestJson(fetchImpl, `${baseUrl}/api/data/sync?limit=5`, {
-      timeoutMs: 8000,
+      timeoutMs: pollTimeoutMs,
       maxBytes: maxResponseBytes,
     }).catch(() => null);
 
@@ -813,12 +861,33 @@ export async function runPostCloseSync(options = {}) {
         (!startedRunId || latestRun.runId === startedRunId)
       ) {
         pollCompleted = true;
-        break;
+        return true;
       }
     }
-    const remainingMs = deadline - Date.now();
+    return false;
+  };
+
+  while (nowMsImpl() < deadline) {
+    sleptAfterLastPoll = false;
+    const remainingBeforePoll = deadline - nowMsImpl();
+    const pollTimeoutMs = computePollTimeoutMs(remainingBeforePoll);
+    if (await pollOnce(pollTimeoutMs)) {
+      break;
+    }
+    const remainingMs = deadline - nowMsImpl();
     if (remainingMs <= 0) break;
-    await new Promise((resolve) => setTimeout(resolve, Math.min(pollIntervalMs, remainingMs)));
+    const isClampedToDeadline = remainingMs <= pollIntervalMs;
+    const sleepMs = Math.max(0, isClampedToDeadline ? remainingMs : pollIntervalMs);
+    sleptAfterLastPoll = true;
+    await sleepImpl(sleepMs);
+    if (isClampedToDeadline) break;
+  }
+
+  // 클램핑 sleep(또는 sleep 중 타이머 지터로 deadline 초과) 직후 미완료라면
+  // 직전에 완료된 실행을 1ms 경계 차로 놓치지 않도록 최종 1회 확인 폴링을 수행한다.
+  // 처음부터 remainingMs <= 0으로 sleep하지 않았거나 이미 완료된 경우에는 중복 호출하지 않는다.
+  if (!pollCompleted && sleptAfterLastPoll) {
+    await pollOnce(finalPollTimeoutMs);
   }
 
   const timedOutPolling = !pollCompleted || latestRun?.status === "running";

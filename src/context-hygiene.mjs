@@ -6849,8 +6849,16 @@ export function scanDocuments(input) {
           const antiSpecs = findAllExecSpecSpans(normBounded, /\bantigravity\b/gi).filter((sp) => {
             const rawSpan = normBounded.slice(sp.start, sp.end).trim();
             if (!/^antigravity$/i.test(rawSpan)) return true;
-            const afterSpan = normBounded.slice(sp.end, Math.min(normBounded.length, sp.end + 32));
-            return !/^\s+3P\s*경유["'”’]?\s*(?:만\s*)?(?:표기|명시)/i.test(afterSpan);
+            const afterSpan = normBounded.slice(sp.end, Math.min(normBounded.length, sp.end + 48));
+            if (/^\s+3P\s*경유["'”’]?\s*(?:만\s*)?(?:표기|명시)/i.test(afterSpan)) return false;
+            if (
+              /^\s+(?:3P(?:\s*(?:폴백|무료\s*할당|워커|경유))?\s*)?(?:\*{1,2}|__)?`?--agent\s+antigravity\b/i.test(
+                afterSpan
+              )
+            ) {
+              return false;
+            }
+            return true;
           });
           let isLocalPrimaryWithFallback = false;
           if (localSpec && antiSpecs.length > 0) {
@@ -6920,9 +6928,27 @@ export function scanDocuments(input) {
                     .split(/(?<=(?:폴백|전환|교체|대체)(?:하며|하고|한다|합니다|함|됨)|fallback)\s*[,;:]?\s*/i)
                     .pop() ?? preSent;
               }
-              const postImmediate = postRaw.split(/[.;!?。\n,(（]/)[0];
+              const preFallbackScope =
+                preSent.split(/(?<=하되|지만|으나|더라도)(?=\s|$)/).pop() ?? preSent;
+              const preClause =
+                preSent
+                  .split(/[,→]|->|=>|(?<=하며|하고|하되|지만|으나|는데|더라도)(?=\s|$)/)
+                  .pop() ?? preSent;
+              const prePrimaryTail = preClause.split(/(?=2순위|3순위)/).pop() ?? preClause;
+              const postImmediate = postRaw.split(
+                /[.;!?。\n,(（→]|->|=>|(?<=하며|하고|하되|한다|합니다|함|쓰며|쓰고|쓰되)(?=\s|$)/
+              )[0];
+              const CH002_ANTI_PRIMARY_PRE_RE =
+                /(?:1순위(?:\s*(?:로|으로|에|는|은|:|：|감사|리뷰|워커|지정|실행|기본|우선)|(?=\s*(?:\*{1,2}|__)?\s*$))|무조건(?!\s*(?:금지|불가|제외|안|아니))|항상(?!\s*(?:금지|불가|제외|안|아니))|\b(?:primary|always|unconditional(?:ly)?)\b)/i;
+              const CH002_ANTI_PRIMARY_POST_RE =
+                /(?:1순위(?:\s*(?:로|으로|에|지정|감사|실행|사용|유지))|무조건(?!\s*(?:금지|불가|제외|안|아니))|항상(?!\s*(?:금지|불가|제외|안|아니))|\b(?:primary|always|unconditional(?:ly)?)\b)/i;
+              const antiUnconditionalPrimary =
+                CH002_ANTI_PRIMARY_PRE_RE.test(prePrimaryTail) ||
+                CH002_ANTI_PRIMARY_POST_RE.test(postImmediate);
               const specFallbackOk =
-                CH002_PRE_ANTI_FALLBACK_RE.test(preSent) || CH002_POST_ANTI_FALLBACK_RE.test(postImmediate);
+                !antiUnconditionalPrimary &&
+                (CH002_PRE_ANTI_FALLBACK_RE.test(preFallbackScope) ||
+                  CH002_POST_ANTI_FALLBACK_RE.test(postImmediate));
               if (!specFallbackOk) {
                 allAntiConditionalFallback = false;
                 break;

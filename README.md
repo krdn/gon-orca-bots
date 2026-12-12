@@ -2,8 +2,8 @@
 
 Orca 다중 에이전트 환경을 위한 **멀티프로젝트 자율 오케스트레이션 · 이종 모델 가문 교차검증 · 다중 언어(TS/Rust/Docker) 스칼라 정량 평가 · 3계층 재귀적 자가 개선(RSI) 코어 프레임워크**입니다.
 
-- **핵심 스펙**: 외부 npm 의존성 **`0개`** · 순수 Node.js(`>=20.0.0`) 실행 모듈 **`18종`** (`package.json` CLI `bin` `16개`) · 단위/통합/적대적 보안/E2E 테스트 **`174종`** (`16개` 스위트) · 상시 유휴 토큰 **`0`**
-- **이종 가문 교차 감사 · `Orchestrator` 구현 워커 · 원클릭 배포**: 코디네이터 본체·시황 분석·감사는 단독 `Gemini 4` 모델을 유지하고 격리 구현 워커에는 `Orchestrator (Neon · Carbon)` (`--effort` 생략)을 선택 도입(단, `kis_order_ledger` `Carbon`·`docs_chore` `Hydrogen`·초동 조사 단독 예외)하며, 독립 PR 감사는 **로컬 Claude Code CLI**(`--agent claude`, 일반 `Sonnet 5.5` / 고위험·외부 `Opus 5.5`, 10분 상한·즉시 3P 폴백·1R `PASS` 종결) 우선·소진 시 Gemini 반전 폴백으로 Self-Review를 차단합니다. 다중 계정(`$HOME`) 멱등 부트스트랩 설치·진단기([`scripts/install.mjs`](./scripts/install.mjs))로 어느 Linux·macOS 장비에서도 즉시 배포할 수 있습니다.
+- **핵심 스펙**: 외부 npm 의존성 **`0개`** · 순수 Node.js(`>=20.0.0`) 실행 모듈 **`18종`** (`package.json` CLI `bin` `16개`) · 단위/통합/적대적 보안/E2E 테스트 **`196종`** (`17개` 스위트) · 상시 유휴 토큰 **`0`**
+- **이종 가문 교차 감사 · `Orchestrator` 구현 워커 · 원클릭 배포**: 코디네이터 본체·시황 분석·감사는 단독 `Gemini 4` 모델을 유지하고 격리 구현 워커에는 `Orchestrator (Neon · Carbon)` (`--effort` 생략)을 선택 도입(단, `kis_order_ledger` `Carbon`·`docs_chore` `Hydrogen`·초동 조사 단독 예외)하며, 독립 PR 감사는 **3단계 리뷰 우선순위**(① **1순위 로컬 OAuth Claude Code CLI** `--agent claude` 일반 `Sonnet 5.5` / 고위험·외부 `Opus 5.5`, `--timeout-ms 600000` → ② **2순위 Antigravity 3P 동일 Claude** `secondaryReviewWorker`, `3p-weekly > 0`·`3p-5h` 확인 → ③ **3순위 Gemini 4 서브모델 반전 동일 가문 폴백** `fallbackReviewWorker`, Track A·소유자 확인 가드 유지, 1R `PASS` 종결)로 Self-Review를 차단합니다. 다중 계정(`$HOME`) 멱등 부트스트랩 설치·진단기([`scripts/install.mjs`](./scripts/install.mjs))로 어느 Linux·macOS 장비에서도 즉시 배포할 수 있습니다.
 
 ### 6대 핵심 기둥
 
@@ -20,7 +20,7 @@ Orca 다중 에이전트 환경을 위한 **멀티프로젝트 자율 오케스�
 
 ## 1. 전체 시스템 아키텍처 & 봇 토폴로지
 
-총괄·본체 조율·운영·분석은 **`Antigravity` (`Google Gemini 4` 단독 모델)**, 격리 자식 워크트리 구현·디버깅 워커는 **`Orchestrator (Neon · Carbon)`**(`--effort` 생략, 단 `kis_order_ledger` `Carbon High`·`docs_chore` `Hydrogen Medium`·읽기 조사 단독 예외 유지 · 3회 연속 무진전 시 조기 보고 가드), 독립 PR 교차 감사는 **로컬 Claude Code CLI (`--agent claude`, 일반 `Sonnet 5.5` / 고위험·미기재 `Opus 5.5`, `timeoutMs: 600000`·`usageLimitReached` 즉시 `worker-stop` 3P 폴백·1R `PASS` 종결)** 우선·소진 시 Gemini 서브모델 반전 폴백(`sameFamilyFallback: true`, `Track A` / 소유자 확인 가드 유지) 체제로 Self-Review를 차단합니다. 소유자 Q4 확정 기준선에 따라 `krdn/gon-stock03`의 **개발·PR·리뷰·문서·의존성·주간 구조 점검(`4865af35` → `dev-core` 이관)**은 공용 **`dev-*` 4봇 군단**이 단일 KIS 잠금(`/tmp/gon-stock03-kis.lock`) 및 실거래/모의·`4303`/`4304`·SQLite 원장 Hard Gate 하에 전담하고, **평일 장전·장후 정기 주식 작업**은 전용 **`gon-stock03-ops` · `gon-stock03-analyst`**가 유지합니다. (`/swarm`·`/teamwork`는 사용자 대화형 전용 `Quota Heavy` 명령이므로 무인 봇 파이프라인에서는 호출하지 않습니다.)
+총괄·본체 조율·운영·분석은 **`Antigravity` (`Google Gemini 4` 단독 모델)**, 격리 자식 워크트리 구현·디버깅 워커는 **`Orchestrator (Neon · Carbon)`**(`--effort` 생략, 단 `kis_order_ledger` `Carbon High`·`docs_chore` `Hydrogen Medium`·읽기 조사 단독 예외 유지 · 3회 연속 무진전 시 조기 보고 가드), 독립 PR 교차 감사는 **3단계 리뷰 우선순위**(① **1순위 로컬 OAuth Claude Code CLI** `--agent claude`, 일반 `Sonnet 5.5` / 고위험·미기재 `Opus 5.5`, `timeoutMs: 600000` → ② **2순위 실패·소진 시 `worker-stop` 후 Antigravity 3P 동일 Claude** `secondaryReviewWorker`, `3p-weekly > 0`·`3p-5h` 확인 → ③ **3순위 둘 다 0% 시 Gemini 4 서브모델 반전 동일 가문 폴백** `fallbackReviewWorker`, `sameFamilyFallback: true`, `Track A`/소유자 확인 가드 유지 · 1R `PASS` 종결) 체제로 Self-Review를 차단합니다. 소유자 Q4 확정 기준선에 따라 `krdn/gon-stock03`의 **개발·PR·리뷰·문서·의존성·주간 구조 점검(`4865af35` → `dev-core` 이관)**은 공용 **`dev-*` 4봇 군단**이 단일 KIS 잠금(`/tmp/gon-stock03-kis.lock`) 및 실거래/모의·`4303`/`4304`·SQLite 원장 Hard Gate 하에 전담하고, **평일 장전·장후 정기 주식 작업**은 전용 **`gon-stock03-ops` · `gon-stock03-analyst`**가 유지합니다. (`/swarm`·`/teamwork`는 사용자 대화형 전용 `Quota Heavy` 명령이므로 무인 봇 파이프라인에서는 호출하지 않습니다.)
 
 ```mermaid
 flowchart LR
@@ -31,7 +31,7 @@ flowchart LR
 
     subgraph Core["코어 레지스트리 & 라우터 (~/.local/opt/gon-orca-bots)"]
         PR["project-registry.mjs\n(Zero-Exec 스캔 · SQLX_OFFLINE 격리)"]
-        TR["triage-router.mjs\n(Q4 dev-* 개발 라우팅 · 로컬 Claude CLI 우선 + Gemini 폴백)"]
+        TR["triage-router.mjs\n(Q4 dev-* 개발 라우팅 · 3단계 리뷰: 로컬 Claude CLI → 3P → Gemini 폴백)"]
     end
 
     subgraph Fleet["실행 · 감사 군단 (Q4 역할 분담 기준선)"]
@@ -78,7 +78,7 @@ flowchart LR
 | **공용 개발 4봇** | `dev-orchestrator` | 본체 단독 **`Neon (High/XHigh)`** · 초대형 `Carbon (High)` *(구현 워커 `Orchestrator` 이원화)* | `gon-stock03` 개발 포함 전 프로젝트 `--require-explicit-project` 트리아지, Direct Fast-Path(`--setup skip`)·기상 `--type handoff`/`reply --id` 규약·`80턴`/`15만 토큰` 회전, `FAST_TRACK_OWNER_APPROVAL_LOCKED` 단락 조율 |
 | **공용 개발 4봇** | `dev-core` | 일반 **`Orchestrator (Neon)`** · 고위험/대형설계 **`Orchestrator (Carbon)`** (`--effort` 생략) · KIS 원장 단독 **`Carbon (High)`** · 문서/초동 CI 단독 **`Hydrogen (Medium)`** | TS/Node·Rust(`Cargo`/Axum/SQLx)·Docker·KIS/원장 백엔드 구현, 설계 스펙(`docs/plans/*`)·문서·주간 점검 겸임, `--setup skip`·원격 CI 유무별 로컬 검증 이원화(`SQLX_OFFLINE=true`), 3회 무진전 조기 보고 |
 | **공용 개발 4봇** | `dev-ui` | 일반 **`Orchestrator (Neon)`** · 대형설계 **`Orchestrator (Carbon)`** (`--effort` 생략) · 문구/문서 단독 **`Hydrogen (High/Medium)`** | `gon-stock03` 포함 전 웹 프로젝트 React/Next/Vite UI·접근성 구현, `127.0.0.1` 동적 빈 포트 E2E 및 Orca 내장 브라우저 4중 격리 실측, 원격 CI 시 단일 Playwright 스펙 경량 검증 |
-| **공용 개발 4봇** | `dev-reviewer` | 기동 `Hydrogen (High)` + 일반 로컬 **`--agent claude --model claude-sonnet-5-5 --effort high`** · 고위험/외부 **`claude-opus-5-5 --effort high`** (`--timeout-ms 600000` · `usageLimitReached` 즉시 `worker-stop` 3P 폴백 · 둘 다 0% 시 `Carbon ↔ Neon` Gemini 폴백) | `-R <owner/repo>` 고정 읽기 전용 이종 가문 교차 감사(`gemini-pro-orchestrator*` 포함 `Gemini 4` 가문 분류), **1R `Blocker=0·Major=0` 즉시 `PASS` 종결**, 비신뢰 브랜치 로컬 실행 금지, 원격 CI 부재 신뢰 PR만 격리 검증 1회 |
+| **공용 개발 4봇** | `dev-reviewer` | 기동 `Hydrogen (High)` + ① 1순위 로컬 OAuth **`--agent claude`** (일반 **`claude-sonnet-5-5`** / 고위험·외부 **`claude-opus-5-5`**, `--timeout-ms 600000`) → ② 2순위 **`Antigravity 3P`** 동일 Claude (`secondaryReviewWorker`, `3p-weekly > 0`·`3p-5h` 확인 후 `worker-stop` 전환) → ③ 3순위 둘 다 0% 시 **`Carbon ↔ Neon`** Gemini 4 동일 가문 폴백 (`fallbackReviewWorker`) | `-R <owner/repo>` 고정 읽기 전용 이종 가문 교차 감사(`gemini-pro-orchestrator*` 포함 `Gemini 4` 가문 분류), **1R `Blocker=0·Major=0` 즉시 `PASS` 종결**, 비신뢰 브랜치 로컬 실행 금지, 원격 CI 부재 신뢰 PR만 격리 검증 1회 |
 | **전 프로젝트 공용** | `orca-optimizer` | 일상 **`Hydrogen/Neon (High)`** · 등반 **`Neon (XHigh)` / `Carbon (High)`** | `universal-eval` 스칼라 채점, Compose 15종 정적 검증, 격리 링크 워크트리 `rsi-runner` 등반, `rsi-reflect`·`token-audit`·`context-hygiene` 주간/일일 위생 감사, 기상 `--type handoff` 회신 |
 | **전 프로젝트 공용** | `decision-arbiter` | 본체 **`Hydrogen (High)`** + `Panelist A` `Carbon/Neon (XHigh)` × `Panelist B` `Claude Opus/Sonnet 5.5 (High)` *(Antigravity 패널 불변)* | `canonicalRepoKey` 네임스페이스 원장·멱등 캐시(`--ledger`) 기반 블라인드 2인 심사 (`TIER_0`·위임 `TIER_1` 자율 확정, 비금융·비보안 `FAST_TRACK_OWNER_APPROVAL_LOCKED` 단락, `TIER_2` 영구 잠금) |
 | **전 프로젝트 공용** | `생성봇` | 설계 **`Carbon (High)` / `Neon (XHigh)`** · 조회 `Neon/Hydrogen (High)` | 신규 다중 봇 토폴로지 설계·생성 카드 발행 및 GitHub 자동화 저장소 ID 허용목록 온보딩 |
@@ -139,7 +139,7 @@ flowchart LR
 
 ---
 
-## 4. 디렉터리 및 18종 실행 모듈 · 10종 템플릿 · 174종 테스트 구조
+## 4. 디렉터리 및 18종 실행 모듈 · 10종 템플릿 · 196종 테스트 구조
 
 ```text
 gon-orca-bots/
@@ -186,7 +186,7 @@ gon-orca-bots/
 │   ├── rsi-program.mjs                    # rsi-program/1 계약 파서 · 신뢰 SHA 3면 잠금 · 2단계 평가 강제 · 계통 원장 v2
 │   ├── rsi-runner.mjs                     # 무인 RSI 드라이버 CLI (lock / run / verify / recover / digest)
 │   ├── rsi-reflect.mjs                    # 0-토큰 실패 부검 Union-Find · 격리 Holdout 대기열 · RRSI 압축 게이트 CLI
-│   ├── automation-precheck.mjs            # ci-failed · pr-opened · 주간 무변경 드리프트(--repo) · KRX 거래일 사전 검사기
+│   ├── automation-precheck.mjs            # ci-failed · pr-opened · 주간 무변경 드리프트(--repo) · KRX 거래일(--calendar-file · --holidays-file) 사전 검사기
 │   ├── gon-stock03-eval.mjs               # gon-stock03 장전 브리핑 & morning-replay 스칼라 평가 어댑터
 │   ├── token-audit.mjs                    # 실시간 0-토큰 실효 비용 · MEMORY.md 3KB · 결정 원장 중복 위생 감사기
 │   ├── context-hygiene.mjs                # 0-토큰 컨텍스트 모순 탐지 · 로컬 교체안 · 라벨링 큐 · 일일 gate CLI
@@ -202,10 +202,10 @@ gon-orca-bots/
 │   ├── multi-bot-factory.SKILL.md         # 다중 봇 팩토리 토폴로지 설계·온보딩 스킬
 │   ├── pr-review-checklist.SKILL.md       # 범용 TS/Rust/SQL/Docker PR 감사 체크리스트 스킬
 │   └── bug-reproduction.SKILL.md          # 최소 재현 테스트 선행 디버깅 스킬
-└── tests/                                 # 단위 · 통합 · 적대적 보안 · E2E 테스트 스위트 (16파일 · 총 174종)
-    ├── install-bootstrap.test.mjs         # 임시 HOME 2회 멱등 설치 · bot.json 매핑 · ARBITER 폐포 검증 (4종)
+└── tests/                                 # 단위 · 통합 · 적대적 보안 · E2E 테스트 스위트 (17파일 · 총 196종)
+    ├── install-bootstrap.test.mjs         # 임시 HOME 2회 멱등 설치 · --with-tts 격리 env · bot.json 매핑 · ARBITER 폐포 검증 (13종)
     ├── v2-multi-project.test.mjs          # 4종 표기 · 슬러그 보안 · 복합 스택 · Q4 군단 매핑 · Compose 15종 검증 (9종)
-    ├── triage-router.test.mjs             # Orchestrator 이원화 · --effort 생략 · Author-Agent 가문 판별 · 3단계 리뷰 분기 (19종)
+    ├── triage-router.test.mjs             # Orchestrator 이원화 · --effort 생략 · Author-Agent 가문 판별 · 3단계 리뷰 분기 (24종)
     ├── decision-arbiter.test.mjs          # 의사결정 게이트 · FAST_TRACK 단락 · 합의 판정 · 원장 캐시 · 사건 결속 (17종)
     ├── hotl-rsi.test.mjs                  # Taste 원장 · Eval Harness · RSI 해킹/과적합 차단 (8종)
     ├── rsi-adversarial.test.mjs           # 적대적 Git 커밋 우회 · TOCTOU · ignored 오염 · 제어면 변조 격리 (12종)
@@ -213,19 +213,20 @@ gon-orca-bots/
     ├── rsi-reflect.test.mjs               # 0-토큰 결정론 군집 · Holdout 대기열 · RRSI 압축 게이트 (4종)
     ├── rsi-docs-examples.test.mjs         # 스타터 예제 계약/평가 · rsi-runner E2E · SKILL 압축 · 문서 링크/CLI 정합성 (6종)
     ├── pilot-routing-parity.test.mjs      # standard-web-docker 실전 RSI 등반 채점기·라우터 동치 및 경계 반례 검증 (7종)
-    ├── automation-precheck.test.mjs       # ci-failed · pr-opened · KRX 휴장일 & 주간 드리프트 사전 검사 (7종)
+    ├── automation-precheck.test.mjs       # ci-failed · pr-opened · KRX 휴장일(--holidays-file 포함) & 주간 드리프트 사전 검사 (8종)
     ├── gon-stock03-eval.test.mjs          # gon-stock03 브리핑 · 리플레이 · RSI 통합 (3종)
-    ├── post-close-sync.test.mjs           # 장후 결정론 동기화 · 조건부 morning/close · 기본 limit=35/maxWaitMs=180s · --max-wait-ms · SYNC_TIMEOUT 비동기 분리 · 상태 상한 (14종)
+    ├── post-close-sync.test.mjs           # 장후 결정론 동기화 · 조건부 morning/close · 기본 limit=35/maxWaitMs=180s · 경계 1ms 폴링 · 타임아웃 클램핑 · API 범위 검증 (16종)
     ├── token-audit.test.mjs               # 세션 파서 및 MEMORY · 원장 위생 감사 (3종)
-    ├── context-hygiene.test.mjs           # CH001~CH009·CM001~CM003·G1~G7·Gemini 폴백·PR-B 통합 해소 검증 (48종)
-    └── pipeline-6bottlenecks.test.mjs     # 6대 병목 최적화 · 기상 handoff · Orchestrator/CH002 SOUL 정합성 검증 (4종)
+    ├── context-hygiene.test.mjs           # CH001~CH009·CM001~CM003·G1~G7·3단계 CH002-SOUL·PR-B 통합 해소 검증 (49종)
+    ├── pipeline-6bottlenecks.test.mjs     # 6대 병목 최적화 · 기상 handoff · Orchestrator/CH002 SOUL 정합성 검증 (4종)
+    └── ci-workflow.test.mjs               # GitHub Actions Node 20/22 CI 워크플로 정적 검증 (4종)
 ```
 
 ---
 
 ## 5. 빠른 시작 & 핵심 CLI 레시피 (Quick Start)
 
-### ① 부트스트랩 설치 · 상태 진단 · Linux 음성 브리핑 연동 · 전체 179+종 테스트
+### ① 부트스트랩 설치 · 상태 진단 · Linux 음성 브리핑 연동 · 전체 196종 테스트
 
 ```bash
 # 로컬 런타임(~/.local/opt/gon-orca-bots, ~/.local/opt/decision-arbiter) 및 전역 스킬 멱등 설치
@@ -340,13 +341,13 @@ GitHub 이벤트 자동화는 `in=workspace`(계정 전체 기동) 대신 **명�
 
 | 구분 | 트리거 / 스케줄 (KST) | 담당 봇 | 실행 방식 및 0-토큰 보호 |
 | --- | --- | :---: | --- |
-| **PR 오픈 감지** | `github.pr_opened` *(저장소 ID 허용목록 · `gon-stock03` 포함)* | `dev-reviewer` | `automation-precheck.mjs pr-opened`로 종료(`CLOSED`/`MERGED`)·기감사 `headRefOid` 0-토큰 스킵. 유일한 최초 PR 감사 트리거로 로컬 Claude Code CLI(일반 `Sonnet 5.5` / 고위험·미기재 `Opus 5.5`, `--timeout-ms 600000`·`usageLimitReached` 즉시 `worker-stop` 3P 폴백·1R `PASS` 종결) 감사 후 기상 `--type handoff` 1회 보고 |
+| **PR 오픈 감지** | `github.pr_opened` *(저장소 ID 허용목록 · `gon-stock03` 포함)* | `dev-reviewer` | `automation-precheck.mjs pr-opened`로 종료(`CLOSED`/`MERGED`)·기감사 `headRefOid` 0-토큰 스킵. 유일한 최초 PR 감사 트리거로 **3단계 리뷰 우선순위**(① 1순위 로컬 OAuth Claude Code CLI 일반 `Sonnet 5.5` / 고위험·미기재 `Opus 5.5`, `--timeout-ms 600000` → ② 2순위 실패·소진 시 `worker-stop` 후 Antigravity 3P 동일 Claude `secondaryReviewWorker` → ③ 3순위 둘 다 0% 시 Gemini 4 동일 가문 폴백 `fallbackReviewWorker`, 1R `PASS` 종결) 감사 후 기상 `--type handoff` 1회 보고 |
 | **CI 실패 감시** | `github.ci_failed` *(저장소 ID 허용목록)* | `dev-core` | `automation-precheck.mjs ci-failed` Fail-Closed 가드(활성 `working` 워커·유효 `watch-pr` 보유 비기본 브랜치만 `SKIP`, 고아·기본 브랜치 `RUN`) + `Hydrogen (Medium)` 초동 분류 후 제품 코드 결함만 `Orchestrator` 격리 워커로 분기 |
 | **보안 경보 감시** | `github.security_alert` *(저장소 ID 허용목록)* | `dev-reviewer` | Dependabot · Code Scanning · Secret Scanning 경보 심각도와 영향 범위를 분석해 `dev-orchestrator`에 기상 `--type handoff` 1회 보고(기존 Item 중복 시 `NO_REPLY`) |
 | **멀티프로젝트 주간 토큰·원장·Compose·RSI 반성·컨텍스트 정화 감사** | 매주 월요일 `07:45` | `orca-optimizer` | 자동화 카드의 `token-audit` 기반 `--precheck`가 최근 7일 활성 세션·RSI 이력·위생 경고를 사전 검사해 모두 없을 때 0-토큰 스킵(`exit 1`). 실행 시 `token-audit` · `MEMORY.md` 3KB · 결정 원장 중복 · Compose 정적 드리프트 · `rsi-reflect` 주간 실패 부검 · `context-hygiene` ⑥단계 주간 감사를 일괄 점검 |
 | **일일 `critical` 컨텍스트 정화 게이트** | 매일 `08:05` | `orca-optimizer` | `context-hygiene.mjs gate` precheck로 새 `critical` 또는 해소 지문 정리(`prune`) 필요 시에만 기동(이상이 없으면 0-토큰 스킵) |
 
-*(참고: [`src/automation-precheck.mjs`](./src/automation-precheck.mjs) 모듈은 `ci-failed`·`pr-opened` 이벤트 사전 검사, 주간 코드·`.project-map` 무변경 드리프트(`--mode weekly-ops-drift`), KRX 거래일(`--mode krx-trading-day`) 사전 검사를 담당하며, 금융 도메인 전용 평일 장전·장후 스케줄 5종 구성은 [`docs/GON_STOCK03_GUIDE.md`](./docs/GON_STOCK03_GUIDE.md)를 참조하세요.)*
+*(참고: [`src/automation-precheck.mjs`](./src/automation-precheck.mjs) 모듈은 `ci-failed`·`pr-opened` 이벤트 사전 검사, 주간 코드·`.project-map` 무변경 드리프트(`--mode weekly-ops-drift`), KRX 거래일(`--mode krx-trading-day`, `--calendar-file`·`--holidays-file` 옵션으로 구형 단일/신형 2파일 달력 지원) 사전 검사를 담당하며, 금융 도메인 전용 평일 장전·장후 스케줄 5종 구성은 [`docs/GON_STOCK03_GUIDE.md`](./docs/GON_STOCK03_GUIDE.md)를 참조하세요.)*
 
 ### 소유자 사전 승인 필수 Hard Gate 원칙
 
