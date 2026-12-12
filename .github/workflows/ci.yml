@@ -1,0 +1,55 @@
+# krdn/gon-orca-bots GitHub Actions CI 워크플로
+# PR 및 master 브랜치 푸시 시 Node 20/22 환경에서 단위 테스트와 격리 부트스트랩 스모크를 실행한다.
+name: CI
+
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: 'ci-${{ github.workflow }}-${{ github.ref }}'
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Test (Node ${{ matrix.node-version }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ['20', '22']
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      - name: Run unit tests
+        env:
+          CI: '1'
+          NODE_ENV: test
+        run: npm test
+
+      - name: Smoke test bootstrap install and doctor
+        shell: bash
+        env:
+          CI: '1'
+          NODE_ENV: test
+        run: |
+          set -euo pipefail
+          TMP_HOME="$(mktemp -d)"
+          trap 'rm -rf "$TMP_HOME"' EXIT
+          node ./scripts/install.mjs --home "$TMP_HOME"
+          node ./scripts/install.mjs --check --home "$TMP_HOME"
