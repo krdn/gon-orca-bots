@@ -585,3 +585,190 @@ test("6. 엄격한 테스트 격리: codexDir·agyBrainDir·null만 전달 시 �
     await rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("7. Antigravity 모델 전환 턴에서 cache_read_tokens가 생략된 경우 0-캐시 오탐으로 집계하지 않는다", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "token-audit-ag-missing-cache-"));
+  try {
+    const sessDir = path.join(tmpDir, "sess-switch-omit");
+    const logDir = path.join(sessDir, ".system_generated/logs");
+    await mkdir(logDir, { recursive: true });
+    const recentIso = new Date(Date.now() - 30 * 60 * 1000).toISOString();
+
+    const tfLines = [
+      JSON.stringify({
+        step_index: 0,
+        type: "USER_INPUT",
+        created_at: recentIso,
+        content: "Command Working Directory: /home/gon/orca/workspaces/gon-orca-bots/saithe\n",
+      }),
+      JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        created_at: recentIso,
+        model: "gemini-4-neon-high",
+        input_tokens: 10000,
+        cache_read_tokens: 20000,
+        output_tokens: 300,
+      }),
+      // 모델 전환 턴이지만 cache_read_tokens 필드가 생략(undefined)됨 -> modelSwitchCount만 1, 0-캐시 관측은 0
+      JSON.stringify({
+        step_index: 2,
+        type: "PLANNER_RESPONSE",
+        created_at: recentIso,
+        model: "gemini-4-carbon-high",
+        input_tokens: 15000,
+        output_tokens: 400,
+      }),
+    ];
+    await writeFile(path.join(logDir, "transcript.jsonl"), tfLines.join("\n"), "utf8");
+
+    const parsed = parseAntigravitySessionDir(sessDir);
+    assert.ok(parsed);
+    assert.equal(parsed.turns, 2);
+    assert.equal(parsed.modelSwitchCount, 1);
+    assert.equal(parsed.modelSwitchZeroCacheCount, 0);
+    assert.equal(parsed.modelSwitchUncachedTokens, 0);
+    assert.equal(parsed.cachedInputTokens, 20000);
+    assert.equal(parsed.uncachedInputTokens, 25000);
+
+    const report = runTokenAudit({
+      days: 7,
+      codexDir: null,
+      agyBrainDir: tmpDir,
+      orcaAgySessionsDir: null,
+      claudeProjectsDir: null,
+      botsDir: path.join(tmpDir, "no-bots"),
+      decisionsDir: path.join(tmpDir, "no-dec"),
+    });
+    assert.equal(report.ok, true);
+    assert.deepEqual(report.hygiene.modelSwitchZeroCacheWarnings, []);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("8. Claude 세션에서 <synthetic> 오류와 정상 어시스턴트 사용량 엔트리가 동일 message.id를 공유해도 순서와 무관하게 양쪽 모두 정확히 보존된다", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "token-audit-claude-shared-id-"));
+  try {
+    const projDir = path.join(tmpDir, "-home-gon--orca-bots-dev-reviewer");
+    await mkdir(projDir, { recursive: true });
+    const recentIso = new Date(Date.now() - 20 * 60 * 1000).toISOString();
+
+    // (1) synthetic 오류 먼저, 동일 message.id 정상 턴 나중
+    const synthBeforeNormalFile = path.join(projDir, "sess-synth-first.jsonl");
+    await writeFile(
+      synthBeforeNormalFile,
+      [
+        JSON.stringify({
+          type: "user",
+          cwd: "/home/gon/.orca/bots/dev-reviewer",
+          timestamp: recentIso,
+          message: { role: "user", content: "독립 교차 감사" },
+        }),
+        JSON.stringify({
+          type: "assistant",
+          timestamp: recentIso,
+          uuid: "u-err-1",
+          isApiErrorMessage: true,
+          message: {
+            id: "msg_shared_1",
+            model: "<synthetic>",
+            content: [{ type: "text", text: "Your payment is past due." }],
+            usage: { input_tokens: 70000, output_tokens: 10 },
+          },
+        }),
+        JSON.stringify({
+          type: "assistant",
+          timestamp: recentIso,
+          uuid: "u-ok-1",
+          message: {
+            id: "msg_shared_1",
+            model: "claude-sonnet-5-5",
+            usage: { input_tokens: 15, output_tokens: 5 },
+          },
+        }),
+      ].join("\n"),
+      "utf8"
+    );
+
+    // (2) 정상 턴 먼저, 동일 message.id synthetic 오류 나중
+    const normalBeforeSynthFile = path.join(projDir, "sess-normal-first.jsonl");
+    await writeFile(
+      normalBeforeSynthFile,
+      [
+        JSON.stringify({
+          type: "user",
+          cwd: "/home/gon/.orca/bots/dev-reviewer",
+          timestamp: recentIso,
+          message: { role: "user", content: "독립 교차 감사 2" },
+        }),
+        JSON.stringify({
+          type: "assistant",
+          timestamp: recentIso,
+          uuid: "u-ok-2",
+          message: {
+            id: "msg_shared_2",
+            model: "claude-sonnet-5-5",
+            usage: { input_tokens: 15, cache_read_input_tokens: 100, output_tokens: 7 },
+          },
+        }),
+        JSON.stringify({
+          type: "assistant",
+          timestamp: recentIso,
+          uuid: "u-err-2",
+          isApiErrorMessage: true,
+          message: {
+            id: "msg_shared_2",
+            model: "<synthetic>",
+            content: [{ type: "text", text: "Transient API error" }],
+            usage: { input_tokens: 80000, output_tokens: 20 },
+          },
+        }),
+      ].join("\n"),
+      "utf8"
+    );
+
+    const parsedFirst = parseClaudeSessionFile(synthBeforeNormalFile);
+    assert.ok(parsedFirst);
+    assert.equal(parsedFirst.turns, 1);
+    assert.equal(parsedFirst.freshInputTokens, 15);
+    assert.equal(parsedFirst.inputTokens, 15);
+    assert.equal(parsedFirst.outputTokens, 5);
+    assert.equal(parsedFirst.syntheticErrorTurns, 1);
+    assert.equal(parsedFirst.subscriptionErrorTurns, 1);
+
+    const parsedSecond = parseClaudeSessionFile(normalBeforeSynthFile);
+    assert.ok(parsedSecond);
+    assert.equal(parsedSecond.turns, 1);
+    assert.equal(parsedSecond.freshInputTokens, 15);
+    assert.equal(parsedSecond.cachedInputTokens, 100);
+    assert.equal(parsedSecond.inputTokens, 115);
+    assert.equal(parsedSecond.outputTokens, 7);
+    assert.equal(parsedSecond.syntheticErrorTurns, 1);
+    assert.equal(parsedSecond.subscriptionErrorTurns, 0);
+
+    const report = runTokenAudit({
+      days: 7,
+      codexDir: null,
+      agyBrainDir: null,
+      orcaAgySessionsDir: null,
+      claudeProjectsDir: tmpDir,
+      botsDir: path.join(tmpDir, "no-bots"),
+      decisionsDir: path.join(tmpDir, "no-dec"),
+    });
+    assert.equal(report.ok, true);
+    assert.equal(report.totalsByProvider.claude.sessions, 2);
+    assert.equal(report.totalsByProvider.claude.turns, 2);
+    assert.equal(report.totalsByProvider.claude.uncachedInputTokens, 30);
+    assert.equal(report.totalsByProvider.claude.cachedInputTokens, 100);
+    assert.equal(report.totalsByProvider.claude.outputTokens, 12);
+    const revRole = report.roleBreakdown.find((r) => r.provider === "claude" && r.role === "worker:dev-reviewer");
+    assert.ok(revRole);
+    assert.equal(revRole.turns, 2);
+    assert.equal(revRole.inputTokens, 130);
+    assert.equal(report.hygiene.claudeSyntheticErrorCount, 2);
+    assert.equal(report.hygiene.claudeSubscriptionErrorCount, 1);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});

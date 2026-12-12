@@ -471,7 +471,9 @@ export function parseAntigravitySessionDir(sessionDir, options = {}) {
     const stepKey =
       obj?.step_index !== undefined ? `${obj.step_index}:${obj.type || ""}` : `line:${lineIndex}`;
     const inTok = Math.max(0, Number(obj?.input_tokens) || 0);
-    const cacheTok = Math.max(0, Number(obj?.cache_read_tokens) || 0);
+    const hasExplicitCacheRead =
+      typeof obj?.cache_read_tokens === "number" && Number.isFinite(obj.cache_read_tokens);
+    const cacheTok = hasExplicitCacheRead ? Math.max(0, obj.cache_read_tokens) : 0;
     const outTok = Math.max(0, Number(obj?.output_tokens) || 0);
 
     if ((inTok > 0 || cacheTok > 0 || outTok > 0) && !seenSteps.has(stepKey)) {
@@ -490,7 +492,7 @@ export function parseAntigravitySessionDir(sessionDir, options = {}) {
       if (knownModel) {
         if (lastKnownModel !== null && knownModel !== lastKnownModel) {
           modelSwitchCount += 1;
-          if (cacheTok === 0) {
+          if (hasExplicitCacheRead && cacheTok === 0) {
             modelSwitchZeroCacheCount += 1;
             modelSwitchUncachedTokens += inTok;
           }
@@ -748,8 +750,6 @@ export function parseClaudeSessionFile(filePath, options = {}) {
       const errText = extractClaudeTextForClassification(obj);
       const isSubErr = prev.subscription || CLAUDE_SUBSCRIPTION_ERROR_RE.test(errText);
       syntheticErrorsById.set(errKey, { subscription: isSubErr });
-      // 동일 ID가 이전에 정상 턴으로 기록된 경우 오류 턴으로 전환
-      normalTurnsById.delete(errKey);
       return;
     }
 
@@ -774,7 +774,6 @@ export function parseClaudeSessionFile(filePath, options = {}) {
       (typeof msg?.id === "string" && msg.id) ||
       (typeof obj?.uuid === "string" && obj.uuid) ||
       `line:${lineIndex}`;
-    if (syntheticErrorsById.has(msgKey)) return;
 
     const prev = normalTurnsById.get(msgKey);
     const knownModel = normalizeKnownModel(rawModel) || prev?.model || "unknown";
