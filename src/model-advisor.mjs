@@ -1,0 +1,3178 @@
+#!/usr/bin/env node
+/**
+ * OAuth 전용 AI 모델·요금제·할당량 수집 및 0-토큰 실시간 보정 추천 모듈 (`model-advisor.mjs`).
+ *
+ * 설계 불변식 (Orchestrator-Item #593 · 1단계 PR-A):
+ * 1. OAuth 구독형 모델만 대상으로 하며 API 종량제 공급자·모델과 독립 `gemini` CLI는 제외한다.
+ * 2. 무비밀·무PII 원칙: 원본 자격증명 파일(`.credentials.json`, `auth.json` 등)을 절대 열람하지 않고
+ *    이메일·조직 ID·토큰 패턴이 저장·출력되지 않도록 방어적 레닥션을 통과시킨다.
+ * 3. 의존성 경계: Node.js `>=20.0.0` 내장 모듈과 `./rsi-guard.mjs`(`readRegularFileNoFollow`, `sha256Hex`)만
+ *    import한다. `scripts/install.mjs`는 import하지 않는다.
+ * 4. 경로 감옥·원자적 쓰기: 모든 상태 파일(`profile.json`, `cooldowns.json`, `profile-summary.md`)은
+ *    `<home>/.local/state/gon-orca-bots/model-advisor/` 하위로 제한하며 심볼릭 링크·경로 탈출(`..`)·비정규 파일을
+ *    거부하고 디렉터리 `0700`·파일 `0600` 및 같은 폴더 atomic rename을 강제한다.
+ * 5. PR #26(Option A) 호환 가드: 기본 3P 상한 `claude-sonnet-5-5-high`, `min3pWeeklyFraction: 0.10`,
+ *    결제/인증 오류 시 3P 우회 차단(`blockOnSubscriptionError: true`), 동일 가문 폴백 서브모델 반전을 준수한다.
+ */
+
+import { spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import {
+  chmodSync,
+  closeSync,
+  constants as fsConstants,
+  fchmodSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  realpathSync,
+  renameSync,
+  unlinkSync,
+  writeSync,
+} from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+import { readRegularFileNoFollow, sha256Hex } from "./rsi-guard.mjs";
+
+/** 프로파일 저장 스키마 식별자 */
+export const PROFILE_SCHEMA = "model-advisor-profile/1";
+
+/** 쿨다운 저장 스키마 식별자 */
+export const COOLDOWNS_SCHEMA = "model-advisor-cooldowns/1";
+
+/** 추천 출력 스키마 식별자 */
+export const RECOMMENDATION_SCHEMA = "model-advisor-recommendation/1";
+
+/** 상태 요약 스키마 식별자 */
+const STATUS_SCHEMA = "model-advisor-status/1";
+
+/** 허용 쿨다운 사유 목록 */
+export const DEFAULT_COOLDOWN_REASONS = Object.freeze([
+  "usage_limit",
+  "billing_error",
+  "auth_error",
+  "manual",
+]);
+
+const VALID_PROVIDERS = new Set(["antigravity", "claude", "codex", "opencode"]);
+const VALID_POLICY_MODES = new Set(["enabled", "emergency_only", "disabled"]);
+const VALID_TASKS = new Set(["pr_review", "decision_panel", "design_consult"]);
+const VALID_RISKS = new Set(["standard", "high"]);
+const VALID_COOLDOWN_REASON_SET = new Set(DEFAULT_COOLDOWN_REASONS);
+
+/** 상태 디렉터리 감옥 세그먼트 */
+const STATE_JAIL_SEGMENTS = Object.freeze([".local", "state", "gon-orca-bots", "model-advisor"]);
+
+/** 상태 감옥 내 쓰기 허용 파일 화이트리스트 */
+const ALLOWED_STATE_FILES = new Set(["profile.json", "cooldowns.json", "profile-summary.md"]);
+
+/** 최대 읽기 크기 제한 (상태 파일 2 MiB, Codex 세션 JSONL 8 MiB) */
+const MAX_STATE_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_CODEX_SESSION_BYTES = 8 * 1024 * 1024;
+const MAX_CODEX_SESSION_SCAN_FILES = 15;
+
+/** 타임존 오프셋(`Z` 또는 `±HH:MM`) 필수 ISO-8601 검증 정규식 */
+const STRICT_ISO_TZ_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(Z|([+-])(\d{2}):(\d{2}))$/;
+
+/** 외부 CLI 화이트리스트 (고정 인자만 실행, 계정 전환 및 독립 gemini CLI 제외) */
+const ALLOWED_CLI_PROBES = Object.freeze({
+  "agy:models": Object.freeze({ cmd: "agy", args: Object.freeze(["models"]), timeoutMs: 15000 }),
+  "agy:usage": Object.freeze({
+    cmd: "agy",
+    args: Object.freeze(["usage", "--json"]),
+    timeoutMs: 15000,
+  }),
+  "orca:account:list": Object.freeze({
+    cmd: "orca",
+    args: Object.freeze(["account", "list"]),
+    timeoutMs: 10000,
+  }),
+  "claude:auth:status": Object.freeze({
+    cmd: "claude",
+    args: Object.freeze(["auth", "status"]),
+    timeoutMs: 10000,
+  }),
+  "codex:login:status": Object.freeze({
+    cmd: "codex",
+    args: Object.freeze(["login", "status"]),
+    timeoutMs: 10000,
+  }),
+  "opencode:auth:list": Object.freeze({
+    cmd: "opencode",
+    args: Object.freeze(["auth", "list"]),
+    timeoutMs: 15000,
+  }),
+  "opencode:models": Object.freeze({
+    cmd: "opencode",
+    args: Object.freeze(["models"]),
+    timeoutMs: 20000,
+  }),
+});
+
+/** 민감 키 이름 차단 목록 (대소문자 무시 부분 일치용 소문자 Set) */
+const FORBIDDEN_SECRET_KEYS = new Set([
+  "email",
+  "orgid",
+  "orgname",
+  "storedloginorganizationuuid",
+  "accesstoken",
+  "refreshtoken",
+  "idtoken",
+  "apikey",
+  "secret",
+  "password",
+  "passwd",
+  "token",
+  "credentials",
+  "authtoken",
+  "sessiontoken",
+  "privatekey",
+  "uuid",
+]);
+
+/** 보안 위반 에러 코드 (데이터 손상 폴백 시에도 절대 삼키지 않고 전파) */
+const SECURITY_ERROR_CODES = new Set([
+  "INVALID_HOME_PATH",
+  "INVALID_STATE_DIR",
+  "PATH_TRAVERSAL_FORBIDDEN",
+  "OUTSIDE_STATE_JAIL",
+  "SYMLINK_FORBIDDEN",
+  "NON_REGULAR_FILE",
+  "NOT_A_DIRECTORY",
+  "HOME_UNAVAILABLE",
+  "INVALID_STATE_FILENAME",
+  "COMMAND_NOT_ALLOWED",
+]);
+
+/**
+ * 객체를 재귀적으로 동결한다.
+ * @template T
+ * @param {T} value
+ * @returns {T}
+ */
+function deepFreeze(value) {
+  if (!value || typeof value !== "object") return value;
+  if (!Object.isFrozen(value)) {
+    Object.freeze(value);
+  }
+  for (const key of Object.getOwnPropertyNames(value)) {
+    const child = /** @type {Record<string, unknown>} */ (value)[key];
+    if (child && typeof child === "object" && !Object.isFrozen(child)) {
+      deepFreeze(child);
+    }
+  }
+  return value;
+}
+
+/** 기본 정책 기준선 (Option A 호환 가드 포함) */
+export const DEFAULT_ADVISOR_POLICY = deepFreeze({
+  providers: {
+    antigravity: "enabled",
+    claude: "enabled",
+    codex: "disabled",
+    opencode: "disabled",
+  },
+  guardrails: {
+    allow3pOpus: false,
+    max3pModel: "claude-sonnet-5-5-high",
+    min3pWeeklyFraction: 0.1,
+    blockOnSubscriptionError: true,
+  },
+  staleProfileDays: 7,
+});
+
+/**
+ * 로케일에 비의존적인 코드포인트 문자열 비교기.
+ * @param {string | null | undefined} a
+ * @param {string | null | undefined} b
+ * @returns {number}
+ */
+function cmpStr(a, b) {
+  const sa = String(a ?? "");
+  const sb = String(b ?? "");
+  return sa < sb ? -1 : sa > sb ? 1 : 0;
+}
+
+/**
+ * 구조화된 에러 객체를 생성한다.
+ * @param {string} code
+ * @param {string} message
+ * @returns {Error & { code: string }}
+ */
+function makeError(code, message) {
+  const err = /** @type {Error & { code: string }} */ (new Error(message));
+  err.code = code;
+  return err;
+}
+
+/**
+ * 숫자 값을 `[0, 1]` 범위의 소수점 4자리로 정규화한다.
+ * @param {unknown} raw
+ * @returns {number | null}
+ */
+function clampFraction(raw) {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return null;
+  const clamped = Math.max(0, Math.min(1, num));
+  return Math.round(clamped * 10000) / 10000;
+}
+
+/** ANSI 터미널 제어/색상 이스케이프 시퀀스 제거용 정규식 */
+const ANSI_ESCAPE_RE =
+  /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
+
+/**
+ * ANSI 제어/색상 이스케이프 시퀀스를 제거한다.
+ * @param {unknown} input
+ * @returns {string}
+ */
+function stripAnsi(input) {
+  return String(input ?? "").replace(ANSI_ESCAPE_RE, "");
+}
+
+/**
+ * 텍스트에 포함된 토큰·JWT·이메일 패턴을 방어적으로 레닥션한다.
+ * @param {unknown} input
+ * @returns {string}
+ */
+function redactText(input) {
+  if (input === null || input === undefined) return "";
+  return String(input)
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [REDACTED]")
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\b/g, "[REDACTED_JWT]")
+    .replace(/\b(?:sk|sk-ant|sk-proj)-[A-Za-z0-9_-]{8,}\b/g, "[REDACTED_KEY]")
+    .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{10,}\b/g, "[REDACTED_TOKEN]")
+    .replace(/\bgithub_pat_[A-Za-z0-9_]{10,}\b/g, "[REDACTED_TOKEN]")
+    .replace(/\bAIza[0-9A-Za-z_-]{10,}\b/g, "[REDACTED_API_KEY]")
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "[REDACTED_EMAIL]");
+}
+
+/**
+ * 객체 트리를 순회하며 민감 키를 폐기하고 문자열 값을 레닥션한다.
+ * @template T
+ * @param {T} node
+ * @returns {T}
+ */
+function redactDeep(node) {
+  if (node === null || node === undefined) return node;
+  if (typeof node === "string") {
+    return /** @type {T} */ (redactText(node));
+  }
+  if (typeof node !== "object") return node;
+  if (Array.isArray(node)) {
+    return /** @type {T} */ (node.map((item) => redactDeep(item)));
+  }
+  /** @type {Record<string, unknown>} */
+  const out = {};
+  for (const [k, v] of Object.entries(node)) {
+    if (FORBIDDEN_SECRET_KEYS.has(k.toLowerCase())) {
+      continue;
+    }
+    out[k] = redactDeep(v);
+  }
+  return /** @type {T} */ (out);
+}
+
+/**
+ * 타임존 오프셋(`Z` 또는 `±HH:MM`)이 포함된 ISO-8601 시각을 엄격 검증한다.
+ * @param {string} raw
+ * @param {string} [flagName]
+ * @returns {{ iso: string, ms: number }}
+ */
+function parseStrictIsoWithTz(raw, flagName = "--as-of") {
+  if (typeof raw !== "string" || !raw.trim()) {
+    throw makeError(
+      "INVALID_ISO_TIMESTAMP",
+      `${flagName} 인자는 타임존 오프셋(Z 또는 ±HH:MM)이 포함된 ISO-8601 문자열이어야 합니다.`
+    );
+  }
+  const s = raw.trim();
+  const m = STRICT_ISO_TZ_RE.exec(s);
+  if (!m) {
+    throw makeError(
+      "INVALID_ISO_TIMESTAMP",
+      `${flagName} 형식이 올바르지 않습니다(Z 또는 ±HH:MM 필수).`
+    );
+  }
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = m[6] ? Number(m[6]) : 0;
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+    throw makeError("INVALID_ISO_TIMESTAMP", `${flagName} 날짜/시각 범위가 올바르지 않습니다.`);
+  }
+  if (m[8] !== "Z") {
+    const tzH = Number(m[10]);
+    const tzM = Number(m[11]);
+    if (tzH > 23 || tzM > 59) {
+      throw makeError("INVALID_ISO_TIMESTAMP", `${flagName} 타임존 오프셋 범위가 올바르지 않습니다.`);
+    }
+  }
+  const checkUtc = new Date(Date.UTC(year, month - 1, day));
+  if (
+    checkUtc.getUTCFullYear() !== year ||
+    checkUtc.getUTCMonth() !== month - 1 ||
+    checkUtc.getUTCDate() !== day
+  ) {
+    throw makeError("INVALID_ISO_TIMESTAMP", `${flagName} 달력 날짜가 존재하지 않습니다.`);
+  }
+  const ms = Date.parse(s);
+  if (!Number.isFinite(ms)) {
+    throw makeError("INVALID_ISO_TIMESTAMP", `${flagName} 파싱에 실패했습니다.`);
+  }
+  return { iso: s, ms };
+}
+
+/**
+ * 선택 ISO 시각 문자열을 안전하게 정규화한다(잘못된 값이면 null).
+ * @param {unknown} raw
+ * @returns {string | null}
+ */
+function sanitizeIsoOrNull(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  const ms = Date.parse(raw.trim());
+  if (!Number.isFinite(ms)) return null;
+  return new Date(ms).toISOString();
+}
+
+/**
+ * 기준 홈 디렉터리를 검증하고 realpath로 해석한다.
+ * @param {string | { home?: string, homeDir?: string, stateDir?: string }} [options]
+ * @returns {{ homeRaw: string, homeReal: string, jailRoot: string }}
+ */
+function resolveHomeAndJailRoot(options = {}) {
+  const opts = typeof options === "string" ? { home: options } : options || {};
+  const rawHome =
+    opts.home ?? opts.homeDir ?? process.env.GON_ORCA_BOTS_HOME ?? os.homedir();
+  if (typeof rawHome !== "string" || !rawHome.trim() || rawHome.includes("\0")) {
+    throw makeError("INVALID_HOME_PATH", "홈 디렉터리 경로가 비어 있거나 잘못되었습니다.");
+  }
+  if (rawHome.split(/[\\/]+/).includes("..")) {
+    throw makeError("PATH_TRAVERSAL_FORBIDDEN", "홈 경로에 상위 디렉터리 이동('..')은 허용되지 않습니다.");
+  }
+  const homeAbs = path.resolve(rawHome);
+  let homeReal;
+  try {
+    const st = lstatSync(homeAbs);
+    if (st.isSymbolicLink()) {
+      throw makeError("SYMLINK_FORBIDDEN", "홈 디렉터리 경로가 심볼릭 링크이므로 거부되었습니다.");
+    }
+    if (!st.isDirectory()) {
+      throw makeError("NOT_A_DIRECTORY", "홈 디렉터리 경로가 디렉터리가 아닙니다.");
+    }
+    homeReal = realpathSync(homeAbs);
+  } catch (err) {
+    if (err && typeof err === "object" && "code" in err && SECURITY_ERROR_CODES.has(String(err.code))) {
+      throw err;
+    }
+    throw makeError("HOME_UNAVAILABLE", "기준 홈 디렉터리가 존재하지 않거나 접근할 수 없습니다.");
+  }
+  const jailRoot = path.join(homeReal, ...STATE_JAIL_SEGMENTS);
+  return { homeRaw: rawHome, homeReal, jailRoot };
+}
+
+/**
+ * 상태 디렉터리 경로(`<home>/.local/state/gon-orca-bots/model-advisor`)를
+ * 경로 탈출·심볼릭 링크 없이 검증하여 반환한다.
+ *
+ * @param {string | { home?: string, homeDir?: string, stateDir?: string }} [options]
+ * @returns {string}
+ */
+export function resolveStateDir(options = {}) {
+  const opts = typeof options === "string" ? { home: options } : options || {};
+  const { homeReal, jailRoot } = resolveHomeAndJailRoot(opts);
+
+  let targetDir = jailRoot;
+  let extraSegments = [];
+  if (opts.stateDir !== undefined && opts.stateDir !== null) {
+    if (typeof opts.stateDir !== "string" || !opts.stateDir.trim() || opts.stateDir.includes("\0")) {
+      throw makeError("INVALID_STATE_DIR", "stateDir 경로가 비어 있거나 잘못되었습니다.");
+    }
+    if (opts.stateDir.split(/[\\/]+/).includes("..")) {
+      throw makeError("PATH_TRAVERSAL_FORBIDDEN", "stateDir 경로에 상위 이동('..')은 허용되지 않습니다.");
+    }
+    const homeAbs = path.resolve(
+      opts.home ?? opts.homeDir ?? process.env.GON_ORCA_BOTS_HOME ?? os.homedir()
+    );
+    const absState = path.resolve(opts.stateDir);
+    let mapped = absState;
+    if (absState === homeAbs || absState.startsWith(`${homeAbs}${path.sep}`)) {
+      mapped = path.join(homeReal, path.relative(homeAbs, absState));
+    }
+    const rel = path.relative(jailRoot, mapped);
+    if (rel.startsWith("..") || path.isAbsolute(rel)) {
+      throw makeError("OUTSIDE_STATE_JAIL", "상태 디렉터리가 허용된 감옥 경계를 벗어났습니다.");
+    }
+    targetDir = mapped;
+    extraSegments = rel ? rel.split(path.sep).filter(Boolean) : [];
+  }
+
+  // 홈 루트부터 상태 감옥 구성 요소까지 존재하는 모든 세그먼트에 심볼릭 링크·비디렉터리 거부
+  const segments = [...STATE_JAIL_SEGMENTS, ...extraSegments];
+  let cur = homeReal;
+  for (const seg of segments) {
+    cur = path.join(cur, seg);
+    let st;
+    try {
+      st = lstatSync(cur);
+    } catch (err) {
+      if (err && typeof err === "object" && "code" in err && err.code === "ENOENT") {
+        break;
+      }
+      throw makeError("STAT_ERROR", "상태 디렉터리 경로 상태를 확인할 수 없습니다.");
+    }
+    if (st.isSymbolicLink()) {
+      throw makeError("SYMLINK_FORBIDDEN", "상태 디렉터리 경로에 심볼릭 링크가 포함되어 거부되었습니다.");
+    }
+    if (!st.isDirectory()) {
+      throw makeError("NOT_A_DIRECTORY", "상태 디렉터리 경로 구성 요소가 디렉터리가 아닙니다.");
+    }
+  }
+
+  return targetDir;
+}
+
+/**
+ * 상태 디렉터리를 심볼릭 링크 없이 생성하고 말단 폴더를 `0700` 권한으로 강제한다.
+ * @param {{ home?: string, homeDir?: string, stateDir?: string }} [options]
+ * @returns {string}
+ */
+function ensureStateDir0700(options = {}) {
+  const { homeReal, jailRoot } = resolveHomeAndJailRoot(options);
+  const targetDir = resolveStateDir(options);
+  const relFromHome = path.relative(homeReal, targetDir);
+  const segments = relFromHome.split(path.sep).filter(Boolean);
+  const jailDepth = STATE_JAIL_SEGMENTS.length - 1;
+
+  let cur = homeReal;
+  for (let i = 0; i < segments.length; i += 1) {
+    cur = path.join(cur, segments[i]);
+    const isPrivateDir = i >= jailDepth || cur === jailRoot || cur.startsWith(`${jailRoot}${path.sep}`);
+    let st = null;
+    try {
+      st = lstatSync(cur);
+    } catch (err) {
+      if (err && typeof err === "object" && "code" in err && err.code === "ENOENT") {
+        mkdirSync(cur, { mode: isPrivateDir ? 0o700 : 0o755 });
+        if (isPrivateDir) chmodSync(cur, 0o700);
+        continue;
+      }
+      throw makeError("MKDIR_ERROR", "상태 디렉터리 생성에 실패했습니다.");
+    }
+    if (st.isSymbolicLink()) {
+      throw makeError("SYMLINK_FORBIDDEN", "상태 디렉터리 경로에 심볼릭 링크가 감지되었습니다.");
+    }
+    if (!st.isDirectory()) {
+      throw makeError("NOT_A_DIRECTORY", "상태 디렉터리 위치에 디렉터리가 아닌 항목이 존재합니다.");
+    }
+    if (isPrivateDir) {
+      chmodSync(cur, 0o700);
+    }
+  }
+
+  return targetDir;
+}
+
+/**
+ * 버퍼 전체를 디스크에 기록한다(부분 쓰기 방지).
+ * @param {number} fd
+ * @param {Buffer} buf
+ */
+function writeAllSync(fd, buf) {
+  let offset = 0;
+  while (offset < buf.length) {
+    const written = writeSync(fd, buf, offset, buf.length - offset, offset);
+    if (!Number.isInteger(written) || written <= 0) {
+      throw makeError("SHORT_WRITE", "파일 기록 중 부분 쓰기가 발생했습니다.");
+    }
+    offset += written;
+  }
+}
+
+/**
+ * 허용된 상태 파일을 `0600` 권한으로 같은 폴더 임시 파일 + atomic rename 방식으로 저장한다.
+ * @param {string} fileName
+ * @param {string | Buffer} content
+ * @param {{ home?: string, homeDir?: string, stateDir?: string }} [options]
+ * @returns {string}
+ */
+function atomicWriteStateFile0600(fileName, content, options = {}) {
+  if (!ALLOWED_STATE_FILES.has(fileName)) {
+    throw makeError("INVALID_STATE_FILENAME", `허용되지 않은 상태 파일 이름입니다: ${fileName}`);
+  }
+  const stateDir = ensureStateDir0700(options);
+  const targetPath = path.join(stateDir, fileName);
+
+  let st = null;
+  try {
+    st = lstatSync(targetPath);
+  } catch (err) {
+    if (!err || typeof err !== "object" || !("code" in err) || err.code !== "ENOENT") {
+      throw makeError("STAT_ERROR", "대상 상태 파일 상태를 확인할 수 없습니다.");
+    }
+  }
+  if (st) {
+    if (st.isSymbolicLink()) {
+      throw makeError("SYMLINK_FORBIDDEN", "대상 상태 파일이 심볼릭 링크이므로 거부되었습니다.");
+    }
+    if (!st.isFile()) {
+      throw makeError("NON_REGULAR_FILE", "대상 상태 파일이 일반 정규 파일이 아닙니다.");
+    }
+  }
+
+  const tmpName = `.${fileName}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
+  const tmpPath = path.join(stateDir, tmpName);
+  const flags =
+    fsConstants.O_WRONLY |
+    fsConstants.O_CREAT |
+    fsConstants.O_EXCL |
+    (fsConstants.O_NOFOLLOW || 0);
+  const buf = Buffer.isBuffer(content) ? content : Buffer.from(String(content), "utf8");
+
+  let created = false;
+  try {
+    const fd = openSync(tmpPath, flags, 0o600);
+    created = true;
+    try {
+      writeAllSync(fd, buf);
+      fchmodSync(fd, 0o600);
+    } finally {
+      closeSync(fd);
+    }
+    chmodSync(tmpPath, 0o600);
+    renameSync(tmpPath, targetPath);
+    chmodSync(targetPath, 0o600);
+    created = false;
+  } finally {
+    if (created) {
+      try {
+        unlinkSync(tmpPath);
+      } catch {
+        // 임시 파일 정리 실패 무시
+      }
+    }
+  }
+
+  return targetPath;
+}
+
+/**
+ * 상태 디렉터리 내 허용 파일을 심볼릭 링크 없이 안전하게 읽는다.
+ * @param {string} fileName
+ * @param {{ home?: string, homeDir?: string, stateDir?: string }} [options]
+ * @returns {{ exists: boolean, path: string, text: string | null }}
+ */
+function readStateFileNoFollow(fileName, options = {}) {
+  if (!ALLOWED_STATE_FILES.has(fileName)) {
+    throw makeError("INVALID_STATE_FILENAME", `허용되지 않은 상태 파일 이름입니다: ${fileName}`);
+  }
+  const stateDir = resolveStateDir(options);
+  const targetPath = path.join(stateDir, fileName);
+
+  let st;
+  try {
+    st = lstatSync(targetPath);
+  } catch (err) {
+    if (err && typeof err === "object" && "code" in err && err.code === "ENOENT") {
+      return { exists: false, path: targetPath, text: null };
+    }
+    throw makeError("STAT_ERROR", "상태 파일 상태를 확인할 수 없습니다.");
+  }
+  if (st.isSymbolicLink()) {
+    throw makeError("SYMLINK_FORBIDDEN", "상태 파일이 심볼릭 링크이므로 거부되었습니다.");
+  }
+  if (!st.isFile()) {
+    throw makeError("NON_REGULAR_FILE", "상태 파일이 일반 정규 파일이 아닙니다.");
+  }
+  if (st.size > MAX_STATE_FILE_BYTES) {
+    throw makeError("FILE_TOO_LARGE", "상태 파일 크기가 허용 상한을 초과했습니다.");
+  }
+  const { buffer } = readRegularFileNoFollow(targetPath);
+  return { exists: true, path: targetPath, text: buffer.toString("utf8") };
+}
+
+/**
+ * 홈 디렉터리 하위의 안전한 일반 파일(심볼릭 링크 금지)을 읽는다.
+ * @param {string} homeReal
+ * @param {string[]} relSegments
+ * @param {number} maxBytes
+ * @returns {{ ok: boolean, exists: boolean, text: string | null, reason: string | null }}
+ */
+function safeReadHomeRelativeFile(homeReal, relSegments, maxBytes) {
+  let cur = homeReal;
+  for (let i = 0; i < relSegments.length; i += 1) {
+    const seg = relSegments[i];
+    if (!seg || seg === "." || seg === ".." || seg.includes("/") || seg.includes("\\")) {
+      return { ok: false, exists: false, text: null, reason: "PATH_TRAVERSAL_FORBIDDEN" };
+    }
+    cur = path.join(cur, seg);
+    let st;
+    try {
+      st = lstatSync(cur);
+    } catch (err) {
+      if (err && typeof err === "object" && "code" in err && err.code === "ENOENT") {
+        return { ok: false, exists: false, text: null, reason: "NOT_FOUND" };
+      }
+      return { ok: false, exists: false, text: null, reason: "STAT_ERROR" };
+    }
+    if (st.isSymbolicLink()) {
+      return { ok: false, exists: true, text: null, reason: "SYMLINK_FORBIDDEN" };
+    }
+    const isLast = i === relSegments.length - 1;
+    if (!isLast && !st.isDirectory()) {
+      return { ok: false, exists: true, text: null, reason: "NOT_A_DIRECTORY" };
+    }
+    if (isLast) {
+      if (!st.isFile()) {
+        return { ok: false, exists: true, text: null, reason: "NON_REGULAR_FILE" };
+      }
+      if (st.size > maxBytes) {
+        return { ok: false, exists: true, text: null, reason: "FILE_TOO_LARGE" };
+      }
+    }
+  }
+  const { buffer } = readRegularFileNoFollow(cur);
+  return { ok: true, exists: true, text: buffer.toString("utf8"), reason: null };
+}
+
+/**
+ * 화이트리스트에 등록된 외부 CLI 명령만 실행한다(`shell: false`).
+ * @param {keyof typeof ALLOWED_CLI_PROBES} probeKey
+ * @param {Function | null | undefined} customRunner
+ * @returns {{ ok: boolean, status: number | null, stdout: string, stderr: string, errorCode: string | null, errorMessage: string | null }}
+ */
+function runWhitelistedProbe(probeKey, customRunner) {
+  const spec = ALLOWED_CLI_PROBES[probeKey];
+  if (!spec) {
+    throw makeError("COMMAND_NOT_ALLOWED", `허용되지 않은 외부 명령 프로브입니다: ${String(probeKey)}`);
+  }
+  const args = [...spec.args];
+  if (typeof customRunner === "function") {
+    const res = customRunner(spec.cmd, args, { timeoutMs: spec.timeoutMs, shell: false });
+    if (!res || typeof res !== "object") {
+      return {
+        ok: false,
+        status: null,
+        stdout: "",
+        stderr: "",
+        errorCode: "EMPTY_RUNNER_RESULT",
+        errorMessage: "runner가 유효한 결과를 반환하지 않았습니다.",
+      };
+    }
+    const status = res.status !== undefined ? res.status : res.ok === false ? 1 : 0;
+    const ok = res.ok !== undefined ? Boolean(res.ok) : status === 0 && !res.errorCode;
+    return {
+      ok,
+      status,
+      stdout: stripAnsi(res.stdout),
+      stderr: stripAnsi(res.stderr),
+      errorCode: res.errorCode ? String(res.errorCode) : null,
+      errorMessage: res.errorMessage ? redactText(res.errorMessage) : null,
+    };
+  }
+
+  const execRes = spawnSync(spec.cmd, args, {
+    shell: false,
+    encoding: "utf8",
+    timeout: spec.timeoutMs,
+    maxBuffer: 4 * 1024 * 1024,
+  });
+  const errorCode =
+    execRes.error && typeof execRes.error === "object" && "code" in execRes.error
+      ? String(execRes.error.code)
+      : execRes.error
+        ? "SPAWN_ERROR"
+        : null;
+  const ok = !execRes.error && execRes.status === 0;
+  return {
+    ok,
+    status: execRes.status,
+    stdout: stripAnsi(execRes.stdout),
+    stderr: stripAnsi(execRes.stderr),
+    errorCode,
+    errorMessage: execRes.error ? redactText(execRes.error.message || String(execRes.error)) : null,
+  };
+}
+
+/**
+ * 기본 정책과 가드레일 객체를 안전하게 정규화·병합한다.
+ * @param {any} existingProfile
+ * @returns {{ policies: Record<string, string>, manualPlanOverrides: Record<string, string>, guardrails: { allow3pOpus: boolean, max3pModel: string, min3pWeeklyFraction: number, blockOnSubscriptionError: boolean } }}
+ */
+function normalizePolicyConfig(existingProfile) {
+  const policies = { ...DEFAULT_ADVISOR_POLICY.providers };
+  const rawPolicies = existingProfile?.policies;
+  if (rawPolicies && typeof rawPolicies === "object" && !Array.isArray(rawPolicies)) {
+    for (const p of VALID_PROVIDERS) {
+      if (VALID_POLICY_MODES.has(rawPolicies[p])) {
+        policies[p] = rawPolicies[p];
+      }
+    }
+  }
+
+  /** @type {Record<string, string>} */
+  const manualPlanOverrides = {};
+  const rawOverrides = existingProfile?.manualPlanOverrides;
+  if (rawOverrides && typeof rawOverrides === "object" && !Array.isArray(rawOverrides)) {
+    for (const p of VALID_PROVIDERS) {
+      if (typeof rawOverrides[p] === "string" && rawOverrides[p].trim()) {
+        manualPlanOverrides[p] = redactText(rawOverrides[p].trim());
+      }
+    }
+  }
+
+  const rawGuardrails = existingProfile?.guardrails;
+  const minFrac = Number(rawGuardrails?.min3pWeeklyFraction);
+  const guardrails = {
+    allow3pOpus:
+      typeof rawGuardrails?.allow3pOpus === "boolean"
+        ? rawGuardrails.allow3pOpus
+        : DEFAULT_ADVISOR_POLICY.guardrails.allow3pOpus,
+    max3pModel:
+      typeof rawGuardrails?.max3pModel === "string" && rawGuardrails.max3pModel.trim()
+        ? rawGuardrails.max3pModel.trim()
+        : DEFAULT_ADVISOR_POLICY.guardrails.max3pModel,
+    min3pWeeklyFraction:
+      Number.isFinite(minFrac) && minFrac >= 0 && minFrac <= 1
+        ? minFrac
+        : DEFAULT_ADVISOR_POLICY.guardrails.min3pWeeklyFraction,
+    blockOnSubscriptionError:
+      typeof rawGuardrails?.blockOnSubscriptionError === "boolean"
+        ? rawGuardrails.blockOnSubscriptionError
+        : DEFAULT_ADVISOR_POLICY.guardrails.blockOnSubscriptionError,
+  };
+  if (!guardrails.allow3pOpus) {
+    guardrails.max3pModel = DEFAULT_ADVISOR_POLICY.guardrails.max3pModel;
+  }
+
+  return { policies, manualPlanOverrides, guardrails };
+}
+
+/**
+ * 저장된 프로파일(`profile.json`)을 안전하게 읽고 스키마를 검증한다.
+ * 파일 누락이나 JSON/스키마 손상 시 예외 대신 구조화된 폴백 상태를 반환하며,
+ * 심볼릭 링크·경로 탈출 등 보안 위반은 즉시 예외를 전파한다.
+ *
+ * @param {string | { home?: string, homeDir?: string, stateDir?: string }} [options]
+ * @returns {{ ok: boolean, exists: boolean, reason: string | null, profile: any }}
+ */
+export function loadProfileSafe(options = {}) {
+  const res = readStateFileNoFollow("profile.json", options);
+  if (!res.exists) {
+    return { ok: false, exists: false, reason: "PROFILE_NOT_FOUND", profile: null };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(String(res.text));
+  } catch {
+    return { ok: false, exists: true, reason: "PROFILE_CORRUPTED_JSON", profile: null };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { ok: false, exists: true, reason: "PROFILE_INVALID_TYPE", profile: null };
+  }
+  if (parsed.schema !== PROFILE_SCHEMA) {
+    return { ok: false, exists: true, reason: "PROFILE_SCHEMA_MISMATCH", profile: null };
+  }
+  if (!parsed.providers || typeof parsed.providers !== "object" || Array.isArray(parsed.providers)) {
+    return { ok: false, exists: true, reason: "PROFILE_MISSING_PROVIDERS", profile: null };
+  }
+  return { ok: true, exists: true, reason: null, profile: parsed };
+}
+
+/**
+ * 저장된 쿨다운 파일(`cooldowns.json`)을 안전하게 읽는다.
+ * @param {{ home?: string, homeDir?: string, stateDir?: string }} [options]
+ * @returns {{ ok: boolean, exists: boolean, warning: string | null, entries: Array<{ provider: string, reason: string, until: string, setAt: string, note: string | null }> }}
+ */
+function loadCooldownsSafe(options = {}) {
+  const res = readStateFileNoFollow("cooldowns.json", options);
+  if (!res.exists) {
+    return { ok: true, exists: false, warning: null, entries: [] };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(String(res.text));
+  } catch {
+    return {
+      ok: false,
+      exists: true,
+      warning: "cooldowns.json JSON 파싱 실패로 쿨다운 기록을 건너뛰었습니다.",
+      entries: [],
+    };
+  }
+  if (!parsed || typeof parsed !== "object" || parsed.schema !== COOLDOWNS_SCHEMA || !Array.isArray(parsed.entries)) {
+    return {
+      ok: false,
+      exists: true,
+      warning: "cooldowns.json 스키마 불일치로 쿨다운 기록을 건너뛰었습니다.",
+      entries: [],
+    };
+  }
+  const entries = [];
+  for (const item of parsed.entries) {
+    if (!item || typeof item !== "object") continue;
+    const provider = String(item.provider ?? "");
+    const reason = String(item.reason ?? "manual");
+    const until = typeof item.until === "string" ? item.until : "";
+    const untilMs = Date.parse(until);
+    if (!VALID_PROVIDERS.has(provider) || !Number.isFinite(untilMs)) continue;
+    entries.push({
+      provider,
+      reason: VALID_COOLDOWN_REASON_SET.has(reason) ? reason : "manual",
+      until,
+      setAt: sanitizeIsoOrNull(item.setAt) || new Date(0).toISOString(),
+      note: typeof item.note === "string" && item.note.trim() ? redactText(item.note.trim()) : null,
+    });
+  }
+  return { ok: true, exists: true, warning: null, entries };
+}
+
+/**
+ * `agy models` 출력을 가문별로 분류 파싱한다.
+ * @param {string} stdout
+ */
+function parseAgyModels(stdout) {
+  /** @type {Array<{ id: string, displayName: string, family: string, quotaGroup: string, is3p: boolean }>} */
+  const models = [];
+  const seen = new Set();
+  for (const rawLine of String(stdout ?? "").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || /^fetching\b/i.test(line)) continue;
+    let id = "";
+    let displayName = "";
+    if (line.includes("\t")) {
+      const idx = line.indexOf("\t");
+      id = line.slice(0, idx).trim();
+      displayName = line.slice(idx + 1).trim();
+    } else {
+      const m = /^([a-z0-9._-]+)\s{2,}(.+)$/i.exec(line);
+      if (m) {
+        id = m[1].trim();
+        displayName = m[2].trim();
+      } else if (/^[a-z0-9._-]+$/i.test(line)) {
+        id = line;
+        displayName = line;
+      }
+    }
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const lower = id.toLowerCase();
+    let family = "unknown";
+    let quotaGroup = "3p";
+    let is3p = true;
+    if (lower.startsWith("gemini") || lower.includes("orchestrator")) {
+      family = "google";
+      quotaGroup = "gemini";
+      is3p = false;
+    } else if (lower.startsWith("claude")) {
+      family = "anthropic";
+      quotaGroup = "3p";
+      is3p = true;
+    } else if (lower.startsWith("gpt")) {
+      family = "openai";
+      quotaGroup = "3p";
+      is3p = true;
+    }
+    models.push({
+      id,
+      displayName: redactText(displayName || id),
+      family,
+      quotaGroup,
+      is3p,
+    });
+  }
+  const catalogByFamily = {
+    google: models.filter((m) => m.family === "google").map((m) => m.id),
+    anthropic: models.filter((m) => m.family === "anthropic").map((m) => m.id),
+    openai: models.filter((m) => m.family === "openai").map((m) => m.id),
+  };
+  return { models, catalogByFamily };
+}
+
+/**
+ * `agy usage --json` 출력에서 4대 버킷(`gemini-weekly`, `gemini-5h`, `3p-weekly`, `3p-5h`)을 파싱한다.
+ * @param {string} stdout
+ */
+function parseAgyUsageJson(stdout) {
+  let parsed;
+  try {
+    parsed = JSON.parse(String(stdout ?? ""));
+  } catch {
+    return { ok: false, buckets: null, warning: "agy usage --json JSON 파싱 실패" };
+  }
+  const groups =
+    parsed?.command?.data?.groups ??
+    parsed?.data?.groups ??
+    parsed?.groups ??
+    null;
+  if (!Array.isArray(groups)) {
+    return { ok: false, buckets: null, warning: "agy usage --json 응답에 groups 배열이 없습니다." };
+  }
+  /** @type {Record<string, { id: string, window: string | null, remainingFraction: number | null, resetTime: string | null, disabled: boolean }>} */
+  const buckets = {};
+  for (const grp of groups) {
+    if (!grp || !Array.isArray(grp.buckets)) continue;
+    for (const b of grp.buckets) {
+      if (!b || typeof b.id !== "string") continue;
+      const id = b.id.trim();
+      buckets[id] = {
+        id,
+        window: typeof b.window === "string" ? b.window : null,
+        remainingFraction: clampFraction(b.remaining_fraction ?? b.remainingFraction),
+        resetTime: sanitizeIsoOrNull(b.reset_time ?? b.resetTime),
+        disabled: Boolean(b.disabled),
+      };
+    }
+  }
+  return { ok: true, buckets, warning: null };
+}
+
+/**
+ * `orca account list` 출력에서 Antigravity 관리 계정 수와 활성 계정 존재 여부만 비식별 추출한다.
+ * @param {string} stdout
+ */
+function parseOrcaAccountList(stdout) {
+  const lines = String(stdout ?? "").split(/\r?\n/);
+  let inAgySection = false;
+  let managedAccountCount = 0;
+  let hasActiveAccount = false;
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    const headerMatch = /^Managed Antigravity accounts\s*\((\d+)\)\s*:/i.exec(trimmed);
+    if (headerMatch) {
+      inAgySection = true;
+      managedAccountCount = Number(headerMatch[1]);
+      continue;
+    }
+    if (/^No managed Antigravity accounts/i.test(trimmed)) {
+      inAgySection = true;
+      managedAccountCount = 0;
+      continue;
+    }
+    if (inAgySection) {
+      if (!trimmed || /^(?:No managed|Managed )/i.test(trimmed)) {
+        if (/^(?:No managed|Managed )/i.test(trimmed)) {
+          inAgySection = false;
+        }
+        continue;
+      }
+      if (/\(active\)/i.test(trimmed)) {
+        hasActiveAccount = true;
+      }
+    }
+  }
+
+  return {
+    managedAccountCount,
+    hasActiveAccount,
+  };
+}
+
+/**
+ * `claude auth status` 출력에서 PII를 폐기하고 OAuth 적격 여부·요금제 등급만 추출한다.
+ * @param {string} stdout
+ * @param {number} asOfMs
+ */
+function parseClaudeAuthStatus(stdout, asOfMs) {
+  let parsed;
+  try {
+    parsed = JSON.parse(String(stdout ?? ""));
+  } catch {
+    return {
+      ok: false,
+      oauthEligible: false,
+      loggedIn: false,
+      authMethod: null,
+      detectedPlanTier: null,
+      loginExpiresAt: null,
+      expired: false,
+      warning: "claude auth status JSON 파싱 실패",
+    };
+  }
+  const loggedIn = parsed?.loggedIn === true;
+  const authMethod =
+    typeof parsed?.authMethod === "string" ? redactText(parsed.authMethod.trim()) : null;
+  const storedClaudeAiLogin = parsed?.storedClaudeAiLogin === true;
+  const loginExpiresAt = sanitizeIsoOrNull(parsed?.loginExpiresAt);
+  const expiresMs = loginExpiresAt ? Date.parse(loginExpiresAt) : NaN;
+  const expired = Number.isFinite(expiresMs) && expiresMs <= asOfMs;
+
+  const isApiKey = Boolean(authMethod && /api[_-]?key|console/i.test(authMethod));
+  const isOAuthMethod = Boolean(
+    (authMethod && (authMethod.toLowerCase() === "claude.ai" || authMethod.toLowerCase().includes("oauth"))) ||
+      storedClaudeAiLogin
+  );
+  const oauthEligible = loggedIn && isOAuthMethod && !isApiKey && !expired;
+
+  const rawTier =
+    typeof parsed?.planTier === "string" && parsed.planTier.trim()
+      ? parsed.planTier.trim()
+      : typeof parsed?.subscriptionType === "string" && parsed.subscriptionType.trim()
+        ? parsed.subscriptionType.trim()
+        : null;
+  const detectedPlanTier = rawTier ? redactText(rawTier.toLowerCase()) : null;
+
+  return {
+    ok: true,
+    oauthEligible,
+    loggedIn,
+    authMethod,
+    detectedPlanTier,
+    loginExpiresAt,
+    expired,
+    warning: expired ? "claude OAuth 로그인이 만료되었습니다." : null,
+  };
+}
+
+/**
+ * `<home>/.codex/config.toml`에서 허용된 비비밀 3개 키만 정규식 파싱한다.
+ * @param {string} tomlText
+ */
+function parseCodexConfigTomlSafe(tomlText) {
+  /** @type {{ model: string | null, modelReasoningEffort: string | null, modelContextWindow: number | null }} */
+  const out = {
+    model: null,
+    modelReasoningEffort: null,
+    modelContextWindow: null,
+  };
+  for (const rawLine of String(tomlText ?? "").split(/\r?\n/)) {
+    const noComment = rawLine.replace(/#.*$/, "").trim();
+    if (!noComment || noComment.startsWith("[")) continue;
+    const m = /^(model|model_reasoning_effort|model_context_window)\s*=\s*(.+)$/.exec(noComment);
+    if (!m) continue;
+    const key = m[1];
+    let val = m[2].trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1).trim();
+    }
+    if (key === "model" && val) {
+      out.model = redactText(val);
+    } else if (key === "model_reasoning_effort" && val) {
+      out.modelReasoningEffort = redactText(val.toLowerCase());
+    } else if (key === "model_context_window") {
+      const n = Number(val);
+      if (Number.isSafeInteger(n) && n > 0) {
+        out.modelContextWindow = n;
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Codex `rate_limits` 한 개 윈도우를 정규화한다.
+ * @param {any} win
+ */
+function normalizeCodexQuotaWindow(win) {
+  if (!win || typeof win !== "object") return null;
+  const usedPercent = Number(win.used_percent);
+  const remainingFraction = Number.isFinite(usedPercent)
+    ? clampFraction((100 - usedPercent) / 100)
+    : null;
+  const resetNum = Number(win.resets_at);
+  const resetTime =
+    Number.isFinite(resetNum) && resetNum > 0
+      ? new Date(resetNum < 1e12 ? resetNum * 1000 : resetNum).toISOString()
+      : null;
+  return {
+    usedPercent: Number.isFinite(usedPercent) ? usedPercent : null,
+    remainingFraction,
+    windowMinutes: Number.isFinite(Number(win.window_minutes)) ? Number(win.window_minutes) : null,
+    resetTime,
+  };
+}
+
+/**
+ * `<home>/.codex/sessions` 하위 최근 JSONL 파일들에서 `rate_limits` 메타만 안전하게 추출한다.
+ * 대화 본문/프롬프트는 절대 추출·저장하지 않는다.
+ *
+ * @param {string} homeReal
+ * @returns {{ found: boolean, quota: any, planType: string | null, warning: string | null }}
+ */
+function readCodexLatestRateLimits(homeReal) {
+  const codexDir = path.join(homeReal, ".codex");
+  const sessionsDir = path.join(codexDir, "sessions");
+  try {
+    const codexSt = lstatSync(codexDir);
+    if (codexSt.isSymbolicLink() || !codexSt.isDirectory()) {
+      return {
+        found: false,
+        quota: null,
+        planType: null,
+        warning: codexSt.isSymbolicLink() ? "codex_dir_symlink_skipped" : null,
+      };
+    }
+    const sessSt = lstatSync(sessionsDir);
+    if (sessSt.isSymbolicLink()) {
+      return { found: false, quota: null, planType: null, warning: "codex_sessions_symlink_skipped" };
+    }
+    if (!sessSt.isDirectory()) {
+      return { found: false, quota: null, planType: null, warning: null };
+    }
+  } catch (err) {
+    if (err && typeof err === "object" && "code" in err && err.code === "ENOENT") {
+      return { found: false, quota: null, planType: null, warning: null };
+    }
+    return { found: false, quota: null, planType: null, warning: "codex_sessions_stat_error" };
+  }
+
+  /** @type {Array<{ path: string, mtimeMs: number }>} */
+  const jsonlFiles = [];
+  /**
+   * @param {string} dir
+   * @param {number} depth
+   */
+  function walk(dir, depth) {
+    if (depth > 5) return;
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => cmpStr(a.name, b.name));
+    for (const ent of entries) {
+      if (ent.isSymbolicLink()) continue;
+      const full = path.join(dir, ent.name);
+      let st;
+      try {
+        st = lstatSync(full);
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink()) continue;
+      if (st.isDirectory()) {
+        walk(full, depth + 1);
+      } else if (st.isFile() && ent.name.endsWith(".jsonl") && st.size <= MAX_CODEX_SESSION_BYTES) {
+        jsonlFiles.push({ path: full, mtimeMs: st.mtimeMs });
+      }
+    }
+  }
+
+  walk(sessionsDir, 0);
+  jsonlFiles.sort((a, b) => (b.mtimeMs !== a.mtimeMs ? b.mtimeMs - a.mtimeMs : cmpStr(b.path, a.path)));
+
+  let fallbackRecord = null;
+  for (const fileInfo of jsonlFiles.slice(0, MAX_CODEX_SESSION_SCAN_FILES)) {
+    let text;
+    try {
+      text = readRegularFileNoFollow(fileInfo.path).buffer.toString("utf8");
+    } catch {
+      continue;
+    }
+    const lines = text.split(/\r?\n/);
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      const line = lines[i];
+      if (!line || !line.includes("rate_limits")) continue;
+      let obj;
+      try {
+        obj = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      const rl = obj?.payload?.rate_limits ?? obj?.rate_limits ?? null;
+      if (!rl || typeof rl !== "object") continue;
+      const primary = normalizeCodexQuotaWindow(rl.primary);
+      const secondary = normalizeCodexQuotaWindow(rl.secondary);
+      const planType =
+        typeof rl.plan_type === "string" && rl.plan_type.trim()
+          ? redactText(rl.plan_type.trim().toLowerCase())
+          : null;
+      const limitId =
+        typeof rl.limit_id === "string" && rl.limit_id.trim() ? redactText(rl.limit_id.trim()) : null;
+      const reachedType =
+        typeof rl.rate_limit_reached_type === "string" && rl.rate_limit_reached_type.trim()
+          ? redactText(rl.rate_limit_reached_type.trim())
+          : null;
+      const record = {
+        observedAt: sanitizeIsoOrNull(obj?.timestamp),
+        limitId,
+        primary,
+        secondary,
+        planType,
+        rateLimitReachedType: reachedType,
+        spendControlReached: rl.spend_control_reached === true,
+      };
+      if (primary || secondary || planType || reachedType) {
+        return { found: true, quota: record, planType, warning: null };
+      }
+      if (!fallbackRecord) {
+        fallbackRecord = record;
+      }
+    }
+  }
+
+  if (fallbackRecord) {
+    return { found: true, quota: fallbackRecord, planType: fallbackRecord.planType, warning: null };
+  }
+  return { found: false, quota: null, planType: null, warning: null };
+}
+
+/**
+ * `codex login status` 및 로컬 비비밀 설정/세션 메타를 수집한다.
+ * @param {string} homeReal
+ * @param {Function | null | undefined} runner
+ */
+function collectCodexProvider(homeReal, runner) {
+  const probe = runWhitelistedProbe("codex:login:status", runner);
+  const combined = `${probe.stdout}\n${probe.stderr}`.trim();
+  const isChatGptOAuth = /logged\s+in\s+using\s+chatgpt/i.test(combined);
+  const isApiKey = /api\s*key/i.test(combined);
+  const oauthEligible = probe.ok && isChatGptOAuth && !isApiKey;
+
+  let configMeta = { model: null, modelReasoningEffort: null, modelContextWindow: null };
+  const cfgRead = safeReadHomeRelativeFile(homeReal, [".codex", "config.toml"], MAX_STATE_FILE_BYTES);
+  if (cfgRead.ok && cfgRead.text !== null) {
+    configMeta = parseCodexConfigTomlSafe(cfgRead.text);
+  }
+
+  const rateResult = readCodexLatestRateLimits(homeReal);
+  const models = [];
+  if (oauthEligible) {
+    const primaryModel = configMeta.model || "gpt-5.4";
+    for (const m of [primaryModel, "gpt-5.4", "gpt-5.3-codex"]) {
+      if (m && !models.includes(m)) models.push(m);
+    }
+  }
+
+  /** @type {string[]} */
+  const warnings = [];
+  if (!probe.ok && probe.errorCode) {
+    warnings.push(`codex probe failed: ${probe.errorCode}`);
+  }
+  if (cfgRead.reason && cfgRead.reason !== "NOT_FOUND") {
+    warnings.push(`codex config warning: ${cfgRead.reason}`);
+  }
+  if (rateResult.warning) {
+    warnings.push(rateResult.warning);
+  }
+
+  return {
+    provider: {
+      provider: "codex",
+      oauthEligible,
+      authMethod: oauthEligible ? "chatgpt_oauth" : isApiKey ? "api_key_excluded" : "not_logged_in",
+      detectedPlanTier: rateResult.planType || null,
+      configuredModel: configMeta.model,
+      configuredReasoningEffort: configMeta.modelReasoningEffort,
+      configuredContextWindow: configMeta.modelContextWindow,
+      family: "openai",
+      models,
+      quota: rateResult.quota,
+    },
+    excludedNonOauthCount: isApiKey ? 1 : 0,
+    excludedProviderNames: isApiKey ? ["codex:api_key"] : [],
+    warnings,
+  };
+}
+
+/**
+ * `opencode auth list`의 Credentials/Environment 섹션을 분리 파싱한다.
+ * @param {string} stdout
+ */
+function parseOpencodeAuthList(stdout) {
+  /** @type {Array<{ name: string, prefix: string, authType: string }>} */
+  const oauthProviders = [];
+  /** @type {string[]} */
+  const excludedProviders = [];
+  let section = "unknown";
+
+  for (const rawLine of String(stdout ?? "").split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (/Credentials\b/i.test(trimmed)) {
+      section = "credentials";
+      continue;
+    }
+    if (/Environment\b/i.test(trimmed)) {
+      section = "environment";
+      continue;
+    }
+    const bulletMatch = /^●\s+(.+)$/.exec(trimmed);
+    if (!bulletMatch) continue;
+    const body = bulletMatch[1].trim();
+    if (section === "environment") {
+      excludedProviders.push(`env:${redactText(body)}`);
+      continue;
+    }
+    const tokens = body.split(/\s+/);
+    if (tokens.length >= 2) {
+      const authType = tokens[tokens.length - 1].toLowerCase();
+      const name = tokens.slice(0, -1).join(" ");
+      const prefix = name.toLowerCase().replace(/\s+/g, "-");
+      if (authType === "oauth") {
+        oauthProviders.push({ name: redactText(name), prefix, authType: "oauth" });
+      } else {
+        excludedProviders.push(`${prefix}:${authType}`);
+      }
+    } else if (body) {
+      excludedProviders.push(redactText(body));
+    }
+  }
+
+  return { oauthProviders, excludedProviders };
+}
+
+/**
+ * `opencode models` 출력에서 OAuth 공급자 접두사 모델만 채택하고 비OAuth/무료 프리셋은 제외한다.
+ * @param {string} stdout
+ * @param {Set<string>} allowedPrefixes
+ */
+function parseOpencodeModels(stdout, allowedPrefixes) {
+  /** @type {Record<string, string[]>} */
+  const modelsByPrefix = {};
+  const excludedPrefixSet = new Set();
+  let excludedModelCount = 0;
+
+  for (const rawLine of String(stdout ?? "").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("[")) continue;
+    const slashIdx = line.indexOf("/");
+    if (slashIdx <= 0) continue;
+    const prefix = line.slice(0, slashIdx).trim().toLowerCase();
+    const modelId = line.trim();
+    if (!prefix || !modelId || /\s/.test(modelId)) continue;
+
+    if (allowedPrefixes.has(prefix)) {
+      if (!modelsByPrefix[prefix]) modelsByPrefix[prefix] = [];
+      if (!modelsByPrefix[prefix].includes(modelId)) {
+        modelsByPrefix[prefix].push(modelId);
+      }
+    } else {
+      excludedPrefixSet.add(prefix);
+      excludedModelCount += 1;
+    }
+  }
+
+  return {
+    modelsByPrefix,
+    excludedProviderPrefixes: [...excludedPrefixSet].sort(cmpStr),
+    excludedModelCount,
+  };
+}
+
+/**
+ * `opencode` OAuth 공급자 및 검증된 모델만 수집한다.
+ * @param {Function | null | undefined} runner
+ */
+function collectOpencodeProvider(runner) {
+  const authProbe = runWhitelistedProbe("opencode:auth:list", runner);
+  const modelsProbe = runWhitelistedProbe("opencode:models", runner);
+  const warnings = [];
+  if (!authProbe.ok && authProbe.errorCode) {
+    warnings.push(`opencode auth probe failed: ${authProbe.errorCode}`);
+  }
+  if (!modelsProbe.ok && modelsProbe.errorCode) {
+    warnings.push(`opencode models probe failed: ${modelsProbe.errorCode}`);
+  }
+
+  const parsedAuth = authProbe.ok
+    ? parseOpencodeAuthList(authProbe.stdout)
+    : { oauthProviders: [], excludedProviders: [] };
+  const allowedPrefixes = new Set(parsedAuth.oauthProviders.map((p) => p.prefix));
+  const parsedModels = modelsProbe.ok
+    ? parseOpencodeModels(modelsProbe.stdout, allowedPrefixes)
+    : { modelsByPrefix: {}, excludedProviderPrefixes: [], excludedModelCount: 0 };
+
+  const oauthModels = Object.keys(parsedModels.modelsByPrefix)
+    .sort(cmpStr)
+    .flatMap((prefix) => parsedModels.modelsByPrefix[prefix]);
+
+  return {
+    provider: {
+      provider: "opencode",
+      oauthEligible: parsedAuth.oauthProviders.length > 0,
+      authMethod: parsedAuth.oauthProviders.length > 0 ? "oauth" : "none",
+      detectedPlanTier: null,
+      oauthProviderSlugs: parsedAuth.oauthProviders.map((p) => p.prefix).sort(cmpStr),
+      modelsByPrefix: parsedModels.modelsByPrefix,
+      models: oauthModels,
+    },
+    excludedNonOauthCount: parsedAuth.excludedProviders.length + parsedModels.excludedModelCount,
+    excludedProviderPrefixes: parsedModels.excludedProviderPrefixes,
+    excludedCredentialSources: parsedAuth.excludedProviders,
+    warnings,
+  };
+}
+
+/**
+ * `antigravity` 모델 카탈로그·할당량·계정 메타를 수집한다.
+ * @param {Function | null | undefined} runner
+ */
+function collectAntigravityProvider(runner) {
+  const modelsProbe = runWhitelistedProbe("agy:models", runner);
+  const usageProbe = runWhitelistedProbe("agy:usage", runner);
+  const accountProbe = runWhitelistedProbe("orca:account:list", runner);
+  const warnings = [];
+
+  if (!modelsProbe.ok && modelsProbe.errorCode) {
+    warnings.push(`agy models probe failed: ${modelsProbe.errorCode}`);
+  }
+  if (!usageProbe.ok && usageProbe.errorCode) {
+    warnings.push(`agy usage probe failed: ${usageProbe.errorCode}`);
+  }
+  if (!accountProbe.ok && accountProbe.errorCode) {
+    warnings.push(`orca account list probe failed: ${accountProbe.errorCode}`);
+  }
+
+  const parsedModels = modelsProbe.ok
+    ? parseAgyModels(modelsProbe.stdout)
+    : { models: [], catalogByFamily: { google: [], anthropic: [], openai: [] } };
+
+  const parsedUsage = usageProbe.ok
+    ? parseAgyUsageJson(usageProbe.stdout)
+    : { ok: false, buckets: null, warning: null };
+  if (parsedUsage.warning) warnings.push(parsedUsage.warning);
+
+  const accountMeta = accountProbe.ok
+    ? parseOrcaAccountList(accountProbe.stdout)
+    : { managedAccountCount: 0, hasActiveAccount: false };
+
+  if (accountMeta.managedAccountCount > 1) {
+    warnings.push(
+      `Antigravity 관리 계정이 ${accountMeta.managedAccountCount}개이며 현재 활성 계정 기준으로만 조회합니다(임의 계정 전환 금지).`
+    );
+  }
+
+  const oauthEligible =
+    accountMeta.hasActiveAccount ||
+    parsedModels.models.length > 0 ||
+    Boolean(parsedUsage.ok && parsedUsage.buckets);
+
+  return {
+    provider: {
+      provider: "antigravity",
+      oauthEligible,
+      authMethod: "antigravity_oauth",
+      detectedPlanTier: null,
+      managedAccountCount: accountMeta.managedAccountCount,
+      hasActiveAccount: accountMeta.hasActiveAccount,
+      models: parsedModels.models,
+      catalogByFamily: parsedModels.catalogByFamily,
+      quota: parsedUsage.buckets,
+    },
+    warnings,
+  };
+}
+
+/**
+ * `claude` OAuth 상태·요금제·모델 카탈로그를 수집한다.
+ * @param {number} asOfMs
+ * @param {Function | null | undefined} runner
+ */
+function collectClaudeProvider(asOfMs, runner) {
+  const probe = runWhitelistedProbe("claude:auth:status", runner);
+  const warnings = [];
+  if (!probe.ok && probe.errorCode) {
+    warnings.push(`claude auth probe failed: ${probe.errorCode}`);
+  }
+  const parsed = probe.ok
+    ? parseClaudeAuthStatus(probe.stdout, asOfMs)
+    : {
+        ok: false,
+        oauthEligible: false,
+        loggedIn: false,
+        authMethod: null,
+        detectedPlanTier: null,
+        loginExpiresAt: null,
+        expired: false,
+        warning: null,
+      };
+  if (parsed.warning) warnings.push(parsed.warning);
+
+  return {
+    provider: {
+      provider: "claude",
+      oauthEligible: parsed.oauthEligible,
+      loggedIn: parsed.loggedIn,
+      authMethod: parsed.authMethod,
+      detectedPlanTier: parsed.detectedPlanTier,
+      loginExpiresAt: parsed.loginExpiresAt,
+      expired: parsed.expired,
+      family: "anthropic",
+      models: parsed.oauthEligible ? ["claude-opus-5-5", "claude-sonnet-5-5"] : [],
+    },
+    excludedNonOauthCount: parsed.loggedIn && !parsed.oauthEligible ? 1 : 0,
+    warnings,
+  };
+}
+
+/**
+ * 각 공급자의 `effectivePlanTier`와 미확인 요금제 목록(`missingPlanTiers`)을 산출한다.
+ * @param {Record<string, any>} providers
+ * @param {Record<string, string>} manualPlanOverrides
+ * @returns {string[]}
+ */
+function computeEffectivePlansAndMissing(providers, manualPlanOverrides) {
+  /** @type {string[]} */
+  const missingPlanTiers = [];
+  for (const name of [...VALID_PROVIDERS].sort(cmpStr)) {
+    const p = providers[name];
+    if (!p || typeof p !== "object") continue;
+    const override = manualPlanOverrides[name] || null;
+    const detected = typeof p.detectedPlanTier === "string" && p.detectedPlanTier.trim() ? p.detectedPlanTier.trim() : null;
+    const effective = override || detected || null;
+    p.effectivePlanTier = effective;
+    p.planTierSource = override ? "manual_override" : detected ? "cli_detected" : "unknown";
+    if (p.oauthEligible === true && !effective) {
+      missingPlanTiers.push(name);
+    }
+  }
+  return missingPlanTiers;
+}
+
+/**
+ * 공급자별 5시간·주간 잔여율 표시 문자열을 생성한다.
+ * @param {string} name
+ * @param {any} p
+ * @returns {{ h5: string, wk: string }}
+ */
+function formatProviderQuotaCells(name, p) {
+  let h5 = "-";
+  let wk = "-";
+  if (name === "antigravity" && p?.quota) {
+    const g5 = p.quota["gemini-5h"];
+    const gw = p.quota["gemini-weekly"];
+    const p3w = p.quota["3p-weekly"];
+    h5 = g5?.remainingFraction != null ? `Gemini ${Math.round(g5.remainingFraction * 100)}%` : "-";
+    wk = `Gemini ${gw?.remainingFraction != null ? `${Math.round(gw.remainingFraction * 100)}%` : "-"} / 3P ${
+      p3w?.remainingFraction != null ? `${Math.round(p3w.remainingFraction * 100)}%` : "-"
+    }`;
+  } else if (name === "codex" && p?.quota) {
+    h5 = p.quota.primary?.remainingFraction != null ? `${Math.round(p.quota.primary.remainingFraction * 100)}%` : "-";
+    wk = p.quota.secondary?.remainingFraction != null ? `${Math.round(p.quota.secondary.remainingFraction * 100)}%` : "-";
+  }
+  return { h5, wk };
+}
+
+/**
+ * 공급자별 Markdown 요약 표 행 배열을 생성한다.
+ * @param {Record<string, any>} providers
+ * @param {Record<string, string>} policies
+ * @param {Array<{ provider: string, reason: string, until: string }> | null} activeCooldowns
+ * @returns {string[]}
+ */
+function buildProviderMarkdownTable(providers, policies, activeCooldowns = null) {
+  const includeCooldown = Array.isArray(activeCooldowns);
+  const activeByProvider = new Map();
+  if (includeCooldown) {
+    for (const cd of activeCooldowns) {
+      activeByProvider.set(cd.provider, `${cd.reason} (~${cd.until})`);
+    }
+  }
+  const lines = includeCooldown
+    ? [
+        "| 공급자 | 정책 | OAuth 적격 | 요금제 | 5시간 잔여 | 주간 잔여 | 활성 쿨다운 |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+      ]
+    : [
+        "| 공급자 | 정책 | OAuth 적격 | 요금제 | 5시간 잔여 | 주간 잔여 |",
+        "| --- | --- | --- | --- | --- | --- |",
+      ];
+  for (const name of ["antigravity", "claude", "codex", "opencode"]) {
+    const p = providers?.[name] || {};
+    const policy = policies?.[name] || DEFAULT_ADVISOR_POLICY.providers[name];
+    const plan = p.effectivePlanTier || "미확인";
+    const { h5, wk } = formatProviderQuotaCells(name, p);
+    const cols = [name, policy, p.oauthEligible ? "예" : "아니오", plan, h5, wk];
+    if (includeCooldown) {
+      cols.push(activeByProvider.get(name) || "없음");
+    }
+    lines.push(`| ${cols.join(" | ")} |`);
+  }
+  return lines;
+}
+
+/**
+ * 수집 프로파일과 가드레일에 대한 한국어 요약 마크다운을 생성한다.
+ * @param {any} profile
+ * @returns {string}
+ */
+function formatCollectedProfileMarkdown(profile) {
+  const lines = [
+    "# OAuth 모델 프로파일 요약 (`model-advisor`)",
+    "",
+    `- **수집 시각**: ${profile.collectedAt || "미수집"}`,
+    `- **스키마**: \`${profile.schema}\``,
+    `- **미확인 요금제 (\`missingPlanTiers\`)**: ${
+      profile.missingPlanTiers?.length ? profile.missingPlanTiers.join(", ") : "없음"
+    }`,
+    `- **제외된 비OAuth 항목**: ${profile.excludedNonOauthSummary?.totalExcludedCount ?? 0}건 (독립 \`gemini\` CLI 미지원·API 종량제 제외)`,
+    "",
+    ...buildProviderMarkdownTable(profile.providers || {}, profile.policies || {}, null),
+    "",
+    `- **가드레일**: \`allow3pOpus=${String(profile.guardrails?.allow3pOpus)}\`, \`max3pModel=${profile.guardrails?.max3pModel}\`, \`min3pWeeklyFraction=${profile.guardrails?.min3pWeeklyFraction}\`, \`blockOnSubscriptionError=${String(profile.guardrails?.blockOnSubscriptionError)}\``,
+  ];
+  return `${redactText(lines.join("\n"))}\n`;
+}
+
+/**
+ * 로컬 OAuth AI 모델·요금제·할당량을 수집·분석하여 저장한다(`--dry-run` 시 무저장).
+ *
+ * @param {{
+ *   asOf?: string,
+ *   home?: string,
+ *   homeDir?: string,
+ *   stateDir?: string,
+ *   planOverrides?: Record<string, string>,
+ *   writeSummary?: boolean,
+ *   dryRun?: boolean,
+ *   runner?: Function,
+ * }} [options]
+ * @returns {any}
+ */
+export function collectOAuthProfile(options = {}) {
+  const { homeReal } = resolveHomeAndJailRoot(options);
+  const asOfInfo = options.asOf
+    ? parseStrictIsoWithTz(options.asOf, "--as-of")
+    : { iso: new Date().toISOString(), ms: Date.now() };
+
+  // 기존 프로파일이 존재하면 정책·수동 요금제·가드레일 설정을 보존해 병합
+  const existingLoad = loadProfileSafe(options);
+  const merged = normalizePolicyConfig(existingLoad.ok ? existingLoad.profile : null);
+
+  if (options.planOverrides && typeof options.planOverrides === "object") {
+    for (const [k, v] of Object.entries(options.planOverrides)) {
+      const pName = String(k).trim().toLowerCase();
+      if (!VALID_PROVIDERS.has(pName)) {
+        throw makeError("INVALID_PROVIDER", `지원하지 않는 공급자입니다: ${k}`);
+      }
+      if (typeof v !== "string" || !v.trim()) {
+        throw makeError("INVALID_PLAN_TIER", `요금제 등급이 비어 있습니다: ${k}`);
+      }
+      merged.manualPlanOverrides[pName] = redactText(v.trim());
+    }
+  }
+
+  const agyRes = collectAntigravityProvider(options.runner);
+  const claudeRes = collectClaudeProvider(asOfInfo.ms, options.runner);
+  const codexRes = collectCodexProvider(homeReal, options.runner);
+  const opencodeRes = collectOpencodeProvider(options.runner);
+
+  const providers = {
+    antigravity: agyRes.provider,
+    claude: claudeRes.provider,
+    codex: codexRes.provider,
+    opencode: opencodeRes.provider,
+  };
+  const missingPlanTiers = computeEffectivePlansAndMissing(providers, merged.manualPlanOverrides);
+
+  const allWarnings = [
+    ...agyRes.warnings,
+    ...claudeRes.warnings,
+    ...codexRes.warnings,
+    ...opencodeRes.warnings,
+  ];
+
+  const totalExcluded =
+    claudeRes.excludedNonOauthCount +
+    codexRes.excludedNonOauthCount +
+    opencodeRes.excludedNonOauthCount;
+
+  const profile = redactDeep({
+    schema: PROFILE_SCHEMA,
+    collectedAt: asOfInfo.iso,
+    policies: merged.policies,
+    manualPlanOverrides: merged.manualPlanOverrides,
+    guardrails: merged.guardrails,
+    missingPlanTiers,
+    excludedNonOauthSummary: {
+      totalExcludedCount: totalExcluded,
+      standaloneGeminiCliExcluded: true,
+      opencodeNonOauthPrefixes: opencodeRes.excludedProviderPrefixes,
+      opencodeNonOauthCredentials: opencodeRes.excludedCredentialSources,
+      codexExcludedSources: codexRes.excludedProviderNames,
+    },
+    providers,
+    warnings: allWarnings,
+  });
+
+  let profilePath = null;
+  let summaryPath = null;
+  if (!options.dryRun) {
+    profilePath = atomicWriteStateFile0600(
+      "profile.json",
+      `${JSON.stringify(profile, null, 2)}\n`,
+      options
+    );
+    if (options.writeSummary) {
+      summaryPath = atomicWriteStateFile0600(
+        "profile-summary.md",
+        formatCollectedProfileMarkdown(profile),
+        options
+      );
+    }
+  }
+
+  return redactDeep({
+    ok: true,
+    schema: PROFILE_SCHEMA,
+    dryRun: Boolean(options.dryRun),
+    profilePath: profilePath ? "~/.local/state/gon-orca-bots/model-advisor/profile.json" : null,
+    summaryPath: summaryPath ? "~/.local/state/gon-orca-bots/model-advisor/profile-summary.md" : null,
+    profile,
+  });
+}
+
+/**
+ * 저장된 프로파일에 0-토큰 실시간 잔여량(`agy usage`, 최근 `codex` 세션 `rate_limits`)과
+ * 활성 쿨다운 창(`cooldowns.json`)을 보정한 복사본을 반환한다.
+ *
+ * @param {any} profile
+ * @param {{
+ *   asOf?: string,
+ *   home?: string,
+ *   homeDir?: string,
+ *   stateDir?: string,
+ *   offline?: boolean,
+ *   runner?: Function,
+ * }} [options]
+ * @returns {{
+ *   profile: any,
+ *   activeCooldowns: Array<{ provider: string, reason: string, until: string, setAt: string, note: string | null }>,
+ *   expiredCooldownCount: number,
+ *   liveOverlayApplied: boolean,
+ *   liveOverlayWarnings: string[],
+ * }}
+ */
+export function applyLiveOverlay(profile, options = {}) {
+  const { homeReal } = resolveHomeAndJailRoot(options);
+  const asOfInfo = options.asOf
+    ? parseStrictIsoWithTz(options.asOf, "--as-of")
+    : { iso: new Date().toISOString(), ms: Date.now() };
+  const offline = Boolean(options.offline);
+
+  const cloned = structuredClone(profile && typeof profile === "object" ? profile : {});
+  if (!cloned.providers || typeof cloned.providers !== "object") {
+    cloned.providers = {};
+  }
+  /** @type {string[]} */
+  const liveOverlayWarnings = [];
+
+  const cooldownLoad = loadCooldownsSafe(options);
+  if (cooldownLoad.warning) {
+    liveOverlayWarnings.push(cooldownLoad.warning);
+  }
+  const activeCooldowns = [];
+  let expiredCooldownCount = 0;
+  for (const entry of cooldownLoad.entries) {
+    const untilMs = Date.parse(entry.until);
+    if (Number.isFinite(untilMs) && untilMs > asOfInfo.ms) {
+      activeCooldowns.push(entry);
+    } else {
+      expiredCooldownCount += 1;
+    }
+  }
+
+  let liveOverlayApplied = false;
+  if (!offline) {
+    // 1) Antigravity 실시간 할당량 보정
+    const agyUsageProbe = runWhitelistedProbe("agy:usage", options.runner);
+    if (agyUsageProbe.ok) {
+      const parsed = parseAgyUsageJson(agyUsageProbe.stdout);
+      if (parsed.ok && parsed.buckets) {
+        if (!cloned.providers.antigravity) cloned.providers.antigravity = {};
+        cloned.providers.antigravity.quota = parsed.buckets;
+        liveOverlayApplied = true;
+      } else if (parsed.warning) {
+        liveOverlayWarnings.push(`실시간 agy usage 파싱 실패(스냅샷 유지): ${parsed.warning}`);
+      }
+    } else {
+      liveOverlayWarnings.push(
+        `실시간 agy usage 조회 실패(스냅샷 유지): ${agyUsageProbe.errorCode || `exit_${agyUsageProbe.status}`}`
+      );
+    }
+
+    // 2) 최근 Codex 세션 rate_limits 메타 보정
+    const codexLive = readCodexLatestRateLimits(homeReal);
+    if (codexLive.warning) {
+      liveOverlayWarnings.push(`실시간 codex 세션 보정 경고: ${codexLive.warning}`);
+    } else if (codexLive.found && codexLive.quota) {
+      if (!cloned.providers.codex) cloned.providers.codex = {};
+      cloned.providers.codex.quota = codexLive.quota;
+      if (codexLive.planType && !cloned.providers.codex.detectedPlanTier) {
+        cloned.providers.codex.detectedPlanTier = codexLive.planType;
+      }
+      liveOverlayApplied = true;
+    }
+  }
+
+  const normalizedCfg = normalizePolicyConfig(cloned);
+  cloned.policies = normalizedCfg.policies;
+  cloned.manualPlanOverrides = normalizedCfg.manualPlanOverrides;
+  cloned.guardrails = normalizedCfg.guardrails;
+  cloned.missingPlanTiers = computeEffectivePlansAndMissing(
+    cloned.providers,
+    cloned.manualPlanOverrides
+  );
+
+  return redactDeep({
+    profile: cloned,
+    activeCooldowns,
+    expiredCooldownCount,
+    liveOverlayApplied,
+    liveOverlayWarnings,
+  });
+}
+
+/**
+ * 프로파일 미수집 또는 손상 시 사용할 정적 기본 폴백 프로파일을 생성한다.
+ * @param {string} asOfIso
+ */
+function buildStaticFallbackProfile(asOfIso) {
+  return {
+    schema: PROFILE_SCHEMA,
+    collectedAt: null,
+    generatedFallbackAt: asOfIso,
+    policies: { ...DEFAULT_ADVISOR_POLICY.providers },
+    manualPlanOverrides: {},
+    guardrails: { ...DEFAULT_ADVISOR_POLICY.guardrails },
+    missingPlanTiers: ["antigravity", "claude"],
+    providers: {
+      antigravity: {
+        provider: "antigravity",
+        oauthEligible: true,
+        authMethod: "static_default",
+        detectedPlanTier: null,
+        effectivePlanTier: null,
+        models: [
+          { id: "gemini-4-carbon-high", family: "google", quotaGroup: "gemini", is3p: false },
+          { id: "gemini-4-neon-xhigh", family: "google", quotaGroup: "gemini", is3p: false },
+          { id: "gemini-4-neon-high", family: "google", quotaGroup: "gemini", is3p: false },
+          { id: "claude-sonnet-5-5-high", family: "anthropic", quotaGroup: "3p", is3p: true },
+        ],
+        catalogByFamily: {
+          google: ["gemini-4-carbon-high", "gemini-4-neon-xhigh", "gemini-4-neon-high"],
+          anthropic: ["claude-sonnet-5-5-high"],
+          openai: [],
+        },
+        quota: null,
+      },
+      claude: {
+        provider: "claude",
+        oauthEligible: true,
+        authMethod: "static_default",
+        detectedPlanTier: null,
+        effectivePlanTier: null,
+        family: "anthropic",
+        models: ["claude-opus-5-5", "claude-sonnet-5-5"],
+      },
+      codex: {
+        provider: "codex",
+        oauthEligible: false,
+        authMethod: "static_default",
+        detectedPlanTier: null,
+        effectivePlanTier: null,
+        family: "openai",
+        models: [],
+        quota: null,
+      },
+      opencode: {
+        provider: "opencode",
+        oauthEligible: false,
+        authMethod: "static_default",
+        detectedPlanTier: null,
+        effectivePlanTier: null,
+        oauthProviderSlugs: [],
+        modelsByPrefix: {},
+        models: [],
+      },
+    },
+  };
+}
+
+/**
+ * 작성 모델 문자열(`Author-Agent`)로부터 모델 가문을 판별한다.
+ * @param {unknown} rawAuthorAgent
+ * @returns {"anthropic" | "google" | "openai" | "unknown"}
+ */
+function detectAuthorFamily(rawAuthorAgent) {
+  if (typeof rawAuthorAgent !== "string") return "unknown";
+  const s = rawAuthorAgent
+    .trim()
+    .replace(/^author[-_\s]*agent\s*:\s*/i, "")
+    .trim()
+    .toLowerCase();
+  if (!s) return "unknown";
+  if (s.includes("claude") || s.includes("anthropic")) return "anthropic";
+  if (s.includes("codex") || s.includes("openai") || s.includes("gpt-") || s.includes("astra")) {
+    return "openai";
+  }
+  if (
+    s.includes("gemini") ||
+    s.includes("google") ||
+    s.includes("orchestrator") ||
+    /\b(?:carbon|neon|argon|hydrogen)\b/i.test(s) ||
+    s === "antigravity"
+  ) {
+    return "google";
+  }
+  return "unknown";
+}
+
+/**
+ * 워커 스펙으로부터 표준 `cliArgs` 배열을 조립한다.
+ * @param {{ agent: string, model: string, effort?: string | null, timeoutMs?: number | null }} worker
+ * @returns {string[]}
+ */
+function buildWorkerCliArgs(worker) {
+  const args = ["--agent", worker.agent, "--model", worker.model];
+  if (worker.effort) {
+    args.push("--effort", worker.effort);
+  }
+  if (Number.isInteger(worker.timeoutMs) && worker.timeoutMs > 0) {
+    args.push("--timeout-ms", String(worker.timeoutMs));
+  }
+  return args;
+}
+
+/**
+ * 공급자의 가장 엄격한 활성 쿨다운 항목을 찾는다.
+ * @param {Array<any>} activeCooldowns
+ * @param {string} provider
+ */
+function findMostSevereCooldown(activeCooldowns, provider) {
+  const rank = { billing_error: 0, auth_error: 1, usage_limit: 2, manual: 3 };
+  const matches = activeCooldowns.filter((c) => c.provider === provider);
+  if (matches.length === 0) return null;
+  matches.sort((a, b) => (rank[a.reason] ?? 9) - (rank[b.reason] ?? 9));
+  return matches[0];
+}
+
+/**
+ * 현재 보정된 프로파일과 활성 쿨다운을 바탕으로 공급자/버킷별 가용성을 평가한다.
+ * @param {any} profile
+ * @param {Array<any>} activeCooldowns
+ */
+function evaluateAvailability(profile, activeCooldowns) {
+  const policies = profile.policies || DEFAULT_ADVISOR_POLICY.providers;
+  const guardrails = profile.guardrails || DEFAULT_ADVISOR_POLICY.guardrails;
+  const providers = profile.providers || {};
+
+  const claudeCooldown = findMostSevereCooldown(activeCooldowns, "claude");
+  const agyCooldown = findMostSevereCooldown(activeCooldowns, "antigravity");
+  const codexCooldown = findMostSevereCooldown(activeCooldowns, "codex");
+  const opencodeCooldown = findMostSevereCooldown(activeCooldowns, "opencode");
+
+  const subscriptionErrorBlocked = Boolean(
+    guardrails.blockOnSubscriptionError !== false &&
+      claudeCooldown &&
+      (claudeCooldown.reason === "billing_error" || claudeCooldown.reason === "auth_error")
+  );
+
+  // 1) 로컬 Claude
+  const claudeP = providers.claude || {};
+  let claudeAvailable = true;
+  let claudeBlockedReason = null;
+  if (policies.claude === "disabled") {
+    claudeAvailable = false;
+    claudeBlockedReason = "policy:disabled";
+  } else if (!claudeP.oauthEligible) {
+    claudeAvailable = false;
+    claudeBlockedReason = claudeP.expired ? "oauth:expired" : "oauth:ineligible";
+  } else if (claudeCooldown) {
+    claudeAvailable = false;
+    claudeBlockedReason = `cooldown:${claudeCooldown.reason}`;
+  }
+
+  // 2) Antigravity 3P (Option A 호환 가드 적용)
+  const agyP = providers.antigravity || {};
+  const agyQuota = agyP.quota || null;
+  let threePAvailable = true;
+  let threePBlockedReason = null;
+  if (policies.antigravity === "disabled") {
+    threePAvailable = false;
+    threePBlockedReason = "policy:disabled";
+  } else if (!agyP.oauthEligible) {
+    threePAvailable = false;
+    threePBlockedReason = "oauth:ineligible";
+  } else if (agyCooldown) {
+    threePAvailable = false;
+    threePBlockedReason = `cooldown:${agyCooldown.reason}`;
+  } else if (subscriptionErrorBlocked) {
+    threePAvailable = false;
+    threePBlockedReason = `subscription_error_blocked:${claudeCooldown.reason}`;
+  } else if (agyQuota) {
+    const w3p = agyQuota["3p-weekly"];
+    const h3p = agyQuota["3p-5h"];
+    if (w3p && w3p.remainingFraction !== null && w3p.remainingFraction <= guardrails.min3pWeeklyFraction) {
+      threePAvailable = false;
+      threePBlockedReason = "quota:3p-weekly_below_threshold";
+    } else if (h3p && !h3p.disabled && h3p.remainingFraction !== null && h3p.remainingFraction <= 0) {
+      threePAvailable = false;
+      threePBlockedReason = "quota:3p-5h_exhausted";
+    }
+  }
+
+  // 3) Antigravity Gemini
+  let geminiAvailable = true;
+  let geminiBlockedReason = null;
+  if (policies.antigravity === "disabled") {
+    geminiAvailable = false;
+    geminiBlockedReason = "policy:disabled";
+  } else if (!agyP.oauthEligible) {
+    geminiAvailable = false;
+    geminiBlockedReason = "oauth:ineligible";
+  } else if (agyCooldown) {
+    geminiAvailable = false;
+    geminiBlockedReason = `cooldown:${agyCooldown.reason}`;
+  } else if (agyQuota) {
+    const gw = agyQuota["gemini-weekly"];
+    const g5 = agyQuota["gemini-5h"];
+    if (gw && gw.remainingFraction !== null && gw.remainingFraction <= 0) {
+      geminiAvailable = false;
+      geminiBlockedReason = "quota:gemini-weekly_exhausted";
+    } else if (g5 && !g5.disabled && g5.remainingFraction !== null && g5.remainingFraction <= 0) {
+      geminiAvailable = false;
+      geminiBlockedReason = "quota:gemini-5h_exhausted";
+    }
+  }
+
+  // 4) Codex (policy가 enabled 또는 emergency_only일 때만 허용)
+  const codexP = providers.codex || {};
+  let codexAvailable = true;
+  let codexBlockedReason = null;
+  if (policies.codex === "disabled") {
+    codexAvailable = false;
+    codexBlockedReason = "policy:disabled";
+  } else if (!codexP.oauthEligible) {
+    codexAvailable = false;
+    codexBlockedReason = "oauth:ineligible";
+  } else if (codexCooldown) {
+    codexAvailable = false;
+    codexBlockedReason = `cooldown:${codexCooldown.reason}`;
+  } else if (codexP.quota) {
+    const cp = codexP.quota.primary;
+    const cs = codexP.quota.secondary;
+    if (codexP.quota.rateLimitReachedType) {
+      codexAvailable = false;
+      codexBlockedReason = `quota:${codexP.quota.rateLimitReachedType}`;
+    } else if (cs && cs.remainingFraction !== null && cs.remainingFraction <= 0) {
+      codexAvailable = false;
+      codexBlockedReason = "quota:codex_weekly_exhausted";
+    } else if (cp && cp.remainingFraction !== null && cp.remainingFraction <= 0) {
+      codexAvailable = false;
+      codexBlockedReason = "quota:codex_5h_exhausted";
+    }
+  }
+
+  // 5) OpenCode OAuth
+  const opencodeP = providers.opencode || {};
+  let opencodeAvailable = true;
+  let opencodeBlockedReason = null;
+  if (policies.opencode === "disabled") {
+    opencodeAvailable = false;
+    opencodeBlockedReason = "policy:disabled";
+  } else if (!opencodeP.oauthEligible || !Array.isArray(opencodeP.models) || opencodeP.models.length === 0) {
+    opencodeAvailable = false;
+    opencodeBlockedReason = "oauth:ineligible";
+  } else if (opencodeCooldown) {
+    opencodeAvailable = false;
+    opencodeBlockedReason = `cooldown:${opencodeCooldown.reason}`;
+  }
+
+  return {
+    subscriptionErrorBlocked,
+    claude: { availableNow: claudeAvailable, blockedReason: claudeBlockedReason, cooldown: claudeCooldown },
+    antigravity3p: { availableNow: threePAvailable, blockedReason: threePBlockedReason, cooldown: agyCooldown },
+    antigravityGemini: { availableNow: geminiAvailable, blockedReason: geminiBlockedReason, cooldown: agyCooldown },
+    codex: { availableNow: codexAvailable, blockedReason: codexBlockedReason, cooldown: codexCooldown },
+    opencode: { availableNow: opencodeAvailable, blockedReason: opencodeBlockedReason, cooldown: opencodeCooldown },
+  };
+}
+
+/**
+ * 표준 워커 후보 객체를 생성한다.
+ * @param {{
+ *   provider: string,
+ *   agent: string,
+ *   model: string,
+ *   effort: string | null,
+ *   timeoutMs?: number | null,
+ *   family: string,
+ *   availableNow: boolean,
+ *   blockedReason?: string | null,
+ *   sameFamilyFallback?: boolean,
+ *   requiresTrackAOnFallback?: boolean,
+ *   requiresOwnerConfirmationOnFallback?: boolean,
+ *   quotaBucket?: string | null,
+ *   max3pModel?: string | null,
+ *   blockOnSubscriptionError?: boolean,
+ * }} spec
+ */
+function makeCandidate(spec) {
+  const timeoutMs = Number.isInteger(spec.timeoutMs) ? spec.timeoutMs : null;
+  const candidate = {
+    provider: spec.provider,
+    agent: spec.agent,
+    model: spec.model,
+    effort: spec.effort ?? null,
+    timeoutMs,
+    cliArgs: buildWorkerCliArgs({
+      agent: spec.agent,
+      model: spec.model,
+      effort: spec.effort,
+      timeoutMs,
+    }),
+    family: spec.family,
+    availableNow: Boolean(spec.availableNow),
+    blockedReason: spec.blockedReason ?? null,
+    sameFamilyFallback: Boolean(spec.sameFamilyFallback),
+  };
+  if (spec.quotaBucket !== undefined) candidate.quotaBucket = spec.quotaBucket;
+  if (spec.max3pModel !== undefined) candidate.max3pModel = spec.max3pModel;
+  if (spec.blockOnSubscriptionError !== undefined) {
+    candidate.blockOnSubscriptionError = Boolean(spec.blockOnSubscriptionError);
+  }
+  if (spec.requiresTrackAOnFallback !== undefined) {
+    candidate.requiresTrackAOnFallback = Boolean(spec.requiresTrackAOnFallback);
+  }
+  if (spec.requiresOwnerConfirmationOnFallback !== undefined) {
+    candidate.requiresOwnerConfirmationOnFallback = Boolean(spec.requiresOwnerConfirmationOnFallback);
+  }
+  return candidate;
+}
+
+/**
+ * 작성자와 반대 가문인 허용된 `codex` / `opencode` 이종 후보를 선택한다.
+ * @param {any} profile
+ * @param {any} avail
+ * @param {string} excludeFamily
+ */
+function pickAllowedCrossFamilyExtra(profile, avail, excludeFamily) {
+  if (excludeFamily !== "openai" && avail.codex.availableNow) {
+    const codexP = profile.providers.codex || {};
+    const model = codexP.configuredModel || codexP.models?.[0] || "gpt-5.4";
+    const effort = codexP.configuredReasoningEffort || "high";
+    return makeCandidate({
+      provider: "codex",
+      agent: "codex",
+      model,
+      effort,
+      family: "openai",
+      availableNow: true,
+      sameFamilyFallback: false,
+      requiresTrackAOnFallback: false,
+      requiresOwnerConfirmationOnFallback: false,
+    });
+  }
+  if (avail.opencode.availableNow) {
+    const modelsByPrefix = profile.providers.opencode?.modelsByPrefix || {};
+    for (const prefix of Object.keys(modelsByPrefix).sort(cmpStr)) {
+      const fam =
+        prefix === "google" ? "google" : prefix === "anthropic" ? "anthropic" : prefix === "openai" ? "openai" : prefix;
+      if (fam === excludeFamily) continue;
+      const modelList = modelsByPrefix[prefix];
+      if (Array.isArray(modelList) && modelList.length > 0) {
+        return makeCandidate({
+          provider: "opencode",
+          agent: "opencode",
+          model: modelList[0],
+          effort: null,
+          family: fam,
+          availableNow: true,
+          sameFamilyFallback: false,
+          requiresTrackAOnFallback: false,
+          requiresOwnerConfirmationOnFallback: false,
+        });
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * `Carbon ↔ Neon` 서브모델을 교차 반전한 Gemini 폴백 후보를 생성한다.
+ * @param {string} authorAgentRaw
+ * @param {"standard" | "high"} effectiveRisk
+ * @param {any} avail
+ * @param {boolean} sameFamily
+ */
+function buildGeminiInvertedCandidate(authorAgentRaw, effectiveRisk, avail, sameFamily) {
+  const s = String(authorAgentRaw ?? "").trim().toLowerCase();
+  const pipeIdx = s.lastIndexOf("|");
+  const modelPart = (pipeIdx >= 0 ? s.slice(pipeIdx + 1) : s).trim();
+  const isCarbon = modelPart === "gemini-pro-orchestrator" || s.includes("carbon");
+  const isNeon = s.includes("neon");
+  const invertToNeon = isCarbon || (!isNeon && effectiveRisk === "high");
+
+  const model = invertToNeon ? "gemini-4-neon-xhigh" : "gemini-4-carbon-high";
+  const effort = invertToNeon ? "xhigh" : "high";
+  return makeCandidate({
+    provider: "antigravity",
+    agent: "antigravity",
+    model,
+    effort,
+    family: "google",
+    availableNow: avail.antigravityGemini.availableNow,
+    blockedReason: avail.antigravityGemini.blockedReason,
+    sameFamilyFallback: sameFamily,
+    requiresTrackAOnFallback: sameFamily,
+    requiresOwnerConfirmationOnFallback: sameFamily,
+  });
+}
+
+/**
+ * 3P 후보 모델을Option A 가드(`allow3pOpus`, `max3pModel`)에 맞춰 선택한다.
+ * @param {any} guardrails
+ * @param {"standard" | "high"} effectiveRisk
+ * @param {any} avail
+ */
+function build3pClaudeCandidate(guardrails, effectiveRisk, avail) {
+  if (avail.subscriptionErrorBlocked) {
+    return null;
+  }
+  const model =
+    guardrails.allow3pOpus === true && effectiveRisk === "high"
+      ? "claude-opus-5-5-high"
+      : guardrails.max3pModel || DEFAULT_ADVISOR_POLICY.guardrails.max3pModel;
+  return makeCandidate({
+    provider: "antigravity",
+    agent: "antigravity",
+    model,
+    effort: "high",
+    family: "anthropic",
+    availableNow: avail.antigravity3p.availableNow,
+    blockedReason: avail.antigravity3p.blockedReason,
+    sameFamilyFallback: false,
+    quotaBucket: "3p-weekly",
+    max3pModel: guardrails.max3pModel || DEFAULT_ADVISOR_POLICY.guardrails.max3pModel,
+    blockOnSubscriptionError: guardrails.blockOnSubscriptionError !== false,
+  });
+}
+
+/**
+ * 저장 프로파일 + 0-토큰 실시간 보정을 기반으로 작업별 최적 모델 추천 체인을 반환한다.
+ * 프로파일이 없거나 손상되어도 예외 없이 안전한 정적 기본 체인으로 폴백한다.
+ *
+ * @param {{
+ *   task: "pr_review" | "decision_panel" | "design_consult",
+ *   risk?: "standard" | "high",
+ *   authorAgent?: string,
+ *   asOf?: string,
+ *   home?: string,
+ *   homeDir?: string,
+ *   stateDir?: string,
+ *   offline?: boolean,
+ *   runner?: Function,
+ *   profile?: any,
+ * }} options
+ * @returns {any}
+ */
+export function recommendModels(options = {}) {
+  const task = options?.task;
+  if (typeof task !== "string" || !VALID_TASKS.has(task)) {
+    throw makeError("INVALID_TASK", "지원하는 --task 값은 pr_review, decision_panel, design_consult입니다.");
+  }
+  const risk = options?.risk ?? "standard";
+  if (!VALID_RISKS.has(risk)) {
+    throw makeError("INVALID_RISK", "지원하는 --risk 값은 standard 또는 high입니다.");
+  }
+  const asOfInfo = options.asOf
+    ? parseStrictIsoWithTz(options.asOf, "--as-of")
+    : { iso: new Date().toISOString(), ms: Date.now() };
+
+  // 경로 감옥 사전 검증 (보안 오류 전파)
+  resolveStateDir(options);
+
+  let fallbackToStaticDefaults = false;
+  let profileLoadReason = null;
+  let baseProfile = options.profile;
+
+  if (!baseProfile) {
+    const loaded = loadProfileSafe(options);
+    if (loaded.ok && loaded.profile) {
+      baseProfile = loaded.profile;
+    } else {
+      fallbackToStaticDefaults = true;
+      profileLoadReason = loaded.reason;
+      baseProfile = buildStaticFallbackProfile(asOfInfo.iso);
+    }
+  }
+
+  const overlay = applyLiveOverlay(baseProfile, {
+    asOf: asOfInfo.iso,
+    home: options.home,
+    homeDir: options.homeDir,
+    stateDir: options.stateDir,
+    offline: options.offline,
+    runner: options.runner,
+  });
+  const profile = overlay.profile;
+  const avail = evaluateAvailability(profile, overlay.activeCooldowns);
+  const guardrails = profile.guardrails;
+  const warnings = [...overlay.liveOverlayWarnings];
+  const reasons = [];
+
+  if (fallbackToStaticDefaults) {
+    warnings.push(`저장 프로파일 불가(${profileLoadReason})로 정적 기본 안전 체인으로 폴백했습니다.`);
+  }
+  if (Array.isArray(profile.missingPlanTiers) && profile.missingPlanTiers.length > 0) {
+    warnings.push(`미확인 요금제 공급자: ${profile.missingPlanTiers.join(", ")}`);
+  }
+
+  const authorAgentRaw = typeof options.authorAgent === "string" ? options.authorAgent.trim() : "";
+  const authorFamily = detectAuthorFamily(authorAgentRaw);
+  const effectiveRisk = task === "pr_review" && authorFamily === "unknown" ? "high" : risk;
+
+  if (task === "pr_review") {
+    let primary = null;
+    let secondary = null;
+    let fallback = null;
+
+    if (authorFamily === "anthropic") {
+      // Claude 작성물 → 반대 가문 Google Gemini 우선
+      primary = makeCandidate({
+        provider: "antigravity",
+        agent: "antigravity",
+        model: effectiveRisk === "high" ? "gemini-4-carbon-high" : "gemini-4-neon-xhigh",
+        effort: effectiveRisk === "high" ? "high" : "xhigh",
+        family: "google",
+        availableNow: avail.antigravityGemini.availableNow,
+        blockedReason: avail.antigravityGemini.blockedReason,
+        sameFamilyFallback: false,
+      });
+      secondary = null;
+      fallback =
+        pickAllowedCrossFamilyExtra(profile, avail, "anthropic") ||
+        makeCandidate({
+          provider: "antigravity",
+          agent: "antigravity",
+          model: effectiveRisk === "high" ? "gemini-4-neon-xhigh" : "gemini-4-neon-high",
+          effort: effectiveRisk === "high" ? "xhigh" : "high",
+          family: "google",
+          availableNow: avail.antigravityGemini.availableNow,
+          blockedReason: avail.antigravityGemini.blockedReason,
+          sameFamilyFallback: false,
+        });
+      reasons.push("Anthropic(Claude) 작성 PR이므로 반대 가문 Antigravity Gemini 4 모델을 1순위로 배정했습니다.");
+    } else {
+      // Google Gemini / OpenAI / unknown 작성물 → 1순위 로컬 Claude, 2순위 3P(가드 통과 시), 3순위 허용 이종 또는 반전 Gemini
+      const localModel = effectiveRisk === "high" ? "claude-opus-5-5" : "claude-sonnet-5-5";
+      primary = makeCandidate({
+        provider: "claude",
+        agent: "claude",
+        model: localModel,
+        effort: "high",
+        timeoutMs: 600000,
+        family: "anthropic",
+        availableNow: avail.claude.availableNow,
+        blockedReason: avail.claude.blockedReason,
+        sameFamilyFallback: false,
+      });
+
+      secondary =
+        authorFamily === "anthropic" ? null : build3pClaudeCandidate(guardrails, effectiveRisk, avail);
+
+      const extraCross = pickAllowedCrossFamilyExtra(profile, avail, authorFamily);
+      if (extraCross) {
+        fallback = extraCross;
+        reasons.push(`정책으로 허용된 이종 가문(${extraCross.provider}/${extraCross.model})을 대체 폴백으로 배치했습니다.`);
+      } else {
+        const isSameFamily = authorFamily === "google" || authorFamily === "unknown";
+        fallback = buildGeminiInvertedCandidate(authorAgentRaw, effectiveRisk, avail, isSameFamily);
+      }
+
+      if (avail.subscriptionErrorBlocked) {
+        warnings.push("로컬 Claude 결제/인증 오류 쿨다운으로 Antigravity 3P 우회가 차단되었습니다(blockOnSubscriptionError).");
+        reasons.push("Option A 가드에 따라 결제/인증 오류 시 3P 우회를 차단(secondary: null)했습니다.");
+      } else if (!avail.antigravity3p.availableNow && avail.antigravity3p.blockedReason) {
+        reasons.push(`Antigravity 3P 후보 비가용(${avail.antigravity3p.blockedReason}).`);
+      }
+    }
+
+    let selected = null;
+    if (primary && primary.availableNow) selected = primary;
+    else if (secondary && secondary.availableNow) selected = secondary;
+    else if (fallback && fallback.availableNow) selected = fallback;
+
+    if (selected && selected.sameFamilyFallback) {
+      warnings.push("동일 가문 폴백 감사: Track A 교차 확인 및 소유자 확인 가드가 필요합니다.");
+      reasons.push("이종 가문(로컬 Claude · 3P · 허용 외부 OAuth) 가용 모델이 없어 서브모델 반전 Gemini 폴백을 선택했습니다.");
+    } else if (!selected) {
+      warnings.push("가용한 리뷰 모델이 모두 소진/차단되어 소유자 에스컬레이션이 필요합니다.");
+    } else {
+      reasons.push(`최종 선택된 리뷰 워커: ${selected.agent}/${selected.model}.`);
+    }
+
+    return redactDeep({
+      ok: true,
+      schema: RECOMMENDATION_SCHEMA,
+      task,
+      asOf: asOfInfo.iso,
+      risk,
+      effectiveRisk,
+      authorAgent: authorAgentRaw || null,
+      authorFamily,
+      fallbackToStaticDefaults,
+      liveOverlayApplied: overlay.liveOverlayApplied,
+      liveOverlayWarnings: overlay.liveOverlayWarnings,
+      subscriptionErrorBlocked: avail.subscriptionErrorBlocked,
+      sameFamilyFallback: Boolean(selected?.sameFamilyFallback),
+      requiresTrackAOnFallback: Boolean(selected?.requiresTrackAOnFallback ?? fallback?.requiresTrackAOnFallback),
+      requiresOwnerConfirmationOnFallback: Boolean(
+        selected?.requiresOwnerConfirmationOnFallback ?? fallback?.requiresOwnerConfirmationOnFallback
+      ),
+      selected,
+      primary,
+      secondary,
+      fallback,
+      reasons,
+      warnings,
+      guardrails,
+    });
+  }
+
+  if (task === "decision_panel") {
+    const panelistA = makeCandidate({
+      provider: "antigravity",
+      agent: "antigravity",
+      model: effectiveRisk === "high" ? "gemini-4-carbon-high" : "gemini-4-neon-xhigh",
+      effort: effectiveRisk === "high" ? "high" : "xhigh",
+      family: "google",
+      availableNow: avail.antigravityGemini.availableNow,
+      blockedReason: avail.antigravityGemini.blockedReason,
+      sameFamilyFallback: false,
+    });
+
+    const localB = makeCandidate({
+      provider: "claude",
+      agent: "claude",
+      model: effectiveRisk === "high" ? "claude-opus-5-5" : "claude-sonnet-5-5",
+      effort: "high",
+      timeoutMs: 600000,
+      family: "anthropic",
+      availableNow: avail.claude.availableNow,
+      blockedReason: avail.claude.blockedReason,
+      sameFamilyFallback: false,
+    });
+    const threePB = build3pClaudeCandidate(guardrails, effectiveRisk, avail);
+    const extraCrossB = pickAllowedCrossFamilyExtra(profile, avail, "google");
+    const degradedGeminiB = buildGeminiInvertedCandidate(panelistA.model, effectiveRisk, avail, true);
+
+    let panelistB = null;
+    let crossFamilyDegraded = false;
+    if (localB.availableNow) {
+      panelistB = localB;
+      reasons.push("패널 B로 로컬 OAuth Claude CLI를 배정했습니다.");
+    } else if (threePB && threePB.availableNow) {
+      panelistB = threePB;
+      reasons.push(`로컬 Claude 불가로 Option A 상한 내 Antigravity 3P(${threePB.model})를 패널 B로 배정했습니다.`);
+    } else if (extraCrossB) {
+      panelistB = extraCrossB;
+      reasons.push(`정책 허용 이종 가문(${extraCrossB.provider}/${extraCrossB.model})을 패널 B로 배정했습니다.`);
+    } else {
+      panelistB = degradedGeminiB;
+      crossFamilyDegraded = true;
+      warnings.push("이종 가문(Anthropic/OpenAI) 가용 모델 소진으로 동일 가문(Gemini) 패널로 저하되었습니다(crossFamilyDegraded).");
+      reasons.push("이종 가문이 모두 소진·차단되어 패널 A와 서브모델 반전한 Gemini를 패널 B로 배치했습니다.");
+    }
+
+    if (avail.subscriptionErrorBlocked) {
+      warnings.push("로컬 Claude 결제/인증 오류 쿨다운으로 3P 패널 우회가 차단되었습니다.");
+    }
+
+    return redactDeep({
+      ok: true,
+      schema: RECOMMENDATION_SCHEMA,
+      task,
+      asOf: asOfInfo.iso,
+      risk,
+      effectiveRisk,
+      fallbackToStaticDefaults,
+      liveOverlayApplied: overlay.liveOverlayApplied,
+      liveOverlayWarnings: overlay.liveOverlayWarnings,
+      subscriptionErrorBlocked: avail.subscriptionErrorBlocked,
+      crossFamilyDegraded,
+      sameFamilyFallback: Boolean(panelistB?.sameFamilyFallback),
+      requiresTrackAOnFallback: Boolean(panelistB?.requiresTrackAOnFallback),
+      requiresOwnerConfirmationOnFallback: Boolean(panelistB?.requiresOwnerConfirmationOnFallback),
+      panelistA,
+      panelistB,
+      panel: {
+        panelistA,
+        panelistB,
+        crossFamilyDegraded,
+      },
+      reasons,
+      warnings,
+      guardrails,
+    });
+  }
+
+  // task === "design_consult"
+  const agyPrimary = makeCandidate({
+    provider: "antigravity",
+    agent: "antigravity",
+    model: effectiveRisk === "high" ? "gemini-4-carbon-high" : "gemini-4-neon-high",
+    effort: "high",
+    family: "google",
+    availableNow: avail.antigravityGemini.availableNow,
+    blockedReason: avail.antigravityGemini.blockedReason,
+    sameFamilyFallback: false,
+  });
+  const localClaudeConsult = makeCandidate({
+    provider: "claude",
+    agent: "claude",
+    model: effectiveRisk === "high" ? "claude-opus-5-5" : "claude-sonnet-5-5",
+    effort: "high",
+    timeoutMs: 600000,
+    family: "anthropic",
+    availableNow: avail.claude.availableNow,
+    blockedReason: avail.claude.blockedReason,
+    sameFamilyFallback: false,
+  });
+  const extraCrossConsult = pickAllowedCrossFamilyExtra(profile, avail, "google");
+  const threePConsult = build3pClaudeCandidate(guardrails, effectiveRisk, avail);
+
+  let primaryConsult = null;
+  let counterpart = null;
+
+  if (agyPrimary.availableNow) {
+    primaryConsult = agyPrimary;
+    reasons.push(`주 설계 협의 모델로 ${agyPrimary.model}(요금제·잔여 할당량 확인됨)을 선정했습니다.`);
+    if (localClaudeConsult.availableNow) {
+      counterpart = localClaudeConsult;
+      reasons.push("반대 관점 검증용 2순위로 로컬 OAuth Claude CLI를 배정했습니다.");
+    } else if (threePConsult && threePConsult.availableNow) {
+      counterpart = threePConsult;
+      reasons.push(`반대 관점 검증용 2순위로 Antigravity 3P(${threePConsult.model})를 배정했습니다.`);
+    } else if (extraCrossConsult) {
+      counterpart = extraCrossConsult;
+      reasons.push(`반대 관점 검증용 2순위로 정책 허용 ${extraCrossConsult.provider}/${extraCrossConsult.model}을 배정했습니다.`);
+    } else {
+      warnings.push("설계 협의용 반대 가문(Anthropic/OpenAI) 가용 모델이 없어 단일 가문 주 모델만 반환합니다.");
+    }
+  } else if (localClaudeConsult.availableNow) {
+    primaryConsult = localClaudeConsult;
+    counterpart = extraCrossConsult;
+    warnings.push("Antigravity Gemini가 비가용 상태여서 로컬 Claude를 1순위로 전환했습니다.");
+    reasons.push(`Antigravity 비가용(${agyPrimary.blockedReason})으로 로컬 Claude를 주 설계 모델로 배정했습니다.`);
+  } else if (extraCrossConsult) {
+    primaryConsult = extraCrossConsult;
+    counterpart = null;
+    warnings.push("Antigravity·Claude 모두 비가용 상태여서 정책 허용 이종 모델을 주 모델로 배정했습니다.");
+  } else {
+    primaryConsult = agyPrimary;
+    warnings.push("모든 설계 협의 모델이 비가용 상태입니다.");
+  }
+
+  return redactDeep({
+    ok: true,
+    schema: RECOMMENDATION_SCHEMA,
+    task,
+    asOf: asOfInfo.iso,
+    risk,
+    effectiveRisk,
+    fallbackToStaticDefaults,
+    liveOverlayApplied: overlay.liveOverlayApplied,
+    liveOverlayWarnings: overlay.liveOverlayWarnings,
+    subscriptionErrorBlocked: avail.subscriptionErrorBlocked,
+    primary: primaryConsult,
+    counterpart,
+    reasons,
+    warnings,
+    guardrails,
+  });
+}
+
+/**
+ * 공급자 정책(`enabled` / `emergency_only` / `disabled`), 수동 요금제, 글로벌 가드레일을 원자적으로 갱신한다.
+ *
+ * @param {{
+ *   provider: "antigravity" | "claude" | "codex" | "opencode",
+ *   mode?: "enabled" | "emergency_only" | "disabled",
+ *   plan?: string,
+ *   allow3pOpus?: boolean,
+ *   min3pWeekly?: number,
+ *   home?: string,
+ *   homeDir?: string,
+ *   stateDir?: string,
+ *   asOf?: string,
+ * }} options
+ * @returns {any}
+ */
+export function updateProviderPolicy(options = {}) {
+  const provider = typeof options?.provider === "string" ? options.provider.trim().toLowerCase() : "";
+  if (!VALID_PROVIDERS.has(provider)) {
+    throw makeError("INVALID_PROVIDER", "--provider는 antigravity, claude, codex, opencode 중 하나여야 합니다.");
+  }
+
+  const hasMode = options.mode !== undefined && options.mode !== null;
+  const hasPlan = options.plan !== undefined && options.plan !== null;
+  const hasOpus = options.allow3pOpus !== undefined && options.allow3pOpus !== null;
+  const hasMinWeekly = options.min3pWeekly !== undefined && options.min3pWeekly !== null;
+  if (!hasMode && !hasPlan && !hasOpus && !hasMinWeekly) {
+    throw makeError("MISSING_POLICY_CHANGE", "--mode, --plan, --allow-3p-opus, --min-3p-weekly 중 하나 이상이 필요합니다.");
+  }
+
+  if (hasMode && !VALID_POLICY_MODES.has(options.mode)) {
+    throw makeError("INVALID_POLICY_MODE", "--mode는 enabled, emergency_only, disabled 중 하나여야 합니다.");
+  }
+  if (hasPlan && (typeof options.plan !== "string" || !options.plan.trim())) {
+    throw makeError("INVALID_PLAN_TIER", "--plan 값은 비어 있지 않은 문자열이어야 합니다.");
+  }
+  if (hasOpus && typeof options.allow3pOpus !== "boolean") {
+    throw makeError("INVALID_GUARDRAIL", "--allow-3p-opus 값은 true 또는 false여야 합니다.");
+  }
+  if (hasMinWeekly) {
+    const num = Number(options.min3pWeekly);
+    if (!Number.isFinite(num) || num < 0 || num > 1) {
+      throw makeError("INVALID_GUARDRAIL", "--min-3p-weekly 값은 0 이상 1 이하의 숫자여야 합니다.");
+    }
+  }
+
+  const asOfInfo = options.asOf
+    ? parseStrictIsoWithTz(options.asOf, "--as-of")
+    : { iso: new Date().toISOString(), ms: Date.now() };
+
+  resolveStateDir(options);
+  const loaded = loadProfileSafe(options);
+  const profile =
+    loaded.ok && loaded.profile
+      ? structuredClone(loaded.profile)
+      : buildStaticFallbackProfile(asOfInfo.iso);
+
+  const normalized = normalizePolicyConfig(profile);
+  if (hasMode) {
+    normalized.policies[provider] = options.mode;
+  }
+  if (hasPlan) {
+    normalized.manualPlanOverrides[provider] = redactText(options.plan.trim());
+  }
+  if (hasOpus) {
+    normalized.guardrails.allow3pOpus = options.allow3pOpus;
+    normalized.guardrails.max3pModel = options.allow3pOpus
+      ? "claude-opus-5-5-high"
+      : DEFAULT_ADVISOR_POLICY.guardrails.max3pModel;
+  }
+  if (hasMinWeekly) {
+    normalized.guardrails.min3pWeeklyFraction = Number(options.min3pWeekly);
+  }
+
+  profile.schema = PROFILE_SCHEMA;
+  profile.policies = normalized.policies;
+  profile.manualPlanOverrides = normalized.manualPlanOverrides;
+  profile.guardrails = normalized.guardrails;
+  profile.policyUpdatedAt = asOfInfo.iso;
+  profile.missingPlanTiers = computeEffectivePlansAndMissing(
+    profile.providers,
+    profile.manualPlanOverrides
+  );
+
+  const sanitized = redactDeep(profile);
+  atomicWriteStateFile0600("profile.json", `${JSON.stringify(sanitized, null, 2)}\n`, options);
+
+  return redactDeep({
+    ok: true,
+    schema: PROFILE_SCHEMA,
+    provider,
+    policies: sanitized.policies,
+    manualPlanOverrides: sanitized.manualPlanOverrides,
+    guardrails: sanitized.guardrails,
+    missingPlanTiers: sanitized.missingPlanTiers,
+    profilePath: "~/.local/state/gon-orca-bots/model-advisor/profile.json",
+  });
+}
+
+/**
+ * 공급자 쿨다운을 설정하거나 해제해 `cooldowns.json`에 원자적으로 저장한다.
+ *
+ * @param {{
+ *   provider: "antigravity" | "claude" | "codex" | "opencode",
+ *   action: "set" | "clear",
+ *   reason?: "usage_limit" | "billing_error" | "auth_error" | "manual",
+ *   until?: string,
+ *   note?: string,
+ *   home?: string,
+ *   homeDir?: string,
+ *   stateDir?: string,
+ *   asOf?: string,
+ * }} options
+ * @returns {any}
+ */
+export function updateCooldown(options = {}) {
+  const provider = typeof options?.provider === "string" ? options.provider.trim().toLowerCase() : "";
+  if (!VALID_PROVIDERS.has(provider)) {
+    throw makeError("INVALID_PROVIDER", "--provider는 antigravity, claude, codex, opencode 중 하나여야 합니다.");
+  }
+  const action = options?.action;
+  if (action !== "set" && action !== "clear") {
+    throw makeError("INVALID_COOLDOWN_ACTION", "--set 또는 --clear 중 하나를 지정해야 합니다.");
+  }
+
+  const asOfInfo = options.asOf
+    ? parseStrictIsoWithTz(options.asOf, "--as-of")
+    : { iso: new Date().toISOString(), ms: Date.now() };
+
+  resolveStateDir(options);
+  const existing = loadCooldownsSafe(options);
+  let entries = existing.entries.filter((e) => e.provider !== provider);
+
+  if (action === "set") {
+    const reason = typeof options.reason === "string" ? options.reason.trim() : "";
+    if (!VALID_COOLDOWN_REASON_SET.has(reason)) {
+      throw makeError(
+        "INVALID_COOLDOWN_REASON",
+        "--reason은 usage_limit, billing_error, auth_error, manual 중 하나여야 합니다."
+      );
+    }
+    const untilInfo = parseStrictIsoWithTz(options.until, "--until");
+    const note =
+      typeof options.note === "string" && options.note.trim()
+        ? redactText(options.note.trim()).slice(0, 500)
+        : null;
+    entries.push({
+      provider,
+      reason,
+      until: untilInfo.iso,
+      setAt: asOfInfo.iso,
+      note,
+    });
+  }
+
+  entries = entries.sort((a, b) => cmpStr(a.provider, b.provider) || cmpStr(a.until, b.until));
+  const payload = redactDeep({
+    schema: COOLDOWNS_SCHEMA,
+    updatedAt: asOfInfo.iso,
+    entries,
+  });
+
+  atomicWriteStateFile0600("cooldowns.json", `${JSON.stringify(payload, null, 2)}\n`, options);
+
+  return redactDeep({
+    ok: true,
+    schema: COOLDOWNS_SCHEMA,
+    action,
+    provider,
+    updatedAt: payload.updatedAt,
+    entries: payload.entries,
+    cooldownsPath: "~/.local/state/gon-orca-bots/model-advisor/cooldowns.json",
+  });
+}
+
+/**
+ * 현재 상태 보고서를 조회한다(`status` 서브커맨드 내부 로직).
+ * @param {{ asOf?: string, home?: string, homeDir?: string, stateDir?: string, live?: boolean, runner?: Function }} [options]
+ */
+function buildStatusReport(options = {}) {
+  const asOfInfo = options.asOf
+    ? parseStrictIsoWithTz(options.asOf, "--as-of")
+    : { iso: new Date().toISOString(), ms: Date.now() };
+  resolveStateDir(options);
+
+  const loaded = loadProfileSafe(options);
+  if (!loaded.ok || !loaded.profile || !loaded.profile.collectedAt) {
+    const cooldownLoad = loadCooldownsSafe(options);
+    const activeCooldowns = cooldownLoad.entries.filter((e) => Date.parse(e.until) > asOfInfo.ms);
+    return redactDeep({
+      ok: true,
+      schema: STATUS_SCHEMA,
+      collected: false,
+      collectedAt: null,
+      asOf: asOfInfo.iso,
+      staleWarning: false,
+      ageDays: null,
+      reason: loaded.ok ? "PROFILE_NOT_COLLECTED_YET" : loaded.reason,
+      activeCooldowns,
+      missingPlanTiers: [],
+      guardrails: loaded.ok ? loaded.profile.guardrails : DEFAULT_ADVISOR_POLICY.guardrails,
+      policies: loaded.ok ? loaded.profile.policies : DEFAULT_ADVISOR_POLICY.providers,
+      providers: loaded.ok ? loaded.profile.providers : null,
+      liveOverlayApplied: false,
+      liveOverlayWarnings: cooldownLoad.warning ? [cooldownLoad.warning] : [],
+      message: "수집된 OAuth 모델 프로파일이 없습니다. `model-advisor collect`를 먼저 실행하세요.",
+    });
+  }
+
+  const overlay = applyLiveOverlay(loaded.profile, {
+    asOf: asOfInfo.iso,
+    home: options.home,
+    homeDir: options.homeDir,
+    stateDir: options.stateDir,
+    offline: !options.live,
+    runner: options.runner,
+  });
+  const profile = overlay.profile;
+  const collectedMs = Date.parse(profile.collectedAt);
+  const staleLimitMs = DEFAULT_ADVISOR_POLICY.staleProfileDays * 24 * 60 * 60 * 1000;
+  const ageMs = Number.isFinite(collectedMs) ? Math.max(0, asOfInfo.ms - collectedMs) : 0;
+  const ageDays = Math.round((ageMs / (24 * 60 * 60 * 1000)) * 100) / 100;
+  const staleWarning = Number.isFinite(collectedMs) && ageMs > staleLimitMs;
+
+  return redactDeep({
+    ok: true,
+    schema: STATUS_SCHEMA,
+    collected: true,
+    collectedAt: profile.collectedAt,
+    asOf: asOfInfo.iso,
+    ageDays,
+    staleWarning,
+    liveOverlayApplied: overlay.liveOverlayApplied,
+    liveOverlayWarnings: overlay.liveOverlayWarnings,
+    activeCooldowns: overlay.activeCooldowns,
+    missingPlanTiers: profile.missingPlanTiers || [],
+    policies: profile.policies,
+    guardrails: profile.guardrails,
+    providers: profile.providers,
+    warnings: [
+      ...(profile.warnings || []),
+      ...(staleWarning ? [`수집 프로파일이 ${DEFAULT_ADVISOR_POLICY.staleProfileDays}일을 초과했습니다(${ageDays}일 경과). 재수집을 권장합니다.`] : []),
+    ],
+  });
+}
+
+/**
+ * 상태 보고서를 가독성 높은 한국어 Markdown 요약으로 직렬화한다.
+ * @param {any} statusReport
+ * @returns {string}
+ */
+export function formatStatusMarkdown(statusReport) {
+  if (!statusReport || typeof statusReport !== "object" || !statusReport.collected) {
+    const msg = statusReport?.message || "수집된 OAuth 모델 프로파일이 없습니다.";
+    return `${redactText(`# OAuth 모델 어드바이저 상태\n\n- **상태**: 미수집\n- **안내**: ${msg}`)}\n`;
+  }
+
+  const lines = [
+    "# OAuth 모델 어드바이저 상태",
+    "",
+    `- **기준 시각**: ${statusReport.asOf}`,
+    `- **수집 시각**: ${statusReport.collectedAt} (${statusReport.ageDays ?? 0}일 경과${statusReport.staleWarning ? " · **노후 경고(7일 초과)**" : ""})`,
+    `- **실시간 보정**: ${statusReport.liveOverlayApplied ? "적용됨" : "스냅샷 + 쿨다운만 반영"}`,
+    `- **미확인 요금제**: ${statusReport.missingPlanTiers?.length ? statusReport.missingPlanTiers.join(", ") : "없음"}`,
+    "",
+    ...buildProviderMarkdownTable(
+      statusReport.providers || {},
+      statusReport.policies || {},
+      statusReport.activeCooldowns || []
+    ),
+  ];
+
+  const g = statusReport.guardrails || DEFAULT_ADVISOR_POLICY.guardrails;
+  lines.push(
+    "",
+    `- **Option A 가드레일**: \`allow3pOpus=${String(g.allow3pOpus)}\`, \`max3pModel=${g.max3pModel}\`, \`min3pWeeklyFraction=${g.min3pWeeklyFraction}\`, \`blockOnSubscriptionError=${String(g.blockOnSubscriptionError)}\``
+  );
+
+  const combinedWarnings = [
+    ...(statusReport.warnings || []),
+    ...(statusReport.liveOverlayWarnings || []),
+  ];
+  if (combinedWarnings.length > 0) {
+    lines.push("", "## 경고");
+    for (const w of combinedWarnings) {
+      lines.push(`- ${w}`);
+    }
+  }
+
+  return `${redactText(lines.join("\n"))}\n`;
+}
+
+/**
+ * CLI 옵션 인자에서 값 하나를 소비한다.
+ * @param {string[]} argv
+ * @param {number} idx
+ * @param {string} flag
+ */
+function takeArgValue(argv, idx, flag) {
+  if (idx + 1 >= argv.length || argv[idx + 1].startsWith("--")) {
+    throw makeError("MISSING_OPTION_VALUE", `${flag} 옵션에 값이 필요합니다.`);
+  }
+  return argv[idx + 1];
+}
+
+/**
+ * 도움말 텍스트를 반환한다.
+ */
+function getUsageText() {
+  return [
+    "사용법: model-advisor <subcommand> [options]",
+    "",
+    "서브커맨드:",
+    "  collect    [--as-of <ISO>] [--home <dir>] [--plan-override <p=tier>...] [--write-summary] [--dry-run] [--compact]",
+    "  recommend  --task <pr_review|decision_panel|design_consult> [--risk <standard|high>] [--author-agent <str>] [--as-of <ISO>] [--home <dir>] [--offline] [--compact]",
+    "  status     [--home <dir>] [--as-of <ISO>] [--live] [--format json|md] [--compact]",
+    "  policy     --provider <antigravity|claude|codex|opencode> [--mode <enabled|emergency_only|disabled>] [--plan <tier>] [--allow-3p-opus <true|false>] [--min-3p-weekly <0..1>] [--home <dir>] [--as-of <ISO>] [--compact]",
+    "  cooldown   --provider <antigravity|claude|codex|opencode> (--set --reason <usage_limit|billing_error|auth_error|manual> --until <ISO> [--note <text>] | --clear) [--home <dir>] [--as-of <ISO>] [--compact]",
+    "",
+  ].join("\n");
+}
+
+/**
+ * CLI 진입점 함수.
+ *
+ * @param {string[]} [argv]
+ * @param {{ runner?: Function, stdout?: (s: string) => void, stderr?: (s: string) => void }} [options]
+ * @returns {number} 종료 코드 (`0`: 성공, `2`: 인자/입력/보안 오류)
+ */
+export function main(argv = process.argv.slice(2), options = {}) {
+  const writeOut = options.stdout || ((s) => process.stdout.write(s));
+  const writeErr = options.stderr || ((s) => process.stderr.write(s));
+
+  const formatJson = (obj, compact) =>
+    compact ? `${JSON.stringify(obj)}\n` : `${JSON.stringify(obj, null, 2)}\n`;
+
+  if (!Array.isArray(argv) || argv.length === 0 || argv[0] === "--help" || argv[0] === "-h") {
+    writeOut(getUsageText());
+    return 0;
+  }
+
+  const subcommand = argv[0];
+  const rest = argv.slice(1);
+  let compact = false;
+
+  try {
+    if (subcommand === "collect") {
+      /** @type {Record<string, string>} */
+      const planOverrides = {};
+      let asOf;
+      let home;
+      let writeSummary = false;
+      let dryRun = false;
+
+      for (let i = 0; i < rest.length; i += 1) {
+        const arg = rest[i];
+        if (arg === "--compact") compact = true;
+        else if (arg === "--write-summary") writeSummary = true;
+        else if (arg === "--dry-run") dryRun = true;
+        else if (arg === "--as-of") {
+          asOf = takeArgValue(rest, i, "--as-of");
+          i += 1;
+        } else if (arg === "--home") {
+          home = takeArgValue(rest, i, "--home");
+          i += 1;
+        } else if (arg === "--plan-override") {
+          const pair = takeArgValue(rest, i, "--plan-override");
+          i += 1;
+          const eq = pair.indexOf("=");
+          if (eq <= 0 || eq === pair.length - 1) {
+            throw makeError("INVALID_PLAN_OVERRIDE", "--plan-override 형식은 <provider=tier>여야 합니다.");
+          }
+          planOverrides[pair.slice(0, eq).trim().toLowerCase()] = pair.slice(eq + 1).trim();
+        } else {
+          throw makeError("UNKNOWN_OPTION", `알 수 없는 collect 옵션입니다: ${arg}`);
+        }
+      }
+
+      const res = collectOAuthProfile({
+        asOf,
+        home,
+        planOverrides,
+        writeSummary,
+        dryRun,
+        runner: options.runner,
+      });
+      writeOut(formatJson(res, compact));
+      return 0;
+    }
+
+    if (subcommand === "recommend") {
+      let task;
+      let risk = "standard";
+      let authorAgent;
+      let asOf;
+      let home;
+      let offline = false;
+
+      for (let i = 0; i < rest.length; i += 1) {
+        const arg = rest[i];
+        if (arg === "--compact") compact = true;
+        else if (arg === "--offline") offline = true;
+        else if (arg === "--task") {
+          task = takeArgValue(rest, i, "--task");
+          i += 1;
+        } else if (arg === "--risk") {
+          risk = takeArgValue(rest, i, "--risk");
+          i += 1;
+        } else if (arg === "--author-agent") {
+          authorAgent = takeArgValue(rest, i, "--author-agent");
+          i += 1;
+        } else if (arg === "--as-of") {
+          asOf = takeArgValue(rest, i, "--as-of");
+          i += 1;
+        } else if (arg === "--home") {
+          home = takeArgValue(rest, i, "--home");
+          i += 1;
+        } else {
+          throw makeError("UNKNOWN_OPTION", `알 수 없는 recommend 옵션입니다: ${arg}`);
+        }
+      }
+
+      const res = recommendModels({
+        task,
+        risk,
+        authorAgent,
+        asOf,
+        home,
+        offline,
+        runner: options.runner,
+      });
+      writeOut(formatJson(res, compact));
+      return 0;
+    }
+
+    if (subcommand === "status") {
+      let home;
+      let asOf;
+      let live = false;
+      let format = "json";
+
+      for (let i = 0; i < rest.length; i += 1) {
+        const arg = rest[i];
+        if (arg === "--compact") compact = true;
+        else if (arg === "--live") live = true;
+        else if (arg === "--home") {
+          home = takeArgValue(rest, i, "--home");
+          i += 1;
+        } else if (arg === "--as-of") {
+          asOf = takeArgValue(rest, i, "--as-of");
+          i += 1;
+        } else if (arg === "--format") {
+          format = takeArgValue(rest, i, "--format");
+          i += 1;
+          if (format !== "json" && format !== "md") {
+            throw makeError("INVALID_FORMAT", "--format은 json 또는 md여야 합니다.");
+          }
+        } else {
+          throw makeError("UNKNOWN_OPTION", `알 수 없는 status 옵션입니다: ${arg}`);
+        }
+      }
+
+      const report = buildStatusReport({ home, asOf, live, runner: options.runner });
+      if (format === "md") {
+        writeOut(formatStatusMarkdown(report));
+      } else {
+        writeOut(formatJson(report, compact));
+      }
+      return 0;
+    }
+
+    if (subcommand === "policy") {
+      let provider;
+      let mode;
+      let plan;
+      let allow3pOpus;
+      let min3pWeekly;
+      let home;
+      let asOf;
+
+      for (let i = 0; i < rest.length; i += 1) {
+        const arg = rest[i];
+        if (arg === "--compact") compact = true;
+        else if (arg === "--provider") {
+          provider = takeArgValue(rest, i, "--provider");
+          i += 1;
+        } else if (arg === "--mode") {
+          mode = takeArgValue(rest, i, "--mode");
+          i += 1;
+        } else if (arg === "--plan") {
+          plan = takeArgValue(rest, i, "--plan");
+          i += 1;
+        } else if (arg === "--allow-3p-opus") {
+          const rawBool = takeArgValue(rest, i, "--allow-3p-opus").trim().toLowerCase();
+          i += 1;
+          if (rawBool === "true") allow3pOpus = true;
+          else if (rawBool === "false") allow3pOpus = false;
+          else throw makeError("INVALID_GUARDRAIL", "--allow-3p-opus 값은 true 또는 false여야 합니다.");
+        } else if (arg === "--min-3p-weekly") {
+          const rawNum = takeArgValue(rest, i, "--min-3p-weekly");
+          i += 1;
+          min3pWeekly = Number(rawNum);
+        } else if (arg === "--home") {
+          home = takeArgValue(rest, i, "--home");
+          i += 1;
+        } else if (arg === "--as-of") {
+          asOf = takeArgValue(rest, i, "--as-of");
+          i += 1;
+        } else {
+          throw makeError("UNKNOWN_OPTION", `알 수 없는 policy 옵션입니다: ${arg}`);
+        }
+      }
+
+      const res = updateProviderPolicy({
+        provider,
+        mode,
+        plan,
+        allow3pOpus,
+        min3pWeekly,
+        home,
+        asOf,
+      });
+      writeOut(formatJson(res, compact));
+      return 0;
+    }
+
+    if (subcommand === "cooldown") {
+      let provider;
+      let action;
+      let reason;
+      let until;
+      let note;
+      let home;
+      let asOf;
+
+      for (let i = 0; i < rest.length; i += 1) {
+        const arg = rest[i];
+        if (arg === "--compact") compact = true;
+        else if (arg === "--set") {
+          if (action === "clear") throw makeError("CONFLICTING_OPTIONS", "--set과 --clear는 함께 사용할 수 없습니다.");
+          action = "set";
+        } else if (arg === "--clear") {
+          if (action === "set") throw makeError("CONFLICTING_OPTIONS", "--set과 --clear는 함께 사용할 수 없습니다.");
+          action = "clear";
+        } else if (arg === "--provider") {
+          provider = takeArgValue(rest, i, "--provider");
+          i += 1;
+        } else if (arg === "--reason") {
+          reason = takeArgValue(rest, i, "--reason");
+          i += 1;
+        } else if (arg === "--until") {
+          until = takeArgValue(rest, i, "--until");
+          i += 1;
+        } else if (arg === "--note") {
+          note = takeArgValue(rest, i, "--note");
+          i += 1;
+        } else if (arg === "--home") {
+          home = takeArgValue(rest, i, "--home");
+          i += 1;
+        } else if (arg === "--as-of") {
+          asOf = takeArgValue(rest, i, "--as-of");
+          i += 1;
+        } else {
+          throw makeError("UNKNOWN_OPTION", `알 수 없는 cooldown 옵션입니다: ${arg}`);
+        }
+      }
+
+      const res = updateCooldown({
+        provider,
+        action,
+        reason,
+        until,
+        note,
+        home,
+        asOf,
+      });
+      writeOut(formatJson(res, compact));
+      return 0;
+    }
+
+    throw makeError("UNKNOWN_SUBCOMMAND", `지원하지 않는 서브커맨드입니다: ${subcommand}`);
+  } catch (err) {
+    const code = err && typeof err === "object" && "code" in err ? String(err.code) : "CLI_ERROR";
+    const message = redactText(err instanceof Error ? err.message : String(err));
+    writeErr(formatJson({ ok: false, error: { code, message } }, true));
+    return 2;
+  }
+}
+
+const isDirectEntry =
+  typeof process.argv[1] === "string" && import.meta.url === pathToFileURL(process.argv[1]).href;
+if (isDirectEntry) {
+  process.exitCode = main(process.argv.slice(2));
+}

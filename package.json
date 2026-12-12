@@ -20,7 +20,8 @@
     "gon-stock03-eval": "./src/gon-stock03-eval.mjs",
     "token-audit": "./src/token-audit.mjs",
     "post-close-sync": "./src/post-close-sync.mjs",
-    "context-hygiene": "./src/context-hygiene.mjs"
+    "context-hygiene": "./src/context-hygiene.mjs",
+    "model-advisor": "./src/model-advisor.mjs"
   },
   "scripts": {
     "test": "node --test tests/*.test.mjs",
