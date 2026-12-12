@@ -185,13 +185,12 @@ test("pilot-parity-2. train-cases.json 전수 케이스와 B1/M1/m1~m4 추가 �
         triaged.decision.secondaryReviewWorker,
         {
           agent: "antigravity",
-          model:
-            triaged.decision.reviewWorker?.model === "claude-opus-5-5"
-              ? "claude-opus-5-5-high"
-              : "claude-sonnet-5-5-high",
+          model: "claude-sonnet-5-5-high",
           effort: "high",
           sameFamilyFallback: false,
           quotaBucket: "3p-weekly",
+          max3pModel: "claude-sonnet-5-5-high",
+          blockOnSubscriptionError: true,
         },
         `비-문서 경로 '${tc.path}'의 secondaryReviewWorker 3단계 계약 정합 필수`
       );
@@ -241,13 +240,12 @@ test("pilot-parity-2. train-cases.json 전수 케이스와 B1/M1/m1~m4 추가 �
       assert.equal(triaged.decision.reviewWorker?.agent, "claude");
       assert.deepEqual(triaged.decision.secondaryReviewWorker, {
         agent: "antigravity",
-        model:
-          triaged.decision.reviewWorker?.model === "claude-opus-5-5"
-            ? "claude-opus-5-5-high"
-            : "claude-sonnet-5-5-high",
+        model: "claude-sonnet-5-5-high",
         effort: "high",
         sameFamilyFallback: false,
         quotaBucket: "3p-weekly",
+        max3pModel: "claude-sonnet-5-5-high",
+        blockOnSubscriptionError: true,
       });
       assert.equal(triaged.decision.fallbackReviewWorker?.sameFamilyFallback, true);
     } else {

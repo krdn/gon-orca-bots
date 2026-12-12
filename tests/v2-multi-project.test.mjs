@@ -270,8 +270,8 @@ test("v2-4. Rust Cargo 워크스페이스 + React/TS 서브패키지 + Docker �
     assert.equal(rustCritical.profile, "nexus-platform");
     assert.equal(rustCritical.decision.targetBot, "bot:dev-core");
     assert.equal(rustCritical.decision.reviewBot, "bot:dev-reviewer");
-    assert.equal(rustCritical.decision.primaryWorker?.model, "gemini-pro-orchestrator");
-    assert.equal(rustCritical.decision.primaryWorker?.effort, null);
+    assert.equal(rustCritical.decision.primaryWorker?.model, "gemini-4-carbon-high");
+    assert.equal(rustCritical.decision.primaryWorker?.effort, "high");
     assert.deepEqual(rustCritical.decision.reviewWorker, {
       agent: "claude",
       model: "claude-opus-5-5",
@@ -281,10 +281,12 @@ test("v2-4. Rust Cargo 워크스페이스 + React/TS 서브패키지 + Docker �
     });
     assert.deepEqual(rustCritical.decision.secondaryReviewWorker, {
       agent: "antigravity",
-      model: "claude-opus-5-5-high",
+      model: "claude-sonnet-5-5-high",
       effort: "high",
       sameFamilyFallback: false,
       quotaBucket: "3p-weekly",
+      max3pModel: "claude-sonnet-5-5-high",
+      blockOnSubscriptionError: true,
     });
     assert.deepEqual(rustCritical.decision.fallbackReviewWorker, {
       agent: "antigravity",
@@ -314,14 +316,16 @@ test("v2-4. Rust Cargo 워크스페이스 + React/TS 서브패키지 + Docker �
     assert.equal(webUi.ok, true);
     assert.equal(webUi.decision.targetBot, "bot:dev-ui");
     assert.equal(webUi.decision.useOrcaBrowser, true);
-    assert.equal(webUi.decision.primaryWorker?.model, "gemini-pro-orchestrator-neon");
-    assert.equal(webUi.decision.primaryWorker?.effort, null);
+    assert.equal(webUi.decision.primaryWorker?.model, "gemini-4-neon-high");
+    assert.equal(webUi.decision.primaryWorker?.effort, "high");
     assert.deepEqual(webUi.decision.secondaryReviewWorker, {
       agent: "antigravity",
       model: "claude-sonnet-5-5-high",
       effort: "high",
       sameFamilyFallback: false,
       quotaBucket: "3p-weekly",
+      max3pModel: "claude-sonnet-5-5-high",
+      blockOnSubscriptionError: true,
     });
   } finally {
     await rm(tmpBase, { recursive: true, force: true });
@@ -789,10 +793,12 @@ test("v2-9. Q4 역할 분담(dev-* 개발 라우팅 vs 정기 작업 전용 봇 
   });
   assert.deepEqual(stockPr.decision.secondaryReviewWorker, {
     agent: "antigravity",
-    model: "claude-opus-5-5-high",
+    model: "claude-sonnet-5-5-high",
     effort: "high",
     sameFamilyFallback: false,
     quotaBucket: "3p-weekly",
+    max3pModel: "claude-sonnet-5-5-high",
+    blockOnSubscriptionError: true,
   });
   assert.deepEqual(stockPr.decision.fallbackReviewWorker, {
     agent: "antigravity",

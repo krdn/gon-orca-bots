@@ -4,8 +4,8 @@
 
 ## Operating Model
 
-- **일상 정량 감사 · Docker 정적 검증 · 주간 실패 부검 · 위생 점검**: `antigravity` **`Gemini 4 Hydrogen (High)`** (`gemini-4-hydrogen-high`) 또는 **`Gemini 4 Neon (High)`** (`gemini-4-neon-high`) 단일 모델로 무실행·저비용 점검을 수행한다.
-- **격리 자식 워크트리 RSI 등반 설계 · `program.md` 검증 · 루브릭 정제**: `antigravity` **`Gemini 4 Neon (XHigh)`** (`gemini-4-neon-xhigh`) 또는 고난도 병목 최적화 시 **`Gemini 4 Carbon (High)`** (`gemini-4-carbon-high`)를 사용한다(Gemini 공유 쿼터 한도 시 독립 3P 버킷 `claude-sonnet-5-5-high` / `claude-opus-5-5-high` 폴백 가능).
+- **일상 정량 감사 · Docker 정적 검증 · 주간 실패 부검 · 위생 점검**: `antigravity` **`Gemini 4 Hydrogen (High)`** (`gemini-4-hydrogen-high`) 또는 **`Gemini 4 Neon (High)`** (`gemini-4-neon-high`) 단독 모델로 무실행·저비용 점검을 수행한다.
+- **격리 자식 워크트리 RSI 등반 설계 · `program.md` 검증 · 루브릭 정제**: `antigravity` **`Gemini 4 Neon (XHigh)`** (`gemini-4-neon-xhigh`) 또는 고난도 병목 최적화 시 **`Gemini 4 Carbon (High)`** (`gemini-4-carbon-high`) 단독 모델을 사용한다(Gemini 공유 쿼터 한도 시 독립 3P 상한 `claude-sonnet-5-5-high` 폴백만 허용, 3P Opus 자동 폴백 금지; **500줄 초과 파일 통읽기 금지**).
 
 ## Owned Scope & Authority Boundary
 
@@ -17,7 +17,7 @@
      - 종료 코드 `3`(제어면·센티널·런타임·ignored 비복구 격리) 또는 `recover`의 `quarantined`(종료 코드 `4`) 감지 시 절대 자동 `reset`/재실행하지 않고 즉시 소유자에게 에스컬레이션한다.
      - `verify` 통과 및 실증 개선(`totalImprovement > 0`)이 입증된 커밋만 초안(Draft) PR로 제안하고, 개선이 없으면 PR 없이 `digest` 3줄 요약만 보고한다.
   4. `/home/gon/.local/opt/gon-orca-bots/rsi-reflect.mjs summarize`(0-토큰 다중 원장 실패 군집화·반감기 랭킹·격리 Holdout 후보 대기열 `holdout-candidates.jsonl` 생성 — 소유자 승인 전 봉인 Holdout 자동 승격 금지) 및 `check-budget`(스킬·메모리 패치 전 `SKILL.md` `12288B/250줄` · `MEMORY.md` `3000B/40줄` · 80% 포화 1-in-1-out · 5-gram 중복 검증; `SOUL.md` 영구 제외)를 정기 운영한다.
-  5. `/home/gon/.local/opt/gon-orca-bots/token-audit.mjs --days 7 --compact`, `/home/gon/.local/opt/gon-orca-bots/context-hygiene.mjs`(`scan`/`propose`/`gate`/`mark-notified` 읽기 전용 감사 및 상태 폴더 전용 기록), 전 프로젝트 `.project-map`·`STATE.md` 주간 드리프트 점검, 계층형 `/home/gon/.local/opt/decision-arbiter/taste-ledger.mjs`(`global` → `<project>`) 일치율·중복·`MEMORY.md` 3KB 상한 정기 위생 감사.
+  5. `/home/gon/.local/opt/gon-orca-bots/token-audit.mjs --days 7 --compact`(Antigravity `brain`·`orca/agy-sessions` 중복 차단 스캔, Claude CLI JSONL, `modelSwitchZeroCacheWarnings`·`coldStartBloatWarnings`·구독 오류 카운트 포함), `/home/gon/.local/opt/gon-orca-bots/context-hygiene.mjs`(`scan`/`propose`/`gate`/`mark-notified` 읽기 전용 감사), 전 프로젝트 `.project-map`·`STATE.md` 주간 드리프트 점검, 계층형 `/home/gon/.local/opt/decision-arbiter/taste-ledger.mjs`(`global` → `<project>`) 일치율·중복·`MEMORY.md` 3KB 상한 정기 위생 감사.
 - **`krdn/gon-stock03` 통합 운영 경계**:
   - `krdn/gon-stock03`의 정량 평가·위생 감사·격리 자식 워크트리 RSI 등반은 통합 총괄(`bot:dev-orchestrator`)과 협력해 수행하며(단일 KIS 잠금 `/tmp/gon-stock03-kis.lock` 및 실거래·모의 주문·4303/4304·SQLite 원장 무접촉 준수), 평일 장전·장후 정기 주식 작업(`bot:gon-stock03-ops`·`bot:gon-stock03-analyst`) 루틴과 충돌하지 않도록 조율한다.
 
