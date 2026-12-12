@@ -112,7 +112,7 @@ export const DEFAULT_POLICY = Object.freeze({
     }),
     P2: Object.freeze({
       sonnet:
-        "**로컬 Claude Code CLI `--agent claude --model claude-sonnet-5-5 --effort high`** 워커로 교차 감사한다. Claude 쿼터 소진이 확인된 경우에만 작성 서브모델을 반전해 `--agent antigravity --model gemini-4-carbon-high --effort high`로 폴백하며, 작성자가 Gemini 계열인 경우 판정문에 **동일 가문 폴백 감사**임을 명시하고 소유자 확인 가드를 유지한다.",
+        "**로컬 Claude Code CLI `--agent claude --model claude-sonnet-5-5 --effort high`** 워커로 교차 감사한다. Claude 쿼터 소진이 확인된 경우에만 작성 서브모델을 반전해 `--agent antigravity --model gemini-4-carbon-high --effort high`로 폴백하며, 작성자가 Gemini 계열인 경우 판정문에 **동일 가문 폴백 감사**임을 명시하고 Track A / 소유자 확인 가드를 유지한다.",
       opus:
         "**로컬 Claude Code CLI `--agent claude --model claude-opus-5-5 --effort high`** 워커로 적대적 심층 감사를 수행한다. Claude 쿼터 소진이 확인된 경우에만 작성 서브모델을 반전해 `--agent antigravity --model gemini-4-neon-xhigh --effort xhigh`(작성자가 `Neon`인 대형 설계 PR은 `gemini-4-carbon-high --effort high`)로 폴백하며, 작성자가 Gemini 계열인 경우 판정문에 **동일 가문 폴백 감사**임을 명시하고 Track A / 소유자 확인 가드를 유지한다.",
     }),
@@ -1761,7 +1761,185 @@ function parseObjectLiteralProps(blockText, fullText, blockStartOffset) {
 }
 
 /**
- * `decideRoute` 내부의 `reviewWorker` / `fallbackReviewWorker` 우변 표현식을 정적으로 해석한다.
+ * Gemini 모델 문자열에서 서브모델 계열(`carbon` | `neon` | `argon` | `hydrogen`)을 추출한다.
+ * `gemini-pro-orchestrator`(접미사 없음)는 Carbon 플래너로 분류한다.
+ * @param {unknown} model
+ * @returns {"carbon" | "neon" | "argon" | "hydrogen" | null}
+ */
+function extractGeminiSubmodel(model) {
+  const m = String(model ?? "").trim().toLowerCase();
+  if (!/^gemini-/i.test(m)) return null;
+  if (m === "gemini-pro-orchestrator" || /(?:^|-)carbon(?:$|-)/i.test(m)) return "carbon";
+  if (/(?:^|-)neon(?:$|-)/i.test(m)) return "neon";
+  if (/(?:^|-)argon(?:$|-)/i.test(m)) return "argon";
+  if (/(?:^|-)hydrogen(?:$|-)/i.test(m)) return "hydrogen";
+  return null;
+}
+
+/**
+ * 구현 워커(`primaryWorker`)와 폴백 감사 워커(`fallbackReviewWorker`)가 동일 모델 또는 동일 Gemini 서브모델인지 판별한다.
+ * @param {unknown} primaryModel
+ * @param {unknown} fallbackModel
+ * @returns {boolean}
+ */
+function isSameModelOrSubmodel(primaryModel, fallbackModel) {
+  const pm = String(primaryModel ?? "").trim().toLowerCase();
+  const fm = String(fallbackModel ?? "").trim().toLowerCase();
+  if (!pm || !fm) return false;
+  if (pm === fm) return true;
+  const pSub = extractGeminiSubmodel(pm);
+  const fSub = extractGeminiSubmodel(fm);
+  return Boolean(pSub && fSub && pSub === fSub);
+}
+
+/**
+ * 문자열 전체가 단일 최외곽 괄호 `(...)`로 감싸여 있는지 검사한다.
+ * @param {string} input
+ * @returns {boolean}
+ */
+function isWrappedByOuterParens(input) {
+  const cur = input.trim();
+  if (!cur.startsWith("(") || !cur.endsWith(")")) return false;
+  let depth = 0;
+  let quote = null;
+  for (let i = 0; i < cur.length; i += 1) {
+    const ch = cur[i];
+    if (quote) {
+      if (ch === "\\" && i + 1 < cur.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "(") depth += 1;
+    else if (ch === ")") {
+      depth -= 1;
+      if (depth === 0 && i < cur.length - 1) {
+        return false;
+      }
+      if (depth < 0) return false;
+    }
+  }
+  return depth === 0;
+}
+
+/**
+ * 표현식 최상위 깊이(괄호·따옴표 깊이 0)에 이항/논리/삼항 연산자가 존재하는지 검사한다.
+ * 옵셔널 체이닝(`?.`)은 연산자로 오판하지 않고 건너뛴다.
+ * @param {string} expr
+ * @returns {boolean}
+ */
+function hasTopLevelBinaryOrLogicalOp(expr) {
+  let dP = 0;
+  let dB = 0;
+  let dK = 0;
+  let quote = null;
+  for (let idx = 0; idx < expr.length; idx += 1) {
+    const ch = expr[idx];
+    if (quote) {
+      if (ch === "\\" && idx + 1 < expr.length) {
+        idx += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "(") dP += 1;
+    else if (ch === ")") dP = Math.max(0, dP - 1);
+    else if (ch === "{") dB += 1;
+    else if (ch === "}") dB = Math.max(0, dB - 1);
+    else if (ch === "[") dK += 1;
+    else if (ch === "]") dK = Math.max(0, dK - 1);
+    else if (dP === 0 && dB === 0 && dK === 0) {
+      if (ch === "?" && expr[idx + 1] === "." && !/[0-9]/.test(expr[idx + 2] || "")) {
+        idx += 1;
+        continue;
+      }
+      if ("&|?:=<>,+-*/%^".includes(ch)) {
+        return true;
+      }
+      if (ch === "i") {
+        const prevIdentOk = idx === 0 || !/[A-Za-z0-9_$]/.test(expr[idx - 1]);
+        if (prevIdentOk) {
+          let prevNonSpace = idx - 1;
+          while (prevNonSpace >= 0 && /\s/.test(expr[prevNonSpace])) prevNonSpace -= 1;
+          if (prevNonSpace < 0 || expr[prevNonSpace] !== ".") {
+            if (
+              (expr.startsWith("instanceof", idx) && !/[A-Za-z0-9_$]/.test(expr[idx + 10] || "")) ||
+              (expr.startsWith("in", idx) && !/[A-Za-z0-9_$]/.test(expr[idx + 2] || ""))
+            ) {
+              return true;
+            }
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * 삼항 연산자 조건식을 정규화해 분기 가드 조건 키와 참/거짓 분기 부울 값을 추출한다.
+ * @param {string} rawCond
+ * @returns {{ cond: string, trueBranchValue: boolean, falseBranchValue: boolean }}
+ */
+function parseTernaryCondGuard(rawCond) {
+  const stripOuterParens = (input) => {
+    let cur = input.trim();
+    while (isWrappedByOuterParens(cur)) {
+      cur = cur.slice(1, -1).trim();
+    }
+    return cur;
+  };
+
+  let text = stripOuterParens(String(rawCond ?? ""));
+  let negated = false;
+  while (text.startsWith("!") && !text.startsWith("!=")) {
+    const rest = text.slice(1).trim();
+    if (!rest || hasTopLevelBinaryOrLogicalOp(rest)) {
+      break;
+    }
+    negated = !negated;
+    text = stripOuterParens(rest);
+  }
+  return {
+    cond: normalizeForCompare(text),
+    trueBranchValue: !negated,
+    falseBranchValue: negated,
+  };
+}
+
+/**
+ * 두 분기 가드 목록이 서로 배타적인 조건 분기인지 확인한다.
+ * @param {Array<{ cond: string, value: boolean }>} [guardsA]
+ * @param {Array<{ cond: string, value: boolean }>} [guardsB]
+ * @returns {boolean}
+ */
+function areBranchGuardsMutuallyExclusive(guardsA, guardsB) {
+  if (!Array.isArray(guardsA) || !Array.isArray(guardsB) || guardsA.length === 0 || guardsB.length === 0) {
+    return false;
+  }
+  for (const ga of guardsA) {
+    for (const gb of guardsB) {
+      if (ga.cond && ga.cond === gb.cond && ga.value !== gb.value) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * `decideRoute` 내부의 `reviewWorker` / `fallbackReviewWorker` / `primaryWorker` 우변 표현식을 정적으로 해석한다.
  * 단일 객체 리터럴, `null`, 자기 변수 전달, 삼항식(`cond ? {...} : {...}`)만 정적 해석으로 인정하며
  * 변수 참조·함수 호출·spread 등 미해석 표현식은 `unresolved: true`로 표시한다.
  *
@@ -1770,16 +1948,19 @@ function parseObjectLiteralProps(blockText, fullText, blockStartOffset) {
  * @param {number} rhsStartOffset
  * @param {string} [selfIdent]
  * @returns {{
- *   workers: Array<{ agent: string, model: string, sameFamilyFallback: boolean | null, line: number }>,
+ *   workers: Array<{ agent: string, model: string, sameFamilyFallback: boolean | null, line: number, branchGuards: Array<{ cond: string, value: boolean }> }>,
  *   unresolved: boolean,
+ *   selfRefs: Array<Array<{ cond: string, value: boolean }>>,
  * }}
  */
 function parseReviewWorkerRhsStatic(rhsText, fullText, rhsStartOffset, selfIdent = "reviewWorker") {
-  /** @type {Array<{ agent: string, model: string, sameFamilyFallback: boolean | null, line: number }>} */
+  /** @type {Array<{ agent: string, model: string, sameFamilyFallback: boolean | null, line: number, branchGuards: Array<{ cond: string, value: boolean }> }>} */
   const workers = [];
+  /** @type {Array<Array<{ cond: string, value: boolean }>>} */
+  const selfRefs = [];
   let unresolved = false;
 
-  const inspectBranch = (branchText, branchOffset) => {
+  const inspectBranch = (branchText, branchOffset, branchGuards = []) => {
     const trimmedStart = branchText.search(/\S/);
     if (trimmedStart === -1) {
       unresolved = true;
@@ -1787,12 +1968,16 @@ function parseReviewWorkerRhsStatic(rhsText, fullText, rhsStartOffset, selfIdent
     }
     const trimmed = branchText.trim();
     const absStart = branchOffset + trimmedStart;
-    if (trimmed === "null" || trimmed === selfIdent) {
+    if (trimmed === "null") {
       return;
     }
-    // 괄호로 감싼 표현식 언래핑
-    if (trimmed.startsWith("(") && trimmed.endsWith(")")) {
-      inspectBranch(trimmed.slice(1, -1), absStart + 1);
+    if (trimmed === selfIdent) {
+      selfRefs.push([...branchGuards]);
+      return;
+    }
+    // 최외곽 단일 괄호로 감싼 표현식만 언래핑 (`(cond) ? ({...}) : ({...})` 손상 방지)
+    if (isWrappedByOuterParens(trimmed)) {
+      inspectBranch(trimmed.slice(1, -1), absStart + 1, branchGuards);
       return;
     }
     // 삼항식 분해(`cond ? trueBranch : falseBranch`)
@@ -1825,6 +2010,13 @@ function parseReviewWorkerRhsStatic(rhsText, fullText, rhsStartOffset, selfIdent
       else if (ch === "]") dK -= 1;
       else if (dB === 0 && dP === 0 && dK === 0) {
         if (ch === "?") {
+          if (
+            trimmed[i + 1] === "?" ||
+            (trimmed[i + 1] === "." && !/[0-9]/.test(trimmed[i + 2] || ""))
+          ) {
+            i += 1;
+            continue;
+          }
           if (qIdx === -1) qIdx = i;
           else ternaryDepth += 1;
         } else if (ch === ":" && qIdx !== -1) {
@@ -1837,8 +2029,15 @@ function parseReviewWorkerRhsStatic(rhsText, fullText, rhsStartOffset, selfIdent
       }
     }
     if (qIdx !== -1 && colonIdx !== -1) {
-      inspectBranch(trimmed.slice(qIdx + 1, colonIdx), absStart + qIdx + 1);
-      inspectBranch(trimmed.slice(colonIdx + 1), absStart + colonIdx + 1);
+      const condGuard = parseTernaryCondGuard(trimmed.slice(0, qIdx));
+      inspectBranch(trimmed.slice(qIdx + 1, colonIdx), absStart + qIdx + 1, [
+        ...branchGuards,
+        { cond: condGuard.cond, value: condGuard.trueBranchValue },
+      ]);
+      inspectBranch(trimmed.slice(colonIdx + 1), absStart + colonIdx + 1, [
+        ...branchGuards,
+        { cond: condGuard.cond, value: condGuard.falseBranchValue },
+      ]);
       return;
     }
 
@@ -1872,6 +2071,7 @@ function parseReviewWorkerRhsStatic(rhsText, fullText, rhsStartOffset, selfIdent
             ? Boolean(parsed.props.sameFamilyFallback.value)
             : null,
         line: offsetToLine(fullText, absStart),
+        branchGuards: [...branchGuards],
       });
       return;
     }
@@ -1879,8 +2079,8 @@ function parseReviewWorkerRhsStatic(rhsText, fullText, rhsStartOffset, selfIdent
     unresolved = true;
   };
 
-  inspectBranch(rhsText, rhsStartOffset);
-  return { workers, unresolved };
+  inspectBranch(rhsText, rhsStartOffset, []);
+  return { workers, unresolved, selfRefs };
 }
 
 /**
@@ -1999,6 +2199,7 @@ function analyzeTriageRouterStatic(rawText) {
           );
           if (
             !parsedPw.unresolved &&
+            parsedPw.selfRefs.length === 0 &&
             parsedPw.workers.length > 0 &&
             parsedPw.workers.every((pw) => /claude/i.test(pw.model) && !/gemini/i.test(pw.model))
           ) {
@@ -2041,7 +2242,8 @@ function analyzeTriageRouterStatic(rawText) {
         if (wBlock) {
           const inner = wBlock.text.slice(1, -1);
           const startsWithSpread = new RegExp(`^\\s*\\.\\.\\.${wParam}\\b`).test(inner);
-          const hasReviewWorker = /\b(?:reviewWorker|secondaryReviewWorker|fallbackReviewWorker)\b/.test(inner);
+          const hasReviewWorker =
+            /\b(?:primaryWorker|reviewWorker|secondaryReviewWorker|fallbackReviewWorker)\b/.test(inner);
           const hasMutationOrCall =
             /(?<![=!<>])=(?![=>])/.test(inner) || /[A-Za-z0-9_$]\s*\(/.test(inner);
           if (startsWithSpread && !hasReviewWorker && !hasMutationOrCall) {
@@ -2050,8 +2252,142 @@ function analyzeTriageRouterStatic(rawText) {
         }
       }
 
-      /** @type {Array<{ ch: "{" | "(" | "[", startIdx: number, isReturnObject: boolean }>} */
+      /**
+       * `bracketStack` 프레임 생성기 (블록 스코프의 `primaryWorker`·`fallbackReviewWorker` 및 객체 리터럴 쌍 추적).
+       * @param {"{" | "(" | "["} ch
+       * @param {number} startIdx
+       * @param {boolean} isReturnObject
+       * @param {boolean} [isObjectLiteral]
+       * @param {Array<{ cond: string, value: boolean }>} [blockBranchGuards]
+       * @param {Array<{ cond: string, value: boolean }> | null} [ifChainNegatedGuards]
+       */
+      const createBracketFrame = (
+        ch,
+        startIdx,
+        isReturnObject,
+        isObjectLiteral = false,
+        blockBranchGuards = [],
+        ifChainNegatedGuards = null
+      ) => ({
+        ch,
+        startIdx,
+        isReturnObject,
+        isObjectLiteral,
+        blockBranchGuards,
+        ifChainNegatedGuards,
+        lastIfChainNegatedGuards: null,
+        lastIfChainEndIdx: -1,
+        declaredPrimary: false,
+        primaryWorkers: [],
+        primaryUnresolved: false,
+        declaredReview: false,
+        declaredSecondary: false,
+        declaredFallback: false,
+        fallbackWorkers: [],
+        objPrimaryWorkers: [],
+        objPrimaryUnresolved: false,
+        objFallbackWorkers: [],
+        hasSpread: false,
+      });
+
+      const findNearestScopeFrame = (flagName = null) => {
+        for (let bIdx = bracketStack.length - 1; bIdx >= 0; bIdx -= 1) {
+          const frame = bracketStack[bIdx];
+          if (frame.ch !== "{" || frame.isObjectLiteral) continue;
+          if (flagName && !frame[flagName]) continue;
+          return frame;
+        }
+        return null;
+      };
+
+      /** @type {Array<ReturnType<typeof createBracketFrame>>} */
       const bracketStack = [];
+
+      const collectActiveBlockBranchGuards = () => {
+        /** @type {Array<{ cond: string, value: boolean }>} */
+        const combined = [];
+        for (const frame of bracketStack) {
+          if (frame.blockBranchGuards.length > 0) {
+            combined.push(...frame.blockBranchGuards);
+          }
+        }
+        return combined;
+      };
+
+      const isObjectLiteralStart = (braceIdx) => {
+        if (braceIdx === 0) return false;
+        let p = braceIdx - 1;
+        while (p >= 0 && /\s/.test(body[p])) p -= 1;
+        if (p < 0) return false;
+        const prevChar = body[p];
+        if (prevChar === ">" && p > 0 && body[p - 1] === "=") return false;
+        if (prevChar === ":") {
+          const tb = bracketStack.length > 0 ? bracketStack[bracketStack.length - 1] : null;
+          if (tb && tb.ch === "{" && tb.isObjectLiteral) return true;
+          let wEnd = p - 1;
+          while (wEnd >= 0 && /\s/.test(body[wEnd])) wEnd -= 1;
+          let wStart = wEnd;
+          while (wStart >= 0 && /[A-Za-z0-9_$]/.test(body[wStart])) wStart -= 1;
+          if (wEnd >= 0 && body.slice(wStart + 1, wEnd + 1) === "default") return false;
+          const minIdx = tb ? tb.startIdx + 1 : 0;
+          let dP = 0;
+          let dB = 0;
+          let dK = 0;
+          let q = null;
+          let ternaryDepth = 0;
+          for (let j = minIdx; j < p; j += 1) {
+            const c = body[j];
+            if (q) {
+              if (c === "\\" && j + 1 < p) {
+                j += 1;
+                continue;
+              }
+              if (c === q) q = null;
+              continue;
+            }
+            if (c === '"' || c === "'" || c === "`") {
+              q = c;
+              continue;
+            }
+            if (c === "(") dP += 1;
+            else if (c === ")") dP = Math.max(0, dP - 1);
+            else if (c === "{") dB += 1;
+            else if (c === "}") {
+              if (dB > 0) dB -= 1;
+              else ternaryDepth = 0;
+            } else if (c === "[") dK += 1;
+            else if (c === "]") dK = Math.max(0, dK - 1);
+            else if (dP === 0 && dB === 0 && dK === 0) {
+              if (c === ";") {
+                ternaryDepth = 0;
+              } else if (c === "?") {
+                if (
+                  body[j + 1] === "?" ||
+                  (body[j + 1] === "." && !/[0-9]/.test(body[j + 2] || ""))
+                ) {
+                  j += 1;
+                  continue;
+                }
+                ternaryDepth += 1;
+              } else if (c === ":" && ternaryDepth > 0) {
+                ternaryDepth -= 1;
+              }
+            }
+          }
+          return ternaryDepth > 0;
+        }
+        if ("=,([?!&|^+-*/%<>~".includes(prevChar)) return true;
+        if (/[A-Za-z0-9_$]/.test(prevChar)) {
+          let wStart = p;
+          while (wStart > 0 && /[A-Za-z0-9_$]/.test(body[wStart - 1])) wStart -= 1;
+          const word = body.slice(wStart, p + 1);
+          return word === "return" || word === "yield" || word === "await" || word === "throw";
+        }
+        return false;
+      };
+
+      let lastClosedParen = null;
+      let hasDynamicPrimaryMutation = false;
       let quote = null;
       let i = 0;
       while (i < body.length) {
@@ -2070,55 +2406,173 @@ function analyzeTriageRouterStatic(rawText) {
           i += 1;
           continue;
         }
+        if (ch === "." && body.startsWith("...", i)) {
+          const tb = bracketStack.length > 0 ? bracketStack[bracketStack.length - 1] : null;
+          if (tb && tb.ch === "{" && tb.isObjectLiteral) {
+            tb.hasSpread = true;
+          }
+          i += 3;
+          continue;
+        }
         if (ch === "{" || ch === "(" || ch === "[") {
           let isReturnObject = false;
+          let isObjectLiteral = false;
+          let blockBranchGuards = [];
+          let ifChainNegatedGuards = null;
           if (ch === "{") {
             const prefix = body.slice(Math.max(0, i - 80), i);
             if (/(?:^|[;{}\s])return\s*$/.test(prefix)) {
               isReturnObject = true;
+              isObjectLiteral = true;
             } else {
               const wrapCall = /(?:^|[;{}\s])return\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(\s*$/.exec(prefix);
               if (wrapCall && pureReturnSpreadWrappers.has(wrapCall[1])) {
                 isReturnObject = true;
+                isObjectLiteral = true;
+              } else {
+                isObjectLiteral = isObjectLiteralStart(i);
+              }
+            }
+            if (!isObjectLiteral && bracketStack.length > 0) {
+              const parentFrame = bracketStack[bracketStack.length - 1];
+              const readWordEndingAt = (endSpaceIdx) => {
+                let end = endSpaceIdx;
+                while (end >= 0 && /\s/.test(body[end])) end -= 1;
+                if (end < 0 || !/[A-Za-z0-9_$]/.test(body[end])) {
+                  return { word: "", start: -1, prevNonSpace: end >= 0 ? body[end] : "" };
+                }
+                let start = end;
+                while (start > 0 && /[A-Za-z0-9_$]/.test(body[start - 1])) start -= 1;
+                let prevNonSpaceIdx = start - 1;
+                while (prevNonSpaceIdx >= 0 && /\s/.test(body[prevNonSpaceIdx])) prevNonSpaceIdx -= 1;
+                return {
+                  word: body.slice(start, end + 1),
+                  start,
+                  prevNonSpace: prevNonSpaceIdx >= 0 ? body[prevNonSpaceIdx] : "",
+                };
+              };
+              const beforeBrace = readWordEndingAt(i - 1);
+              if (
+                beforeBrace.word === "else" &&
+                beforeBrace.prevNonSpace !== "." &&
+                parentFrame.lastIfChainNegatedGuards &&
+                body.slice(parentFrame.lastIfChainEndIdx + 1, beforeBrace.start).trim() === ""
+              ) {
+                blockBranchGuards = [...parentFrame.lastIfChainNegatedGuards];
+                ifChainNegatedGuards = null;
+              } else if (
+                lastClosedParen &&
+                body.slice(lastClosedParen.closeIdx + 1, i).trim() === ""
+              ) {
+                const beforeParen = readWordEndingAt(lastClosedParen.openIdx - 1);
+                if (beforeParen.word === "if" && beforeParen.prevNonSpace !== ".") {
+                  const rawCond = body.slice(lastClosedParen.openIdx + 1, lastClosedParen.closeIdx);
+                  const guard = parseTernaryCondGuard(rawCond);
+                  const beforeIf = readWordEndingAt(beforeParen.start - 1);
+                  if (
+                    beforeIf.word === "else" &&
+                    beforeIf.prevNonSpace !== "." &&
+                    parentFrame.lastIfChainNegatedGuards &&
+                    body.slice(parentFrame.lastIfChainEndIdx + 1, beforeIf.start).trim() === ""
+                  ) {
+                    blockBranchGuards = [
+                      ...parentFrame.lastIfChainNegatedGuards,
+                      { cond: guard.cond, value: guard.trueBranchValue },
+                    ];
+                    ifChainNegatedGuards = [
+                      ...parentFrame.lastIfChainNegatedGuards,
+                      { cond: guard.cond, value: guard.falseBranchValue },
+                    ];
+                  } else {
+                    blockBranchGuards = [{ cond: guard.cond, value: guard.trueBranchValue }];
+                    ifChainNegatedGuards = [{ cond: guard.cond, value: guard.falseBranchValue }];
+                  }
+                }
               }
             }
           }
-          bracketStack.push({ ch, startIdx: i, isReturnObject });
+          bracketStack.push(
+            createBracketFrame(
+              ch,
+              i,
+              isReturnObject,
+              isObjectLiteral,
+              blockBranchGuards,
+              ifChainNegatedGuards
+            )
+          );
           i += 1;
           continue;
         }
         if (ch === "}" || ch === ")" || ch === "]") {
-          if (bracketStack.length > 0) bracketStack.pop();
+          const popped = bracketStack.length > 0 ? bracketStack.pop() : null;
+          if (ch === ")" && popped && popped.ch === "(") {
+            lastClosedParen = { openIdx: popped.startIdx, closeIdx: i };
+          }
+          if (ch === "}" && popped && popped.ch === "{") {
+            if (!popped.isObjectLiteral) {
+              const parentFrame = bracketStack.length > 0 ? bracketStack[bracketStack.length - 1] : null;
+              if (parentFrame) {
+                parentFrame.lastIfChainNegatedGuards = popped.ifChainNegatedGuards;
+                parentFrame.lastIfChainEndIdx = popped.ifChainNegatedGuards ? i : -1;
+              }
+            } else if (popped.objFallbackWorkers.length > 0) {
+              if (
+                popped.objPrimaryUnresolved ||
+                (popped.hasSpread && popped.objPrimaryWorkers.length === 0)
+              ) {
+                fallbackReviewWorkersUnresolved = true;
+              }
+              for (const entry of popped.objFallbackWorkers) {
+                const { fb, branchGuards: fbGuards } = entry;
+                for (const pw of popped.objPrimaryWorkers) {
+                  if (
+                    !areBranchGuardsMutuallyExclusive(pw.branchGuards, fbGuards) &&
+                    isSameModelOrSubmodel(pw.model, fb.model) &&
+                    !fb.sameSubmodelPrimaryModels.includes(pw.model)
+                  ) {
+                    fb.sameSubmodelPrimaryModels.push(pw.model);
+                  }
+                }
+              }
+            }
+          }
           i += 1;
           continue;
         }
         const matchedIdent =
-          ch === "r" &&
-          body.startsWith("reviewWorker", i) &&
+          ch === "p" &&
+          body.startsWith("primaryWorker", i) &&
           (i === 0 || !/[A-Za-z0-9_$]/.test(body[i - 1])) &&
-          !/[A-Za-z0-9_$]/.test(body[i + 12] || "")
-            ? "reviewWorker"
-            : ch === "s" &&
-                body.startsWith("secondaryReviewWorker", i) &&
+          !/[A-Za-z0-9_$]/.test(body[i + 13] || "")
+            ? "primaryWorker"
+            : ch === "r" &&
+                body.startsWith("reviewWorker", i) &&
                 (i === 0 || !/[A-Za-z0-9_$]/.test(body[i - 1])) &&
-                !/[A-Za-z0-9_$]/.test(body[i + 21] || "")
-              ? "secondaryReviewWorker"
-              : ch === "f" &&
-                  body.startsWith("fallbackReviewWorker", i) &&
+                !/[A-Za-z0-9_$]/.test(body[i + 12] || "")
+              ? "reviewWorker"
+              : ch === "s" &&
+                  body.startsWith("secondaryReviewWorker", i) &&
                   (i === 0 || !/[A-Za-z0-9_$]/.test(body[i - 1])) &&
-                  !/[A-Za-z0-9_$]/.test(body[i + 20] || "")
-                ? "fallbackReviewWorker"
-                : null;
+                  !/[A-Za-z0-9_$]/.test(body[i + 21] || "")
+                ? "secondaryReviewWorker"
+                : ch === "f" &&
+                    body.startsWith("fallbackReviewWorker", i) &&
+                    (i === 0 || !/[A-Za-z0-9_$]/.test(body[i - 1])) &&
+                    !/[A-Za-z0-9_$]/.test(body[i + 20] || "")
+                  ? "fallbackReviewWorker"
+                  : null;
 
         if (matchedIdent) {
           const identLen = matchedIdent.length;
+          const isPrimaryIdent = matchedIdent === "primaryWorker";
           const isSecondaryIdent = matchedIdent === "secondaryReviewWorker";
           const isFallbackIdent = matchedIdent === "fallbackReviewWorker";
           if (isFallbackIdent) {
             sawAnyFallbackReviewWorkerRef = true;
           } else if (isSecondaryIdent) {
             sawAnySecondaryReviewWorkerRef = true;
-          } else {
+          } else if (!isPrimaryIdent) {
             sawAnyReviewWorkerRef = true;
           }
           let p = i - 1;
@@ -2134,6 +2588,10 @@ function analyzeTriageRouterStatic(rawText) {
           const isMemberAccessBefore = prevChar === ".";
           const isAssign = !isMemberAccessBefore && op === "=" && body[k + 1] !== "=";
           const isProp = !isMemberAccessBefore && op === ":";
+          const isDeclKeyword = prevWord === "const" || prevWord === "let" || prevWord === "var";
+          const topBracket = bracketStack.length > 0 ? bracketStack[bracketStack.length - 1] : null;
+          const enclosingBraces = bracketStack.filter((b) => b.ch === "{");
+          const topBrace = enclosingBraces.length > 0 ? enclosingBraces[enclosingBraces.length - 1] : null;
 
           if (isAssign || isProp) {
             const rhsLocalStart = k + 1;
@@ -2146,14 +2604,144 @@ function analyzeTriageRouterStatic(rawText) {
               drBlock.start + rhsLocalStart,
               matchedIdent
             );
+            const activeBlockGuards = collectActiveBlockBranchGuards();
+            if (isPrimaryIdent) {
+              if (isAssign) {
+                const workersWithGuards = parsedRhs.workers.map((w) => ({
+                  ...w,
+                  branchGuards: [...activeBlockGuards, ...w.branchGuards],
+                }));
+                if (isDeclKeyword) {
+                  const targetFrame =
+                    prevWord === "var" ? bracketStack[0] : findNearestScopeFrame();
+                  if (targetFrame) {
+                    targetFrame.declaredPrimary = true;
+                    targetFrame.primaryWorkers = workersWithGuards;
+                    targetFrame.primaryUnresolved =
+                      parsedRhs.unresolved || parsedRhs.selfRefs.length > 0;
+                  }
+                } else {
+                  const targetFrame =
+                    findNearestScopeFrame("declaredPrimary") || findNearestScopeFrame();
+                  if (targetFrame) {
+                    const wasDeclared = targetFrame.declaredPrimary;
+                    targetFrame.declaredPrimary = true;
+                    targetFrame.primaryWorkers.push(...workersWithGuards);
+                    targetFrame.primaryUnresolved =
+                      targetFrame.primaryUnresolved ||
+                      parsedRhs.unresolved ||
+                      (parsedRhs.selfRefs.length > 0 && !wasDeclared);
+                  }
+                }
+              } else if (isProp && topBrace && topBrace.isObjectLiteral) {
+                topBrace.objPrimaryWorkers.push(
+                  ...parsedRhs.workers.map((w) => ({
+                    ...w,
+                    branchGuards: [...activeBlockGuards, ...w.branchGuards],
+                  }))
+                );
+                if (parsedRhs.selfRefs.length > 0) {
+                  const declFrame = findNearestScopeFrame("declaredPrimary");
+                  if (declFrame) {
+                    for (const refGuards of parsedRhs.selfRefs) {
+                      topBrace.objPrimaryWorkers.push(
+                        ...declFrame.primaryWorkers.map((w) => ({
+                          ...w,
+                          branchGuards: [...activeBlockGuards, ...w.branchGuards, ...refGuards],
+                        }))
+                      );
+                    }
+                    if (declFrame.primaryUnresolved) {
+                      topBrace.objPrimaryUnresolved = true;
+                    }
+                  } else {
+                    topBrace.objPrimaryUnresolved = true;
+                  }
+                }
+                if (parsedRhs.unresolved) {
+                  topBrace.objPrimaryUnresolved = true;
+                }
+              }
+              i = rhsLocalEnd;
+              continue;
+            }
             if (isFallbackIdent) {
-              for (const w of parsedRhs.workers) {
+              const createdWorkers = parsedRhs.workers.map((w) => ({
+                ...w,
+                branchGuards: [...activeBlockGuards, ...w.branchGuards],
+                sameSubmodelPrimaryModels: [],
+              }));
+              for (const w of createdWorkers) {
                 fallbackReviewWorkers.push(w);
+              }
+              if (isAssign) {
+                if (isDeclKeyword) {
+                  const targetFrame =
+                    prevWord === "var" ? bracketStack[0] : findNearestScopeFrame();
+                  if (targetFrame) {
+                    targetFrame.declaredFallback = true;
+                    targetFrame.fallbackWorkers = [...createdWorkers];
+                  }
+                  if (parsedRhs.selfRefs.length > 0) {
+                    fallbackReviewWorkersUnresolved = true;
+                  }
+                } else {
+                  const targetFrame =
+                    findNearestScopeFrame("declaredFallback") || findNearestScopeFrame();
+                  if (targetFrame) {
+                    const wasDeclared = targetFrame.declaredFallback;
+                    targetFrame.declaredFallback = true;
+                    targetFrame.fallbackWorkers.push(...createdWorkers);
+                    if (parsedRhs.selfRefs.length > 0 && !wasDeclared) {
+                      fallbackReviewWorkersUnresolved = true;
+                    }
+                  }
+                }
+              } else if (isProp && topBrace && topBrace.isObjectLiteral) {
+                topBrace.objFallbackWorkers.push(
+                  ...createdWorkers.map((fb) => ({ fb, branchGuards: fb.branchGuards }))
+                );
+                if (parsedRhs.selfRefs.length > 0) {
+                  const declFrame = findNearestScopeFrame("declaredFallback");
+                  if (declFrame) {
+                    for (const refGuards of parsedRhs.selfRefs) {
+                      topBrace.objFallbackWorkers.push(
+                        ...declFrame.fallbackWorkers.map((fb) => ({
+                          fb,
+                          branchGuards: [...activeBlockGuards, ...fb.branchGuards, ...refGuards],
+                        }))
+                      );
+                    }
+                  } else {
+                    fallbackReviewWorkersUnresolved = true;
+                  }
+                }
               }
               if (parsedRhs.unresolved) {
                 fallbackReviewWorkersUnresolved = true;
               }
             } else if (isSecondaryIdent) {
+              if (isAssign) {
+                const targetFrame =
+                  prevWord === "var"
+                    ? bracketStack[0]
+                    : isDeclKeyword
+                      ? findNearestScopeFrame()
+                      : findNearestScopeFrame("declaredSecondary") || findNearestScopeFrame();
+                const wasDeclared = Boolean(targetFrame?.declaredSecondary);
+                if (targetFrame) {
+                  targetFrame.declaredSecondary = true;
+                }
+                if (parsedRhs.selfRefs.length > 0 && (isDeclKeyword || !wasDeclared)) {
+                  secondaryReviewWorkersUnresolved = true;
+                }
+              } else if (
+                isProp &&
+                parsedRhs.selfRefs.length > 0 &&
+                !findNearestScopeFrame("declaredSecondary")
+              ) {
+                secondaryReviewWorkersUnresolved = true;
+              }
               for (const w of parsedRhs.workers) {
                 secondaryReviewWorkers.push(w);
               }
@@ -2161,10 +2749,29 @@ function analyzeTriageRouterStatic(rawText) {
                 secondaryReviewWorkersUnresolved = true;
               }
             } else {
+              if (isAssign) {
+                const targetFrame =
+                  prevWord === "var"
+                    ? bracketStack[0]
+                    : isDeclKeyword
+                      ? findNearestScopeFrame()
+                      : findNearestScopeFrame("declaredReview") || findNearestScopeFrame();
+                const wasDeclared = Boolean(targetFrame?.declaredReview);
+                if (targetFrame) {
+                  targetFrame.declaredReview = true;
+                }
+                if (parsedRhs.selfRefs.length > 0 && (isDeclKeyword || !wasDeclared)) {
+                  reviewWorkersUnresolved = true;
+                }
+              } else if (
+                isProp &&
+                parsedRhs.selfRefs.length > 0 &&
+                !findNearestScopeFrame("declaredReview")
+              ) {
+                reviewWorkersUnresolved = true;
+              }
               let pairedWithExplicitClaudePrimary = false;
-              const enclosingBraces = bracketStack.filter((b) => b.ch === "{");
-              const topBrace = enclosingBraces.length > 0 ? enclosingBraces[enclosingBraces.length - 1] : null;
-              if (isProp && topBrace) {
+              if (isProp && topBrace && topBrace.isObjectLiteral) {
                 const objBlk = extractBracedBlock(body, topBrace.startIdx);
                 if (objBlk) {
                   pairedWithExplicitClaudePrimary = inspectExplicitClaudePrimary(
@@ -2189,12 +2796,95 @@ function analyzeTriageRouterStatic(rawText) {
           const isUninitDecl = (prevWord === "let" || prevWord === "var") && (op === ";" || op === ",");
           // 2) 단순 반환 (`return reviewWorker;`)
           const isBareReturn = prevWord === "return" && (op === ";" || op === "}" || op === "");
-          // 3) `return { ..., reviewWorker, ... }` 반환 객체의 단축 속성만 허용 (분해대입·함수 인자 제외)
-          const topBracket = bracketStack.length > 0 ? bracketStack[bracketStack.length - 1] : null;
-          const isReturnObjectShorthand =
-            Boolean(topBracket && topBracket.ch === "{" && topBracket.isReturnObject) &&
+          // 3) 객체 리터럴 / 반환 객체의 단축 속성 (`const o = { reviewWorker }`는 Fail-Closed 유지)
+          const isObjectLiteralShorthand =
+            Boolean(topBracket && topBracket.ch === "{" && topBracket.isObjectLiteral) &&
             (prevChar === "{" || prevChar === ",") &&
             (op === "," || op === "}");
+          const isReturnObjectShorthand =
+            isObjectLiteralShorthand && Boolean(topBracket.isReturnObject);
+
+          if (isPrimaryIdent) {
+            if (isUninitDecl) {
+              const targetFrame = prevWord === "var" ? bracketStack[0] : findNearestScopeFrame();
+              if (targetFrame) {
+                targetFrame.declaredPrimary = true;
+              }
+            } else if (isObjectLiteralShorthand && topBracket) {
+              const declFrame = findNearestScopeFrame("declaredPrimary");
+              if (declFrame) {
+                topBracket.objPrimaryWorkers.push(...declFrame.primaryWorkers);
+                if (declFrame.primaryUnresolved) {
+                  topBracket.objPrimaryUnresolved = true;
+                }
+              } else {
+                topBracket.objPrimaryUnresolved = true;
+              }
+            } else {
+              let isPrimaryPropMut = false;
+              if (op === ".") {
+                let m = k + 1;
+                while (m < body.length && /[A-Za-z0-9_$.\s]/.test(body[m])) m += 1;
+                if (body[m] === "=" && body[m + 1] !== "=" && body[m + 1] !== ">") {
+                  isPrimaryPropMut = true;
+                }
+              }
+              if ((isMemberAccessBefore && op === "=" && body[k + 1] !== "=") || isPrimaryPropMut) {
+                hasDynamicPrimaryMutation = true;
+              }
+            }
+            // 그 외 `primaryWorker` 참조(조건문 읽기 등)는 reviewWorker 검사에 영향을 주지 않는다.
+            i += identLen;
+            continue;
+          }
+
+          if (isFallbackIdent) {
+            if (isUninitDecl) {
+              const targetFrame = prevWord === "var" ? bracketStack[0] : findNearestScopeFrame();
+              if (targetFrame) {
+                targetFrame.declaredFallback = true;
+                targetFrame.fallbackWorkers = [];
+              }
+            } else if (isObjectLiteralShorthand && topBracket) {
+              const declFrame = findNearestScopeFrame("declaredFallback");
+              if (declFrame) {
+                topBracket.objFallbackWorkers.push(
+                  ...declFrame.fallbackWorkers.map((fb) => ({
+                    fb,
+                    branchGuards: fb.branchGuards,
+                  }))
+                );
+              } else {
+                fallbackReviewWorkersUnresolved = true;
+              }
+            } else if (isBareReturn && !findNearestScopeFrame("declaredFallback")) {
+              fallbackReviewWorkersUnresolved = true;
+            }
+          } else if (isSecondaryIdent) {
+            if (isUninitDecl) {
+              const targetFrame = prevWord === "var" ? bracketStack[0] : findNearestScopeFrame();
+              if (targetFrame) {
+                targetFrame.declaredSecondary = true;
+              }
+            } else if (
+              (isReturnObjectShorthand || isBareReturn) &&
+              !findNearestScopeFrame("declaredSecondary")
+            ) {
+              secondaryReviewWorkersUnresolved = true;
+            }
+          } else {
+            if (isUninitDecl) {
+              const targetFrame = prevWord === "var" ? bracketStack[0] : findNearestScopeFrame();
+              if (targetFrame) {
+                targetFrame.declaredReview = true;
+              }
+            } else if (
+              (isReturnObjectShorthand || isBareReturn) &&
+              !findNearestScopeFrame("declaredReview")
+            ) {
+              reviewWorkersUnresolved = true;
+            }
+          }
 
           if (!isUninitDecl && !isBareReturn && !isReturnObjectShorthand) {
             if (isFallbackIdent) {
@@ -2209,6 +2899,9 @@ function analyzeTriageRouterStatic(rawText) {
           continue;
         }
         i += 1;
+      }
+      if (hasDynamicPrimaryMutation && fallbackReviewWorkers.length > 0) {
+        fallbackReviewWorkersUnresolved = true;
       }
     }
   }
@@ -6120,7 +6813,8 @@ export function scanDocuments(input) {
             });
           }
         }
-        // fallbackReviewWorker는 소유자 확정 Gemini 폴백(agent === "antigravity", model /^gemini-/i, sameFamilyFallback === true) 필수
+        // fallbackReviewWorker는 소유자 확정 Gemini 폴백(agent === "antigravity", model /^gemini-/i, sameFamilyFallback === true)
+        // 및 primaryWorker와의 서브모델 반전(동일 모델/서브모델 폴백 금지) 필수
         for (const fb of analysis.fallbackReviewWorkers) {
           const isGeminiFallback = fb.agent === "antigravity" && /^gemini-/i.test(fb.model);
           const hasSameFamilyFlag = fb.sameFamilyFallback === true;
@@ -6147,6 +6841,30 @@ export function scanDocuments(input) {
               messageKey: !isGeminiFallback
                 ? "FALLBACK_REVIEWER_NOT_GEMINI"
                 : "FALLBACK_REVIEWER_MISSING_SAME_FAMILY_FLAG",
+              proposalKey: null,
+            });
+          }
+          if (Array.isArray(fb.sameSubmodelPrimaryModels) && fb.sameSubmodelPrimaryModels.length > 0) {
+            const lineText = lines[fb.line - 1] ?? "";
+            const normText = normalizeForCompare(
+              `fallback-same-submodel:${fb.model}:${fb.sameSubmodelPrimaryModels.join(",")}:${lineText}`
+            );
+            findings.push({
+              fingerprint: nextFingerprint(findingFpCounter, "CH002", doc.path, normText),
+              ruleId: "CH002",
+              severity: "high",
+              classification: "owner_decision_needed",
+              layer: "routing",
+              source: {
+                path: doc.path,
+                line: fb.line,
+                endLine: fb.line,
+                lineSha256: sha256Hex(lineText),
+                fileSha256: doc.fileSha256,
+              },
+              evidence: [{ path: doc.path, line: fb.line, sha256: doc.fileSha256 }],
+              guards: [],
+              messageKey: "FALLBACK_REVIEWER_SAME_SUBMODEL_AS_PRIMARY",
               proposalKey: null,
             });
           }

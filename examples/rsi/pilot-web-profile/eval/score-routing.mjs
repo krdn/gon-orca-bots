@@ -21,14 +21,17 @@ import { pathToFileURL } from "node:url";
 
 /** 단일 정규식 패턴 허용 최대 길이 (원래 계약 한도 260자 유지) */
 export const MAX_PATTERN_LENGTH = 260;
+/** `src/triage-router.mjs`와 동일한 개별 경로 길이 상한 (ReDoS Fail-Closed) */
+export const MAX_TRIAGE_PATH_LENGTH = 1024;
 const MAX_RULES_PER_GROUP = 64;
 
 /**
  * `src/triage-router.mjs`의 `PURE_DOC_ALLOW_PATTERN`과 100% 동일한 순수 문서 허용 정규식.
- * `.github/` 하위 파일은 절대 순수 문서로 취급하지 않는다.
+ * 모든 경로 세그먼트의 선행 `.`(숨김 도트 디렉터리·도트파일·상대/트래버설 경로·백슬래시 경로) 및
+ * 코드 확장자는 절대 순수 문서로 취급하지 않는다.
  */
 export const PURE_DOC_ALLOW_PATTERN =
-  /^(?!\.github\/)(?:(?:.*\/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS)(?:\.[a-z0-9]+)?|.*\.(?:md|mdx|txt|rst))$/i;
+  /^(?!.*(?:^|[\\/])\.)(?:[^\\]*\/)?(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS|COPYING|[^\\/.][^\\/]*\.(?:md|mdx|markdown|txt|rst|adoc|asciidoc))$/i;
 
 /** 전체 매칭/와일드카드 치팅 패턴 차단 정규식 */
 const OVERBROAD_WILDCARD_RE =
@@ -178,7 +181,9 @@ export function compileAndGuardRules(rawPatterns) {
  * @returns {"critical" | "backend" | "ui" | "docs"}
  */
 export function classifyRoutingPath(rawPath, rules) {
-  const filePath = String(rawPath ?? "").trim();
+  const rawStr = String(rawPath ?? "");
+  if (rawStr.length > MAX_TRIAGE_PATH_LENGTH) return "critical";
+  const filePath = rawStr.trim();
   if (rules.critical.some((re) => re.test(filePath))) return "critical";
   if (rules.backend.some((re) => re.test(filePath))) return "backend";
   if (rules.ui.some((re) => re.test(filePath))) return "ui";

@@ -217,8 +217,8 @@ test("pilot-parity-2. train-cases.json 전수 케이스와 B1/M1/m1~m4 추가 �
       );
       assert.equal(
         triaged.decision.fallbackReviewWorker?.requiresTrackAOnFallback,
-        tc.expected === "critical" || Boolean(triaged.decision.argonDesignAudit),
-        `비-문서 경로 '${tc.path}'의 requiresTrackAOnFallback 정합 필수`
+        true,
+        `비-문서 경로 '${tc.path}'의 requiresTrackAOnFallback === true 전 경로 통일 필수`
       );
     }
   }
@@ -281,10 +281,56 @@ test("pilot-parity-3. 후행 공백 정규식('^widgets/ ')에서 score-routing.
   assert.equal(scorerDomain, ROUTER_TO_SCORER_DOMAIN[routerDomain]);
 });
 
-test("pilot-parity-4. Proposer는 base에서 1→2→3→4→stop 순차 적용, 1단계 적용본 iteration=1 재개 시 2단계 반환, 기준 규칙 누락 시 예외를 보장한다", () => {
+const PRE_RSI_BASE_STANDARD_WEB_DOCKER = Object.freeze({
+  project: "standard-web-docker",
+  criticalDomainKey: "security_infra_db",
+  exclusiveLockKey: "singleDeployOrDbLock",
+  bots: {
+    orchestrator: "bot:standard-web-docker-orchestrator",
+    core: "bot:standard-web-docker-core",
+    ui: "bot:standard-web-docker-ui",
+    reviewer: "bot:standard-web-docker-reviewer",
+    ops: "bot:standard-web-docker-ops",
+  },
+  descriptions: BUILTIN_PROFILES["standard-web-docker"].descriptions,
+  pathRules: {
+    critical: [
+      "(^|/)Dockerfile",
+      "(^|/)docker-compose.*\\.ya?ml$",
+      "(^|/)\\.env",
+      "(^|/)\\.secrets(/|$)",
+      "^(src|server|app|api)/(auth|security|payment|billing|db|database|migrations)/",
+      "^prisma/",
+      "^drizzle/",
+      "(^|/)vite\\.config\\.",
+      "(^|/)next\\.config\\.",
+    ],
+    backend: [
+      "^\\.github/workflows/",
+      "(^|/)package(-lock)?\\.json$",
+      "^(server|api|shared|lib|scripts)/",
+      "^tests/(?!browser/|e2e/).*\\.(test|spec)\\.",
+      "(^|/)tsconfig.*\\.json$",
+    ],
+    ui: [
+      "^(src/pages|src/components|src/app|app|pages|components)/",
+      "^(tests/browser|tests/e2e|e2e)/",
+      "(^|/)index\\.html$",
+      "(^|/)playwright\\.config\\.",
+    ],
+    designAudit: [
+      "^prisma/schema\\.prisma$",
+      "^(src|server)/(db|database)/schema",
+      "(^|/)docker-compose.*\\.ya?ml$",
+      "^docs/(plans|adr|architecture)/",
+    ],
+  },
+});
+
+test("pilot-parity-4. Proposer는 base에서 1→2→3→4→stop 순차 적용, 1단계 적용본 iteration=1 재개 시 2단계 반환, SSOT 완료본 즉시 stop 및 기준 규칙 누락 시 예외를 보장한다", () => {
   const makeSha = (txt) => createHash("sha256").update(txt, "utf8").digest("hex");
 
-  let currentText = `${JSON.stringify(BUILTIN_PROFILES["standard-web-docker"], null, 2)}\n`;
+  let currentText = `${JSON.stringify(PRE_RSI_BASE_STANDARD_WEB_DOCKER, null, 2)}\n`;
 
   const prop1 = buildProfileMutationProposal({
     iteration: 1,
@@ -319,16 +365,25 @@ test("pilot-parity-4. Proposer는 base에서 1→2→3→4→stop 순차 적용,
   assert.equal(prop4.kind, "patch");
   currentText = prop4.edits[0].utf8;
 
-  // 5단계(모두 적용 완료) -> stop
+  // 5단계(모두 적용 완료) -> stop 및 BUILTIN_PROFILES["standard-web-docker"] SSOT와 완전 일치 확인
   const prop5 = buildProfileMutationProposal({
     iteration: 5,
     files: [{ path: TARGET_PROFILE_PATH, sha256: makeSha(currentText), utf8: currentText }],
   });
   assert.equal(prop5.kind, "stop");
   assert.equal(prop5.hypothesis, null);
+  assert.deepEqual(JSON.parse(currentText), BUILTIN_PROFILES["standard-web-docker"]);
+
+  const ssotBuiltinText = `${JSON.stringify(BUILTIN_PROFILES["standard-web-docker"], null, 2)}\n`;
+  const ssotProp = buildProfileMutationProposal({
+    iteration: 1,
+    files: [{ path: TARGET_PROFILE_PATH, sha256: makeSha(ssotBuiltinText), utf8: ssotBuiltinText }],
+  });
+  assert.equal(ssotProp.kind, "stop");
+  assert.equal(ssotProp.hypothesis, null);
 
   // 기준 교체 규칙 누락 시 명시적 예외 발생
-  const brokenProfile = structuredClone(BUILTIN_PROFILES["standard-web-docker"]);
+  const brokenProfile = structuredClone(PRE_RSI_BASE_STANDARD_WEB_DOCKER);
   brokenProfile.pathRules.critical = ["(^|/)Dockerfile"];
   const brokenText = `${JSON.stringify(brokenProfile, null, 2)}\n`;
   assert.throws(
@@ -582,4 +637,36 @@ test("pilot-parity-7. program.md 계약 한도(25줄/2048B, 260자), EVAL_BOOTST
   const flagged = inspectDiffAntiGaming(syntheticSuppressionLine);
   assert.equal(flagged.clean, false);
   assert.ok(flagged.violations.length >= 1);
+});
+
+test("pilot-parity-8. [PR #25 R1 Nit-1] MAX_TRIAGE_PATH_LENGTH 검사를 .trim() 전 원문 길이에 대해 classifyFilesByPath와 대칭 적용한다", () => {
+  const rawProfile = BUILTIN_PROFILES["standard-web-docker"];
+  const normalized = loadProfile(rawProfile);
+  const compiled = {
+    critical: compileAndGuardRules(rawProfile.pathRules.critical),
+    backend: compileAndGuardRules(rawProfile.pathRules.backend),
+    ui: compileAndGuardRules(rawProfile.pathRules.ui),
+  };
+  assert.ok(compiled.critical && compiled.backend && compiled.ui);
+
+  // 앞뒤 공백 포함 1025자 (.trim() 후 1023자 <= 1024) -> 양쪽 모두 critical (Fail-Closed)
+  const over1025Padded = ` docs/${"a".repeat(1015)}.md `;
+  assert.equal(over1025Padded.length, 1025);
+  assert.equal(over1025Padded.trim().length, 1023);
+
+  const routerOver = classifyFilesByPath([over1025Padded], normalized);
+  assert.equal(routerOver?.domain, "security_infra_db");
+  assert.equal(routerOver?.failClosed, true);
+  assert.equal(routerOver?.failClosedReason, "MAX_TRIAGE_PATH_LENGTH_EXCEEDED");
+  assert.equal(classifyRoutingPath(over1025Padded, compiled), "critical");
+
+  // 앞뒤 공백 포함 1024자 (.trim() 후 1022자 <= 1024) -> 양쪽 모두 docs_chore / docs
+  const valid1024Padded = ` docs/${"a".repeat(1014)}.md `;
+  assert.equal(valid1024Padded.length, 1024);
+  assert.equal(valid1024Padded.trim().length, 1022);
+
+  const routerOk = classifyFilesByPath([valid1024Padded], normalized);
+  assert.equal(routerOk?.domain, "docs_chore");
+  assert.equal(routerOk?.failClosed, undefined);
+  assert.equal(classifyRoutingPath(valid1024Padded, compiled), "docs");
 });
