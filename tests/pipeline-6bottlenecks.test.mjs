@@ -7,6 +7,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { installSystem } from "../scripts/install.mjs";
+import { decideRoute } from "../src/triage-router.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -190,7 +191,7 @@ test("p6-3. 격리 임시 HOME에 개정된 SOUL 6종을 배포한 뒤 context-h
   }
 });
 
-test("p6-4. Item #556: SOUL 템플릿 4종에 Orchestrator(Neon/Carbon)·--effort 생략·단독 예외·3회 무진전 조기 보고·/swarm 경계·Sonnet/Opus 감사 등급이 반영되어 있다", () => {
+test("p6-4. Item #591: SOUL 템플릿 4종·decideRoute의 단독 Gemini 4 복귀, 3P Sonnet 상한, R2 증분 델타 및 보존 계약(3회 무진전·/swarm·레거시 호환)을 검증한다", () => {
   const orch = readSoulTemplate("dev-orchestrator.SOUL.md");
   const core = readSoulTemplate("dev-core.SOUL.md");
   const ui = readSoulTemplate("dev-ui.SOUL.md");
@@ -201,27 +202,54 @@ test("p6-4. Item #556: SOUL 템플릿 4종에 Orchestrator(Neon/Carbon)·--effor
     ["dev-core", core],
     ["dev-ui", ui],
   ]) {
-    assert.match(text, /gemini-pro-orchestrator-neon/, `${label}에 gemini-pro-orchestrator-neon 필수`);
-    assert.match(text, /gemini-pro-orchestrator/, `${label}에 gemini-pro-orchestrator 필수`);
-    assert.match(text, /--effort`? 생략/, `${label}에 --effort 생략 가드 필수`);
+    assert.match(text, /gemini-4-neon-high --effort high/, `${label}에 단독 gemini-4-neon-high --effort high 필수`);
+    assert.match(text, /gemini-4-carbon-high --effort high/, `${label}에 단독 gemini-4-carbon-high --effort high 필수`);
+    assert.match(text, /gemini-4-hydrogen-medium/, `${label}에 docs_chore 단독 Hydrogen Medium 필수`);
     assert.match(text, /3회 연속 진전/, `${label}에 3회 연속 무진전 조기 보고 가드 필수`);
-    assert.match(text, /gemini-4-hydrogen-medium/, `${label}에 docs_chore 단독 Hydrogen Medium 예외 필수`);
+    assert.match(text, /500줄 초과/, `${label}에 500줄 초과 통읽기 금지 가드 필수`);
   }
+
+  // core·ui 구현 SOUL에는 gemini-pro-orchestrator 자동 기동 금지
+  assert.doesNotMatch(core, /gemini-pro-orchestrator/);
+  assert.doesNotMatch(ui, /gemini-pro-orchestrator/);
 
   for (const [label, text] of [
     ["dev-orchestrator", orch],
     ["dev-core", core],
   ]) {
-    assert.match(text, /kis_order_ledger/, `${label}에 kis_order_ledger 예외 명시 필수`);
+    assert.match(text, /kis_order_ledger/, `${label}에 kis_order_ledger 명시 필수`);
     assert.match(text, /gemini-4-carbon-high --effort high/, `${label}에 KIS 단독 Carbon High --effort high 필수`);
+  }
+
+  // decideRoute 전 경로에 gemini-pro-orchestrator 미사용 확인
+  const routeCases = [
+    { work_stage: { choice: "feature_impl" }, risk_domain: { choice: "kis_order_ledger" }, touches_hard_gate: { noul: 0 }, needs_argon_design_audit: { noul: 0 }, ci_is_infra_or_flaky: { noul: 0 } },
+    { work_stage: { choice: "feature_impl" }, risk_domain: { choice: "security_infra_db" }, touches_hard_gate: { noul: 0 }, needs_argon_design_audit: { noul: 0.85 }, ci_is_infra_or_flaky: { noul: 0 } },
+    { work_stage: { choice: "feature_impl" }, risk_domain: { choice: "ui_ux_frontend" }, touches_hard_gate: { noul: 0 }, needs_argon_design_audit: { noul: 0.1 }, ci_is_infra_or_flaky: { noul: 0 } },
+    { work_stage: { choice: "feature_impl" }, risk_domain: { choice: "ui_ux_frontend" }, touches_hard_gate: { noul: 0 }, needs_argon_design_audit: { noul: 0.85 }, ci_is_infra_or_flaky: { noul: 0 } },
+    { work_stage: { choice: "feature_impl" }, risk_domain: { choice: "backend_general" }, touches_hard_gate: { noul: 0 }, needs_argon_design_audit: { noul: 0.1 }, ci_is_infra_or_flaky: { noul: 0 } },
+    { work_stage: { choice: "feature_impl" }, risk_domain: { choice: "backend_general" }, touches_hard_gate: { noul: 0 }, needs_argon_design_audit: { noul: 0.85 }, ci_is_infra_or_flaky: { noul: 0 } },
+    { work_stage: { choice: "maintenance_ops" }, risk_domain: { choice: "docs_chore" }, touches_hard_gate: { noul: 0 }, needs_argon_design_audit: { noul: 0.1 }, ci_is_infra_or_flaky: { noul: 0 } },
+  ];
+  for (const answers of routeCases) {
+    const profile = answers.risk_domain.choice === "security_infra_db" ? "standard-web-docker" : "gon-stock03";
+    const dec = decideRoute(answers, profile);
+    assert.doesNotMatch(dec.primaryWorker?.model || "", /gemini-pro-orchestrator/);
   }
 
   assert.match(orch, /\/swarm/);
   assert.match(orch, /\/teamwork/);
   assert.match(orch, /disable-model-invocation/);
   assert.match(orch, /Quota Heavy/);
+  assert.match(orch, /prev_head/);
+  assert.match(orch, /payment is past due/);
 
   assert.match(rev, /gemini-pro-orchestrator\*/);
   assert.match(rev, /claude-sonnet-5-5/);
   assert.match(rev, /claude-opus-5-5/);
+  assert.match(rev, /claude-sonnet-5-5-high/);
+  assert.doesNotMatch(rev, /claude-opus-5-5-high/);
+  assert.match(rev, /prev_head/);
+  assert.match(rev, /payment is past due/);
+  assert.match(rev, /500줄 초과/);
 });

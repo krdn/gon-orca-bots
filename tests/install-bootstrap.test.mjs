@@ -206,10 +206,12 @@ test("install-3. 격리된 타 계정 HOME 환경변수 하위 프로세스에�
     });
     assert.deepEqual(stockJson.decision.secondaryReviewWorker, {
       agent: "antigravity",
-      model: "claude-opus-5-5-high",
+      model: "claude-sonnet-5-5-high",
       effort: "high",
       sameFamilyFallback: false,
       quotaBucket: "3p-weekly",
+      max3pModel: "claude-sonnet-5-5-high",
+      blockOnSubscriptionError: true,
     });
     assert.deepEqual(stockJson.decision.fallbackReviewWorker, {
       agent: "antigravity",
@@ -263,6 +265,8 @@ test("install-3. 격리된 타 계정 HOME 환경변수 하위 프로세스에�
       effort: "high",
       sameFamilyFallback: false,
       quotaBucket: "3p-weekly",
+      max3pModel: "claude-sonnet-5-5-high",
+      blockOnSubscriptionError: true,
     });
     assert.deepEqual(devJson.decision.fallbackReviewWorker, {
       agent: "antigravity",
@@ -277,12 +281,17 @@ test("install-3. 격리된 타 계정 HOME 환경변수 하위 프로세스에�
       devJson.decision.primaryWorker.model
     );
 
-    // 3) 배포된 dev-reviewer SOUL 템플릿이 3단계 리뷰 체인(① 로컬 Claude CLI → ② 쿼터 소진 시 Antigravity 3P 동일 Claude → ③ 0% 시 Carbon↔Neon 반전 Gemini 폴백)을 고정하는지 검증
+    // 3) 배포된 dev-reviewer SOUL 템플릿이 3단계 리뷰 체인(① 로컬 Claude CLI → ② 정상 쿼터 소진 시 Antigravity 3P 상한 Sonnet 5.5, 3P Opus 금지 → ③ 0% 시 Carbon↔Neon 반전 Gemini 폴백)을 고정하는지 검증
     const revSoulText = readFileSync(path.join(REPO_ROOT, "templates/dev-reviewer.SOUL.md"), "utf8");
     assert.match(revSoulText, /--agent claude --model claude-sonnet-5-5 --effort high/);
     assert.match(revSoulText, /--agent claude --model claude-opus-5-5 --effort high/);
     assert.match(revSoulText, /--agent antigravity --model claude-sonnet-5-5-high --effort high/);
-    assert.match(revSoulText, /--agent antigravity --model claude-opus-5-5-high --effort high/);
+    assert.doesNotMatch(
+      revSoulText,
+      /claude-opus-5-5-high/,
+      "dev-reviewer SOUL에서 3P claude-opus-5-5-high 자동 폴백 금지 필수"
+    );
+    assert.match(revSoulText, /payment is past due/);
     assert.match(revSoulText, /3p-weekly/);
     assert.match(revSoulText, /3p-5h/);
     assert.match(revSoulText, /--agent antigravity --model gemini-4-carbon-high --effort high/);

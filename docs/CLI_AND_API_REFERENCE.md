@@ -91,9 +91,9 @@ node ./src/triage-router.mjs \
     "reviewBot": "bot:standard-web-docker-reviewer",
     "requiresUserApproval": false,
     "worktreeMode": "new-child",
-    "primaryWorker": { "agent": "antigravity", "model": "gemini-pro-orchestrator", "effort": null },
+    "primaryWorker": { "agent": "antigravity", "model": "gemini-4-carbon-high", "effort": "high" },
     "reviewWorker": { "agent": "claude", "model": "claude-opus-5-5", "effort": "high", "timeoutMs": 600000 },
-    "secondaryReviewWorker": { "agent": "antigravity", "model": "claude-opus-5-5-high", "effort": "high", "sameFamilyFallback": false, "quotaBucket": "3p-weekly" },
+    "secondaryReviewWorker": { "agent": "antigravity", "model": "claude-sonnet-5-5-high", "effort": "high", "sameFamilyFallback": false, "quotaBucket": "3p-weekly", "max3pModel": "claude-sonnet-5-5-high", "blockOnSubscriptionError": true },
     "fallbackReviewWorker": { "agent": "antigravity", "model": "gemini-4-neon-xhigh", "effort": "xhigh", "sameFamilyFallback": true, "requiresTrackAOnFallback": true, "requiresOwnerConfirmationOnFallback": true },
     "argonDesignAudit": true,
     "singleKisSessionLock": false,
@@ -104,10 +104,10 @@ node ./src/triage-router.mjs \
 }
 ```
 
-- **예시 B — 일반 백엔드·UI (`backend_general` / `ui_ux_frontend`, `argonDesignAudit: false` → `gemini-pro-orchestrator-neon` `effort: null` 구현 + ① 로컬 Claude CLI `claude-sonnet-5-5` `timeoutMs: 600000` → ② Antigravity 3P `claude-sonnet-5-5-high` → ③ `gemini-4-carbon-high`)**:
-  - `primaryWorker`: `{ "agent": "antigravity", "model": "gemini-pro-orchestrator-neon", "effort": null }` (대형 설계 `needs_argon_design_audit >= 0.70`일 때는 `{ "agent": "antigravity", "model": "gemini-pro-orchestrator", "effort": null }` 구현 + `claude / claude-opus-5-5` 감사로 승격)
+- **예시 B — 일반 백엔드·UI (`backend_general` / `ui_ux_frontend`, `argonDesignAudit: false` → 단독 `gemini-4-neon-high` `effort: "high"` 구현 + ① 로컬 Claude CLI `claude-sonnet-5-5` `timeoutMs: 600000` → ② Antigravity 3P 상한 `claude-sonnet-5-5-high` → ③ `gemini-4-carbon-high`)**:
+  - `primaryWorker`: `{ "agent": "antigravity", "model": "gemini-4-neon-high", "effort": "high" }` (대형 설계 `needs_argon_design_audit >= 0.70`일 때는 `{ "agent": "antigravity", "model": "gemini-4-carbon-high", "effort": "high" }` 구현 + `claude / claude-opus-5-5` 감사로 승격)
   - `reviewWorker`: `{ "agent": "claude", "model": "claude-sonnet-5-5", "effort": "high", "timeoutMs": 600000 }` (대형 설계 및 작성 가문 미기재·외부 PR은 `claude-opus-5-5` 승격)
-  - `secondaryReviewWorker`: `{ "agent": "antigravity", "model": "claude-sonnet-5-5-high", "effort": "high", "sameFamilyFallback": false, "quotaBucket": "3p-weekly" }` (대형 설계 시 `claude-opus-5-5-high`; 소비자가 1순위 실패·소진 후 `3p-weekly > 0` 및 `3p-5h disabled || > 0` 확인 시 선택, `reviewWorker === null` 경로는 `null`)
+  - `secondaryReviewWorker`: `{ "agent": "antigravity", "model": "claude-sonnet-5-5-high", "effort": "high", "sameFamilyFallback": false, "quotaBucket": "3p-weekly", "max3pModel": "claude-sonnet-5-5-high", "blockOnSubscriptionError": true }` (고위험 포함 전 경로 3P 상한 `claude-sonnet-5-5-high` 고정, 3P `Opus` 자동 폴백 금지 및 결제·인증 오류 시 `blockOnSubscriptionError: true`로 우회 차단; `reviewWorker === null` 경로는 `null`)
   - `fallbackReviewWorker`: `{ "agent": "antigravity", "model": "gemini-4-carbon-high", "effort": "high", "sameFamilyFallback": true, "requiresTrackAOnFallback": true, "requiresOwnerConfirmationOnFallback": true }` (대형 설계 `argonDesignAudit: true` 시 `gemini-4-neon-xhigh`/`effort: "xhigh"` + `requiresTrackAOnFallback: true`; 작성자가 Gemini 계열이면 판정문에 **"동일 가문 폴백 감사"** 표기 및 전 경로 `Track A` / 소유자 확인 가드 유지; 상세는 [`docs/MODEL_SELECTION_GUIDE.md`](./MODEL_SELECTION_GUIDE.md) 참조)
 
 #### `decision` 리뷰 워커 출력 필드
@@ -115,7 +115,7 @@ node ./src/triage-router.mjs \
 | 필드 | 우선순위 | 타입 | 설명 |
 | --- | :---: | --- | --- |
 | `reviewWorker` | 1순위 | `object \| null` | 로컬 OAuth Claude Code CLI(`agent: "claude"`, `claude-opus-5-5` / `claude-sonnet-5-5`, `effort: "high"`, `timeoutMs: 600000`). 비리뷰·차단 경로는 `null` |
-| `secondaryReviewWorker` | 2순위 | `object \| null` | 1순위 실패·쿼터 소진 시 소비자가 `3p-weekly > 0` 및 `3p-5h disabled \|\| > 0` 확인 후 선택하는 Antigravity 3P 동일 Claude(`agent: "antigravity"`, `claude-opus-5-5-high` / `claude-sonnet-5-5-high`, `effort: "high"`, `sameFamilyFallback: false`, `quotaBucket: "3p-weekly"`). `reviewWorker === null` 및 Claude 작성 반전 경로는 `null` |
+| `secondaryReviewWorker` | 2순위 | `object \| null` | 1순위 정상 쿼터 소진 시 소비자가 `3p-weekly > 0.10` 및 `3p-5h disabled \|\| > 0.10` 확인 후 선택하는 Antigravity 3P Claude 상한 `claude-sonnet-5-5-high`(`agent: "antigravity"`, `effort: "high"`, `sameFamilyFallback: false`, `quotaBucket: "3p-weekly"`, `max3pModel: "claude-sonnet-5-5-high"`, `blockOnSubscriptionError: true`, 3P `Opus` 자동 폴백 금지). `reviewWorker === null` 및 Claude 작성 반전 경로는 `null` |
 | `fallbackReviewWorker` | 3순위 | `object \| null` | 1·2순위 모두 0% 소진 시 서브모델 반전(`Carbon ↔ Neon`) Gemini 동일 가문 폴백(`sameFamilyFallback: true`, `requiresTrackAOnFallback: true`, `requiresOwnerConfirmationOnFallback: true`). 비리뷰 경로는 `null` |
 
 ### 1.3 프로파일 JSON 작성 명세 (`profiles/<project>.json`)
@@ -146,8 +146,8 @@ node ./src/triage-router.mjs \
     - 기본 고위험 안전값(`options.highRisk !== false`): `{ agent: "antigravity", model: "gemini-4-carbon-high", fallbackModel: "gemini-4-neon-xhigh", effort: "high", secondaryReviewWorker: null, fallbackReviewWorker: { agent: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh", sameFamilyFallback: false, requiresTrackAOnFallback: true } }`
     - 일반 작업(`options.highRisk === false`): `{ agent: "antigravity", model: "gemini-4-neon-xhigh", fallbackModel: "gemini-4-neon-high", effort: "xhigh", secondaryReviewWorker: null, fallbackReviewWorker: { agent: "antigravity", model: "gemini-4-neon-high", effort: "high", sameFamilyFallback: false, requiresTrackAOnFallback: true } }`
   - `Google Gemini` 가문 구현물(`"gemini"`, `"antigravity"`, `"gemini-4-*"`, `"gemini-pro-orchestrator*"`, `"Orchestrator (Neon/Carbon)"` 등) 및 미기재/외부(`"unknown"`):
-    - 고위험 안전값(`options.highRisk !== false`) 및 `"unknown"` 미기재·외부: `Carbon` 플래너(`gemini-pro-orchestrator` / `gemini-4-carbon-high`)·미특정은 `{ agent: "claude", model: "claude-opus-5-5", fallbackModel: "gemini-4-neon-xhigh", effort: "high", timeoutMs: 600000, secondaryReviewWorker: { agent: "antigravity", model: "claude-opus-5-5-high", effort: "high", sameFamilyFallback: false, quotaBucket: "3p-weekly" }, fallbackReviewWorker: { agent: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh", sameFamilyFallback: true, requiresTrackAOnFallback: true, requiresOwnerConfirmationOnFallback: true } }` (`Neon`·`Orchestrator (Neon)` 고위험 시 `gemini-4-carbon-high`/`effort: "high"` 반전)
-    - 일반 작업(`options.highRisk === false`, `"google"` 가문 확인 시): `Neon`·`Orchestrator (Neon)`·미특정은 `{ agent: "claude", model: "claude-sonnet-5-5", fallbackModel: "gemini-4-carbon-high", effort: "high", timeoutMs: 600000, secondaryReviewWorker: { agent: "antigravity", model: "claude-sonnet-5-5-high", effort: "high", sameFamilyFallback: false, quotaBucket: "3p-weekly" }, fallbackReviewWorker: { agent: "antigravity", model: "gemini-4-carbon-high", effort: "high", sameFamilyFallback: true, requiresTrackAOnFallback: true, requiresOwnerConfirmationOnFallback: true } }` (`Carbon`·`gemini-pro-orchestrator` 작성 시 `gemini-4-neon-xhigh`/`effort: "xhigh"` 반전)
+    - 고위험 안전값(`options.highRisk !== false`) 및 `"unknown"` 미기재·외부: `Carbon`(`gemini-4-carbon-high` / 레거시 `gemini-pro-orchestrator`)·미특정은 `{ agent: "claude", model: "claude-opus-5-5", fallbackModel: "gemini-4-neon-xhigh", effort: "high", timeoutMs: 600000, secondaryReviewWorker: { agent: "antigravity", model: "claude-sonnet-5-5-high", effort: "high", sameFamilyFallback: false, quotaBucket: "3p-weekly", max3pModel: "claude-sonnet-5-5-high", blockOnSubscriptionError: true }, fallbackReviewWorker: { agent: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh", sameFamilyFallback: true, requiresTrackAOnFallback: true, requiresOwnerConfirmationOnFallback: true } }` (`Neon`·`Orchestrator (Neon)` 고위험 시 `gemini-4-carbon-high`/`effort: "high"` 반전)
+    - 일반 작업(`options.highRisk === false`, `"google"` 가문 확인 시): `Neon`·`Orchestrator (Neon)`·미특정은 `{ agent: "claude", model: "claude-sonnet-5-5", fallbackModel: "gemini-4-carbon-high", effort: "high", timeoutMs: 600000, secondaryReviewWorker: { agent: "antigravity", model: "claude-sonnet-5-5-high", effort: "high", sameFamilyFallback: false, quotaBucket: "3p-weekly", max3pModel: "claude-sonnet-5-5-high", blockOnSubscriptionError: true }, fallbackReviewWorker: { agent: "antigravity", model: "gemini-4-carbon-high", effort: "high", sameFamilyFallback: true, requiresTrackAOnFallback: true, requiresOwnerConfirmationOnFallback: true } }` (`Carbon`·`gemini-pro-orchestrator` 작성 시 `gemini-4-neon-xhigh`/`effort: "xhigh"` 반전)
 - `loadProfile(profileOrOptions)`: 내장·외부 프로파일 로드 및 정규식 유효성 검증
 
 ---
@@ -482,7 +482,7 @@ node ./src/gon-stock03-eval.mjs replay \
 
 ## 9. `token-audit.mjs` — 실시간 0-토큰 실효 비용·컨텍스트 위생 감사기
 
-LLM을 전혀 호출하지 않고(`0 LLM Tokens`) Antigravity 브레인 로그(`~/.gemini/antigravity-cli/brain` — `Gemini 4` 및 `Claude 5.5` 세션 포함), 각 봇 `SOUL.md`/`MEMORY.md` 크기, `decision-arbiter` 결정 원장(및 디스크에 남은 과거 히스토리 세션 로그 하위 호환)을 집계해 실효 토큰 비용과 위생 경보를 산출합니다. 전사 본문·비밀값·계좌 정보는 절대 출력하지 않습니다.
+LLM을 전혀 호출하지 않고(`0 LLM Tokens`) Antigravity 브레인 로그(`~/.gemini/antigravity-cli/brain` 및 `~/.config/orca/agy-sessions/<sid>/brain/<cid>` 2단계 스캔, `realpathSync` 루트 간 중복 차단), 로컬 Claude Code CLI 로그(`~/.claude/projects/**/*.jsonl`), 각 봇 `SOUL.md`/`MEMORY.md` 크기, `decision-arbiter` 결정 원장(및 과거 Codex 로그 하위 호환)을 64KB 청크 동기 I/O로 집계해 실효 토큰 비용과 위생 경보를 산출합니다. 전사 본문·비밀값·계좌 정보는 절대 출력하지 않습니다.
 
 ### 9.1 CLI 사용법
 
@@ -490,17 +490,20 @@ LLM을 전혀 호출하지 않고(`0 LLM Tokens`) Antigravity 브레인 로그(`
 # 최근 7일 전체 감사 보고서(JSON)
 node ./src/token-audit.mjs --days 7
 
-# 최근 3일 요약(--compact: 상위 8개 역할 및 hygiene 경보만 단일 행 출력)
+# 최근 3일 요약(--compact: providerFormulas · totalsByProvider · 상위 8개 역할/모델 및 hygiene 경보만 단일 행 출력)
 node ./src/token-audit.mjs --days 3 --compact
 ```
 
 ### 9.2 집계 원칙 및 주요 Export 함수
 
-- **실효 토큰 공식**: `effectiveTokens = uncachedInput + 0.1 * cachedInput + output`
-- **Antigravity 중복 제거 (주력)**: `transcript.jsonl` 단일 소스만 집계(`transcript_full.jsonl`은 잘린 `Command Working Directory` 헤더 귀속 보조용으로만 참조)하고 동일 `step_index` 중복 라인을 제거. `Panelist A`(`carbon-4`·`neon-4`)와 `Panelist B`(`opus-5.5`·`sonnet-5.5`) 워커를 모두 `panel:decision-arbiter-antigravity`로 정확히 귀속.
-- **과거 히스토리 로그 하위 호환**: 디스크의 레거시 세션 JSONL을 읽을 때도 마지막 누적 스냅샷만 채택해 에러 없이 통계에 병합.
-- **위생 경보(`hygiene`)**: `memoryWarnings`(`MEMORY.md > 3000B`), `coordinatorBloatWarnings`(총괄 세션 사용자 메시지 `>= 12`), `ledgerAudit`(PR 없는 `advisoryOnly` 오용 건수 및 중복 `PR@SHA` 키).
-- **주요 Export**: `runTokenAudit(options?)`, `parseAntigravitySessionDir(sessionDir)`, `parseCodexSessionFile(filePath)` *(레거시 호환)*, `auditBotPromptSizes(botsDir?, memoryWarnBytes?)`, `auditDecisionLedgers(decisionsDir?)`, `computeEffectiveTokens(...)`.
+- **실효 토큰 공식 (`formula` · `providerFormulas`)**:
+  - Antigravity / Codex: `effectiveTokens = Math.round(uncachedInput + 0.1 * cachedInput + output)`
+  - Claude Code CLI: 추정 `effectiveTokens = Math.round(input + 1.25 * cacheCreation + 0.1 * cacheRead + output)` (`5m 1.25x` 추정; `cacheCreation5mInputTokens`·`cacheCreation1hInputTokens` 별도 보존, `totalsByProvider`·`roleBreakdown`·`modelBreakdown` 반올림/합계 일치)
+- **Antigravity 중복 제거 & 윈도우 필터**: `transcript.jsonl` 단일 소스만 집계(`transcript_full.jsonl`은 첫 24KB 헤더만 보조 참조), `step_index:type` 중복 제거, `options.cutoffMs` 이전 턴 제외, `agyBrainDir`·`orcaAgySessionsDir` 간 `realpathSync` 중복 차단, `firstTurnContextTokens`·`modelSwitchCount`·`modelSwitchZeroCacheCount`·`modelSwitchUncachedTokens`·`byModel` 집계(비어 있거나 `"unknown"` 모델은 전환 제외).
+- **Claude CLI 파서 (`parseClaudeSessionFile`)**: `message.id || uuid` 기준 마지막 유효 스냅샷 1건만 채택하고 `model === "<synthetic>"` 또는 `isApiErrorMessage === true`는 `syntheticErrorTurns`·`subscriptionErrorTurns`로 분리 집계해 정상 토큰·`firstTurnContextTokens`·`coldStartBloatWarnings`에서 제외.
+- **테스트 격리 규칙**: `codexDir`·`agyBrainDir`·`orcaAgySessionsDir`·`claudeProjectsDir` 중 하나라도 `options`에 포함되면 미지정 `orcaAgySessionsDir`·`claudeProjectsDir`는 자동 비활성화(`null`)되며, 각 옵션에 명시적 `null` 전달 시 해당 소스를 비활성화.
+- **위생 경보(`hygiene`)**: `memoryWarnings`(`MEMORY.md > 3000B`), `coordinatorBloatWarnings`(총괄 세션 사용자 메시지 `>= 12`), `modelSwitchZeroCacheWarnings`(모델 전환 시 `cache_read_tokens === 0` 관측 지표), `coldStartBloatWarnings`(`firstTurnContextTokens >= coldStartWarnTokens`, 기본 `50000`, synthetic 전용 세션 제외), `claudeSyntheticErrorCount`, `claudeSubscriptionErrorCount`, `ledgerAudit`.
+- **주요 Export**: `DEFAULT_CODEX_DIR`, `DEFAULT_AGY_BRAIN_DIR`, `DEFAULT_ORCA_AGY_SESSIONS_DIR`, `DEFAULT_CLAUDE_PROJECTS_DIR`, `runTokenAudit(options?)`, `parseAntigravitySessionDir(sessionDir, options?)`, `parseClaudeSessionFile(filePath, options?)`, `classifyClaudeRole(...)`, `parseCodexSessionFile(filePath)`, `auditBotPromptSizes(botsDir?, memoryWarnBytes?)`, `auditDecisionLedgers(decisionsDir?)`, `computeEffectiveTokens(...)`, `computeClaudeEffectiveTokens(...)`.
 
 ---
 
