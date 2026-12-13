@@ -25,7 +25,10 @@ import {
   matchArtificialAnalysisModel,
   parseArtificialAnalysisLeaderboardHtml,
   recommendModels,
+  redactDeep,
+  redactText,
   resolveStateDir,
+  sanitizeIsoOrNull,
   updateCooldown,
   updateProviderPolicy,
 } from "../src/model-advisor.mjs";
@@ -171,23 +174,23 @@ function createMockRunner(overrides = {}) {
           [
             "┌  Credentials ~/.local/share/opencode/auth.json",
             "│",
-            "●  Google \u001b[90moauth",
+            "●  Google \x1b[90moauth",
             "│",
-            "●  OpenAI \u001b[90moauth",
+            "●  OpenAI \x1b[90moauth",
             "│",
-            "●  Anthropic \u001b[90moauth",
+            "●  Anthropic \x1b[90moauth",
             "│",
-            "●  kimi-for-coding \u001b[90mapi",
+            "●  kimi-for-coding \x1b[90mapi",
             "│",
             "└  4 credentials",
             "",
             "┌  Environment",
             "│",
-            "●  Amazon Bedrock \u001b[90mAWS_REGION",
+            "●  Amazon Bedrock \x1b[90mAWS_REGION",
             "│",
-            "●  OpenRouter \u001b[90mOPENROUTER_API_KEY",
+            "●  OpenRouter \x1b[90mOPENROUTER_API_KEY",
             "│",
-            "●  OpenAI \u001b[90mOPENAI_API_KEY",
+            "●  OpenAI \x1b[90mOPENAI_API_KEY",
             "│",
             "└  3 environment variables",
           ].join("\n"),
@@ -1018,10 +1021,18 @@ test("ma-9. CLI 서브커맨드 종료 코드, 7일 노후 경고 Markdown, 및 
     );
     assert.equal((await invoke(["unknown-cmd"])).exitCode, 2);
 
-    // 실제 서브프로세스 실행 검증 (--help)
+    // 실제 서브프로세스 실행 검증 (--help) + 심볼릭 링크 경유(bin 시뮬레이션) 실행 검증
     const child = spawnSync("node", [CLI_PATH, "--help"], { encoding: "utf8", shell: false });
     assert.equal(child.status, 0);
     assert.ok(child.stdout.includes("model-advisor"));
+
+    const binDir = path.join(tmp, "bin");
+    mkdirSync(binDir, { recursive: true });
+    const symlinkCli = path.join(binDir, "model-advisor-bin.mjs");
+    symlinkSync(CLI_PATH, symlinkCli);
+    const symChild = spawnSync("node", [symlinkCli, "--help"], { encoding: "utf8", shell: false });
+    assert.equal(symChild.status, 0);
+    assert.ok(symChild.stdout.includes("model-advisor"));
 
     // 의존성 폐포 검증: ./rsi-guard.mjs 외 로컬 모듈(scripts/install.mjs 등) 미참조
     const closure = computeImportClosure([CLI_PATH], { relativeTo: REPO_ROOT });
@@ -1734,4 +1745,646 @@ test("ma-14. SSRF URL/리다이렉트 차단 및 8MB 응답 크기 상한 보안
   assert.equal(streamCancelled, true);
   assert.equal(streamTooLarge.mode, "static_fallback");
   assert.ok(streamTooLarge.benchmarkSource.warnings.some((w) => w.includes("RESPONSE_TOO_LARGE")));
+});
+
+test("ma-15. [Minor-1] resetTime <= asOfMs 경과 시 Codex 및 Antigravity 과거 소진 스냅샷을 해제하고 경고를 병기한다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "ma-t15-"));
+  try {
+    const home = setupMockHome(tmp);
+    const { runner } = createMockRunner({
+      agyUsageJson: {
+        groups: [
+          {
+            id: "gemini",
+            buckets: [
+              { id: "gemini-weekly", window: "weekly", remaining_fraction: 0, reset_time: "2026-12-12T10:00:00+09:00", disabled: false },
+              { id: "gemini-5h", window: "5h", remaining_fraction: 0, reset_time: "2026-12-12T12:00:00+09:00", disabled: false },
+            ],
+          },
+          {
+            id: "claude-and-gpt",
+            buckets: [
+              { id: "3p-weekly", window: "weekly", remaining_fraction: 0.05, reset_time: "2026-12-12T11:00:00+09:00", disabled: false },
+              { id: "3p-5h", window: "5h", remaining_fraction: 0, reset_time: "2026-12-12T14:00:00+09:00", disabled: false },
+            ],
+          },
+        ],
+      },
+    });
+    // Codex 세션 로그를 과거 resetTime으로 작성 (AS_OF = 2026-12-12T15:00:00+09:00)
+    const pastEpochSec = Math.floor(Date.parse("2026-12-12T13:00:00+09:00") / 1000);
+    const codexSessDir = path.join(home, ".codex/sessions/2026/12/12");
+    mkdirSync(codexSessDir, { recursive: true });
+    writeFileSync(
+      path.join(codexSessDir, "rollout-expired.jsonl"),
+      `${JSON.stringify({
+        type: "event_msg",
+        payload: {
+          type: "token_count",
+          rate_limits: {
+            limit_id: "codex",
+            plan_type: "plus",
+            rate_limit_reached_type: "5h_limit",
+            primary: { used_percent: 100, window_minutes: 300, resets_at: pastEpochSec },
+            secondary: { used_percent: 100, window_minutes: 10080, resets_at: pastEpochSec },
+          },
+        },
+      })}\n`,
+      "utf8"
+    );
+
+    await collectOAuthProfile({ home, asOf: AS_OF, skipBenchmarks: true, runner });
+    updateProviderPolicy({ home, asOf: AS_OF, provider: "codex", mode: "enabled" });
+
+    // Claude 쿨다운 시 3p-weekly/3p-5h 모두 resetTime 경과했으므로 --offline에서 3P 가용 복원 + 경고 병기
+    updateCooldown({
+      home,
+      asOf: AS_OF,
+      provider: "claude",
+      action: "set",
+      reason: "usage_limit",
+      until: "2026-12-12T18:00:00+09:00",
+    });
+
+    const recOffline = recommendModels({
+      home,
+      asOf: AS_OF,
+      task: "pr_review",
+      risk: "standard",
+      authorAgent: "antigravity|gemini-4-carbon-high",
+      offline: true,
+    });
+    assert.equal(recOffline.selected.model, "claude-sonnet-5-5-high");
+    assert.equal(recOffline.selected.availableNow, true);
+    assert.equal(recOffline.fallback.provider, "codex");
+    assert.equal(recOffline.fallback.availableNow, true);
+    assert.ok(recOffline.warnings.some((w) => w.includes("3p-weekly") && w.includes("경과")));
+    assert.ok(recOffline.warnings.some((w) => w.includes("3p-5h") && w.includes("경과")));
+    assert.ok(recOffline.warnings.some((w) => w.includes("Codex") && w.includes("경과")));
+
+    // 반대로 미래 resetTime이 남은 Codex는 계속 차단 유지
+    const futureEpochSec = Math.floor(Date.parse("2026-12-13T15:00:00+09:00") / 1000);
+    writeFileSync(
+      path.join(codexSessDir, "rollout-future.jsonl"),
+      `${JSON.stringify({
+        type: "event_msg",
+        payload: {
+          type: "token_count",
+          rate_limits: {
+            limit_id: "codex",
+            plan_type: "plus",
+            rate_limit_reached_type: "weekly_limit",
+            primary: { used_percent: 100, window_minutes: 300, resets_at: pastEpochSec },
+            secondary: { used_percent: 100, window_minutes: 10080, resets_at: futureEpochSec },
+          },
+        },
+      })}\n`,
+      "utf8"
+    );
+    await collectOAuthProfile({ home, asOf: AS_OF, skipBenchmarks: true, runner });
+    const recFutureCodex = recommendModels({
+      home,
+      asOf: AS_OF,
+      task: "pr_review",
+      risk: "standard",
+      authorAgent: "antigravity|gemini-4-carbon-high",
+      offline: true,
+    });
+    assert.notEqual(recFutureCodex.fallback.provider, "codex");
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ma-16. [Minor-2] opencode 집계형 공급자는 '/' 뒤 모델 슬러그로 가문을 최우선 판별해 동일 가문 누출을 차단한다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "ma-t16-"));
+  try {
+    const home = setupMockHome(tmp);
+    // Case A: github-copilot과 google-vertex에 Gemini 모델만 존재 -> Google 작성 PR에 절대 이종으로 누출 불가
+    const mockOnlyGoogle = createMockRunner({
+      opencodeAuth: [
+        "┌  Credentials ~/.local/share/opencode/auth.json",
+        "●  github-copilot \x1b[90moauth",
+        "●  google-vertex \x1b[90moauth",
+        "└  2 credentials",
+      ].join("\n"),
+      opencodeModels: [
+        "github-copilot/gemini-4-neon-high",
+        "google-vertex/gemini-4-carbon-high",
+      ].join("\n"),
+    });
+    await collectOAuthProfile({ home, asOf: AS_OF, skipBenchmarks: true, runner: mockOnlyGoogle.runner });
+    updateProviderPolicy({ home, asOf: AS_OF, provider: "opencode", mode: "enabled" });
+    updateCooldown({
+      home,
+      asOf: AS_OF,
+      provider: "claude",
+      action: "set",
+      reason: "billing_error",
+      until: "2026-12-12T20:00:00+09:00",
+    });
+
+    const recBlockedLeak = recommendModels({
+      home,
+      asOf: AS_OF,
+      task: "pr_review",
+      risk: "standard",
+      authorAgent: "antigravity|gemini-4-carbon-high",
+      offline: true,
+    });
+    assert.equal(recBlockedLeak.selected.provider, "antigravity");
+    assert.equal(recBlockedLeak.selected.sameFamilyFallback, true);
+    assert.equal(recBlockedLeak.sameFamilyFallback, true);
+    assert.equal(recBlockedLeak.requiresTrackAOnFallback, true);
+
+    // Case B: github-copilot에 gemini + claude + o3-mini 혼재 -> Google 작성 PR엔 claude/o3-mini만 허용
+    const mockMixed = createMockRunner({
+      opencodeAuth: [
+        "┌  Credentials ~/.local/share/opencode/auth.json",
+        "●  github-copilot \x1b[90moauth",
+        "└  1 credentials",
+      ].join("\n"),
+      opencodeModels: [
+        "github-copilot/gemini-4-neon-high",
+        "github-copilot/claude-sonnet-5-5",
+        "github-copilot/o3-mini",
+      ].join("\n"),
+    });
+    await collectOAuthProfile({ home, asOf: AS_OF, skipBenchmarks: true, runner: mockMixed.runner });
+
+    const recGooglePr = recommendModels({
+      home,
+      asOf: AS_OF,
+      task: "pr_review",
+      risk: "standard",
+      authorAgent: "antigravity|gemini-4-carbon-high",
+      offline: true,
+    });
+    assert.equal(recGooglePr.selected.provider, "opencode");
+    assert.equal(recGooglePr.selected.model, "github-copilot/claude-sonnet-5-5");
+    assert.equal(recGooglePr.selected.family, "anthropic");
+    assert.equal(recGooglePr.sameFamilyFallback, false);
+
+    // Anthropic 작성 PR에서는 github-copilot/claude-sonnet-5-5가 제외되고 google/openai 슬러그만 허용됨
+    const recClaudePr = recommendModels({
+      home,
+      asOf: AS_OF,
+      task: "pr_review",
+      risk: "standard",
+      authorAgent: "claude|claude-opus-5-5",
+      offline: true,
+    });
+    assert.notEqual(recClaudePr.fallback?.model, "github-copilot/claude-sonnet-5-5");
+    assert.ok(["google", "openai"].includes(recClaudePr.fallback.family));
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ma-17. [Minor-3] pr_review·decision_panel 최상위 플래그 계약 통일 및 패널 비가용 경고를 검증한다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "ma-t17-"));
+  try {
+    const home = setupMockHome(tmp);
+    const { runner } = createMockRunner();
+    await collectOAuthProfile({ home, asOf: AS_OF, skipBenchmarks: true, runner });
+
+    // 1) pr_review 정상 이종 선택 -> 최상위 false, fallback 슬롯 자체는 true 보존
+    const prHealthy = recommendModels({
+      home,
+      asOf: AS_OF,
+      task: "pr_review",
+      risk: "high",
+      authorAgent: "antigravity|gemini-4-carbon-high",
+      offline: true,
+    });
+    assert.equal(prHealthy.selected.agent, "claude");
+    assert.equal(prHealthy.sameFamilyFallback, false);
+    assert.equal(prHealthy.requiresTrackAOnFallback, false);
+    assert.equal(prHealthy.requiresOwnerConfirmationOnFallback, false);
+    assert.equal(prHealthy.fallback.sameFamilyFallback, true);
+    assert.equal(prHealthy.fallback.requiresTrackAOnFallback, true);
+    assert.equal(prHealthy.fallback.requiresOwnerConfirmationOnFallback, true);
+
+    // 2) decision_panel 정상 이종 패널 -> 최상위 false
+    const panelHealthy = recommendModels({
+      home,
+      asOf: AS_OF,
+      task: "decision_panel",
+      risk: "high",
+      offline: true,
+    });
+    assert.equal(panelHealthy.sameFamilyFallback, false);
+    assert.equal(panelHealthy.requiresTrackAOnFallback, false);
+    assert.equal(panelHealthy.requiresOwnerConfirmationOnFallback, false);
+    assert.equal(panelHealthy.panelistA.availableNow, true);
+    assert.equal(panelHealthy.panelistB.availableNow, true);
+
+    // 3) decision_panel에서 Antigravity 쿨다운 -> panelistA 비가용 경고 추가
+    updateCooldown({
+      home,
+      asOf: AS_OF,
+      provider: "antigravity",
+      action: "set",
+      reason: "usage_limit",
+      until: "2026-12-12T20:00:00+09:00",
+    });
+    const panelUnavailable = recommendModels({
+      home,
+      asOf: AS_OF,
+      task: "decision_panel",
+      risk: "high",
+      offline: true,
+    });
+    assert.equal(panelUnavailable.panelistA.availableNow, false);
+    assert.ok(panelUnavailable.warnings.some((w) => w.includes("비가용") && w.includes("에스컬레이션")));
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ma-18. [Nit-1] redactText aa_ 키 레닥션과 collectOAuthProfile ARTIFICIAL_ANALYSIS_API_KEY 환경변수 폴백을 검증한다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "ma-t18-"));
+  const prevEnvKey = process.env.ARTIFICIAL_ANALYSIS_API_KEY;
+  try {
+    const home = setupMockHome(tmp);
+    const { runner } = createMockRunner();
+    const envSecret = "aa_env_secret_token_20261212";
+
+    // 1) cooldown --note에 aa_ 키가 들어가도 저장물 및 반환값에서 레닥션됨
+    const cdRes = updateCooldown({
+      home,
+      asOf: AS_OF,
+      provider: "claude",
+      action: "set",
+      reason: "manual",
+      until: "2026-12-12T20:00:00+09:00",
+      note: `debug key=${envSecret}`,
+    });
+    const cdFileRaw = readFileSync(path.join(resolveStateDir({ home }), "cooldowns.json"), "utf8");
+    assert.equal(JSON.stringify(cdRes).includes(envSecret), false);
+    assert.equal(cdFileRaw.includes(envSecret), false);
+    assert.ok(cdFileRaw.includes("[REDACTED_API_KEY]"));
+
+    // 2) collectOAuthProfile 환경변수 폴백 & --offline 시 미전달 검증
+    process.env.ARTIFICIAL_ANALYSIS_API_KEY = envSecret;
+    /** @type {Array<string | null>} */
+    const receivedHeaders = [];
+    const envFetch = async (url, init = {}) => {
+      const headers = init.headers || {};
+      receivedHeaders.push(headers["x-api-key"] || null);
+      return new Response(
+        JSON.stringify({
+          pagination: { page: 1, page_size: 100, total_pages: 1, has_more: false },
+          data: [
+            {
+              id: "api-gem-carbon-high",
+              slug: "gemini-4-carbon-high",
+              name: "Gemini 4 Carbon (High)",
+              model_creator: { name: "Google" },
+              context_window_tokens: 1000000,
+              evaluations: { artificial_analysis_intelligence_index: 61.2 },
+              pricing: { price_1m_input_tokens: 4, price_1m_output_tokens: 20 },
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    };
+
+    const collectedOnline = await collectOAuthProfile({
+      home,
+      asOf: AS_OF,
+      writeSummary: true,
+      runner,
+      fetchFn: envFetch,
+    });
+    assert.equal(collectedOnline.profile.benchmarkSource.mode, "api_v2");
+    assert.deepEqual(receivedHeaders, [envSecret]);
+    const stateDir = resolveStateDir({ home });
+    assert.equal(readFileSync(path.join(stateDir, "profile.json"), "utf8").includes(envSecret), false);
+    assert.equal(readFileSync(path.join(stateDir, "profile-summary.md"), "utf8").includes(envSecret), false);
+    assert.equal(JSON.stringify(collectedOnline).includes(envSecret), false);
+
+    // --offline 모드에서는 환경변수 키를 읽거나 외부 fetch하지 않음
+    let offlineSawKey = null;
+    const collectedOffline = await collectOAuthProfile({
+      home,
+      asOf: AS_OF,
+      offline: true,
+      runner,
+      benchmarkFetcher: async (opts) => {
+        offlineSawKey = opts.apiKey;
+        return { mode: "static_fallback", catalog: [], benchmarkSource: { mode: "static_fallback", warnings: [] } };
+      },
+    });
+    assert.equal(offlineSawKey, null);
+    assert.equal(collectedOffline.profile.benchmarkSource.mode, "static_fallback");
+  } finally {
+    if (prevEnvKey === undefined) {
+      delete process.env.ARTIFICIAL_ANALYSIS_API_KEY;
+    } else {
+      process.env.ARTIFICIAL_ANALYSIS_API_KEY = prevEnvKey;
+    }
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ma-19. [M-1] pr_review 고위험 로컬 Claude 풀은 AA 미매칭·점수 역전에도 claude-opus-5-5 하한을 최우선 유지한다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "ma-t19-"));
+  try {
+    // ① Sonnet만 AA 매칭, Opus 미매칭
+    {
+      const home = setupMockHome(path.join(tmp, "unmatched"));
+      const { runner } = createMockRunner();
+      await collectOAuthProfile({
+        home,
+        asOf: AS_OF,
+        apiKey: "aa_dummy_key_ma19_unmatched",
+        runner,
+        fetchFn: async () =>
+          new Response(
+            JSON.stringify({
+              pagination: { page: 1, page_size: 100, total_pages: 1, has_more: false },
+              data: [
+                {
+                  id: "aa-sonnet",
+                  slug: "claude-sonnet-5-5",
+                  name: "Claude Sonnet 5.5",
+                  model_creator: { name: "Anthropic" },
+                  evaluations: { artificial_analysis_intelligence_index: 75 },
+                  pricing: { price_1m_input_tokens: 3, price_1m_output_tokens: 15 },
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } }
+          ),
+      });
+
+      const recHigh = recommendModels({
+        home,
+        asOf: AS_OF,
+        task: "pr_review",
+        risk: "high",
+        authorAgent: "antigravity|gemini-4-carbon-high",
+        offline: true,
+      });
+      assert.equal(recHigh.selected.model, "claude-opus-5-5");
+      assert.equal(recHigh.primary.model, "claude-opus-5-5");
+      assert.equal(recHigh.opusFloorPreserved, true);
+      assert.ok(recHigh.warnings.includes("high_risk_opus_floor_preserved"));
+
+      // 표준 위험도에서는 기존대로 Sonnet 허용
+      const recStd = recommendModels({
+        home,
+        asOf: AS_OF,
+        task: "pr_review",
+        risk: "standard",
+        authorAgent: "antigravity|gemini-4-carbon-high",
+        offline: true,
+      });
+      assert.equal(recStd.selected.model, "claude-sonnet-5-5");
+    }
+
+    // ② Sonnet AA 점수가 Opus보다 높은 역전 상황
+    {
+      const home = setupMockHome(path.join(tmp, "inverted"));
+      const { runner } = createMockRunner();
+      await collectOAuthProfile({
+        home,
+        asOf: AS_OF,
+        apiKey: "aa_dummy_key_ma19_inverted",
+        runner,
+        fetchFn: async () =>
+          new Response(
+            JSON.stringify({
+              pagination: { page: 1, page_size: 100, total_pages: 1, has_more: false },
+              data: [
+                {
+                  id: "aa-sonnet",
+                  slug: "claude-sonnet-5-5",
+                  name: "Claude Sonnet 5.5",
+                  model_creator: { name: "Anthropic" },
+                  evaluations: { artificial_analysis_intelligence_index: 92 },
+                  pricing: { price_1m_input_tokens: 3, price_1m_output_tokens: 15 },
+                },
+                {
+                  id: "aa-opus",
+                  slug: "claude-opus-5-5",
+                  name: "Claude Opus 5.5",
+                  model_creator: { name: "Anthropic" },
+                  evaluations: { artificial_analysis_intelligence_index: 70 },
+                  pricing: { price_1m_input_tokens: 15, price_1m_output_tokens: 75 },
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } }
+          ),
+      });
+
+      const recHigh = recommendModels({
+        home,
+        asOf: AS_OF,
+        task: "pr_review",
+        risk: "high",
+        authorAgent: "antigravity|gemini-4-carbon-high",
+        offline: true,
+      });
+      assert.equal(recHigh.selected.model, "claude-opus-5-5");
+      assert.equal(recHigh.opusFloorPreserved, true);
+      assert.ok(recHigh.warnings.includes("high_risk_opus_floor_preserved"));
+    }
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ma-20. [m-4] Codex rateLimitReachedType 창의 resetTime이 부분 누락·null이면 Fail-Closed로 차단을 유지한다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "ma-t20-"));
+  try {
+    const pastEpochSec = Math.floor(Date.parse("2026-12-12T12:00:00+09:00") / 1000);
+
+    // ① weekly_limit 도달 상태인데 primary만 경과하고 secondary.resets_at이 null 누락 -> Fail-Closed 차단 유지
+    {
+      const home = setupMockHome(path.join(tmp, "sec-null"));
+      const { runner } = createMockRunner();
+      const codexSessDir = path.join(home, ".codex/sessions/2026/12/12");
+      mkdirSync(codexSessDir, { recursive: true });
+      writeFileSync(
+        path.join(codexSessDir, "rollout-partial-null.jsonl"),
+        `${JSON.stringify({
+          type: "event_msg",
+          payload: {
+            type: "token_count",
+            rate_limits: {
+              limit_id: "codex",
+              plan_type: "plus",
+              rate_limit_reached_type: "weekly_limit",
+              primary: { used_percent: 50, window_minutes: 300, resets_at: pastEpochSec },
+              secondary: { used_percent: 100, window_minutes: 10080, resets_at: null },
+            },
+          },
+        })}\n`,
+        "utf8"
+      );
+      await collectOAuthProfile({ home, asOf: AS_OF, skipBenchmarks: true, runner });
+      updateProviderPolicy({ home, asOf: AS_OF, provider: "codex", mode: "enabled" });
+      updateCooldown({
+        home,
+        asOf: AS_OF,
+        provider: "claude",
+        action: "set",
+        reason: "billing_error",
+        until: "2026-12-12T20:00:00+09:00",
+      });
+
+      const rec = recommendModels({
+        home,
+        asOf: AS_OF,
+        task: "pr_review",
+        risk: "standard",
+        authorAgent: "antigravity|gemini-4-carbon-high",
+        offline: true,
+      });
+      assert.notEqual(rec.fallback.provider, "codex");
+    }
+
+    // ② 5h_limit 도달 상태인데 primary 객체가 아예 누락되고 secondary만 경과 -> Fail-Closed 차단 유지
+    {
+      const home = setupMockHome(path.join(tmp, "pri-missing"));
+      const { runner } = createMockRunner();
+      const codexSessDir = path.join(home, ".codex/sessions/2026/12/12");
+      mkdirSync(codexSessDir, { recursive: true });
+      writeFileSync(
+        path.join(codexSessDir, "rollout-pri-missing.jsonl"),
+        `${JSON.stringify({
+          type: "event_msg",
+          payload: {
+            type: "token_count",
+            rate_limits: {
+              limit_id: "codex",
+              plan_type: "plus",
+              rate_limit_reached_type: "5h_limit",
+              secondary: { used_percent: 20, window_minutes: 10080, resets_at: pastEpochSec },
+            },
+          },
+        })}\n`,
+        "utf8"
+      );
+      await collectOAuthProfile({ home, asOf: AS_OF, skipBenchmarks: true, runner });
+      updateProviderPolicy({ home, asOf: AS_OF, provider: "codex", mode: "enabled" });
+      updateCooldown({
+        home,
+        asOf: AS_OF,
+        provider: "claude",
+        action: "set",
+        reason: "billing_error",
+        until: "2026-12-12T20:00:00+09:00",
+      });
+
+      const rec = recommendModels({
+        home,
+        asOf: AS_OF,
+        task: "pr_review",
+        risk: "standard",
+        authorAgent: "antigravity|gemini-4-carbon-high",
+        offline: true,
+      });
+      assert.notEqual(rec.fallback.provider, "codex");
+    }
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ma-21. [m-5] sanitizeIsoOrNull 및 resetTime 경과 판정은 비엄격 문자열('12', TZ 누락)을 거부해 Fail-Closed 동작한다", async () => {
+  assert.equal(sanitizeIsoOrNull("12"), null);
+  assert.equal(sanitizeIsoOrNull("2026-12-12"), null);
+  assert.equal(sanitizeIsoOrNull("2026-12-12T10:00:00"), null);
+  assert.equal(sanitizeIsoOrNull("not-a-date"), null);
+  assert.equal(sanitizeIsoOrNull("2026-12-12T10:00:00Z"), "2026-12-12T10:00:00.000Z");
+  assert.equal(sanitizeIsoOrNull("2026-12-12T19:00:00+09:00"), "2026-12-12T10:00:00.000Z");
+
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "ma-t21-"));
+  try {
+    const home = setupMockHome(tmp);
+    const { runner } = createMockRunner({
+      agyUsageJson: {
+        groups: [
+          {
+            id: "gemini",
+            buckets: [
+              { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.9, reset_time: "2026-12-19T00:00:00Z", disabled: false },
+              { id: "gemini-5h", window: "5h", remaining_fraction: 0.9, reset_time: "2026-12-12T20:00:00Z", disabled: false },
+            ],
+          },
+          {
+            id: "claude-and-gpt",
+            buckets: [
+              // 비엄격 "12" 및 타임존 누락 문자열은 경과 해제되지 않고 Fail-Closed 차단 유지
+              { id: "3p-weekly", window: "weekly", remaining_fraction: 0.05, reset_time: "12", disabled: false },
+              { id: "3p-5h", window: "5h", remaining_fraction: 0, reset_time: "2026-12-12T10:00:00", disabled: false },
+            ],
+          },
+        ],
+      },
+    });
+    await collectOAuthProfile({ home, asOf: AS_OF, skipBenchmarks: true, runner });
+    updateCooldown({
+      home,
+      asOf: AS_OF,
+      provider: "claude",
+      action: "set",
+      reason: "usage_limit",
+      until: "2026-12-12T20:00:00+09:00",
+    });
+
+    // 수집 단계에서 이미 null 정규화됐는지 + profile.json에 비엄격 값이 직접 주입돼도 차단 유지되는지 이중 검증
+    const profilePath = path.join(resolveStateDir({ home }), "profile.json");
+    const rawProfile = JSON.parse(readFileSync(profilePath, "utf8"));
+    assert.equal(rawProfile.providers.antigravity.quota["3p-weekly"].resetTime, null);
+    assert.equal(rawProfile.providers.antigravity.quota["3p-5h"].resetTime, null);
+
+    rawProfile.providers.antigravity.quota["3p-weekly"].resetTime = "12";
+    rawProfile.providers.antigravity.quota["3p-5h"].resetTime = "2026-12-12T10:00:00";
+    writeFileSync(profilePath, JSON.stringify(rawProfile, null, 2), "utf8");
+
+    const rec = recommendModels({
+      home,
+      asOf: AS_OF,
+      task: "pr_review",
+      risk: "standard",
+      authorAgent: "antigravity|gemini-4-carbon-high",
+      offline: true,
+    });
+    // 3P는 여전히 비가용 -> fallback(Gemini)으로 이동
+    assert.equal(rec.secondary.availableNow, false);
+    assert.equal(rec.selected.model, rec.fallback.model);
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ma-22. [m-6] redactDeep은 순환 참조 객체/배열에서 RangeError 대신 [REDACTED_CIRCULAR]를 반환하고 비순환 공유 참조는 보존한다", () => {
+  const cyclicObj = { label: "token Bearer supersecrettoken1234", apiKey: "secret-dropped" };
+  cyclicObj.self = cyclicObj;
+  const cyclicArr = ["aa_secret_token_abcdefghij"];
+  cyclicArr.push(cyclicArr);
+  cyclicObj.arr = cyclicArr;
+
+  const redacted = redactDeep(cyclicObj);
+  assert.equal(redacted.label, "token Bearer [REDACTED]");
+  assert.equal("apiKey" in redacted, false);
+  assert.equal(redacted.self, "[REDACTED_CIRCULAR]");
+  assert.equal(redacted.arr[0], "[REDACTED_API_KEY]");
+  assert.equal(redacted.arr[1], "[REDACTED_CIRCULAR]");
+
+  // 비순환 공유 객체(DAG)는 순환으로 오판하지 않고 정상 복제·레닥션
+  const shared = { note: "user@example.com" };
+  const dag = { first: shared, second: shared };
+  const redactedDag = redactDeep(dag);
+  assert.deepEqual(redactedDag, {
+    first: { note: "[REDACTED_EMAIL]" },
+    second: { note: "[REDACTED_EMAIL]" },
+  });
+  assert.equal(redactText("aa_abcdefghijkl"), "[REDACTED_API_KEY]");
 });

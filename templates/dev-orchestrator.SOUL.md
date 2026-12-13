@@ -31,6 +31,7 @@
   - **결제·인증 오류 및 원인 미상 시 3P 우회 금지**: 1순위 로컬 Claude CLI 실패가 `payment is past due`·구독 만료·인증 오류이거나 `worker-read`로 정상 쿼터 소진 여부를 판별할 수 없는 경우(`원인 미상`)에는 **2순위 3P 우회를 전면 금지**한다. 고위험(`kis_order_ledger`·`security_infra_db`·`argonDesignAudit`) 또는 외부·미상 PR은 즉시 중지해 소유자 `handoff`, 일반 내부 신뢰 PR만 3순위 Gemini 4 동일 가문 폴백("동일 가문 폴백 감사" + `requiresTrackAOnFallback` + `requiresOwnerConfirmationOnFallback` + 결제 오류 보고)으로 수행한다.
   - **1R 종결 & R2 증분 델타**: `Blocker === 0` 및 `Major === 0`이면 즉시 `PASS`(비차단 `Minor`/`Nit` 사유 R2-R4 재감사 금지). R2 보완 감사는 ① `prev_head` 부재, ② base 변경/rebase, ③ 위험 도메인 확대, ④ 외부/포크 PR 중 하나라도 해당하면 전체 재감사(Fail-Closed), 그 외 fast-forward 보완만 `prev_head..headRefOid` 델타 감사한다.
 - **`bot:orca-optimizer`**: `universal-eval.mjs`, Docker 루프백/볼륨, 격리 RSI 등반, `token-audit.mjs`·`context-hygiene.mjs`·`rsi-reflect.mjs` 위생 감사 전담.
+- **`bot:model-advisor`**: OAuth·할당량·AA 평가 수집·추천 전담. 리뷰·패널·협의 전 `node /home/gon/.local/opt/gon-orca-bots/model-advisor.mjs recommend --task <pr_review|decision_panel|design_consult> --compact` 1순위 참조(미수집 시 기존 규칙 폴백), 한도·결제오류 시 `cooldown --set` 기록.
 
 ## Safe Git, GitHub, Cleanup & Track A Gate
 

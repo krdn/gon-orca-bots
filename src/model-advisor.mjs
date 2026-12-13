@@ -286,7 +286,7 @@ function stripAnsi(input) {
  * @param {unknown} input
  * @returns {string}
  */
-function redactText(input) {
+export function redactText(input) {
   if (input === null || input === undefined) return "";
   return String(input)
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [REDACTED]")
@@ -295,33 +295,44 @@ function redactText(input) {
     .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{10,}\b/g, "[REDACTED_TOKEN]")
     .replace(/\bgithub_pat_[A-Za-z0-9_]{10,}\b/g, "[REDACTED_TOKEN]")
     .replace(/\bAIza[0-9A-Za-z_-]{10,}\b/g, "[REDACTED_API_KEY]")
+    .replace(/\baa_[A-Za-z0-9_-]{12,}\b/g, "[REDACTED_API_KEY]")
     .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "[REDACTED_EMAIL]");
 }
 
 /**
  * 객체 트리를 순회하며 민감 키를 폐기하고 문자열 값을 레닥션한다.
+ * 순환 참조 객체/배열 입력 시 스택 초과(RangeError) 대신 `"[REDACTED_CIRCULAR]"`를 반환한다.
  * @template T
  * @param {T} node
+ * @param {WeakSet<object>} [seen]
  * @returns {T}
  */
-function redactDeep(node) {
+export function redactDeep(node, seen = new WeakSet()) {
   if (node === null || node === undefined) return node;
   if (typeof node === "string") {
     return /** @type {T} */ (redactText(node));
   }
   if (typeof node !== "object") return node;
-  if (Array.isArray(node)) {
-    return /** @type {T} */ (node.map((item) => redactDeep(item)));
+  if (seen.has(node)) {
+    return /** @type {T} */ ("[REDACTED_CIRCULAR]");
   }
-  /** @type {Record<string, unknown>} */
-  const out = {};
-  for (const [k, v] of Object.entries(node)) {
-    if (FORBIDDEN_SECRET_KEYS.has(k.toLowerCase())) {
-      continue;
+  seen.add(node);
+  try {
+    if (Array.isArray(node)) {
+      return /** @type {T} */ (node.map((item) => redactDeep(item, seen)));
     }
-    out[k] = redactDeep(v);
+    /** @type {Record<string, unknown>} */
+    const out = {};
+    for (const [k, v] of Object.entries(node)) {
+      if (FORBIDDEN_SECRET_KEYS.has(k.toLowerCase())) {
+        continue;
+      }
+      out[k] = redactDeep(v, seen);
+    }
+    return /** @type {T} */ (out);
+  } finally {
+    seen.delete(node);
   }
-  return /** @type {T} */ (out);
 }
 
 /**
@@ -377,15 +388,19 @@ function parseStrictIsoWithTz(raw, flagName = "--as-of") {
 }
 
 /**
- * 선택 ISO 시각 문자열을 안전하게 정규화한다(잘못된 값이면 null).
+ * 선택 ISO-8601+TZ 시각 문자열을 엄격 검증(`parseStrictIsoWithTz`) 후 정규화한다(잘못된 값이면 null).
+ * 비엄격 문자열(예: `"12"`, 타임존 누락 문자열)을 거부해 Fail-Closed 경계를 유지한다.
  * @param {unknown} raw
  * @returns {string | null}
  */
-function sanitizeIsoOrNull(raw) {
+export function sanitizeIsoOrNull(raw) {
   if (typeof raw !== "string" || !raw.trim()) return null;
-  const ms = Date.parse(raw.trim());
-  if (!Number.isFinite(ms)) return null;
-  return new Date(ms).toISOString();
+  try {
+    const parsed = parseStrictIsoWithTz(raw, "timestamp");
+    return new Date(parsed.ms).toISOString();
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -2336,7 +2351,11 @@ export async function fetchArtificialAnalysisBenchmarks(options = {}) {
       : AA_DEFAULT_MAX_BYTES;
   const fetchFn = typeof options.fetchFn === "function" ? options.fetchFn : globalThis.fetch;
   const rawApiKey =
-    options.apiKey !== undefined ? options.apiKey : process.env.ARTIFICIAL_ANALYSIS_API_KEY;
+    options.skipBenchmarks || options.offline
+      ? null
+      : options.apiKey === ""
+        ? null
+        : (options.apiKey ?? process.env.ARTIFICIAL_ANALYSIS_API_KEY);
   const apiKey = typeof rawApiKey === "string" && rawApiKey.trim() ? rawApiKey.trim() : null;
 
   /** @type {string[]} */
@@ -2992,6 +3011,17 @@ export async function collectOAuthProfile(options = {}) {
   const missingPlanTiers = computeEffectivePlansAndMissing(providers, merged.manualPlanOverrides);
 
   // Artificial Analysis 1회 벤치마크 수집(테스트 시 benchmarkFetcher 또는 fetchFn DI 지원)
+  const rawEffectiveApiKey =
+    options.skipBenchmarks || options.offline
+      ? null
+      : options.apiKey === ""
+        ? null
+        : (options.apiKey ?? process.env.ARTIFICIAL_ANALYSIS_API_KEY);
+  const effectiveApiKey =
+    typeof rawEffectiveApiKey === "string" && rawEffectiveApiKey.trim()
+      ? rawEffectiveApiKey.trim()
+      : null;
+
   const benchmarkRes =
     typeof options.benchmarkFetcher === "function"
       ? await options.benchmarkFetcher({
@@ -2999,7 +3029,7 @@ export async function collectOAuthProfile(options = {}) {
           skipBenchmarks: Boolean(options.skipBenchmarks),
           offline: Boolean(options.offline),
           cachedProfile: existingProfile,
-          apiKey: options.apiKey,
+          apiKey: effectiveApiKey,
           fetchFn: options.fetchFn,
         })
       : await fetchArtificialAnalysisBenchmarks({
@@ -3007,7 +3037,7 @@ export async function collectOAuthProfile(options = {}) {
           skipBenchmarks: Boolean(options.skipBenchmarks),
           offline: Boolean(options.offline),
           cachedProfile: existingProfile,
-          apiKey: options.apiKey,
+          apiKey: effectiveApiKey,
           fetchFn: options.fetchFn,
         });
 
@@ -3091,7 +3121,7 @@ export async function collectOAuthProfile(options = {}) {
       finiteNumberOrNull(benchmarkRes?.benchmarkSource?.totalCatalogModels) ?? aaCatalog.length,
     matchedLocalModels,
     warnings: Array.isArray(benchmarkRes?.benchmarkSource?.warnings)
-      ? benchmarkRes.benchmarkSource.warnings.map((w) => scrubSecretFromText(w, options.apiKey))
+      ? benchmarkRes.benchmarkSource.warnings.map((w) => scrubSecretFromText(w, effectiveApiKey))
       : [],
   };
 
@@ -3101,7 +3131,7 @@ export async function collectOAuthProfile(options = {}) {
     ...codexRes.warnings,
     ...opencodeRes.warnings,
     ...benchmarkSource.warnings,
-  ];
+  ].map((w) => scrubSecretFromText(w, effectiveApiKey));
 
   const totalExcluded =
     claudeRes.excludedNonOauthCount +
@@ -3391,14 +3421,37 @@ function findMostSevereCooldown(activeCooldowns, provider) {
 }
 
 /**
+ * 스냅샷 버킷의 `resetTime`이 엄격 ISO-8601+TZ 형식이며 기준 시각(`asOfMs`) 이하로 이미 경과했는지 판별한다.
+ * 비엄격·타임존 누락·잘못된 시각은 Fail-Closed로 `false`(차단 유지)를 반환한다.
+ * @param {string | null | undefined} resetTime
+ * @param {number} asOfMs
+ * @returns {boolean}
+ */
+function isResetTimeElapsed(resetTime, asOfMs) {
+  if (typeof resetTime !== "string" || !resetTime.trim() || !Number.isFinite(asOfMs)) {
+    return false;
+  }
+  try {
+    const parsed = parseStrictIsoWithTz(resetTime, "resetTime");
+    return parsed.ms <= asOfMs;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * 현재 보정된 프로파일과 활성 쿨다운을 바탕으로 공급자/버킷별 가용성을 평가한다.
+ * 기준 시각(`asOfMs`)보다 `resetTime`이 이미 경과한 과거 소진 스냅샷은 영구 비가용 판정을 해제하고 경고를 남긴다.
  * @param {any} profile
  * @param {Array<any>} activeCooldowns
+ * @param {number} [asOfMs]
  */
-function evaluateAvailability(profile, activeCooldowns) {
+function evaluateAvailability(profile, activeCooldowns, asOfMs = Date.now()) {
   const policies = profile.policies || DEFAULT_ADVISOR_POLICY.providers;
   const guardrails = profile.guardrails || DEFAULT_ADVISOR_POLICY.guardrails;
   const providers = profile.providers || {};
+  /** @type {string[]} */
+  const warnings = [];
 
   const claudeCooldown = findMostSevereCooldown(activeCooldowns, "claude");
   const agyCooldown = findMostSevereCooldown(activeCooldowns, "antigravity");
@@ -3426,7 +3479,7 @@ function evaluateAvailability(profile, activeCooldowns) {
     claudeBlockedReason = `cooldown:${claudeCooldown.reason}`;
   }
 
-  // 2) Antigravity 3P (Option A 호환 가드 적용)
+  // 2) Antigravity 3P (Option A 호환 가드 + resetTime 경과 해제 적용)
   const agyP = providers.antigravity || {};
   const agyQuota = agyP.quota || null;
   let threePAvailable = true;
@@ -3447,15 +3500,28 @@ function evaluateAvailability(profile, activeCooldowns) {
     const w3p = agyQuota["3p-weekly"];
     const h3p = agyQuota["3p-5h"];
     if (w3p && w3p.remainingFraction !== null && w3p.remainingFraction <= guardrails.min3pWeeklyFraction) {
-      threePAvailable = false;
-      threePBlockedReason = "quota:3p-weekly_below_threshold";
-    } else if (h3p && !h3p.disabled && h3p.remainingFraction !== null && h3p.remainingFraction <= 0) {
-      threePAvailable = false;
-      threePBlockedReason = "quota:3p-5h_exhausted";
+      if (isResetTimeElapsed(w3p.resetTime, asOfMs)) {
+        warnings.push(
+          `Antigravity 3p-weekly 스냅샷의 resetTime(${w3p.resetTime})이 기준 시각보다 경과해 과거 소진 판정을 해제했습니다(실시간 재수집 권장).`
+        );
+      } else {
+        threePAvailable = false;
+        threePBlockedReason = "quota:3p-weekly_below_threshold";
+      }
+    }
+    if (threePAvailable && h3p && !h3p.disabled && h3p.remainingFraction !== null && h3p.remainingFraction <= 0) {
+      if (isResetTimeElapsed(h3p.resetTime, asOfMs)) {
+        warnings.push(
+          `Antigravity 3p-5h 스냅샷의 resetTime(${h3p.resetTime})이 기준 시각보다 경과해 과거 소진 판정을 해제했습니다(실시간 재수집 권장).`
+        );
+      } else {
+        threePAvailable = false;
+        threePBlockedReason = "quota:3p-5h_exhausted";
+      }
     }
   }
 
-  // 3) Antigravity Gemini
+  // 3) Antigravity Gemini (resetTime 경과 해제 적용)
   let geminiAvailable = true;
   let geminiBlockedReason = null;
   if (policies.antigravity === "disabled") {
@@ -3471,15 +3537,28 @@ function evaluateAvailability(profile, activeCooldowns) {
     const gw = agyQuota["gemini-weekly"];
     const g5 = agyQuota["gemini-5h"];
     if (gw && gw.remainingFraction !== null && gw.remainingFraction <= 0) {
-      geminiAvailable = false;
-      geminiBlockedReason = "quota:gemini-weekly_exhausted";
-    } else if (g5 && !g5.disabled && g5.remainingFraction !== null && g5.remainingFraction <= 0) {
-      geminiAvailable = false;
-      geminiBlockedReason = "quota:gemini-5h_exhausted";
+      if (isResetTimeElapsed(gw.resetTime, asOfMs)) {
+        warnings.push(
+          `Antigravity gemini-weekly 스냅샷의 resetTime(${gw.resetTime})이 기준 시각보다 경과해 과거 소진 판정을 해제했습니다(실시간 재수집 권장).`
+        );
+      } else {
+        geminiAvailable = false;
+        geminiBlockedReason = "quota:gemini-weekly_exhausted";
+      }
+    }
+    if (geminiAvailable && g5 && !g5.disabled && g5.remainingFraction !== null && g5.remainingFraction <= 0) {
+      if (isResetTimeElapsed(g5.resetTime, asOfMs)) {
+        warnings.push(
+          `Antigravity gemini-5h 스냅샷의 resetTime(${g5.resetTime})이 기준 시각보다 경과해 과거 소진 판정을 해제했습니다(실시간 재수집 권장).`
+        );
+      } else {
+        geminiAvailable = false;
+        geminiBlockedReason = "quota:gemini-5h_exhausted";
+      }
     }
   }
 
-  // 4) Codex (policy가 enabled 또는 emergency_only일 때만 허용)
+  // 4) Codex (policy가 enabled 또는 emergency_only일 때만 허용, resetTime 경과 해제 적용)
   const codexP = providers.codex || {};
   let codexAvailable = true;
   let codexBlockedReason = null;
@@ -3495,15 +3574,61 @@ function evaluateAvailability(profile, activeCooldowns) {
   } else if (codexP.quota) {
     const cp = codexP.quota.primary;
     const cs = codexP.quota.secondary;
+    const cpElapsed = isResetTimeElapsed(cp?.resetTime, asOfMs);
+    const csElapsed = isResetTimeElapsed(cs?.resetTime, asOfMs);
+    const reachedLower = String(codexP.quota.rateLimitReachedType || "").toLowerCase();
+    const mentionsPrimary = /(?:^|[_-])(primary|5h|hourly|short)(?:$|[_-])/.test(reachedLower);
+    const mentionsSecondary = /(?:^|[_-])(secondary|weekly|7d|week)(?:$|[_-])/.test(reachedLower);
+    /** @type {Array<any>} */
+    const requiredCodexWindows = [];
+    if (mentionsPrimary) requiredCodexWindows.push(cp);
+    if (mentionsSecondary) requiredCodexWindows.push(cs);
+    if (!mentionsPrimary && !mentionsSecondary) {
+      if (!requiredCodexWindows.includes(cp)) requiredCodexWindows.push(cp);
+      if (!requiredCodexWindows.includes(cs)) requiredCodexWindows.push(cs);
+    }
+    if (cp && !requiredCodexWindows.includes(cp)) requiredCodexWindows.push(cp);
+    if (cs && !requiredCodexWindows.includes(cs)) requiredCodexWindows.push(cs);
+    // 확인 필요한 모든 창(한도 도달 창 + 존재하는 primary/secondary 창)의 resetTime이 유효하고 경과했을 때만 해제 (Fail-Closed)
+    const allCodexResetsElapsed =
+      requiredCodexWindows.length > 0 &&
+      requiredCodexWindows.every((win) => Boolean(win) && isResetTimeElapsed(win.resetTime, asOfMs));
+    let codexResetWarned = false;
+
     if (codexP.quota.rateLimitReachedType) {
-      codexAvailable = false;
-      codexBlockedReason = `quota:${codexP.quota.rateLimitReachedType}`;
-    } else if (cs && cs.remainingFraction !== null && cs.remainingFraction <= 0) {
-      codexAvailable = false;
-      codexBlockedReason = "quota:codex_weekly_exhausted";
-    } else if (cp && cp.remainingFraction !== null && cp.remainingFraction <= 0) {
-      codexAvailable = false;
-      codexBlockedReason = "quota:codex_5h_exhausted";
+      if (allCodexResetsElapsed) {
+        warnings.push(
+          `Codex 세션 스냅샷의 primary/secondary resetTime이 기준 시각보다 모두 경과해 과거 소진 상태(${codexP.quota.rateLimitReachedType})를 해제했습니다(새 세션 리셋 반영 권장).`
+        );
+        codexResetWarned = true;
+      } else {
+        codexAvailable = false;
+        codexBlockedReason = `quota:${codexP.quota.rateLimitReachedType}`;
+      }
+    }
+    if (codexAvailable && cs && cs.remainingFraction !== null && cs.remainingFraction <= 0) {
+      if (csElapsed) {
+        if (!codexResetWarned) {
+          warnings.push(
+            `Codex secondary 스냅샷의 resetTime(${cs.resetTime})이 기준 시각보다 경과해 과거 주간 소진 판정을 해제했습니다(리셋 반영 권장).`
+          );
+        }
+      } else {
+        codexAvailable = false;
+        codexBlockedReason = "quota:codex_weekly_exhausted";
+      }
+    }
+    if (codexAvailable && cp && cp.remainingFraction !== null && cp.remainingFraction <= 0) {
+      if (cpElapsed) {
+        if (!codexResetWarned) {
+          warnings.push(
+            `Codex primary 스냅샷의 resetTime(${cp.resetTime})이 기준 시각보다 경과해 과거 5h 소진 판정을 해제했습니다(리셋 반영 권장).`
+          );
+        }
+      } else {
+        codexAvailable = false;
+        codexBlockedReason = "quota:codex_5h_exhausted";
+      }
     }
   }
 
@@ -3524,6 +3649,7 @@ function evaluateAvailability(profile, activeCooldowns) {
 
   return {
     subscriptionErrorBlocked,
+    warnings,
     claude: { availableNow: claudeAvailable, blockedReason: claudeBlockedReason, cooldown: claudeCooldown },
     antigravity3p: { availableNow: threePAvailable, blockedReason: threePBlockedReason, cooldown: agyCooldown },
     antigravityGemini: { availableNow: geminiAvailable, blockedReason: geminiBlockedReason, cooldown: agyCooldown },
@@ -3662,13 +3788,17 @@ function attachAaFields(candidate, aaMetrics, task, effectiveRisk) {
 /**
  * 허용된 후보 목록을 Artificial Analysis 작업별 점수(`high` -> 품질, `standard` -> 3:1 효율)로 정렬한다.
  * AA 매칭이 없는 후보는 뒤로 배치하며, 전체가 미매칭이면 기존 정적 티어 순서(`staticTierRank`)를 유지한다.
+ * `opts.enforceStaticTierFirst === true`인 경우(예: 고위험 `pr_review` 로컬 Claude 풀)에는
+ * AA 매칭 여부나 점수 역전보다 정적 티어(`staticTierRank`)를 최우선으로 보장해 하향 정렬을 차단한다.
  *
  * @param {Array<{ candidate: any, aaMetrics: any | null, staticTierRank: number }>} items
  * @param {"pr_review" | "decision_panel" | "design_consult"} task
  * @param {"standard" | "high"} effectiveRisk
+ * @param {{ enforceStaticTierFirst?: boolean }} [opts]
  * @returns {Array<any>}
  */
-function rankCandidatesByAa(items, task, effectiveRisk) {
+function rankCandidatesByAa(items, task, effectiveRisk, opts = {}) {
+  const enforceStaticTierFirst = Boolean(opts?.enforceStaticTierFirst);
   const enriched = items.map((item) => {
     const scored = item.aaMetrics?.matched
       ? computeArtificialAnalysisTaskScores(item.aaMetrics, { task })
@@ -3685,6 +3815,9 @@ function rankCandidatesByAa(items, task, effectiveRisk) {
   });
 
   enriched.sort((a, b) => {
+    if (enforceStaticTierFirst && a.staticTierRank !== b.staticTierRank) {
+      return a.staticTierRank - b.staticTierRank;
+    }
     if (a.hasAa !== b.hasAa) return a.hasAa - b.hasAa;
     if (a.hasAa === 0 && b.hasAa === 0) {
       if (effectiveRisk === "high") {
@@ -3831,7 +3964,8 @@ function buildLocalClaudePool(profile, avail, task, effectiveRisk, opts = {}) {
     staticTierRank: baseRank + getStaticRank(modelId),
   }));
 
-  return rankCandidatesByAa(items, task, effectiveRisk);
+  const enforceStaticTierFirst = task === "pr_review" && effectiveRisk === "high";
+  return rankCandidatesByAa(items, task, effectiveRisk, { enforceStaticTierFirst });
 }
 
 /**
@@ -3904,6 +4038,36 @@ function build3pClaudePoolCandidates(profile, guardrails, effectiveRisk, avail, 
 }
 
 /**
+ * `opencode` 모델 ID에서 `/` 뒤 모델 슬러그를 최우선으로 가문을 판별하고,
+ * 미매칭 시에만 `/` 앞 공급자 접두사로 폴백한다.
+ * (`github-copilot/gemini-*`, `google-vertex/gemini-*` 등 집계형 공급자 누출 차단)
+ *
+ * @param {string} modelId
+ * @param {string} [fallbackPrefix]
+ * @returns {string}
+ */
+function inferOpencodeModelFamily(modelId, fallbackPrefix = "") {
+  const raw = String(modelId ?? "").trim().toLowerCase();
+  const firstSlash = raw.indexOf("/");
+  const rawPrefix = (
+    firstSlash > 0 ? raw.slice(0, firstSlash) : String(fallbackPrefix ?? "").trim().toLowerCase()
+  ).trim();
+  const lastSlash = raw.lastIndexOf("/");
+  const slug = (lastSlash >= 0 ? raw.slice(lastSlash + 1) : raw).trim();
+
+  if (slug) {
+    if (slug.startsWith("gemini")) return "google";
+    if (slug.startsWith("claude")) return "anthropic";
+    if (/^(?:gpt|codex)/.test(slug) || /^o[134](?:$|[-_./\d])/.test(slug)) return "openai";
+  }
+
+  if (rawPrefix === "google" || rawPrefix.startsWith("google-")) return "google";
+  if (rawPrefix === "anthropic" || rawPrefix.startsWith("anthropic-")) return "anthropic";
+  if (rawPrefix === "openai" || rawPrefix.startsWith("openai-")) return "openai";
+  return rawPrefix || "unknown";
+}
+
+/**
  * 작성자(또는 주 모델)와 반대 가문인 허용(`enabled`/`emergency_only`) `codex`·`opencode` 풀을 구성한다.
  * @param {any} profile
  * @param {any} avail
@@ -3956,13 +4120,12 @@ function buildAllowedCrossFamilyItems(profile, avail, excludeFamily, opts = {}) 
     const modelsByPrefix = profile.providers.opencode?.modelsByPrefix || {};
     let idx = 0;
     for (const prefix of Object.keys(modelsByPrefix).sort(cmpStr)) {
-      const fam =
-        prefix === "google" ? "google" : prefix === "anthropic" ? "anthropic" : prefix === "openai" ? "openai" : prefix;
-      if (fam === excludeFamily) continue;
       const modelList = modelsByPrefix[prefix];
       if (!Array.isArray(modelList)) continue;
       for (const modelId of modelList) {
         if (typeof modelId !== "string" || !modelId.trim() || isOrchestratorModel(modelId)) continue;
+        const fam = inferOpencodeModelFamily(modelId, prefix);
+        if (fam === excludeFamily) continue;
         items.push({
           candidate: makeCandidate({
             provider: "opencode",
@@ -4212,13 +4375,13 @@ export function recommendModels(options = {}) {
     home: options.home,
     homeDir: options.homeDir,
     stateDir: options.stateDir,
-    offline: options.offline,
+    offline: Boolean(options.offline || (fallbackToStaticDefaults && options.skipLiveOverlayOnFallback)),
     runner: options.runner,
   });
   const profile = overlay.profile;
-  const avail = evaluateAvailability(profile, overlay.activeCooldowns);
+  const avail = evaluateAvailability(profile, overlay.activeCooldowns, asOfInfo.ms);
   const guardrails = profile.guardrails;
-  const warnings = [...overlay.liveOverlayWarnings];
+  const warnings = [...overlay.liveOverlayWarnings, ...avail.warnings];
   const reasons = [];
 
   if (fallbackToStaticDefaults) {
@@ -4238,6 +4401,7 @@ export function recommendModels(options = {}) {
     let primary = null;
     let secondary = null;
     let fallback = null;
+    let opusFloorPreserved = false;
 
     if (authorFamily === "anthropic") {
       // Claude 작성물 → 반대 가문 Google Gemini 풀에서 AA 점수 순으로 선정
@@ -4272,6 +4436,18 @@ export function recommendModels(options = {}) {
       // Google Gemini / OpenAI / unknown 작성물 → 1순위 로컬 Claude, 2순위 3P(가드 통과 시), 3순위 허용 이종 또는 반전 Gemini
       const localClaudePool = buildLocalClaudePool(profile, avail, task, effectiveRisk);
       primary = localClaudePool[0];
+      if (effectiveRisk === "high" && primary && String(primary.model || "").toLowerCase().includes("opus")) {
+        const aaWouldDowngrade = localClaudePool.slice(1).some((cand) => {
+          if (!cand || String(cand.model || "").toLowerCase().includes("opus")) return false;
+          if (cand.aaScore === null || cand.aaScore === undefined) return false;
+          if (primary.aaScore === null || primary.aaScore === undefined) return true;
+          return cand.aaScore > primary.aaScore;
+        });
+        if (aaWouldDowngrade) {
+          opusFloorPreserved = true;
+          warnings.push("high_risk_opus_floor_preserved");
+        }
+      }
 
       secondary =
         authorFamily === "anthropic"
@@ -4316,6 +4492,18 @@ export function recommendModels(options = {}) {
       reasons.push(`최종 선택된 리뷰 워커: ${selected.agent}/${selected.model}.`);
     }
 
+    const topSameFamilyFallback = Boolean(selected?.sameFamilyFallback);
+    const topRequiresTrackA = topSameFamilyFallback
+      ? Boolean(selected?.requiresTrackAOnFallback ?? true)
+      : false;
+    const topRequiresOwnerConfirmation = topSameFamilyFallback
+      ? Boolean(selected?.requiresOwnerConfirmationOnFallback ?? true)
+      : false;
+
+    const allReviewersUnavailable = !selected;
+    const availableNow = Boolean(selected);
+    const ownerEscalationRequired = Boolean(allReviewersUnavailable || topRequiresOwnerConfirmation);
+
     return redactDeep({
       ok: true,
       schema: RECOMMENDATION_SCHEMA,
@@ -4325,15 +4513,19 @@ export function recommendModels(options = {}) {
       effectiveRisk,
       authorAgent: authorAgentRaw || null,
       authorFamily,
+      profileCollectedAt: profile.collectedAt || null,
+      profileLoadReason: fallbackToStaticDefaults ? profileLoadReason : null,
       fallbackToStaticDefaults,
       liveOverlayApplied: overlay.liveOverlayApplied,
       liveOverlayWarnings: overlay.liveOverlayWarnings,
       subscriptionErrorBlocked: avail.subscriptionErrorBlocked,
-      sameFamilyFallback: Boolean(selected?.sameFamilyFallback),
-      requiresTrackAOnFallback: Boolean(selected?.requiresTrackAOnFallback ?? fallback?.requiresTrackAOnFallback),
-      requiresOwnerConfirmationOnFallback: Boolean(
-        selected?.requiresOwnerConfirmationOnFallback ?? fallback?.requiresOwnerConfirmationOnFallback
-      ),
+      sameFamilyFallback: topSameFamilyFallback,
+      requiresTrackAOnFallback: topRequiresTrackA,
+      requiresOwnerConfirmationOnFallback: topRequiresOwnerConfirmation,
+      opusFloorPreserved,
+      allReviewersUnavailable,
+      availableNow,
+      ownerEscalationRequired,
       evaluationBasis,
       selected,
       primary,
@@ -4404,6 +4596,19 @@ export function recommendModels(options = {}) {
     if (avail.subscriptionErrorBlocked) {
       warnings.push("로컬 Claude 결제/인증 오류 쿨다운으로 3P 패널 우회가 차단되었습니다.");
     }
+    if (!panelistA?.availableNow || !panelistB?.availableNow) {
+      warnings.push(
+        "의사결정 패널 슬롯 중 비가용 모델이 있어 전체 2인 패널을 구성할 수 없습니다(소유자 에스컬레이션 필요)."
+      );
+    }
+
+    const panelSameFamilyFallback = Boolean(panelistB?.sameFamilyFallback);
+    const panelRequiresTrackA = panelSameFamilyFallback
+      ? Boolean(panelistB?.requiresTrackAOnFallback ?? true)
+      : false;
+    const panelRequiresOwnerConfirmation = panelSameFamilyFallback
+      ? Boolean(panelistB?.requiresOwnerConfirmationOnFallback ?? true)
+      : false;
 
     return redactDeep({
       ok: true,
@@ -4412,14 +4617,16 @@ export function recommendModels(options = {}) {
       asOf: asOfInfo.iso,
       risk,
       effectiveRisk,
+      profileCollectedAt: profile.collectedAt || null,
+      profileLoadReason: fallbackToStaticDefaults ? profileLoadReason : null,
       fallbackToStaticDefaults,
       liveOverlayApplied: overlay.liveOverlayApplied,
       liveOverlayWarnings: overlay.liveOverlayWarnings,
       subscriptionErrorBlocked: avail.subscriptionErrorBlocked,
       crossFamilyDegraded,
-      sameFamilyFallback: Boolean(panelistB?.sameFamilyFallback),
-      requiresTrackAOnFallback: Boolean(panelistB?.requiresTrackAOnFallback),
-      requiresOwnerConfirmationOnFallback: Boolean(panelistB?.requiresOwnerConfirmationOnFallback),
+      sameFamilyFallback: panelSameFamilyFallback,
+      requiresTrackAOnFallback: panelRequiresTrackA,
+      requiresOwnerConfirmationOnFallback: panelRequiresOwnerConfirmation,
       evaluationBasis,
       panelistA,
       panelistB,
@@ -4521,6 +4728,8 @@ export function recommendModels(options = {}) {
     asOf: asOfInfo.iso,
     risk,
     effectiveRisk,
+    profileCollectedAt: profile.collectedAt || null,
+    profileLoadReason: fallbackToStaticDefaults ? profileLoadReason : null,
     fallbackToStaticDefaults,
     liveOverlayApplied: overlay.liveOverlayApplied,
     liveOverlayWarnings: overlay.liveOverlayWarnings,
