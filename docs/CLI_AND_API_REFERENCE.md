@@ -31,7 +31,7 @@
 
 ## 1. `triage-router.mjs` — 범용 프로파일 기반 트리아지 라우터
 
-요청 텍스트·이슈·CI 이벤트·PR 변경 파일 목록을 받아 위험 도메인을 분류하고, 담당 하위 봇(`targetBot`), 구현 워커(`primaryWorker` — 일반 `Orchestrator (Neon)` `gemini-pro-orchestrator-neon` / 고위험·대형설계 `Orchestrator (Carbon)` `gemini-pro-orchestrator` + `effort: null` + 단독 3대 예외 `kis_order_ledger` `gemini-4-carbon-high`·`docs_chore` `gemini-4-hydrogen-medium`·CI 인프라 재시도 `gemini-4-hydrogen-medium`), 1순위 이종 모델 가문 교차 감사 워커(`reviewWorker` — 로컬 OAuth Claude Code CLI `--agent claude`, `timeoutMs: 600000`), 2순위 3P 폴백 워커(`secondaryReviewWorker` — 1순위 실패·소진 시 `3p-weekly`/`3p-5h` 잔여 확인 후 선택하는 `Antigravity` 동일 Claude 모델, `sameFamilyFallback: false`, `quotaBucket: "3p-weekly"`), 3순위 동일 가문 폴백 워커(`fallbackReviewWorker` — 둘 다 0% 소진 시 서브모델/플래너 반전 `Carbon ↔ Neon` Gemini 모델, `sameFamilyFallback: true`, `requiresTrackAOnFallback`, `requiresOwnerConfirmationOnFallback: true`), 승인 잠금 여부를 결정합니다.
+요청 텍스트·이슈·CI 이벤트·PR 변경 파일 목록을 받아 위험 도메인을 분류하고, 담당 하위 봇(`targetBot`), 구현 워커(`primaryWorker` — 단독 `Gemini 4`: 일반 `backend_general`·`ui_ux_frontend` `gemini-4-neon-high` `effort: "high"` / 비금융·비보안 대형 설계 `argonDesignAudit: true` `gemini-4-neon-xhigh` `effort: "xhigh"` / 고위험 `kis_order_ledger`·`security_infra_db`·DB 마이그레이션·`build.rs` `gemini-4-carbon-high` `effort: "high"` / 단순 문서·CI 인프라 재시도 `gemini-4-hydrogen-medium` `effort: "medium"`), 1순위 이종 모델 가문 교차 감사 워커(`reviewWorker` — 로컬 OAuth Claude Code CLI `--agent claude`, `timeoutMs: 600000`), 2순위 3P 폴백 워커(`secondaryReviewWorker` — 1순위 정상 쿼터 소진 확인 시 `3p-weekly > 0.10`·`3p-5h` 잔여 확인 후 선택하는 Antigravity 3P 상한 `claude-sonnet-5-5-high`, `sameFamilyFallback: false`, `quotaBucket: "3p-weekly"`, `max3pModel: "claude-sonnet-5-5-high"`, `blockOnSubscriptionError: true`, 3P Opus 자동 폴백 금지), 3순위 동일 가문 폴백 워커(`fallbackReviewWorker` — 둘 다 0% 소진 시 서브모델 반전 `Carbon ↔ Neon` Gemini 모델, `sameFamilyFallback: true`, `requiresTrackAOnFallback: true`, `requiresOwnerConfirmationOnFallback: true`), 승인 잠금 여부를 결정합니다.
 
 ### 1.1 CLI 사용법
 
@@ -72,7 +72,7 @@ node ./src/triage-router.mjs \
 
 ### 1.2 출력 JSON 스키마 예시
 
-- **예시 A — 고위험 도메인 (`security_infra_db` / `argonDesignAudit: true` → `gemini-pro-orchestrator` `effort: null` 구현 + ① 로컬 Claude CLI `claude-opus-5-5` `timeoutMs: 600000` → ② Antigravity 3P `claude-opus-5-5-high` → ③ 서브모델 반전 `gemini-4-neon-xhigh` 폴백; 단 `kis_order_ledger` 예외는 단독 `gemini-4-carbon-high` `effort: "high"` 유지)**:
+- **예시 A — 고위험 도메인 (`kis_order_ledger` / `security_infra_db` / DB 마이그레이션 / `build.rs` → 단독 `gemini-4-carbon-high` `effort: "high"` 구현 + ① 로컬 Claude CLI `claude-opus-5-5` `timeoutMs: 600000` → ② 정상 쿼터 소진 시 Antigravity 3P 상한 `claude-sonnet-5-5-high` → ③ 서브모델 반전 `gemini-4-neon-xhigh` 폴백)**:
 
 ```json
 {
@@ -109,10 +109,10 @@ node ./src/triage-router.mjs \
 ```
 
 - **예시 B — 일반 백엔드·UI (`backend_general` / `ui_ux_frontend`, `argonDesignAudit: false` → 단독 `gemini-4-neon-high` `effort: "high"` 구현 + ① 로컬 Claude CLI `claude-sonnet-5-5` `timeoutMs: 600000` → ② Antigravity 3P 상한 `claude-sonnet-5-5-high` → ③ `gemini-4-carbon-high`)**:
-  - `primaryWorker`: `{ "agent": "antigravity", "model": "gemini-4-neon-high", "effort": "high" }` (대형 설계 `needs_argon_design_audit >= 0.70`일 때는 `{ "agent": "antigravity", "model": "gemini-4-carbon-high", "effort": "high" }` 구현 + `claude / claude-opus-5-5` 감사로 승격)
+  - `primaryWorker`: `{ "agent": "antigravity", "model": "gemini-4-neon-high", "effort": "high" }` (비금융·비보안 대형 설계 `needs_argon_design_audit >= 0.70`일 때는 `{ "agent": "antigravity", "model": "gemini-4-neon-xhigh", "effort": "xhigh" }` 구현 + `claude / claude-opus-5-5` 감사로 승격)
   - `reviewWorker`: `{ "agent": "claude", "model": "claude-sonnet-5-5", "effort": "high", "timeoutMs": 600000 }` (대형 설계 및 작성 가문 미기재·외부 PR은 `claude-opus-5-5` 승격)
   - `secondaryReviewWorker`: `{ "agent": "antigravity", "model": "claude-sonnet-5-5-high", "effort": "high", "sameFamilyFallback": false, "quotaBucket": "3p-weekly", "max3pModel": "claude-sonnet-5-5-high", "blockOnSubscriptionError": true }` (고위험 포함 전 경로 3P 상한 `claude-sonnet-5-5-high` 고정, 3P `Opus` 자동 폴백 금지 및 결제·인증 오류 시 `blockOnSubscriptionError: true`로 우회 차단; `reviewWorker === null` 경로는 `null`)
-  - `fallbackReviewWorker`: `{ "agent": "antigravity", "model": "gemini-4-carbon-high", "effort": "high", "sameFamilyFallback": true, "requiresTrackAOnFallback": true, "requiresOwnerConfirmationOnFallback": true }` (대형 설계 `argonDesignAudit: true` 시 `gemini-4-neon-xhigh`/`effort: "xhigh"` + `requiresTrackAOnFallback: true`; 작성자가 Gemini 계열이면 판정문에 **"동일 가문 폴백 감사"** 표기 및 전 경로 `Track A` / 소유자 확인 가드 유지; 상세는 [`docs/MODEL_SELECTION_GUIDE.md`](./MODEL_SELECTION_GUIDE.md) 참조)
+  - `fallbackReviewWorker`: `{ "agent": "antigravity", "model": "gemini-4-carbon-high", "effort": "high", "sameFamilyFallback": true, "requiresTrackAOnFallback": true, "requiresOwnerConfirmationOnFallback": true }` (비금융·비보안 대형 설계 `argonDesignAudit: true`에서도 구현이 `gemini-4-neon-xhigh`이므로 서브모델 반전 `gemini-4-carbon-high`/`effort: "high"` 유지; 고위험 `Carbon High` 구현 경로만 `gemini-4-neon-xhigh`/`effort: "xhigh"`로 반전하며, 작성자가 Gemini 계열이면 판정문에 **"동일 가문 폴백 감사"** 표기 및 전 경로 `Track A` / 소유자 확인 가드 유지; 상세는 [`docs/MODEL_SELECTION_GUIDE.md`](./MODEL_SELECTION_GUIDE.md) 참조)
 
 #### `decision` 리뷰 워커 출력 필드
 
