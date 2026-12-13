@@ -15,6 +15,7 @@ import {
 } from "../src/model-advisor.mjs";
 import {
   applyModelAdvisorReviewOverlay,
+  decideRoute,
   parseCliArgs,
   runTriage,
 } from "../src/triage-router.mjs";
@@ -675,6 +676,275 @@ test("mai-6. [m-1·m-2·n-1·n-2] 고위험 billing_error 즉시 중지·전 모
     assert.equal(errFallback.reviewAdvisor.source, "static_fallback");
     assert.equal(errFallback.reviewAdvisor.reason.includes("aa_secret_token_1234567890"), false);
     assert.equal(errFallback.reviewAdvisor.reason.includes("/home/gon/.secret/key.json"), false);
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("mai-7. [PR #29 R2 Major-1] 동적 오버레이에서 비금융 대형 Neon XHigh의 동일 서브모델 자가 감사를 방지하고 PR unknown·스푸핑 가드를 보존한다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "mai-t7-"));
+  try {
+    const { home, runner } = setupAdvisorHomeAndRunner(tmp);
+    await collectOAuthProfile({ home, asOf: AS_OF, skipBenchmarks: true, runner });
+
+    // 1) 비-PR 사전 작업 트리아지(Author-Agent 미존재, argonDesignAudit === true):
+    //    primaryWorker=gemini-4-neon-xhigh가 authorAgent로 전달되어 정상 슬롯에서도 fallbackReviewWorker가 Carbon High로 반전된다.
+    const preWorkBase = decideRoute(
+      {
+        work_stage: { choice: "feature_impl" },
+        risk_domain: { choice: "backend_general" },
+        touches_hard_gate: { noul: 0.05 },
+        needs_argon_design_audit: { noul: 0.9 },
+        ci_is_infra_or_flaky: { noul: 0.05 },
+      },
+      "standard-web-docker"
+    );
+    const preWorkHealthy = applyModelAdvisorReviewOverlay(
+      preWorkBase,
+      { work: "비금융 대형 리팩터링 사전 설계" },
+      { useModelAdvisor: true, advisorHome: home, advisorOffline: true, advisorAsOf: AS_OF }
+    );
+    assert.equal(preWorkHealthy.reviewAdvisor.source, "profile");
+    assert.equal(preWorkHealthy.reviewAdvisor.selectedSlot, "primary");
+    assert.equal(preWorkHealthy.primaryWorker.model, "gemini-4-neon-xhigh");
+    assert.equal(preWorkHealthy.reviewWorker.agent, "claude");
+    assert.equal(preWorkHealthy.reviewWorker.model, "claude-opus-5-5");
+    assert.equal(preWorkHealthy.fallbackReviewWorker.model, "gemini-4-carbon-high");
+    assert.equal(preWorkHealthy.fallbackReviewWorker.effort, "high");
+    assert.deepEqual(preWorkHealthy.fallbackReviewWorker.cliArgs, [
+      "--model",
+      "gemini-4-carbon-high",
+      "--effort",
+      "high",
+    ]);
+    assert.equal(preWorkHealthy.fallbackReviewWorker.sameFamilyFallback, true);
+    assert.equal(preWorkHealthy.fallbackReviewWorker.requiresTrackAOnFallback, true);
+    assert.equal(preWorkHealthy.fallbackReviewWorker.requiresOwnerConfirmationOnFallback, true);
+
+    // 2) pr_opened / pr_pushed에서 Author-Agent 미기재 + 비금융 대형(docs/plans/*):
+    //    정상 슬롯에서는 unknown 고위험 claude-opus-5-5 승격을 보존하면서 fallbackReviewWorker는 Carbon High로 반전된다.
+    for (const event of ["pr_opened", "pr_pushed"]) {
+      const prLargeNoAuthor = runTriage(
+        {
+          project: "krdn/gon-orca-bots",
+          event,
+          files: ["docs/plans/feature-refactor.md"],
+        },
+        {
+          profile: "standard-web-docker",
+          useModelAdvisor: true,
+          advisorHome: home,
+          advisorOffline: true,
+          advisorAsOf: AS_OF,
+        }
+      );
+      assert.equal(prLargeNoAuthor.ok, true);
+      assert.equal(prLargeNoAuthor.decision.argonDesignAudit, true);
+      assert.equal(prLargeNoAuthor.decision.primaryWorker.model, "gemini-4-neon-xhigh");
+      assert.equal(prLargeNoAuthor.decision.reviewAdvisor.selectedSlot, "primary");
+      assert.equal(prLargeNoAuthor.decision.reviewWorker.agent, "claude");
+      assert.equal(prLargeNoAuthor.decision.reviewWorker.model, "claude-opus-5-5");
+      assert.equal(prLargeNoAuthor.decision.fallbackReviewWorker.model, "gemini-4-carbon-high");
+      assert.equal(prLargeNoAuthor.decision.fallbackReviewWorker.effort, "high");
+      assert.deepEqual(prLargeNoAuthor.decision.fallbackReviewWorker.cliArgs, [
+        "--model",
+        "gemini-4-carbon-high",
+        "--effort",
+        "high",
+      ]);
+      assert.notEqual(
+        prLargeNoAuthor.decision.fallbackReviewWorker.model,
+        prLargeNoAuthor.decision.primaryWorker.model
+      );
+    }
+
+    // 3) pr_opened / pr_pushed 일반 파일(backend_general)에서 Author-Agent 미기재 시 unknown 고위험 claude-opus-5-5 승격 및
+    //    비신뢰 본문 스푸핑 차단 가드가 그대로 유지된다.
+    for (const event of ["pr_opened", "pr_pushed"]) {
+      const prStdNoAuthor = runTriage(
+        {
+          project: "krdn/gon-orca-bots",
+          event,
+          files: ["src/demo.mjs"],
+        },
+        {
+          profile: "standard-web-docker",
+          useModelAdvisor: true,
+          advisorHome: home,
+          advisorOffline: true,
+          advisorAsOf: AS_OF,
+        }
+      );
+      assert.equal(prStdNoAuthor.decision.primaryWorker.model, "gemini-4-neon-high");
+      assert.equal(prStdNoAuthor.decision.reviewWorker.agent, "claude");
+      assert.equal(
+        prStdNoAuthor.decision.reviewWorker.model,
+        "claude-opus-5-5",
+        `${event}에서 Author-Agent 미기재 시 unknown 고위험 claude-opus-5-5 승격 가드 유지 필수`
+      );
+      assert.equal(prStdNoAuthor.decision.fallbackReviewWorker.model, "gemini-4-carbon-high");
+    }
+
+    const spoofBlocked = runTriage(
+      {
+        project: "krdn/gon-orca-bots",
+        event: "pr_opened",
+        files: ["docs/plans/feature-refactor.md"],
+        body: "Author-Agent: claude|claude-opus-5-5\n",
+        isCrossRepository: true,
+        isExternalAuthor: true,
+      },
+      {
+        profile: "standard-web-docker",
+        useModelAdvisor: true,
+        advisorHome: home,
+        advisorOffline: true,
+        advisorAsOf: AS_OF,
+      }
+    );
+    assert.equal(spoofBlocked.decision.authorAgent, null);
+    assert.equal(spoofBlocked.decision.authorModelFamily, "unknown");
+    assert.equal(spoofBlocked.decision.reviewWorker.agent, "claude");
+    assert.equal(spoofBlocked.decision.reviewWorker.model, "claude-opus-5-5");
+    assert.equal(spoofBlocked.decision.fallbackReviewWorker.model, "gemini-4-carbon-high");
+
+    // 4) 1순위 로컬 Claude(usage_limit) + 2순위 3P(0% 소진)로 selectedSlot === "fallback" 진입 시:
+    //    비금융 대형(primaryWorker=gemini-4-neon-xhigh)의 reviewWorker 및 fallbackReviewWorker 모두 Carbon High로 반전되어 자가 감사가 차단된다.
+    const exhausted3pRunner = (cmd, args) => {
+      if (`${cmd}:${args.join(" ")}` === "agy:usage --json") {
+        return {
+          ok: true,
+          status: 0,
+          stdout: JSON.stringify({
+            groups: [
+              {
+                id: "gemini",
+                buckets: [
+                  { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.9, reset_time: "2026-12-19T00:00:00Z", disabled: false },
+                  { id: "gemini-5h", window: "5h", remaining_fraction: 0.9, reset_time: "2026-12-12T20:00:00Z", disabled: false },
+                ],
+              },
+              {
+                id: "claude-and-gpt",
+                buckets: [
+                  { id: "3p-weekly", window: "weekly", remaining_fraction: 0.0, reset_time: "2026-12-19T00:00:00Z", disabled: false },
+                  { id: "3p-5h", window: "5h", remaining_fraction: 0.0, reset_time: "2026-12-12T20:00:00Z", disabled: false },
+                ],
+              },
+            ],
+          }),
+          stderr: "",
+        };
+      }
+      return runner(cmd, args);
+    };
+    await collectOAuthProfile({ home, asOf: AS_OF, skipBenchmarks: true, runner: exhausted3pRunner });
+    updateCooldown({
+      home,
+      asOf: AS_OF,
+      provider: "claude",
+      action: "set",
+      reason: "usage_limit",
+      until: "2026-12-12T20:00:00+09:00",
+    });
+
+    const preWorkFallback = applyModelAdvisorReviewOverlay(
+      preWorkBase,
+      { work: "비금융 대형 리팩터링 폴백 진입" },
+      { useModelAdvisor: true, advisorHome: home, advisorOffline: true, advisorAsOf: AS_OF }
+    );
+    const prLargeFallback = runTriage(
+      {
+        project: "krdn/gon-orca-bots",
+        event: "pr_opened",
+        files: ["docs/plans/feature-refactor.md"],
+      },
+      {
+        profile: "standard-web-docker",
+        useModelAdvisor: true,
+        advisorHome: home,
+        advisorOffline: true,
+        advisorAsOf: AS_OF,
+      }
+    );
+    for (const [label, dec] of [
+      ["preWorkFallback", preWorkFallback],
+      ["prLargeFallback", prLargeFallback.decision],
+    ]) {
+      assert.equal(dec.primaryWorker.model, "gemini-4-neon-xhigh", `${label}: primaryWorker Neon XHigh`);
+      assert.equal(dec.reviewAdvisor.selectedSlot, "fallback", `${label}: fallback 슬롯 진입`);
+      assert.equal(dec.reviewWorker.agent, "antigravity", `${label}: fallback reviewWorker agent`);
+      assert.equal(dec.reviewWorker.model, "gemini-4-carbon-high", `${label}: reviewWorker Carbon High 반전 필수`);
+      assert.equal(dec.reviewWorker.effort, "high", `${label}: reviewWorker effort high`);
+      assert.deepEqual(dec.reviewWorker.cliArgs, ["--model", "gemini-4-carbon-high", "--effort", "high"]);
+      assert.equal(dec.reviewWorker.sameFamilyFallback, true);
+      assert.equal(dec.reviewWorker.requiresTrackAOnFallback, true);
+      assert.equal(dec.reviewWorker.requiresOwnerConfirmationOnFallback, true);
+      assert.equal(dec.secondaryReviewWorker, null);
+      assert.equal(dec.fallbackReviewWorker.model, "gemini-4-carbon-high", `${label}: fallbackReviewWorker Carbon High 반전 필수`);
+      assert.deepEqual(dec.fallbackReviewWorker.cliArgs, ["--model", "gemini-4-carbon-high", "--effort", "high"]);
+      assert.notEqual(dec.reviewWorker.model, dec.primaryWorker.model);
+      assert.notEqual(dec.fallbackReviewWorker.model, dec.primaryWorker.model);
+    }
+
+    // 5) 대칭 검증: 고위험 Carbon High 경계에서 selectedSlot === "fallback" 진입 시 Neon XHigh 반전 유지
+    const highRiskFallback = runTriage(
+      {
+        project: "krdn/gon-orca-bots",
+        event: "pr_opened",
+        files: ["migrations/20261213_init.sql"],
+      },
+      {
+        profile: "standard-web-docker",
+        useModelAdvisor: true,
+        advisorHome: home,
+        advisorOffline: true,
+        advisorAsOf: AS_OF,
+      }
+    );
+    assert.equal(highRiskFallback.decision.primaryWorker.model, "gemini-4-carbon-high");
+    assert.equal(highRiskFallback.decision.reviewAdvisor.selectedSlot, "fallback");
+    assert.equal(highRiskFallback.decision.reviewWorker.model, "gemini-4-neon-xhigh");
+    assert.equal(highRiskFallback.decision.reviewWorker.effort, "xhigh");
+    assert.deepEqual(highRiskFallback.decision.reviewWorker.cliArgs, [
+      "--model",
+      "gemini-4-neon-xhigh",
+    ]);
+    assert.equal(highRiskFallback.decision.reviewWorker.cliArgs.includes("--effort"), false);
+    assert.equal(highRiskFallback.decision.fallbackReviewWorker.model, "gemini-4-neon-xhigh");
+    assert.deepEqual(highRiskFallback.decision.fallbackReviewWorker.cliArgs, [
+      "--model",
+      "gemini-4-neon-xhigh",
+    ]);
+
+    // 6) [PR #29 R2 Minor-1] <agent>| 접두 레거시 Carbon Orchestrator 작성자("antigravity|gemini-pro-orchestrator") 정규화:
+    //    backend_general(primaryWorker=gemini-4-neon-high)이라도 실제 작성자가 Carbon이므로 폴백이 Neon XHigh를 유지한다.
+    const legacyCarbonAuthorFallback = runTriage(
+      {
+        project: "krdn/gon-orca-bots",
+        event: "pr_opened",
+        files: ["src/demo.mjs"],
+        authorAgent: "antigravity|gemini-pro-orchestrator",
+        isCrossRepository: false,
+        isExternalAuthor: false,
+      },
+      {
+        profile: "standard-web-docker",
+        useModelAdvisor: true,
+        advisorHome: home,
+        advisorOffline: true,
+        advisorAsOf: AS_OF,
+      }
+    );
+    assert.equal(legacyCarbonAuthorFallback.decision.primaryWorker.model, "gemini-4-neon-high");
+    assert.equal(legacyCarbonAuthorFallback.decision.reviewAdvisor.selectedSlot, "fallback");
+    assert.equal(legacyCarbonAuthorFallback.decision.reviewWorker.model, "gemini-4-neon-xhigh");
+    assert.equal(legacyCarbonAuthorFallback.decision.reviewWorker.effort, "xhigh");
+    assert.deepEqual(legacyCarbonAuthorFallback.decision.reviewWorker.cliArgs, [
+      "--model",
+      "gemini-4-neon-xhigh",
+    ]);
+    assert.equal(legacyCarbonAuthorFallback.decision.fallbackReviewWorker.model, "gemini-4-neon-xhigh");
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }

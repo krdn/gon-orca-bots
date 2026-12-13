@@ -1154,10 +1154,36 @@ export function isOrchestratorModel(modelId) {
 }
 
 /**
- * 워커 스펙(`{ model, effort }`)으로부터 CLI 모델 인자 배열을 조립한다.
- * `Orchestrator` 계열 모델은 호출자가 실수로 `effort`를 전달해도 방어적으로 `--effort`를 절대 붙이지 않는다.
+ * Antigravity `-xhigh` 접미 모델(`gemini-4-neon-xhigh`, `gemini-4-hydrogen-xhigh` 등) 여부를 판별한다.
+ * Orca CLI는 `-xhigh` 접미 모델을 자동으로 `effort: "xhigh"`로 해석하므로 `--effort`를 중복 전달하면
+ * `invalid_argument` 오류가 발생한다.
  *
- * @param {{ model?: unknown, effort?: unknown } | null | undefined} worker
+ * @param {unknown} modelId
+ * @param {unknown} [agent]
+ * @returns {boolean}
+ */
+export function isAntigravityXHighSuffixModel(modelId, agent) {
+  if (typeof modelId !== "string") return false;
+  const normalizedAgent = typeof agent === "string" ? agent.trim().toLowerCase() : "";
+  if (normalizedAgent && normalizedAgent !== "antigravity") return false;
+  const stripped = modelId
+    .trim()
+    .replace(/^author[-_\s]*agent\s*:\s*/i, "")
+    .trim()
+    .toLowerCase();
+  if (!stripped) return false;
+  const pipeIdx = stripped.lastIndexOf("|");
+  const modelPart = (pipeIdx >= 0 ? stripped.slice(pipeIdx + 1) : stripped).trim();
+  return /-xhigh$/i.test(modelPart);
+}
+
+/**
+ * 워커 스펙(`{ agent, model, effort }`)으로부터 CLI 모델 인자 배열을 조립한다.
+ * - `Orchestrator` 계열 모델은 호출자가 `effort`를 전달해도 `--effort`를 절대 붙이지 않는다.
+ * - Antigravity `-xhigh` 접미 모델(`gemini-4-neon-xhigh`, `gemini-4-hydrogen-xhigh` 등)은
+ *   Orca CLI가 자동으로 `effort: "xhigh"`로 해석하므로 `--effort`를 중복 추가하지 않는다.
+ *
+ * @param {{ agent?: unknown, model?: unknown, effort?: unknown } | null | undefined} worker
  * @returns {string[]}
  */
 export function buildWorkerModelCliArgs(worker) {
@@ -1166,7 +1192,11 @@ export function buildWorkerModelCliArgs(worker) {
   if (!model) return [];
   const args = ["--model", model];
   const effort = typeof worker.effort === "string" ? worker.effort.trim() : "";
-  if (effort && !isOrchestratorModel(model)) {
+  if (
+    effort &&
+    !isOrchestratorModel(model) &&
+    !isAntigravityXHighSuffixModel(model, worker.agent)
+  ) {
     args.push("--effort", effort);
   }
   return args;
@@ -1723,14 +1753,14 @@ export function decideRoute(answers, profileInput) {
     });
   }
 
-  // 규칙 4: UI/UX 프론트엔드 화면·접근성 영역
+  // 규칙 4: UI/UX 프론트엔드 화면·접근성 영역 (비금융·비보안)
   // - 일반: 단독 Gemini 4 Neon High (`gemini-4-neon-high`, `effort: "high"`) ↔ ① 로컬 Claude CLI Sonnet 5.5 → ② 3P 상한 Sonnet 5.5 → ③ Gemini Carbon 폴백
-  // - 대형 설계 감사: 단독 Gemini 4 Carbon High (`gemini-4-carbon-high`, `effort: "high"`) ↔ ① 로컬 Claude CLI Opus 5.5 → ② 3P 상한 Sonnet 5.5 → ③ Gemini Neon XHigh 폴백
+  // - 비금융·비보안 대형 설계 감사: 단독 Gemini 4 Neon XHigh (`gemini-4-neon-xhigh`, `effort: "xhigh"`) ↔ ① 로컬 Claude CLI Opus 5.5 → ② 3P 상한 Sonnet 5.5 → ③ 서브모델 반전 Gemini Carbon High 폴백
   if (riskDomain === "ui_ux_frontend") {
     return withMeta({
       action: "DISPATCH_ISOLATED_WORKER",
       reason: argonDesignAudit
-        ? "대형 설계 감사가 포함된 UI/UX 화면 작업으로 Gemini 4 Carbon High 구현·Orca 브라우저 실측과 Claude Opus 5.5 이종 가문 교차 리뷰 배정"
+        ? "대형 설계 감사가 포함된 UI/UX 화면 작업으로 Gemini 4 Neon XHigh 구현·Orca 브라우저 실측과 Claude Opus 5.5 이종 가문 교차 리뷰 배정"
         : "UI/UX 화면 작업으로 Gemini 4 Neon High 구현·Orca 브라우저 실측과 Claude Sonnet 5.5 이종 가문 교차 리뷰 배정",
       profile: profile.project,
       targetBot: uiBot,
@@ -1740,9 +1770,13 @@ export function decideRoute(answers, profileInput) {
       primaryWorker: argonDesignAudit
         ? {
             agent: "antigravity",
-            model: "gemini-4-carbon-high",
-            effort: "high",
-            cliArgs: buildWorkerModelCliArgs({ model: "gemini-4-carbon-high", effort: "high" }),
+            model: "gemini-4-neon-xhigh",
+            effort: "xhigh",
+            cliArgs: buildWorkerModelCliArgs({
+              agent: "antigravity",
+              model: "gemini-4-neon-xhigh",
+              effort: "xhigh",
+            }),
           }
         : {
             agent: "antigravity",
@@ -1765,42 +1799,24 @@ export function decideRoute(answers, profileInput) {
             timeoutMs: 600000,
             cliArgs: buildWorkerModelCliArgs({ model: "claude-sonnet-5-5", effort: "high" }),
           },
-      secondaryReviewWorker: argonDesignAudit
-        ? {
-            agent: "antigravity",
-            model: "claude-sonnet-5-5-high",
-            effort: "high",
-            sameFamilyFallback: false,
-            quotaBucket: "3p-weekly",
-            max3pModel: "claude-sonnet-5-5-high",
-            blockOnSubscriptionError: true,
-          }
-        : {
-            agent: "antigravity",
-            model: "claude-sonnet-5-5-high",
-            effort: "high",
-            sameFamilyFallback: false,
-            quotaBucket: "3p-weekly",
-            max3pModel: "claude-sonnet-5-5-high",
-            blockOnSubscriptionError: true,
-          },
-      fallbackReviewWorker: argonDesignAudit
-        ? {
-            agent: "antigravity",
-            model: "gemini-4-neon-xhigh",
-            effort: "xhigh",
-            sameFamilyFallback: true,
-            requiresTrackAOnFallback: true,
-            requiresOwnerConfirmationOnFallback: true,
-          }
-        : {
-            agent: "antigravity",
-            model: "gemini-4-carbon-high",
-            effort: "high",
-            sameFamilyFallback: true,
-            requiresTrackAOnFallback: true,
-            requiresOwnerConfirmationOnFallback: true,
-          },
+      secondaryReviewWorker: {
+        agent: "antigravity",
+        model: "claude-sonnet-5-5-high",
+        effort: "high",
+        sameFamilyFallback: false,
+        quotaBucket: "3p-weekly",
+        max3pModel: "claude-sonnet-5-5-high",
+        blockOnSubscriptionError: true,
+      },
+      // 구현 워커가 Neon 계열(Neon High / Neon XHigh)이므로 동일 가문 폴백 시 Carbon High로 서브모델 반전 유지
+      fallbackReviewWorker: {
+        agent: "antigravity",
+        model: "gemini-4-carbon-high",
+        effort: "high",
+        sameFamilyFallback: true,
+        requiresTrackAOnFallback: true,
+        requiresOwnerConfirmationOnFallback: true,
+      },
       argonDesignAudit,
       singleKisSessionLock: false,
       exclusiveResourceLock: false,
@@ -1809,14 +1825,20 @@ export function decideRoute(answers, profileInput) {
     });
   }
 
-  // 규칙 5: 일반 백엔드·테스트·스크립트 영역 또는 대형 설계 감사가 필요한 문서/설정
+  // 규칙 5: 일반 백엔드·테스트·스크립트 영역 또는 비금융·비보안 대형 설계 감사가 필요한 문서/설정
+  // - 비금융·비보안 대형 설계(`argonDesignAudit === true`): 단독 Gemini 4 Neon XHigh (`effort: "xhigh"`) ↔ ① 로컬 Claude Opus 5.5 → ② 3P 상한 Sonnet 5.5 → ③ 서브모델 반전 Gemini Carbon High 폴백
+  // - 일반 백엔드(`argonDesignAudit === false`): 단독 Gemini 4 Neon High (`effort: "high"`) ↔ ① 로컬 Claude Sonnet 5.5 → ② 3P 상한 Sonnet 5.5 → ③ 서브모델 반전 Gemini Carbon High 폴백
   if (riskDomain === "backend_general" || argonDesignAudit) {
     const primaryWorker = argonDesignAudit
       ? {
           agent: "antigravity",
-          model: "gemini-4-carbon-high",
-          effort: "high",
-          cliArgs: buildWorkerModelCliArgs({ model: "gemini-4-carbon-high", effort: "high" }),
+          model: "gemini-4-neon-xhigh",
+          effort: "xhigh",
+          cliArgs: buildWorkerModelCliArgs({
+            agent: "antigravity",
+            model: "gemini-4-neon-xhigh",
+            effort: "xhigh",
+          }),
         }
       : {
           agent: "antigravity",
@@ -1839,46 +1861,28 @@ export function decideRoute(answers, profileInput) {
           timeoutMs: 600000,
           cliArgs: buildWorkerModelCliArgs({ model: "claude-sonnet-5-5", effort: "high" }),
         };
-    const secondaryReviewWorker = argonDesignAudit
-      ? {
-          agent: "antigravity",
-          model: "claude-sonnet-5-5-high",
-          effort: "high",
-          sameFamilyFallback: false,
-          quotaBucket: "3p-weekly",
-          max3pModel: "claude-sonnet-5-5-high",
-          blockOnSubscriptionError: true,
-        }
-      : {
-          agent: "antigravity",
-          model: "claude-sonnet-5-5-high",
-          effort: "high",
-          sameFamilyFallback: false,
-          quotaBucket: "3p-weekly",
-          max3pModel: "claude-sonnet-5-5-high",
-          blockOnSubscriptionError: true,
-        };
-    const fallbackReviewWorker = argonDesignAudit
-      ? {
-          agent: "antigravity",
-          model: "gemini-4-neon-xhigh",
-          effort: "xhigh",
-          sameFamilyFallback: true,
-          requiresTrackAOnFallback: true,
-          requiresOwnerConfirmationOnFallback: true,
-        }
-      : {
-          agent: "antigravity",
-          model: "gemini-4-carbon-high",
-          effort: "high",
-          sameFamilyFallback: true,
-          requiresTrackAOnFallback: true,
-          requiresOwnerConfirmationOnFallback: true,
-        };
+    const secondaryReviewWorker = {
+      agent: "antigravity",
+      model: "claude-sonnet-5-5-high",
+      effort: "high",
+      sameFamilyFallback: false,
+      quotaBucket: "3p-weekly",
+      max3pModel: "claude-sonnet-5-5-high",
+      blockOnSubscriptionError: true,
+    };
+    // 구현 워커가 Neon 계열(Neon High / Neon XHigh)이므로 동일 가문 폴백 시 Carbon High로 서브모델 반전 유지
+    const fallbackReviewWorker = {
+      agent: "antigravity",
+      model: "gemini-4-carbon-high",
+      effort: "high",
+      sameFamilyFallback: true,
+      requiresTrackAOnFallback: true,
+      requiresOwnerConfirmationOnFallback: true,
+    };
     const reason = argonDesignAudit
       ? riskDomain === "docs_chore"
-        ? "대형 설계·마이그레이션 감사가 포함되어 Gemini 4 Carbon High 정밀 작성과 Claude Opus 5.5 이종 가문 교차 리뷰로 승격 배정"
-        : "대형 설계 감사가 포함된 백엔드 작업으로 Gemini 4 Carbon High 구현과 Claude Opus 5.5 이종 가문 교차 리뷰 배정"
+        ? "대형 설계 감사가 포함되어 Gemini 4 Neon XHigh 정밀 작성과 Claude Opus 5.5 이종 가문 교차 리뷰로 승격 배정"
+        : "대형 설계 감사가 포함된 비금융·비보안 백엔드 작업으로 Gemini 4 Neon XHigh 구현과 Claude Opus 5.5 이종 가문 교차 리뷰 배정"
       : "일반 백엔드·테스트 작업으로 Gemini 4 Neon High 구현과 Claude Sonnet 5.5 이종 가문 교차 리뷰 배정";
 
     return withMeta({
@@ -2005,7 +2009,7 @@ function applyAuthorAgentCrossReview(decision, inputState, context = {}) {
     model: cross.model,
     effort: cross.effort,
     ...(cross.timeoutMs !== undefined ? { timeoutMs: cross.timeoutMs } : {}),
-    cliArgs: buildWorkerModelCliArgs({ model: cross.model, effort: cross.effort }),
+    cliArgs: buildWorkerModelCliArgs({ agent: cross.agent, model: cross.model, effort: cross.effort }),
   };
 
   const preserveOwnerConfirmGuard = Boolean(
@@ -2086,7 +2090,7 @@ function formatAdvisorReviewWorker(cand) {
     worker.requiresTrackAOnFallback = true;
     worker.requiresOwnerConfirmationOnFallback = true;
   }
-  worker.cliArgs = buildWorkerModelCliArgs({ model: worker.model, effort });
+  worker.cliArgs = buildWorkerModelCliArgs({ agent: worker.agent, model: worker.model, effort });
   return worker;
 }
 
@@ -2112,7 +2116,7 @@ function formatAdvisorSecondaryWorker(cand) {
     ...(cand.blockOnSubscriptionError !== undefined || is3p
       ? { blockOnSubscriptionError: cand.blockOnSubscriptionError !== false }
       : {}),
-    cliArgs: buildWorkerModelCliArgs({ model: cand.model, effort }),
+    cliArgs: buildWorkerModelCliArgs({ agent: cand.agent, model: cand.model, effort }),
   };
 }
 
@@ -2145,7 +2149,64 @@ function formatAdvisorFallbackWorker(cand, prevFallback, highRisk) {
     sameFamilyFallback: sameFamily,
     requiresTrackAOnFallback: requiresTrackA,
     requiresOwnerConfirmationOnFallback: requiresOwnerConfirm,
-    cliArgs: buildWorkerModelCliArgs({ model: cand.model, effort }),
+    cliArgs: buildWorkerModelCliArgs({ agent: cand.agent, model: cand.model, effort }),
+  };
+}
+
+/**
+ * Gemini 서브모델 패밀리(`"neon"` | `"carbon"` | `null`)를 판별한다.
+ * `<agent>|` 접두(`antigravity|gemini-pro-orchestrator` 등) 및 `Author-Agent:` 접두를 정규화해 비교한다.
+ * @param {unknown} model
+ * @returns {"neon" | "carbon" | null}
+ */
+function detectGeminiSubmodel(model) {
+  const stripped = String(model ?? "")
+    .trim()
+    .replace(/^author[-_\s]*agent\s*:\s*/i, "")
+    .trim()
+    .toLowerCase();
+  if (!stripped) return null;
+  const pipeIdx = stripped.lastIndexOf("|");
+  const modelPart = (pipeIdx >= 0 ? stripped.slice(pipeIdx + 1) : stripped).trim();
+  if (modelPart === "gemini-pro-orchestrator" || modelPart.includes("carbon")) {
+    return "carbon";
+  }
+  if (modelPart.includes("neon")) {
+    return "neon";
+  }
+  return null;
+}
+
+/**
+ * 동일 가문 폴백 워커(`sameFamilyFallback === true`)가 `primaryWorker`와 동일 Gemini 서브모델(`neon` vs `carbon`)로
+ * 충돌할 경우 반대 서브모델(`Neon → gemini-4-carbon-high`, `Carbon → gemini-4-neon-xhigh`)로 강제 반전한다.
+ * @param {Record<string, any> | null} worker
+ * @param {unknown} primaryWorkerModel
+ * @returns {Record<string, any> | null}
+ */
+function enforceInvertedSameFamilyFallback(worker, primaryWorkerModel) {
+  if (!worker || typeof worker !== "object") return worker;
+  if (worker.sameFamilyFallback !== true) return worker;
+  if (worker.agent !== "antigravity") return worker;
+
+  const primarySubmodel = detectGeminiSubmodel(primaryWorkerModel);
+  const workerSubmodel = detectGeminiSubmodel(worker.model);
+  if (!primarySubmodel || !workerSubmodel || primarySubmodel !== workerSubmodel) {
+    return worker;
+  }
+
+  const invertedModel =
+    primarySubmodel === "neon" ? "gemini-4-carbon-high" : "gemini-4-neon-xhigh";
+  const invertedEffort = primarySubmodel === "neon" ? "high" : "xhigh";
+  return {
+    ...worker,
+    model: invertedModel,
+    effort: invertedEffort,
+    cliArgs: buildWorkerModelCliArgs({
+      agent: worker.agent,
+      model: invertedModel,
+      effort: invertedEffort,
+    }),
   };
 }
 
@@ -2210,12 +2271,43 @@ export function applyModelAdvisorReviewOverlay(decision, inputState, options = {
   );
 
   // applyAuthorAgentCrossReview가 비신뢰/스푸핑 본문을 null로 차단한 경우 원문을 재추출하지 않는다.
+  const eventType =
+    inputState &&
+    typeof inputState === "object" &&
+    !Array.isArray(inputState) &&
+    typeof inputState.event === "string"
+      ? inputState.event.trim().toLowerCase()
+      : "";
+  const isPrEvent = eventType === "pr_opened" || eventType === "pr_pushed";
+  const isExternalOrFork = Boolean(
+    inputState &&
+      typeof inputState === "object" &&
+      !Array.isArray(inputState) &&
+      (inputState.isExternalAuthor === true || inputState.isCrossRepository === true)
+  );
+  const hasExplicitAuthorProp = Object.prototype.hasOwnProperty.call(decision, "authorAgent");
+  const hasBlockedAuthor = hasExplicitAuthorProp && decision.authorAgent === null;
+
   let authorAgent = "";
-  if (Object.prototype.hasOwnProperty.call(decision, "authorAgent")) {
+  if (hasExplicitAuthorProp) {
     authorAgent = typeof decision.authorAgent === "string" ? decision.authorAgent : "";
   } else {
     const extracted = extractAuthorAgentFromState(inputState);
     authorAgent = extracted?.present && typeof extracted.value === "string" ? extracted.value : "";
+  }
+
+  // 비-PR 사전 작업 트리아지에서는 예정 구현 워커를 authorAgent로 전달해 동일 서브모델 폴백을 예방한다.
+  // (PR 이벤트의 Author-Agent 미기재 unknown 고위험 승격 및 비신뢰 스푸핑 차단 가드는 그대로 보존)
+  if (
+    !authorAgent &&
+    !isPrEvent &&
+    !isExternalOrFork &&
+    !hasBlockedAuthor &&
+    decision.authorModelFamily !== "unknown" &&
+    decision.primaryWorker?.agent &&
+    decision.primaryWorker?.model
+  ) {
+    authorAgent = `${decision.primaryWorker.agent}|${decision.primaryWorker.model}`;
   }
 
   if (typeof recommendModelsFn !== "function") {
@@ -2334,15 +2426,23 @@ export function applyModelAdvisorReviewOverlay(decision, inputState, options = {
     selectedSlot === "secondary" || selectedSlot === "fallback" || highRiskSubscriptionErrorHalt
       ? null
       : formatAdvisorSecondaryWorker(rec.secondary);
-  const nextFallbackReviewWorker = formatAdvisorFallbackWorker(
-    rec.fallback,
-    decision.fallbackReviewWorker,
-    highRisk
+  // 실제 검증된 Gemini authorAgent가 있으면 그 작성 모델을 기준으로 반전하고,
+  // 미기재·차단 등 authorAgent가 비어 있는 경우에만 decision.primaryWorker.model 기준으로 동일 서브모델 충돌을 차단한다.
+  const inversionReferenceModel = detectGeminiSubmodel(authorAgent)
+    ? authorAgent
+    : (decision.primaryWorker?.model ?? null);
+  const calibratedReviewWorker = enforceInvertedSameFamilyFallback(
+    nextReviewWorker,
+    inversionReferenceModel
+  );
+  const nextFallbackReviewWorker = enforceInvertedSameFamilyFallback(
+    formatAdvisorFallbackWorker(rec.fallback, decision.fallbackReviewWorker, highRisk),
+    inversionReferenceModel
   );
 
   return {
     ...decision,
-    reviewWorker: nextReviewWorker,
+    reviewWorker: calibratedReviewWorker,
     secondaryReviewWorker: nextSecondaryReviewWorker,
     fallbackReviewWorker: nextFallbackReviewWorker,
     reviewAdvisor: {

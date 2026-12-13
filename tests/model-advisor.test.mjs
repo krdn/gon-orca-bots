@@ -715,6 +715,14 @@ test("ma-6. PR #26 Option A 호환 가드(3P Sonnet 상한, 0.10 임계, 결제�
     assert.equal(carbonAuthorFallback.secondary.availableNow, false);
     assert.equal(carbonAuthorFallback.secondary.blockedReason, "quota:3p-weekly_below_threshold");
     assert.equal(carbonAuthorFallback.selected.model, "gemini-4-neon-xhigh");
+    assert.equal(carbonAuthorFallback.selected.effort, "xhigh");
+    assert.deepEqual(carbonAuthorFallback.selected.cliArgs, [
+      "--agent",
+      "antigravity",
+      "--model",
+      "gemini-4-neon-xhigh",
+    ]);
+    assert.equal(carbonAuthorFallback.selected.cliArgs.includes("--effort"), false);
     assert.equal(carbonAuthorFallback.sameFamilyFallback, true);
     assert.equal(carbonAuthorFallback.requiresTrackAOnFallback, true);
     assert.equal(carbonAuthorFallback.requiresOwnerConfirmationOnFallback, true);

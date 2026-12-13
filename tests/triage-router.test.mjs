@@ -704,7 +704,7 @@ test("16. 미분류 실행/인프라 파일(Dockerfile, .github/actions/*) 및 r
   assert.deepEqual(storeChange?.designAuditReasons, ["code_or_schema", "plan_doc"]);
 });
 
-test("17. backend_general 일반 작업은 단독 Gemini 4 Neon High·로컬 Claude Sonnet 5.5 리뷰를 배정하고, needs_argon_design_audit >= 0.7 시 단독 Gemini 4 Carbon High·로컬 Claude Opus 5.5 리뷰로 승격한다", () => {
+test("17. backend_general 일반 작업은 단독 Gemini 4 Neon High·로컬 Claude Sonnet 5.5 리뷰를 배정하고, needs_argon_design_audit >= 0.7 시 단독 Gemini 4 Neon XHigh·로컬 Claude Opus 5.5 리뷰로 승격한다", () => {
   const standardBackend = decideRoute(
     makeAnswers({
       work_stage: { choice: "feature_impl" },
@@ -761,9 +761,9 @@ test("17. backend_general 일반 작업은 단독 Gemini 4 Neon High·로컬 Cla
   );
   assert.deepEqual(backendWithDesignAudit.primaryWorker, {
     agent: "antigravity",
-    model: "gemini-4-carbon-high",
-    effort: "high",
-    cliArgs: ["--model", "gemini-4-carbon-high", "--effort", "high"],
+    model: "gemini-4-neon-xhigh",
+    effort: "xhigh",
+    cliArgs: ["--model", "gemini-4-neon-xhigh"],
   });
   assert.deepEqual(backendWithDesignAudit.reviewWorker, {
     agent: "claude",
@@ -783,8 +783,8 @@ test("17. backend_general 일반 작업은 단독 Gemini 4 Neon High·로컬 Cla
   });
   assert.deepEqual(backendWithDesignAudit.fallbackReviewWorker, {
     agent: "antigravity",
-    model: "gemini-4-neon-xhigh",
-    effort: "xhigh",
+    model: "gemini-4-carbon-high",
+    effort: "high",
     sameFamilyFallback: true,
     requiresTrackAOnFallback: true,
     requiresOwnerConfirmationOnFallback: true,
@@ -796,7 +796,7 @@ test("17. backend_general 일반 작업은 단독 Gemini 4 Neon High·로컬 Cla
   assert.equal(backendWithDesignAudit.argonDesignAudit, true);
   assert.equal(
     backendWithDesignAudit.reason,
-    "대형 설계 감사가 포함된 백엔드 작업으로 Gemini 4 Carbon High 구현과 Claude Opus 5.5 이종 가문 교차 리뷰 배정"
+    "대형 설계 감사가 포함된 비금융·비보안 백엔드 작업으로 Gemini 4 Neon XHigh 구현과 Claude Opus 5.5 이종 가문 교차 리뷰 배정"
   );
 
   const docsWithDesignAudit = decideRoute(
@@ -809,9 +809,9 @@ test("17. backend_general 일반 작업은 단독 Gemini 4 Neon High·로컬 Cla
   assert.equal(docsWithDesignAudit.targetBot, "bot:dev-core");
   assert.deepEqual(docsWithDesignAudit.primaryWorker, {
     agent: "antigravity",
-    model: "gemini-4-carbon-high",
-    effort: "high",
-    cliArgs: ["--model", "gemini-4-carbon-high", "--effort", "high"],
+    model: "gemini-4-neon-xhigh",
+    effort: "xhigh",
+    cliArgs: ["--model", "gemini-4-neon-xhigh"],
   });
   assert.deepEqual(docsWithDesignAudit.reviewWorker, {
     agent: "claude",
@@ -831,8 +831,8 @@ test("17. backend_general 일반 작업은 단독 Gemini 4 Neon High·로컬 Cla
   });
   assert.deepEqual(docsWithDesignAudit.fallbackReviewWorker, {
     agent: "antigravity",
-    model: "gemini-4-neon-xhigh",
-    effort: "xhigh",
+    model: "gemini-4-carbon-high",
+    effort: "high",
     sameFamilyFallback: true,
     requiresTrackAOnFallback: true,
     requiresOwnerConfirmationOnFallback: true,
@@ -844,7 +844,7 @@ test("17. backend_general 일반 작업은 단독 Gemini 4 Neon High·로컬 Cla
   assert.equal(docsWithDesignAudit.argonDesignAudit, true);
   assert.equal(
     docsWithDesignAudit.reason,
-    "대형 설계·마이그레이션 감사가 포함되어 Gemini 4 Carbon High 정밀 작성과 Claude Opus 5.5 이종 가문 교차 리뷰로 승격 배정"
+    "대형 설계 감사가 포함되어 Gemini 4 Neon XHigh 정밀 작성과 Claude Opus 5.5 이종 가문 교차 리뷰로 승격 배정"
   );
 });
 
@@ -937,7 +937,7 @@ test("18. Orchestrator 배정 시 effort === null 및 buildWorkerModelCliArgs --
     "high",
   ]);
 
-  // 4) UI/UX 대형 설계 감사 경로도 단독 Carbon High + Opus 5.5 + 3P Sonnet 상한 + Neon XHigh 폴백으로 승격
+  // 4) 비금융·비보안 UI/UX 대형 설계 감사 경로는 단독 Neon XHigh + Opus 5.5 + 3P Sonnet 상한 + Carbon High 반전 폴백으로 분기
   const uiDesignAudit = decideRoute(
     makeAnswers({
       work_stage: { choice: "feature_impl" },
@@ -947,19 +947,17 @@ test("18. Orchestrator 배정 시 effort === null 및 buildWorkerModelCliArgs --
   );
   assert.deepEqual(uiDesignAudit.primaryWorker, {
     agent: "antigravity",
-    model: "gemini-4-carbon-high",
-    effort: "high",
-    cliArgs: ["--model", "gemini-4-carbon-high", "--effort", "high"],
+    model: "gemini-4-neon-xhigh",
+    effort: "xhigh",
+    cliArgs: ["--model", "gemini-4-neon-xhigh"],
   });
   assert.deepEqual(buildWorkerModelCliArgs(uiDesignAudit.primaryWorker), [
     "--model",
-    "gemini-4-carbon-high",
-    "--effort",
-    "high",
+    "gemini-4-neon-xhigh",
   ]);
   assert.equal(uiDesignAudit.reviewWorker?.model, "claude-opus-5-5");
   assert.equal(uiDesignAudit.secondaryReviewWorker?.model, "claude-sonnet-5-5-high");
-  assert.equal(uiDesignAudit.fallbackReviewWorker?.model, "gemini-4-neon-xhigh");
+  assert.equal(uiDesignAudit.fallbackReviewWorker?.model, "gemini-4-carbon-high");
   assert.equal(uiDesignAudit.fallbackReviewWorker?.requiresTrackAOnFallback, true);
 });
 
@@ -1312,14 +1310,14 @@ test("24. [m2·n1 회귀 5] primaryWorker.cliArgs는 Orchestrator에 --effort를
     })
   );
 
-  for (const d of [backendStd, uiStd, secInfra, designAudit]) {
-    assert.equal(d.primaryWorker?.effort, "high");
-    assert.deepEqual(d.primaryWorker?.cliArgs, [
-      "--model",
-      d.primaryWorker?.model,
-      "--effort",
-      "high",
-    ]);
+  for (const [d, expectedEffort, expectedCliArgs] of [
+    [backendStd, "high", ["--model", backendStd.primaryWorker?.model, "--effort", "high"]],
+    [uiStd, "high", ["--model", uiStd.primaryWorker?.model, "--effort", "high"]],
+    [secInfra, "high", ["--model", secInfra.primaryWorker?.model, "--effort", "high"]],
+    [designAudit, "xhigh", ["--model", "gemini-4-neon-xhigh"]],
+  ]) {
+    assert.equal(d.primaryWorker?.effort, expectedEffort);
+    assert.deepEqual(d.primaryWorker?.cliArgs, expectedCliArgs);
     assert.equal(isOrchestratorModel(d.primaryWorker?.model), false);
     assert.ok(d.reviewWorker?.cliArgs?.includes("--effort"));
   }
@@ -1940,4 +1938,128 @@ test("30. [Item #591 Option A 회귀] decideRoute 전 분기 단독 Gemini 4 복
   assert.equal(unknownPr.decision.reviewWorker?.model, "claude-opus-5-5");
   assert.equal(unknownPr.decision.secondaryReviewWorker?.model, "claude-sonnet-5-5-high");
   assert.equal(unknownPr.decision.secondaryReviewWorker?.blockOnSubscriptionError, true);
+});
+
+test("32. [Item #601 회귀 가드] 비금융·비보안 대형 구현은 Neon XHigh(xhigh), 고위험 경계(KIS·보안·DB 마이그레이션·build.rs)는 Carbon High(high), 일반은 Neon High(high)로 분기한다", () => {
+  // 1) 비금융·비보안 대형 구현·리팩터링·설계(argonDesignAudit === true) -> gemini-4-neon-xhigh (effort: xhigh) + Carbon High 반전 폴백
+  for (const domain of ["backend_general", "ui_ux_frontend", "docs_chore"]) {
+    const dec = decideRoute(
+      makeAnswers({
+        work_stage: { choice: "feature_impl" },
+        risk_domain: { choice: domain },
+        needs_argon_design_audit: { noul: 0.9 },
+      }),
+      "standard-web-docker"
+    );
+    assert.equal(dec.argonDesignAudit, true);
+    assert.deepEqual(dec.primaryWorker, {
+      agent: "antigravity",
+      model: "gemini-4-neon-xhigh",
+      effort: "xhigh",
+      cliArgs: ["--model", "gemini-4-neon-xhigh"],
+    });
+    assert.equal(dec.reviewWorker?.agent, "claude");
+    assert.equal(dec.reviewWorker?.model, "claude-opus-5-5");
+    assert.equal(dec.secondaryReviewWorker?.model, "claude-sonnet-5-5-high");
+    assert.equal(dec.secondaryReviewWorker?.max3pModel, "claude-sonnet-5-5-high");
+    assert.equal(dec.secondaryReviewWorker?.blockOnSubscriptionError, true);
+    assert.equal(dec.fallbackReviewWorker?.model, "gemini-4-carbon-high");
+    assert.equal(dec.fallbackReviewWorker?.effort, "high");
+    assert.notEqual(dec.fallbackReviewWorker?.model, dec.primaryWorker.model);
+  }
+
+  // PR 경로 단락: 비금융·비보안 대형 설계 문서(docs/plans/*) -> Neon XHigh (xhigh)
+  const designPlanPr = runTriage(
+    { event: "pr_opened", files: ["docs/plans/feature-refactor.md"] },
+    { profile: "standard-web-docker", jevBin: "/nonexistent/jev", useModelAdvisor: false }
+  );
+  assert.equal(designPlanPr.ok, true);
+  assert.equal(designPlanPr.decision.argonDesignAudit, true);
+  assert.deepEqual(designPlanPr.decision.primaryWorker, {
+    agent: "antigravity",
+    model: "gemini-4-neon-xhigh",
+    effort: "xhigh",
+    cliArgs: ["--model", "gemini-4-neon-xhigh"],
+  });
+  assert.equal(designPlanPr.decision.fallbackReviewWorker?.model, "gemini-4-carbon-high");
+
+  // 2) 고위험 경계: kis_order_ledger, security_infra_db, DB 마이그레이션, build.rs -> gemini-4-carbon-high (effort: high) 유지
+  const highRiskPrCases = [
+    { profile: "gon-stock03", files: ["server/kis-client.ts"], label: "kis_order_ledger" },
+    { profile: "standard-web-docker", files: ["src/auth/session.ts"], label: "security_infra_db" },
+    { profile: "standard-web-docker", files: ["migrations/20261213_add_orders.sql"], label: "DB 마이그레이션(SQL)" },
+    { profile: "standard-web-docker", files: ["prisma/schema.prisma"], label: "DB 마이그레이션(Prisma)" },
+    { profile: "standard-web-docker", files: ["crates/api/build.rs"], label: "Rust build.rs" },
+  ];
+  for (const tc of highRiskPrCases) {
+    const res = runTriage(
+      { event: "pr_opened", files: tc.files },
+      { profile: tc.profile, jevBin: "/nonexistent/jev", useModelAdvisor: false }
+    );
+    assert.equal(res.ok, true, `${tc.label} 트리아지 실패`);
+    assert.deepEqual(
+      res.decision.primaryWorker,
+      {
+        agent: "antigravity",
+        model: "gemini-4-carbon-high",
+        effort: "high",
+        cliArgs: ["--model", "gemini-4-carbon-high", "--effort", "high"],
+      },
+      `${tc.label}는 gemini-4-carbon-high (effort: high) 유지 필수`
+    );
+    assert.equal(res.decision.reviewWorker?.agent, "claude");
+    assert.equal(res.decision.reviewWorker?.model, "claude-opus-5-5");
+    assert.equal(res.decision.fallbackReviewWorker?.model, "gemini-4-neon-xhigh");
+  }
+
+  // 3) 일반 백엔드·UI -> gemini-4-neon-high (effort: high), 단순 문서 -> gemini-4-hydrogen-medium (effort: medium) 유지
+  for (const domain of ["backend_general", "ui_ux_frontend"]) {
+    const std = decideRoute(
+      makeAnswers({
+        work_stage: { choice: "feature_impl" },
+        risk_domain: { choice: domain },
+        needs_argon_design_audit: { noul: 0.1 },
+      }),
+      "standard-web-docker"
+    );
+    assert.equal(std.argonDesignAudit, false);
+    assert.deepEqual(std.primaryWorker, {
+      agent: "antigravity",
+      model: "gemini-4-neon-high",
+      effort: "high",
+      cliArgs: ["--model", "gemini-4-neon-high", "--effort", "high"],
+    });
+  }
+  const simpleDocs = decideRoute(
+    makeAnswers({
+      work_stage: { choice: "maintenance_ops" },
+      risk_domain: { choice: "docs_chore" },
+      needs_argon_design_audit: { noul: 0.05 },
+    }),
+    "standard-web-docker"
+  );
+  assert.deepEqual(simpleDocs.primaryWorker, {
+    agent: "antigravity",
+    model: "gemini-4-hydrogen-medium",
+    effort: "medium",
+    cliArgs: ["--model", "gemini-4-hydrogen-medium", "--effort", "medium"],
+  });
+
+  // 4) [PR #29 R3 회귀] Antigravity -xhigh 접미 모델은 cliArgs에 --effort를 중복 추가하지 않음(메타 effort: "xhigh"는 유지)
+  assert.deepEqual(
+    buildWorkerModelCliArgs({ agent: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh" }),
+    ["--model", "gemini-4-neon-xhigh"]
+  );
+  assert.deepEqual(
+    buildWorkerModelCliArgs({ agent: "antigravity", model: "gemini-4-hydrogen-xhigh", effort: "xhigh" }),
+    ["--model", "gemini-4-hydrogen-xhigh"]
+  );
+  assert.deepEqual(
+    buildWorkerModelCliArgs({ model: "gemini-4-neon-xhigh", effort: "xhigh" }),
+    ["--model", "gemini-4-neon-xhigh"]
+  );
+  assert.equal(
+    buildWorkerModelCliArgs({ agent: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh" }).includes("--effort"),
+    false
+  );
 });

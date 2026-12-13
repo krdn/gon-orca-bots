@@ -3393,12 +3393,17 @@ function detectAuthorFamily(rawAuthorAgent) {
 
 /**
  * 워커 스펙으로부터 표준 `cliArgs` 배열을 조립한다.
+ * Antigravity `-xhigh` 접미 모델(`gemini-4-neon-xhigh`, `gemini-4-hydrogen-xhigh` 등)은
+ * Orca CLI가 자동으로 `effort: "xhigh"`로 해석하므로 `--effort` 중복 전달을 생략한다.
  * @param {{ agent: string, model: string, effort?: string | null, timeoutMs?: number | null }} worker
  * @returns {string[]}
  */
 function buildWorkerCliArgs(worker) {
   const args = ["--agent", worker.agent, "--model", worker.model];
-  if (worker.effort) {
+  const isAntigravityXHigh =
+    String(worker.agent || "").trim().toLowerCase() === "antigravity" &&
+    /-xhigh$/i.test(String(worker.model || "").trim());
+  if (worker.effort && !isAntigravityXHigh) {
     args.push("--effort", worker.effort);
   }
   if (Number.isInteger(worker.timeoutMs) && worker.timeoutMs > 0) {

@@ -10,7 +10,7 @@ description: krdn/gon-orca-bots v2.1.2 19종 모듈(스택 레지스트리, 트�
 ## 1. 핵심 원칙 · 단독 모델 · 3P 상한 · 안전 불변식
 
 - **경로·무의존성**: `~/orca/projects/gon-orca-bots` (`~/.local/opt/gon-orca-bots`, `decision-arbiter`), 외부 npm `0개`(Node `>=20`), 유휴 토큰 `0`.
-- **단독 모델·과독·폭주·경계**: 본체·구현·감사 모두 단독 `Gemini 4` 유지(일반 `gemini-4-neon-high`, 고위험·`kis_order_ledger`·대형설계 `gemini-4-carbon-high`, `docs_chore` `gemini-4-hydrogen-medium`). 3회 무진전 조기 보고, 500줄 초과 통읽기 금지, `/swarm`·`/teamwork`는 대화형 전용(`disable-model-invocation`, `Quota Heavy`).
+- **단독 모델·과독·폭주·경계**: 본체·구현·감사 모두 단독 `Gemini 4` 유지(일반 `gemini-4-neon-high`, 비금융·비보안 대형설계 `gemini-4-neon-xhigh` [`-xhigh` 접미 모델 `--effort` 생략], 고위험·`kis_order_ledger`·`security_infra_db`·DB 마이그레이션·`build.rs` `gemini-4-carbon-high`, `docs_chore` `gemini-4-hydrogen-medium`). 3회 무진전 조기 보고, 500줄 초과 통읽기 금지, `/swarm`·`/teamwork`는 대화형 전용(`disable-model-invocation`, `Quota Heavy`).
 - **파이프라인 4대 규칙**:
   1. **Q4·KIS 경계**: `gon-stock03` 개발·리뷰는 `dev-*`, 정기 주식은 `ops`·`analyst`가 맡고 `/tmp/gon-stock03-kis.lock`·실거래·4303/4304·원장 Hard Gate를 강제한다.
   2. **Direct Fast-Path·기상 `handoff`**: 단일 영역 `--worktree new-child --setup skip` 직통 기동, 원격 CI 유무별 검증 이원화(`SQLX_OFFLINE=true`), `--type handoff`/`reply --id`로 보고한다.

@@ -301,7 +301,8 @@ test("install-3. 격리된 타 계정 HOME 환경변수 하위 프로세스에�
     assert.match(revSoulText, /3p-weekly/);
     assert.match(revSoulText, /3p-5h/);
     assert.match(revSoulText, /--agent antigravity --model gemini-4-carbon-high --effort high/);
-    assert.match(revSoulText, /--agent antigravity --model gemini-4-neon-xhigh --effort xhigh/);
+    assert.match(revSoulText, /--agent antigravity --model gemini-4-neon-xhigh/);
+    assert.doesNotMatch(revSoulText, /gemini-4-neon-xhigh\s+--effort\s+xhigh/);
     assert.match(revSoulText, /requiresTrackAOnFallback/);
     assert.match(revSoulText, /requiresOwnerConfirmationOnFallback/);
     // Antigravity 3P Claude는 반드시 1순위 로컬 Claude CLI 뒤의 조건부 폴백 문맥에서만 허용
