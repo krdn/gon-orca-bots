@@ -1224,8 +1224,9 @@ export function detectAuthorModelFamily(actualModelOrFamily) {
   if (
     stripped.includes("codex") ||
     stripped.includes("openai") ||
-    stripped.includes("gpt-") ||
-    /\b(?:astra|sol)\b/i.test(stripped)
+    /\bgpt-\d/i.test(stripped) ||
+    /\bo[134](?:-mini|-pro)?\b/i.test(stripped) ||
+    /\b(?:astra|sol)[-_.]\d/i.test(stripped)
   ) {
     return "openai";
   }
@@ -1606,11 +1607,12 @@ export function decideRoute(answers, profileInput) {
   const ciInfraProb = readNoulProbability(answers, "ci_is_infra_or_flaky");
 
   const isProfileDegraded = Boolean(profile.forceConservativeReview);
-  const isCriticalDomain =
+  const isCriticalDomain = Boolean(
     isProfileDegraded ||
-    riskDomain === profile.criticalDomainKey ||
-    riskDomain === "kis_order_ledger" ||
-    riskDomain === "critical_core";
+      riskDomain === profile.criticalDomainKey ||
+      riskDomain === "kis_order_ledger" ||
+      riskDomain === "critical_core"
+  );
   const argonDesignAudit = isProfileDegraded || needsArgonProb >= THRESHOLDS.YES;
   const exclusiveResourceLock = isCriticalDomain && Boolean(profile.exclusiveLockKey);
   const exclusiveLockName = exclusiveResourceLock ? profile.exclusiveLockKey : null;
@@ -1644,6 +1646,7 @@ export function decideRoute(answers, profileInput) {
       : {}),
     canonicalRepoKey,
     optimizerBot,
+    isCriticalDomain,
     exclusiveLockPath: baseDecision.exclusiveResourceLock
       ? (profile.exclusiveLockPath ?? null)
       : null,
@@ -2058,6 +2061,7 @@ function applyAuthorAgentCrossReview(decision, inputState, context = {}) {
 
   const isHighRiskBase =
     decision.reviewWorker.model === "claude-opus-5-5" ||
+    Boolean(decision?.isCriticalDomain) ||
     Boolean(decision.argonDesignAudit) ||
     Boolean(decision.exclusiveResourceLock) ||
     isKisOrderLedger;
@@ -2359,6 +2363,7 @@ export function applyModelAdvisorReviewOverlay(decision, inputState, options = {
   const highRisk = Boolean(
     staticReviewWorker.model === "claude-opus-5-5" ||
       staticReviewWorker.model === "gemini-4-carbon-high" ||
+      decision?.isCriticalDomain ||
       decision.argonDesignAudit ||
       decision.exclusiveResourceLock ||
       decision.singleKisSessionLock ||

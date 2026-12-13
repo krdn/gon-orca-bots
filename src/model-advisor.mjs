@@ -3887,15 +3887,27 @@ function buildGoogleCandidatePool(profile, avail, task, effectiveRisk, opts = {}
     }
   }
   if (modelIds.length === 0) {
-    modelIds.push("gemini-4-carbon-high", "gemini-4-neon-xhigh", "gemini-4-neon-high");
+    modelIds.push(
+      "gemini-4-carbon-high",
+      "gemini-4-neon-xhigh",
+      "gemini-4-neon-high",
+      "gemini-4-hydrogen-high"
+    );
   }
 
-  // 고사양 모델 다이어트: 비고위험(standard) 작업에서는 Carbon High 과소비를 차단하고 Neon/Hydrogen 풀을 우선한다.
+  // 고사양 모델 다이어트: 비고위험(standard) 작업에서는 Carbon High 및 Neon XHigh 과소비를 차단하고 Neon/Hydrogen 풀을 우선한다.
   let effectiveModelIds = modelIds;
   if (effectiveRisk !== "high") {
-    const nonCarbonIds = modelIds.filter((id) => !/(?:^|-)carbon(?:$|-)/i.test(id));
-    if (nonCarbonIds.length > 0) {
-      effectiveModelIds = nonCarbonIds;
+    const standardDietIds = modelIds.filter(
+      (id) => !/(?:^|-)carbon(?:$|-)/i.test(id) && !/-xhigh$/i.test(id)
+    );
+    if (standardDietIds.length > 0) {
+      effectiveModelIds = standardDietIds;
+    } else {
+      const nonCarbonIds = modelIds.filter((id) => !/(?:^|-)carbon(?:$|-)/i.test(id));
+      if (nonCarbonIds.length > 0) {
+        effectiveModelIds = nonCarbonIds;
+      }
     }
   }
 
@@ -3909,13 +3921,13 @@ function buildGoogleCandidatePool(profile, avail, task, effectiveRisk, opts = {}
       if (lower === "gemini-4-carbon-medium") return 3;
     } else if (task === "design_consult" || task === "decision_panel") {
       if (lower === "gemini-4-neon-high") return 0;
-      if (lower === "gemini-4-neon-xhigh") return 1;
-      if (lower === "gemini-4-hydrogen-high") return 2;
+      if (lower === "gemini-4-hydrogen-high") return 1;
+      if (lower === "gemini-4-neon-xhigh") return 2;
       if (lower === "gemini-4-carbon-high") return 5;
     } else {
       if (lower === "gemini-4-neon-high") return 0;
-      if (lower === "gemini-4-neon-xhigh") return 1;
-      if (lower === "gemini-4-hydrogen-high") return 2;
+      if (lower === "gemini-4-hydrogen-high") return 1;
+      if (lower === "gemini-4-neon-xhigh") return 2;
       if (lower === "gemini-4-carbon-high") return 5;
     }
     const eff = extractLocalModelEffort(lower);
@@ -4102,8 +4114,29 @@ function inferOpencodeModelFamily(modelId, fallbackPrefix = "") {
   return rawPrefix || "unknown";
 }
 
+/** `allowCodexAstra === false`일 때 `maxCodexModel`(`gpt-6.2-sol`) 이하로 허용할 Codex 모델 화이트리스트 */
+const CODEX_CAP_ALLOWED_MODELS = Object.freeze(
+  new Set(["gpt-6.2-sol", "gpt-6.1-terra", "gpt-5.4", "gpt-5.3-codex"])
+);
+
 /**
- * 작성자(또는 주 모델)와 반대 가문인 허용(`enabled`/`emergency_only`) `codex`·`opencode` 풀을 구성한다.
+ * `allowCodexAstra === false` 가드레일 하에서 Codex 모델이 상한(`maxCodexModel`) 이하 화이트리스트에 속하는지 판별한다.
+ * @param {string} modelId
+ * @param {string} maxCodexModel
+ * @returns {boolean}
+ */
+function isCodexModelWithinCap(modelId, maxCodexModel) {
+  const normalized = String(modelId ?? "").trim().toLowerCase();
+  if (!normalized) return false;
+  if (/\bastra\b/i.test(normalized.replace(/[._-]/g, " "))) return false;
+  const cap = String(maxCodexModel || DEFAULT_ADVISOR_POLICY.guardrails.maxCodexModel)
+    .trim()
+    .toLowerCase();
+  return normalized === cap || CODEX_CAP_ALLOWED_MODELS.has(normalized);
+}
+
+/**
+ * 작성자와 반대 가문인 허용된 `codex` / `opencode` 이종 후보 목록을 생성한다.
  * @param {any} profile
  * @param {any} avail
  * @param {string} excludeFamily
@@ -4130,8 +4163,8 @@ function buildAllowedCrossFamilyItems(profile, avail, excludeFamily, opts = {}) 
     const codexModels = [];
     for (const m of rawList) {
       if (typeof m !== "string" || !m.trim() || isOrchestratorModel(m)) continue;
-      // Codex 상한 가드레일: allowCodexAstra === true가 명시되지 않으면 고비용 Astra 모델 자동 배정을 원천 차단한다.
-      if (!allowCodexAstra && /\bastra\b/i.test(m.replace(/[._-]/g, " "))) continue;
+      // Codex 상한 가드레일: allowCodexAstra === false일 때 maxCodexModel 및 하위 화이트리스트 모델만 엄격 허용한다.
+      if (!allowCodexAstra && !isCodexModelWithinCap(m, maxCodexModel)) continue;
       if (!codexModels.includes(m)) {
         codexModels.push(m);
       }
@@ -4485,7 +4518,12 @@ export function recommendModels(options = {}) {
       } else if (googlePool.length > 1) {
         fallback = googlePool[1];
       } else {
-        const fbModel = effectiveRisk === "high" ? "gemini-4-neon-xhigh" : "gemini-4-neon-high";
+        const fbModel =
+          effectiveRisk === "high"
+            ? "gemini-4-neon-xhigh"
+            : primary?.model === "gemini-4-neon-high"
+              ? "gemini-4-hydrogen-high"
+              : "gemini-4-neon-high";
         fallback = attachAaFields(
           makeCandidate({
             provider: "antigravity",

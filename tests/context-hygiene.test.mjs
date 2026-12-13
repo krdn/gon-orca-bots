@@ -19,6 +19,7 @@ import {
   markNotified,
   scanClaudeMem,
   scanDocuments,
+  stripJsCommentsPreserveLines,
 } from "../src/context-hygiene.mjs";
 import { computeImportClosure, sha256Hex } from "../src/rsi-guard.mjs";
 
@@ -7193,6 +7194,97 @@ test("ch-52. 로컬 Claude 미가입 정렬(3P Sonnet→Codex gpt-6.2-sol→Gemi
       repRepo.findings.filter((f) => f.ruleId === "CH002"),
       [],
       `실제 저장소 CH002 위반 0건 필수 (실제=${JSON.stringify(repRepo.findings.filter((f) => f.ruleId === "CH002"))})`
+    );
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ch-53. [PR #30 R1 m3 & m4 회귀] stripJsCommentsPreserveLines 후위 ++/-- 및 조건문 ) 뒤 / 판별과 CH002 한국어 부정문 오탐 방지·양성 반례를 검증한다", async () => {
+  // 1) m3: 후위 ++ / -- 뒤 / 는 나눗셈으로 처리 (정규식 오인 금지)
+  const postfixInc = 'let k = i++ / 2; const s = "a/b"; // comment';
+  const strippedInc = stripJsCommentsPreserveLines(postfixInc);
+  assert.equal(strippedInc.length, postfixInc.length);
+  assert.equal(strippedInc.trimEnd(), 'let k = i++ / 2; const s = "a/b";');
+
+  const postfixDec = 'let k = i-- / 2; const s = "a/b"; // comment';
+  const strippedDec = stripJsCommentsPreserveLines(postfixDec);
+  assert.equal(strippedDec.length, postfixDec.length);
+  assert.equal(strippedDec.trimEnd(), 'let k = i-- / 2; const s = "a/b";');
+
+  // 2) m3: ) 뒤 / 는 if / while / for 조건문 닫힘일 때만 정규식 시작으로 허용
+  const condRegexIf = 'if (x) /"/.test(y); // c';
+  const strippedIf = stripJsCommentsPreserveLines(condRegexIf);
+  assert.equal(strippedIf.length, condRegexIf.length);
+  assert.equal(strippedIf.trimEnd(), 'if (x) /"/.test(y);');
+
+  const condRegexWhile = 'while (cond) /"/.test(y); // c';
+  assert.equal(stripJsCommentsPreserveLines(condRegexWhile).trimEnd(), 'while (cond) /"/.test(y);');
+
+  const condRegexFor = 'for (let i = 0; i < 1; i++) /"/.test(y); // c';
+  assert.equal(stripJsCommentsPreserveLines(condRegexFor).trimEnd(), 'for (let i = 0; i < 1; i++) /"/.test(y);');
+
+  // 비조건 괄호 닫힘 ) 뒤 / 는 나눗셈으로 처리
+  const exprDiv = 'const v = (a + b) / 2; const s = "a/b"; // comment';
+  assert.equal(stripJsCommentsPreserveLines(exprDiv).trimEnd(), 'const v = (a + b) / 2; const s = "a/b";');
+
+  // 3) m4: CH002 한국어 일반 부정 표현 오탐 방지(음성) 및 핵심 반례(양성) 검증
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "ch-t53-"));
+  try {
+    const wsNeg = await createSyntheticWorkspace(path.join(tmp, "neg"), {
+      q4Compliant: true,
+      bots: {
+        "dev-reviewer": {
+          id: "id-rev-neg",
+          name: "dev-reviewer",
+          soul: [
+            "# dev-reviewer",
+            "",
+            "- 3P `claude-opus-5-5-high`로는 자동 폴백하지 않는다.",
+            "- `gpt-6.3-astra`는 자동 배정하지 않는다.",
+            "- 고비용 `gpt-6.3-astra` 배정을 배제하고 `claude-opus-5-5-high` 승격은 불허한다.",
+            "- 미가입 `--agent claude`는 자동 실행하지 못한다.",
+            "",
+          ].join("\n"),
+          memory: "# MEMORY\n\n- 정상.\n",
+        },
+      },
+    });
+    const cNeg = collectSources({ homeDir: wsNeg.homeDir, repoRoot: wsNeg.repoRoot, layers: ["docs"] });
+    const sNeg = scanDocuments({ documents: cNeg.documents, asOfMs: AS_OF_MS });
+    assert.deepEqual(
+      sNeg.findings.filter((f) => f.ruleId === "CH002" && f.layer === "soul"),
+      [],
+      "한국어 부정문(하지 않는다/못한다/배제/불허)은 CH002 위반 0건 필수"
+    );
+
+    const wsPos = await createSyntheticWorkspace(path.join(tmp, "pos"), {
+      q4Compliant: true,
+      bots: {
+        "dev-reviewer": {
+          id: "id-rev-pos",
+          name: "dev-reviewer",
+          soul: [
+            "# dev-reviewer",
+            "",
+            "- **복수 antigravity 우회**: 1순위 `--agent antigravity --model claude-sonnet-5-5-high --effort high` 워커와 `--agent antigravity --model gemini-4-carbon-high --effort high` 워커를 기본 병행한다.",
+            "- **역순 폴백**: 1순위 `--agent antigravity --model gemini-4-carbon-high --effort high` 감사 후, 소진 시 `--agent antigravity --model claude-sonnet-5-5-high --effort high` 폴백한다.",
+            "",
+          ].join("\n"),
+          memory: "# MEMORY\n\n- 정상.\n",
+        },
+      },
+    });
+    const cPos = collectSources({ homeDir: wsPos.homeDir, repoRoot: wsPos.repoRoot, layers: ["docs"] });
+    const sPos = scanDocuments({ documents: cPos.documents, asOfMs: AS_OF_MS });
+    const posCh002 = sPos.findings.filter((f) => f.ruleId === "CH002" && f.layer === "soul");
+    assert.deepEqual(
+      posCh002.map((f) => ({ line: f.source.line, key: f.messageKey })),
+      [
+        { line: 3, key: "PRIMARY_REVIEWER_USES_ANTIGRAVITY_FALLBACK" },
+        { line: 4, key: "PRIMARY_REVIEWER_USES_ANTIGRAVITY_FALLBACK" },
+      ],
+      "복수 antigravity 우회 및 역순 폴백은 모두 CH002 탐지 필수"
     );
   } finally {
     await rm(tmp, { recursive: true, force: true });

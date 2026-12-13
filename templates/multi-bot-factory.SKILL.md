@@ -21,16 +21,16 @@ description: 프로젝트별 역할 분담형 다중 봇(총괄·리뷰·CI/버�
   - **`gon-orca-bots v2.1.2` Q4 통합 원칙**: `krdn/gon-stock03` 포함 전 소프트웨어 프로젝트의 개발·PR·리뷰·문서·의존성·주간 구조 점검은 공용 개발 4봇(`dev-orchestrator · dev-core · dev-ui · dev-reviewer`, `ops→dev-core`) + 공용 3봇(`decision-arbiter · orca-optimizer · 생성봇`)으로 통합한다(`gon-stock03` 평일 장전·장후 정기 주식 작업만 전용 `gon-stock03-ops`·`analyst` 유지, `/tmp/gon-stock03-kis.lock`·실거래·4303/4304·원장 Hard Gate 불변). 신규 저장소는 `dev-*`를 `--chat new` + `[<slug>]`로 재사용하고 공용 이벤트 자동화 3건 허용목록(`in=github:...`)에 추가한다.
 - 대상 프로젝트 `worktree` 식별자(`id:<repo-id>::<path>` 또는 `name:<displayName>`)를 확보하며, 활성 에이전트 워크트리 이관 전 소유자 의도를 확인한다.
 
-## 2단계: 역할별 다중 봇 토폴로지 및 `Gemini 4 ↔ Claude 5.5` 이종 가문 표준
+## 2단계: 역할별 다중 봇 토폴로지 및 `Gemini 4 ↔ 3단계 이종 가문` 표준
 
-프로젝트 특성에 맞게 2-6개 전문 봇을 설계하고, 자기 검증(Self-Review)과 단일 쿼터 고갈을 막기 위해 총괄·구현·운영·분석은 **`Antigravity` `Gemini 4`**, 독립 교차 감사는 **로컬 Claude CLI(`--agent claude`)** 우선(쿼터 소진 시 서브모델 반전 `Carbon ↔ Neon` Gemini 폴백 + 동일 가문 표기·Track A/소유자 확인 가드) 체제를 적용한다.
+프로젝트 특성에 맞게 2-6개 전문 봇을 설계하고, 자기 검증(Self-Review)과 단일 쿼터 고갈을 막기 위해 총괄·구현·운영·분석은 **`Antigravity` `Gemini 4`**, 독립 교차 감사는 **3단계 이종 사다리(① 1순위 Antigravity 3P `claude-sonnet-5-5-high` → ② 2순위 비상 `codex` `gpt-6.2-sol` `medium` → ③ 3순위 서브모델 반전 `Gemini 4` + 동일 가문 표기·Track A/소유자 확인 가드)** 체제를 적용한다(미가입 로컬 `claude` 기본 기동 및 3P `Opus`·Codex `gpt-6.3-astra` 금지).
 
 | 역할 | 권장 이름 예시 | 기본 에이전트 (`bot.json`) | 권장 모델 · 추론 수준 | 핵심 책임 및 교차 검증 규칙 |
 | --- | --- | --- | --- | --- |
-| 총괄 오케스트레이터 | `<proj>-orchestrator` | `Antigravity` | `Gemini 4 Neon (XHigh)` / 초대형 `Carbon (High)` / 평시 `Neon (High)` | Jev 1차 분류, 파일 소유권 조율, 고위험 PR `Track A` 회부 및 Hard Gate 관리 |
-| 코어 백엔드·CI | `<proj>-core` | `Antigravity` | 일반 `Neon (High/XHigh)` · 고위험 `Carbon (High)` · 초동 CI `Hydrogen (Medium)` | 백엔드·보안·원장 구현, 문서·주간 구조 점검, CI 수정 (`PR 오픈 감지`로 로컬 Claude CLI 교차 감사) |
-| 프론트엔드·E2E | `<proj>-ui` | `Antigravity` | `Gemini 4 Neon (High)` / 대형 `Neon (XHigh)` / 단순 `Hydrogen (High)` | 화면·접근성 구현 및 브라우저 실측 (로컬 Claude CLI `Sonnet/Opus 5.5` 교차 감사) |
-| PR·보안 독립 감사 | `<proj>-reviewer` | `Antigravity` *(워커: 로컬 `claude` 우선)* | 기동·문서 `Hydrogen (High)` + 일반 로컬 `claude-sonnet-5-5` · 고위험 `claude-opus-5-5` (`high`) *(쿼터 소진 시 `Carbon↔Neon` 반전 폴백 · 동일 가문 표기·가드 / `Claude` 작성은 `Carbon/Neon XHigh` 반전)* | **작성 가문(`Gemini`≠`Claude`) 반전** · 위험도 3단 분기 · `PR+head SHA` 중복 억제 |
+| 총괄 오케스트레이터 | `<proj>-orchestrator` | `Antigravity` | 평시 `Neon (High)` / 비금융 대형 `Neon (XHigh)` / 고위험 경계 `Carbon (High)` | Jev 1차 분류, 파일 소유권 조율, 고위험 PR `Track A` 회부 및 Hard Gate 관리 |
+| 코어 백엔드·CI | `<proj>-core` | `Antigravity` | 일반 `Neon (High)` · 비금융 대형 `Neon (XHigh)` · 고위험 `Carbon (High)` · 초동 CI `Hydrogen (Medium)` | 백엔드·보안·원장 구현, 문서·주간 구조 점검, CI 수정 (`PR 오픈 감지`로 3P `Sonnet 5.5` → 비상 `Codex Sol` 교차 감사) |
+| 프론트엔드·E2E | `<proj>-ui` | `Antigravity` | `Gemini 4 Neon (High)` / 대형 `Neon (XHigh)` / 단순 `Hydrogen (High)` | 화면·접근성 구현 및 브라우저 실측 (Antigravity 3P `claude-sonnet-5-5-high` → 비상 `codex` `gpt-6.2-sol` 교차 감사) |
+| PR·보안 독립 감사 | `<proj>-reviewer` | `Antigravity` *(워커: 1순위 3P `Sonnet 5.5` → 2순위 `codex` `gpt-6.2-sol`)* | 기동·문서 `Hydrogen (High)` + ① 1순위 Antigravity 3P `claude-sonnet-5-5-high` (`high`, 3P Opus 금지) → ② 2순위 비상 `codex` `gpt-6.2-sol` (`medium`, Astra 금지) → ③ 3순위 서브모델 반전 `Gemini 4` *(고위험 `Carbon↔Neon XHigh`, 일반 `Neon→Hydrogen High`, 동일 가문 표기·가드 / `Claude`·`Codex` 작성은 일반 `Neon High`·고위험 `Carbon High` 반전)* | **작성 가문 반전** · 3단계 사다리 · `PR+head SHA` 중복 억제 |
 | 정기 운영 (특수) | `<proj>-ops` | `Antigravity` | 일상 `Hydrogen (Medium)` | 장전·장후 정기 주식 점검 및 결정론 시세 동기화 (`gon-stock03-ops` 유지) |
 | 도메인 분석·브리핑 | `<proj>-analyst` | `Antigravity` | 정기 `Neon (High)` / 심층 `Neon (XHigh)` · `Carbon (High)` | 공식 원문 인용·반대 근거 대칭 분석 및 성과 리플레이 (`gon-stock03-analyst` 유지) |
 

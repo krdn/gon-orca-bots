@@ -1473,12 +1473,16 @@ function offsetToLine(text, offset) {
  * @param {string} src
  * @returns {string}
  */
-function stripJsCommentsPreserveLines(src) {
+export function stripJsCommentsPreserveLines(src) {
   let out = "";
   let i = 0;
   let quote = null;
   let lastSigChar = "";
   let lastSigWord = "";
+  /** 괄호 중첩 스택: 해당 `(`가 `if`/`while`/`for` 조건문 시작이면 `true` */
+  const parenStack = [];
+  let lastParenWasCond = false;
+  const COND_PAREN_WORDS = new Set(["if", "while", "for"]);
   const REGEX_PRE_WORDS = new Set([
     "return",
     "throw",
@@ -1509,6 +1513,7 @@ function stripJsCommentsPreserveLines(src) {
         quote = null;
         lastSigChar = ch;
         lastSigWord = "";
+        lastParenWasCond = false;
       }
       i += 1;
       continue;
@@ -1539,10 +1544,22 @@ function stripJsCommentsPreserveLines(src) {
       }
       continue;
     }
+    // 증감 연산자(`++` / `--`)는 2글자 토큰으로 소비해 후위 `i++ / 2`가 정규식으로 오인되지 않도록 처리한다.
+    if ((ch === "+" && next === "+") || (ch === "-" && next === "-")) {
+      out += ch + next;
+      lastSigChar = ch + next;
+      lastSigWord = "";
+      lastParenWasCond = false;
+      i += 2;
+      continue;
+    }
     // JS 정규식 리터럴(`/.../` 및 `[...]` 문자 클래스) 내부의 따옴표·백틱이 문자열 상태를 오염시키지 않도록 건너뛴다.
+    // `)` 뒤 `/`는 해당 괄호가 `if`/`while`/`for` 조건문 닫힘일 때만 정규식 시작으로 허용한다.
     if (
       ch === "/" &&
-      (REGEX_PRE_CHARS.has(lastSigChar) || REGEX_PRE_WORDS.has(lastSigWord))
+      (REGEX_PRE_CHARS.has(lastSigChar) ||
+        REGEX_PRE_WORDS.has(lastSigWord) ||
+        (lastSigChar === ")" && lastParenWasCond))
     ) {
       let j = i + 1;
       let inClass = false;
@@ -1567,6 +1584,7 @@ function stripJsCommentsPreserveLines(src) {
         i = j;
         lastSigChar = "/";
         lastSigWord = "";
+        lastParenWasCond = false;
         continue;
       }
     }
@@ -1577,12 +1595,21 @@ function stripJsCommentsPreserveLines(src) {
         out += src[wEnd];
         wEnd += 1;
       }
-      lastSigWord = src.slice(i, wEnd);
+      lastSigWord = lastSigChar === "." ? "" : src.slice(i, wEnd);
       lastSigChar = src[wEnd - 1];
+      lastParenWasCond = false;
       i = wEnd;
       continue;
     }
     if (!/\s/.test(ch)) {
+      if (ch === "(") {
+        parenStack.push(COND_PAREN_WORDS.has(lastSigWord));
+        lastParenWasCond = false;
+      } else if (ch === ")") {
+        lastParenWasCond = parenStack.length > 0 ? Boolean(parenStack.pop()) : false;
+      } else {
+        lastParenWasCond = false;
+      }
       lastSigChar = ch;
       lastSigWord = "";
     }
@@ -7570,7 +7597,7 @@ export function scanDocuments(input) {
         (doc.layer === "template" && doc.templateName === "dev-reviewer.SOUL.md");
       if (isDevReviewerDoc && !isG4 && !isG5) {
         const CH002_PROHIBIT_RE =
-          /(?:금지|불가|차단|제외|제거|안\s*쓰|쓰지\s*않|사용하지\s*않|실행하지\s*않|사용\s*중단|중단(?:하|하고|하며|함|됨)|폐지|폐기|미사용|비활성|미가입|forbid|prohibit|never|do\s+not|don['’]t|stop\s+using|deprecated)/i;
+          /(?:금지|불가|불허|차단|제외|배제|제거|안\s*쓰|쓰지\s*않|사용하지\s*않|실행하지\s*않|하지\s*않|않는다|못한다|사용\s*중단|중단(?:하|하고|하며|함|됨)|폐지|폐기|미사용|비활성|미가입|forbid|prohibit|never|do\s+not|don['’]t|stop\s+using|deprecated)/i;
         const CH002_REENABLE_COND_RE =
           /(?:재가입|claude\s*:\s*enabled|model-advisor[^.\n;]{0,40}(?:추천|활성)|활성화(?:된|한)\s*경우(?:에만|만)?|enabled\s*로\s*(?:전환|활성|재가입))/i;
 
@@ -7661,7 +7688,7 @@ export function scanDocuments(input) {
         const CH002_POST_GEMINI_FALLBACK_RE =
           /(?:(?:폴백|fallback)(?!\s*(?:없이|아니|금지|불가|제외|안))|(?:쿼터|한도|사용량|3P|Codex)[^.\n;]{0,30}(?:소진|초과|0%|고갈)(?:\s*\([^)]*\))?\s*(?:시|된\s*경우|일\s*때|되면)|경우에만|때에만|때만|\b(?:when|if)\b[^.\n;]{0,40}\b(?:exhaust|limit|fail))/i;
         const CH002_GEMINI_PRIMARY_RE =
-          /(?:1순위(?:\s*(?:로|으로|에|는|은|:|：|감사|리뷰|워커|지정|실행|기본|우선)|(?=\s*(?:\*{1,2}|__)?\s*$))|무조건(?!\s*(?:금지|불가|제외|안|아니))|항상(?!\s*(?:금지|불가|제외|안|아니))|\b(?:primary|always|unconditional(?:ly)?)\b)/i;
+          /(?:1순위(?:\s*(?:\*{1,2}|__|`)?\s*(?:로|으로|에|는|은|:|：|감사|리뷰|워커|지정|실행|기본|우선|--agent|antigravity|gemini)|(?=\s*(?:\*{1,2}|__)?\s*$))|무조건(?!\s*(?:금지|불가|제외|안|아니))|항상(?!\s*(?:금지|불가|제외|안|아니))|\b(?:primary|always|unconditional(?:ly)?)\b)/i;
 
         let hasSameFamilyGeminiAsPrimary = false;
         const isExplicitConditionalTierFallback =
@@ -7681,8 +7708,8 @@ export function scanDocuments(input) {
                 gm.index + gm[0].length,
                 Math.min(normBounded.length, gm.index + gm[0].length + 64)
               );
-              const preClause = preRaw.split(/[.;!?。\n,→]|->|=>/).pop() ?? preRaw;
-              const postClause = postRaw.split(/[.;!?。\n,→]|->|=>/)[0];
+              const preClause = preRaw.split(/[.;!?。\n,()（）→]|->|=>/).pop() ?? preRaw;
+              const postClause = postRaw.split(/[.;!?。\n,()（）→]|->|=>/)[0];
               const forcedPrimary =
                 CH002_GEMINI_PRIMARY_RE.test(preClause) || CH002_GEMINI_PRIMARY_RE.test(postClause);
               const conditionalFallback =

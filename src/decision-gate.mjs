@@ -112,19 +112,23 @@ export function buildPanelModelCliArgs(worker) {
 }
 
 /**
- * 고정 패널 정의 (Google Gemini 4 ↔ Anthropic Claude 5.5 이종 가문 2인 블라인드 대결, C 타이브레이커 폐지).
- * - Panelist A (`Google`): 고위험(KIS·보안·Track A) `gemini-4-carbon-high` 유지, 표준 `TIER_1` `gemini-4-neon-xhigh` 유지(하향 금지; `-xhigh` 접미 모델 `cliArgs`는 `--effort` 생략).
- * - Panelist B (`Anthropic`): 1순위 로컬 OAuth `claude` CLI(고위험 `claude-opus-5-5` 유지 / 일반 `claude-sonnet-5-5`),
- *   2순위 정상 Claude 쿼터 소진이 확인된 경우에만 Antigravity 3P 상한 `claude-sonnet-5-5-high` 폴백(`allow3pOpus: false`, 결제·인증·원인 미상 시 차단).
+ * 고정 패널 정의 (Google Gemini 4 ↔ 이종 3단계 사다리 2인 블라인드 대결, C 타이브레이커 폐지).
+ * - Panelist A (`Google` · 고사양 다이어트): 고위험(금융·보안·DB·인프라) `antigravity / gemini-4-carbon-high` (`effort: "high"`),
+ *   일반/표준(`TIER_1` 등 비고위험) `antigravity / gemini-4-neon-high` (`effort: "high"`).
+ * - Panelist B (이종 3단계 사다리 · 로컬 `claude: disabled`, `codex: emergency_only`, `allow3pOpus: false`):
+ *   1순위 `antigravity / claude-sonnet-5-5-high` (`effort: "high"`, `quotaBucket: "3p-weekly"`, `max3pModel: "claude-sonnet-5-5-high"`),
+ *   2순위 비상 `codex / gpt-6.2-sol` (`effort: "medium"`, `emergencyOnly: true`, `maxCodexModel: "gpt-6.2-sol"`),
+ *   3순위 동일 가문 서브모델 반전 `Gemini 4` (`sameFamilyFallback: true`, `requiresOwnerConfirmationOnFallback: true`).
  */
 export const PANEL_PROFILES = Object.freeze({
   panelistA: Object.freeze({
     id: "carbon-4",
+    standardId: "neon-4",
     agent: "antigravity",
     model: "gemini-4-carbon-high",
-    standardModel: "gemini-4-neon-xhigh",
+    standardModel: "gemini-4-neon-high",
     effort: "high",
-    standardEffort: "xhigh",
+    standardEffort: "high",
     cliArgs: buildPanelModelCliArgs({
       agent: "antigravity",
       model: "gemini-4-carbon-high",
@@ -132,32 +136,23 @@ export const PANEL_PROFILES = Object.freeze({
     }),
     standardCliArgs: buildPanelModelCliArgs({
       agent: "antigravity",
-      model: "gemini-4-neon-xhigh",
-      effort: "xhigh",
+      model: "gemini-4-neon-high",
+      effort: "high",
     }),
     lens: "아키텍처·정책 일관성·시스템 리스크",
   }),
   panelistB: Object.freeze({
-    id: "opus-5.5",
-    agent: "claude",
-    model: "claude-opus-5-5",
-    standardModel: "claude-sonnet-5-5",
+    id: "sonnet-5.5",
+    agent: "antigravity",
+    model: "claude-sonnet-5-5-high",
+    standardModel: "claude-sonnet-5-5-high",
     effort: "high",
-    timeoutMs: 600000,
     cliArgs: buildPanelModelCliArgs({
-      agent: "claude",
-      model: "claude-opus-5-5",
+      agent: "antigravity",
+      model: "claude-sonnet-5-5-high",
       effort: "high",
     }),
     standardCliArgs: buildPanelModelCliArgs({
-      agent: "claude",
-      model: "claude-sonnet-5-5",
-      effort: "high",
-    }),
-    fallbackAgent: "antigravity",
-    fallbackModel: "claude-sonnet-5-5-high",
-    fallbackEffort: "high",
-    fallbackCliArgs: buildPanelModelCliArgs({
       agent: "antigravity",
       model: "claude-sonnet-5-5-high",
       effort: "high",
@@ -166,6 +161,49 @@ export const PANEL_PROFILES = Object.freeze({
     max3pModel: "claude-sonnet-5-5-high",
     quotaBucket: "3p-weekly",
     blockOnSubscriptionError: true,
+    secondaryFallback: Object.freeze({
+      agent: "codex",
+      model: "gpt-6.2-sol",
+      effort: "medium",
+      emergencyOnly: true,
+      maxCodexModel: "gpt-6.2-sol",
+      cliArgs: buildPanelModelCliArgs({
+        agent: "codex",
+        model: "gpt-6.2-sol",
+        effort: "medium",
+      }),
+    }),
+    tertiaryFallback: Object.freeze({
+      agent: "antigravity",
+      model: "gemini-4-neon-xhigh",
+      standardModel: "gemini-4-hydrogen-high",
+      effort: "xhigh",
+      standardEffort: "high",
+      cliArgs: buildPanelModelCliArgs({
+        agent: "antigravity",
+        model: "gemini-4-neon-xhigh",
+        effort: "xhigh",
+      }),
+      standardCliArgs: buildPanelModelCliArgs({
+        agent: "antigravity",
+        model: "gemini-4-hydrogen-high",
+        effort: "high",
+      }),
+      sameFamilyFallback: true,
+      requiresTrackAOnFallback: true,
+      requiresOwnerConfirmationOnFallback: true,
+    }),
+    fallbackAgent: "codex",
+    fallbackModel: "gpt-6.2-sol",
+    fallbackEffort: "medium",
+    fallbackCliArgs: buildPanelModelCliArgs({
+      agent: "codex",
+      model: "gpt-6.2-sol",
+      effort: "medium",
+    }),
+    emergencyOnly: false,
+    maxCodexModel: "gpt-6.2-sol",
+    sameFamilyFallback: false,
     lens: "구현 타당성·보안 경계·엣지 케이스·반대 논거",
   }),
 });
@@ -460,7 +498,7 @@ export function decideGate(answers, options = {}) {
       tier: "TIER_2",
       category,
       reason:
-        "Track A 사전 심사(Hard Gate 잠금 유지) — 자동 승인 영구 금지, Gemini 4 Carbon + Claude Opus 5.5 블라인드 권장안과 반대 논거를 요약해 소유자 최종 승인에 회부",
+        "Track A 사전 심사(Hard Gate 잠금 유지) — 자동 승인 영구 금지, Gemini 4 (Carbon/Neon) + Claude Sonnet 5.5 (3P) · 비상 Codex GPT-6.2-Sol 블라인드 권장안과 반대 논거를 요약해 소유자 최종 승인에 회부",
       requiresUserApproval: true,
       runBlindPanel: true,
       devilAdvocateOnly: true,
@@ -518,7 +556,7 @@ export function decideGate(answers, options = {}) {
     };
   }
 
-  // 규칙 4: 그 외 정책·우선순위·아키텍처·불확실 결정 -> 블라인드 병렬 패널(Gemini 4 Carbon + Claude Opus 5.5)
+  // 규칙 4: 그 외 정책·우선순위·아키텍처·불확실 결정 -> 블라인드 병렬 패널(Gemini 4 Neon/Carbon + Claude Sonnet 5.5 3P · 비상 Codex GPT-6.2-Sol)
   const tier =
     policyPref >= THRESHOLDS.NO || reversible < THRESHOLDS.YES || category === "architecture_tradeoff"
       ? "TIER_1"
@@ -530,8 +568,8 @@ export function decideGate(answers, options = {}) {
     category,
     reason:
       tier === "TIER_1"
-        ? "정책 선호·비가역성·설계 트레이드오프가 포함돼 Gemini 4 Carbon + Claude Opus 5.5 블라인드 교차검증 배정"
-        : "가역적 기술 결정이나 다관점 검증 가치가 있어 Gemini 4 Carbon + Claude Opus 5.5 블라인드 패널 배정",
+        ? "정책 선호·비가역성·설계 트레이드오프가 포함돼 Gemini 4 (Neon/Carbon) + Claude Sonnet 5.5 (3P) · 비상 Codex GPT-6.2-Sol 블라인드 교차검증 배정"
+        : "가역적 기술 결정이나 다관점 검증 가치가 있어 Gemini 4 (Neon/Carbon) + Claude Sonnet 5.5 (3P) · 비상 Codex GPT-6.2-Sol 블라인드 패널 배정",
     requiresUserApproval: tier === "TIER_1",
     runBlindPanel: true,
     devilAdvocateOnly: false,

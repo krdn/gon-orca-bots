@@ -2621,3 +2621,114 @@ test("ma-24. [신규 회귀] decision_panel 일반/비금융 안건은 panelistA
     await rm(tmp, { recursive: true, force: true });
   }
 });
+
+test("ma-25. [PR #30 R1 m1 & N2 회귀] allowCodexAstra: false는 비-Astra 미승인 상위 모델(gpt-7.0-terra)을 화이트리스트로 차단하고 표준 위험 Claude/Codex 반전 폴백에서 neon-xhigh 과소비를 제거한다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "ma-t25-"));
+  try {
+    const home = setupMockHome(tmp, {
+      codexConfigToml: 'model = "gpt-7.0-terra"\nmodel_reasoning_effort = "high"\n',
+    });
+    const { runner } = createMockRunner();
+    const rawModels = [
+      ...buildMockAaRawModels(),
+      {
+        id: "aa-gpt-7-0-terra",
+        name: "GPT-7.0 Terra",
+        slug: "gpt-7-0-terra",
+        model_creator: { name: "OpenAI", slug: "openai" },
+        evaluations: {
+          artificial_analysis_intelligence_index: 95,
+          frontier_code_2: 96,
+          terminal_bench_4_1: 95,
+          non_hallucination: 98,
+        },
+        pricing: {
+          price_1m_blended_3_to_1: 1.5,
+          price_1m_input_tokens: 1.0,
+          price_1m_output_tokens: 3.0,
+        },
+      },
+    ];
+    const html = buildMockLeaderboardHtml(rawModels);
+    await collectOAuthProfile({
+      home,
+      asOf: AS_OF,
+      runner,
+      fetchFn: async () => new Response(html, { status: 200 }),
+    });
+
+    // 1) m1: ~/.codex/config.toml에 고득점 비-Astra 상위 모델 gpt-7.0-terra가 존재해도 allowCodexAstra: false에서 gpt-6.2-sol 상한을 초과하지 않는다.
+    const recHigh = recommendModels({
+      home,
+      asOf: AS_OF,
+      task: "pr_review",
+      risk: "high",
+      authorAgent: "antigravity|gemini-4-carbon-high",
+      offline: true,
+      runner,
+    });
+    assert.equal(recHigh.secondary.provider, "codex");
+    assert.equal(recHigh.secondary.model, "gpt-6.2-sol");
+    assert.notEqual(recHigh.secondary.model, "gpt-7.0-terra");
+    assert.equal(recHigh.secondary.effort, "medium");
+
+    // 3P 소진 + codex enabled 상태에서도 gpt-7.0-terra 선택 금지
+    updateProviderPolicy({ home, asOf: AS_OF, provider: "codex", mode: "enabled" });
+    updateCooldown({
+      home,
+      asOf: AS_OF,
+      provider: "antigravity",
+      bucket: "3p",
+      action: "set",
+      reason: "usage_limit",
+      until: "2026-12-12T22:00:00+09:00",
+    });
+    const recCodexPromoted = recommendModels({
+      home,
+      asOf: AS_OF,
+      task: "pr_review",
+      risk: "high",
+      authorAgent: "antigravity|gemini-4-carbon-high",
+      offline: true,
+      runner,
+    });
+    assert.equal(recCodexPromoted.selected.provider, "codex");
+    assert.equal(recCodexPromoted.selected.model, "gpt-6.2-sol");
+    assert.notEqual(recCodexPromoted.selected.model, "gpt-7.0-terra");
+
+    // 2) N2: 표준 위험 Claude/Codex 작성 PR Google 반전 폴백에서 neon-xhigh 과소비 제거(정적/어드바이저 일관 정렬)
+    const homeStd = setupMockHome(tmp + "-std");
+    await collectOAuthProfile({ home: homeStd, asOf: AS_OF, skipBenchmarks: true, runner });
+    const stdCodexAuthor = recommendModels({
+      home: homeStd,
+      asOf: AS_OF,
+      task: "pr_review",
+      risk: "standard",
+      authorAgent: "codex|gpt-6.2-sol",
+      offline: true,
+      runner,
+    });
+    assert.equal(stdCodexAuthor.selected.model, "gemini-4-neon-high");
+    assert.equal(stdCodexAuthor.fallback.model, "gemini-4-hydrogen-high");
+    assert.notEqual(stdCodexAuthor.selected.model, "gemini-4-neon-xhigh");
+    assert.notEqual(stdCodexAuthor.fallback.model, "gemini-4-neon-xhigh");
+
+    // Codex 비가용(disabled) 상태에서 Claude 작성 표준 위험 PR도 neon-xhigh를 폴백으로 과소비하지 않음
+    updateProviderPolicy({ home: homeStd, asOf: AS_OF, provider: "codex", mode: "disabled" });
+    const stdClaudeAuthor = recommendModels({
+      home: homeStd,
+      asOf: AS_OF,
+      task: "pr_review",
+      risk: "standard",
+      authorAgent: "claude|claude-sonnet-5-5",
+      offline: true,
+      runner,
+    });
+    assert.equal(stdClaudeAuthor.selected.model, "gemini-4-neon-high");
+    assert.equal(stdClaudeAuthor.fallback.model, "gemini-4-hydrogen-high");
+    assert.notEqual(stdClaudeAuthor.fallback.model, "gemini-4-neon-xhigh");
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+    await rm(tmp + "-std", { recursive: true, force: true });
+  }
+});

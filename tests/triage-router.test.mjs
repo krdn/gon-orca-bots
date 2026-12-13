@@ -2110,3 +2110,104 @@ test("32. [Item #601 회귀 가드] 비금융·비보안 대형 구현은 Neon X
     false
   );
 });
+
+test("34. [PR #30 R1 M1 & N1 회귀] lock 없는 프로파일 핵심 고위험 도메인의 isCriticalDomain·highRisk 반전 감사 및 detectAuthorModelFamily sol 오탐 방지를 검증한다", () => {
+  const locklessProfile = {
+    project: "lockless-security-app",
+    criticalDomainKey: "security_infra_db",
+    exclusiveLockKey: null,
+    bots: {
+      orchestrator: "bot:dev-orchestrator",
+      core: "bot:dev-core",
+      ui: "bot:dev-ui",
+      reviewer: "bot:dev-reviewer",
+      ops: "bot:dev-core",
+    },
+    pathRules: {
+      critical: [/^infra\//i, /^auth\//i],
+      ui: [/^src\/ui\//i],
+      docsOnly: [/^docs\//i],
+    },
+  };
+
+  // 1) decideRoute 모든 분기에 boolean isCriticalDomain 일관 포함
+  const criticalDecision = decideRoute(
+    makeAnswers({
+      work_stage: { choice: "feature_impl" },
+      risk_domain: { choice: "security_infra_db" },
+      needs_argon_design_audit: { noul: 0.05 },
+    }),
+    locklessProfile
+  );
+  assert.equal(criticalDecision.isCriticalDomain, true);
+  assert.equal(criticalDecision.exclusiveResourceLock, false);
+  assert.equal(criticalDecision.argonDesignAudit, false);
+
+  const stdDecision = decideRoute(
+    makeAnswers({
+      work_stage: { choice: "feature_impl" },
+      risk_domain: { choice: "backend_general" },
+      needs_argon_design_audit: { noul: 0.05 },
+    }),
+    locklessProfile
+  );
+  assert.equal(stdDecision.isCriticalDomain, false);
+
+  const hardGateDecision = decideRoute(
+    makeAnswers({
+      risk_domain: { choice: "security_infra_db" },
+      touches_hard_gate: { noul: 0.95 },
+    }),
+    locklessProfile
+  );
+  assert.equal(hardGateDecision.isCriticalDomain, true);
+
+  const docsDecision = decideRoute(
+    makeAnswers({
+      work_stage: { choice: "maintenance_ops" },
+      risk_domain: { choice: "docs_chore" },
+      needs_argon_design_audit: { noul: 0.05 },
+    }),
+    locklessProfile
+  );
+  assert.equal(docsDecision.isCriticalDomain, false);
+
+  // 2) exclusiveLockKey: null 프로파일에서 security_infra_db + argonDesignAudit: false일 때
+  //    Claude/Codex 작성 PR이 applyAuthorAgentCrossReview를 거쳐 gemini-4-carbon-high 반전 감사를 배정받는다.
+  for (const authorAgent of ["claude|claude-sonnet-5-5", "codex|gpt-6.2-sol"]) {
+    const prRes = runTriage(
+      {
+        event: "pr_opened",
+        project: "lockless-security-app",
+        authorAgent,
+        files: ["auth/token-verifier.ts"],
+      },
+      { profile: locklessProfile, useModelAdvisor: false }
+    );
+    assert.equal(prRes.decision.isCriticalDomain, true);
+    assert.equal(prRes.decision.exclusiveResourceLock, false);
+    assert.equal(prRes.decision.argonDesignAudit, false);
+    assert.equal(prRes.decision.reviewWorker.agent, "antigravity");
+    assert.equal(
+      prRes.decision.reviewWorker.model,
+      "gemini-4-carbon-high",
+      `lockless 고위험 ${authorAgent} PR은 gemini-4-carbon-high 반전 감사 필수`
+    );
+    assert.equal(prRes.decision.fallbackReviewWorker?.model, "gemini-4-neon-xhigh");
+  }
+
+  // 3) N1: detectAuthorModelFamily는 모델 ID 문맥의 OpenAI/Codex만 openai로 판별하고 일반 영단어 sol/astra는 오탐하지 않는다.
+  for (const openaiVal of [
+    "codex|gpt-6.2-sol",
+    "gpt-6.3-astra",
+    "Codex (GPT-6.2-Sol)",
+    "openai/gpt-5.4",
+    "o3-mini",
+    "astra-6.2",
+  ]) {
+    assert.equal(detectAuthorModelFamily(openaiVal), "openai", `openai 판별 유지 필수: ${openaiVal}`);
+  }
+  for (const nonOpenaiVal of ["sol", "sol-bot", "Team Sol", "sol/developer", "astra"]) {
+    assert.equal(detectAuthorModelFamily(nonOpenaiVal), "unknown", `일반 영단어 오탐 금지: ${nonOpenaiVal}`);
+  }
+});

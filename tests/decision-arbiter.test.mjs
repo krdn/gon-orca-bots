@@ -71,39 +71,62 @@ test("3. 가역적 + 저위험 chore + 정책 선호 아님 + 패널 불필요�
   assert.equal(res.requiresUserApproval, false);
 });
 
-test("4. 정책 선호·설계 트레이드오프면 RUN_BLIND_PANEL(Gemini 4 Carbon + Claude Opus 5.5 2인 이종 패널)을 배정한다", () => {
+test("4. 정책 선호·설계 트레이드오프면 RUN_BLIND_PANEL(Gemini 4 + 3P Sonnet / 비상 Codex Sol 2인 이종 패널)을 배정한다", () => {
   const res = decideGate(makeGateAnswers());
   assert.equal(res.route, "RUN_BLIND_PANEL");
   assert.equal(res.tier, "TIER_1");
   assert.equal(res.runBlindPanel, true);
   assert.deepEqual(res.panels.panelistA, {
     id: "carbon-4",
+    standardId: "neon-4",
     agent: "antigravity",
     model: "gemini-4-carbon-high",
-    standardModel: "gemini-4-neon-xhigh",
+    standardModel: "gemini-4-neon-high",
     effort: "high",
-    standardEffort: "xhigh",
+    standardEffort: "high",
     cliArgs: ["--model", "gemini-4-carbon-high", "--effort", "high"],
-    standardCliArgs: ["--model", "gemini-4-neon-xhigh"],
+    standardCliArgs: ["--model", "gemini-4-neon-high", "--effort", "high"],
     lens: "아키텍처·정책 일관성·시스템 리스크",
   });
   assert.deepEqual(res.panels.panelistB, {
-    id: "opus-5.5",
-    agent: "claude",
-    model: "claude-opus-5-5",
-    standardModel: "claude-sonnet-5-5",
+    id: "sonnet-5.5",
+    agent: "antigravity",
+    model: "claude-sonnet-5-5-high",
+    standardModel: "claude-sonnet-5-5-high",
     effort: "high",
-    timeoutMs: 600000,
-    cliArgs: ["--model", "claude-opus-5-5", "--effort", "high"],
-    standardCliArgs: ["--model", "claude-sonnet-5-5", "--effort", "high"],
-    fallbackAgent: "antigravity",
-    fallbackModel: "claude-sonnet-5-5-high",
-    fallbackEffort: "high",
-    fallbackCliArgs: ["--model", "claude-sonnet-5-5-high", "--effort", "high"],
+    cliArgs: ["--model", "claude-sonnet-5-5-high", "--effort", "high"],
+    standardCliArgs: ["--model", "claude-sonnet-5-5-high", "--effort", "high"],
     allow3pOpus: false,
     max3pModel: "claude-sonnet-5-5-high",
     quotaBucket: "3p-weekly",
     blockOnSubscriptionError: true,
+    secondaryFallback: {
+      agent: "codex",
+      model: "gpt-6.2-sol",
+      effort: "medium",
+      emergencyOnly: true,
+      maxCodexModel: "gpt-6.2-sol",
+      cliArgs: ["--model", "gpt-6.2-sol", "--effort", "medium"],
+    },
+    tertiaryFallback: {
+      agent: "antigravity",
+      model: "gemini-4-neon-xhigh",
+      standardModel: "gemini-4-hydrogen-high",
+      effort: "xhigh",
+      standardEffort: "high",
+      cliArgs: ["--model", "gemini-4-neon-xhigh"],
+      standardCliArgs: ["--model", "gemini-4-hydrogen-high", "--effort", "high"],
+      sameFamilyFallback: true,
+      requiresTrackAOnFallback: true,
+      requiresOwnerConfirmationOnFallback: true,
+    },
+    fallbackAgent: "codex",
+    fallbackModel: "gpt-6.2-sol",
+    fallbackEffort: "medium",
+    fallbackCliArgs: ["--model", "gpt-6.2-sol", "--effort", "medium"],
+    emergencyOnly: false,
+    maxCodexModel: "gpt-6.2-sol",
+    sameFamilyFallback: false,
     lens: "구현 타당성·보안 경계·엣지 케이스·반대 논거",
   });
   assert.equal("tiebreakerC" in res.panels, false);
@@ -231,15 +254,20 @@ test("12. Track A(advisoryOnly: true)는 Jev 상태에서 플래그를 제외하
   assert.equal(gate.runBlindPanel, true);
   assert.equal(gate.devilAdvocateOnly, true);
   assert.equal(gate.panels.panelistA.id, "carbon-4");
+  assert.equal(gate.panels.panelistA.standardId, "neon-4");
   assert.equal(gate.panels.panelistA.agent, "antigravity");
   assert.equal(gate.panels.panelistA.model, "gemini-4-carbon-high");
-  assert.equal(gate.panels.panelistA.standardModel, "gemini-4-neon-xhigh");
-  assert.equal(gate.panels.panelistB.id, "opus-5.5");
-  assert.equal(gate.panels.panelistB.agent, "claude");
-  assert.equal(gate.panels.panelistB.model, "claude-opus-5-5");
-  assert.equal(gate.panels.panelistB.standardModel, "claude-sonnet-5-5");
-  assert.equal(gate.panels.panelistB.fallbackAgent, "antigravity");
-  assert.equal(gate.panels.panelistB.fallbackModel, "claude-sonnet-5-5-high");
+  assert.equal(gate.panels.panelistA.standardModel, "gemini-4-neon-high");
+  assert.equal(gate.panels.panelistB.id, "sonnet-5.5");
+  assert.equal(gate.panels.panelistB.agent, "antigravity");
+  assert.equal(gate.panels.panelistB.model, "claude-sonnet-5-5-high");
+  assert.equal(gate.panels.panelistB.standardModel, "claude-sonnet-5-5-high");
+  assert.equal(gate.panels.panelistB.fallbackAgent, "codex");
+  assert.equal(gate.panels.panelistB.fallbackModel, "gpt-6.2-sol");
+  assert.equal(gate.panels.panelistB.secondaryFallback.emergencyOnly, true);
+  assert.equal(gate.panels.panelistB.secondaryFallback.maxCodexModel, "gpt-6.2-sol");
+  assert.equal(gate.panels.panelistB.tertiaryFallback.sameFamilyFallback, true);
+  assert.equal(gate.panels.panelistB.tertiaryFallback.requiresOwnerConfirmationOnFallback, true);
   assert.equal(gate.panels.panelistB.allow3pOpus, false);
   assert.equal(gate.panels.panelistB.max3pModel, "claude-sonnet-5-5-high");
   assert.equal(gate.panels.panelistB.blockOnSubscriptionError, true);
@@ -738,36 +766,49 @@ test("17. Track A 조건부 단락(FAST_TRACK_OWNER_APPROVAL_LOCKED): 엄격한 
   }
 });
 
-test("20. [Item #601 회귀 가드] PANEL_PROFILES는 3P Opus를 금지하고 1순위 로컬 Claude CLI·2순위 3P Sonnet 상한 및 Panelist A 품질 경계를 보존한다", () => {
-  // 1) 3P claude-opus-5-5-high 하드코딩 완전 제거
+test("20. [구독·다이어트 계약 정렬] PANEL_PROFILES는 3P Opus·Codex Astra를 금지하고 Panelist A(Neon/Carbon)·Panelist B(1순위 3P Sonnet → 2순위 비상 Codex Sol → 3순위 반전 Gemini 4) 3단계 사다리를 보존한다", () => {
+  // 1) 3P claude-opus-5-5-high 및 고비용 gpt-6.3-astra 하드코딩 완전 제거
+  const serialized = JSON.stringify(PANEL_PROFILES);
   assert.doesNotMatch(
-    JSON.stringify(PANEL_PROFILES),
+    serialized,
     /claude-opus-5-5-high/,
     "PANEL_PROFILES에 3P claude-opus-5-5-high가 포함되면 안 됨"
   );
+  assert.doesNotMatch(
+    serialized,
+    /gpt-6\.3-astra/,
+    "PANEL_PROFILES에 고비용 gpt-6.3-astra가 포함되면 안 됨"
+  );
 
-  // 2) Panelist B: 1순위 로컬 OAuth claude CLI(고위험 claude-opus-5-5 / 일반 claude-sonnet-5-5), 2순위 3P Sonnet 상한 + allow3pOpus: false
-  assert.equal(PANEL_PROFILES.panelistB.agent, "claude");
-  assert.equal(PANEL_PROFILES.panelistB.model, "claude-opus-5-5");
-  assert.equal(PANEL_PROFILES.panelistB.standardModel, "claude-sonnet-5-5");
+  // 2) Panelist B: 1순위 Antigravity 3P Sonnet 5.5 → 2순위 비상 Codex gpt-6.2-sol(medium) → 3순위 동일 가문 반전 Gemini 4
+  assert.equal(PANEL_PROFILES.panelistB.agent, "antigravity");
+  assert.equal(PANEL_PROFILES.panelistB.model, "claude-sonnet-5-5-high");
+  assert.equal(PANEL_PROFILES.panelistB.standardModel, "claude-sonnet-5-5-high");
   assert.equal(PANEL_PROFILES.panelistB.effort, "high");
-  assert.equal(PANEL_PROFILES.panelistB.timeoutMs, 600000);
-  assert.equal(PANEL_PROFILES.panelistB.fallbackAgent, "antigravity");
-  assert.equal(PANEL_PROFILES.panelistB.fallbackModel, "claude-sonnet-5-5-high");
-  assert.equal(PANEL_PROFILES.panelistB.fallbackEffort, "high");
   assert.equal(PANEL_PROFILES.panelistB.allow3pOpus, false);
   assert.equal(PANEL_PROFILES.panelistB.max3pModel, "claude-sonnet-5-5-high");
   assert.equal(PANEL_PROFILES.panelistB.quotaBucket, "3p-weekly");
   assert.equal(PANEL_PROFILES.panelistB.blockOnSubscriptionError, true);
+  assert.equal(PANEL_PROFILES.panelistB.secondaryFallback.agent, "codex");
+  assert.equal(PANEL_PROFILES.panelistB.secondaryFallback.model, "gpt-6.2-sol");
+  assert.equal(PANEL_PROFILES.panelistB.secondaryFallback.effort, "medium");
+  assert.equal(PANEL_PROFILES.panelistB.secondaryFallback.emergencyOnly, true);
+  assert.equal(PANEL_PROFILES.panelistB.secondaryFallback.maxCodexModel, "gpt-6.2-sol");
+  assert.equal(PANEL_PROFILES.panelistB.tertiaryFallback.agent, "antigravity");
+  assert.equal(PANEL_PROFILES.panelistB.tertiaryFallback.model, "gemini-4-neon-xhigh");
+  assert.equal(PANEL_PROFILES.panelistB.tertiaryFallback.standardModel, "gemini-4-hydrogen-high");
+  assert.equal(PANEL_PROFILES.panelistB.tertiaryFallback.sameFamilyFallback, true);
+  assert.equal(PANEL_PROFILES.panelistB.tertiaryFallback.requiresOwnerConfirmationOnFallback, true);
+  assert.equal(PANEL_PROFILES.panelistB.tertiaryFallback.cliArgs.includes("--effort"), false);
 
-  // 3) Panelist A 품질 보호 경계: 고위험 Carbon High, 표준 TIER_1 Neon XHigh 유지 (Hydrogen XHigh 하향 금지) 및 -xhigh cliArgs --effort 생략
+  // 3) Panelist A 다이어트 계약: 고위험 Carbon High, 일반/표준(TIER_1) Neon High(effort: high)
   assert.equal(PANEL_PROFILES.panelistA.agent, "antigravity");
   assert.equal(PANEL_PROFILES.panelistA.model, "gemini-4-carbon-high");
-  assert.equal(PANEL_PROFILES.panelistA.standardModel, "gemini-4-neon-xhigh");
-  assert.equal(PANEL_PROFILES.panelistA.standardEffort, "xhigh");
+  assert.equal(PANEL_PROFILES.panelistA.effort, "high");
+  assert.equal(PANEL_PROFILES.panelistA.standardModel, "gemini-4-neon-high");
+  assert.equal(PANEL_PROFILES.panelistA.standardEffort, "high");
   assert.deepEqual(PANEL_PROFILES.panelistA.cliArgs, ["--model", "gemini-4-carbon-high", "--effort", "high"]);
-  assert.deepEqual(PANEL_PROFILES.panelistA.standardCliArgs, ["--model", "gemini-4-neon-xhigh"]);
-  assert.equal(PANEL_PROFILES.panelistA.standardCliArgs.includes("--effort"), false);
+  assert.deepEqual(PANEL_PROFILES.panelistA.standardCliArgs, ["--model", "gemini-4-neon-high", "--effort", "high"]);
   assert.deepEqual(
     buildPanelModelCliArgs({ agent: "antigravity", model: "gemini-4-hydrogen-xhigh", effort: "xhigh" }),
     ["--model", "gemini-4-hydrogen-xhigh"]

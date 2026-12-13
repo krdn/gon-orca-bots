@@ -1064,3 +1064,83 @@ test("mai-8. [신규 회귀] 기본 정책(claude: disabled, codex: emergency_on
     await rm(tmp, { recursive: true, force: true });
   }
 });
+
+test("mai-9. [PR #30 R1 M1 회귀] exclusiveLockKey: null 프로파일의 security_infra_db 고위험 PR은 applyModelAdvisorReviewOverlay에서 quality_first·고위험 폴백을 유지하고 Claude/Codex 작성물은 gemini-4-carbon-high로 반전한다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "mai-t9-"));
+  try {
+    const { home, runner } = setupAdvisorHomeAndRunner(tmp);
+    await collectOAuthProfile({ home, asOf: AS_OF, skipBenchmarks: true, runner });
+
+    const locklessProfile = {
+      project: "lockless-minimal",
+      criticalDomainKey: "security_infra_db",
+      exclusiveLockKey: null,
+      bots: {
+        orchestrator: "bot:dev-orchestrator",
+        core: "bot:dev-core",
+        ui: "bot:dev-ui",
+        reviewer: "bot:dev-reviewer",
+        ops: "bot:dev-core",
+      },
+      pathRules: {
+        critical: [/^security\//i, /^migrations\//i],
+        ui: [/^web\//i],
+        docsOnly: [/^docs\//i],
+      },
+    };
+
+    // 1) Gemini 작성 lockless security_infra_db PR (argonDesignAudit: false)
+    //    -> applyModelAdvisorReviewOverlay가 riskMode === "quality_first"와 고위험 폴백(gemini-4-neon-xhigh)을 유지한다.
+    const gemCriticalPr = runTriage(
+      {
+        event: "pr_opened",
+        project: "lockless-minimal",
+        authorAgent: "antigravity|gemini-4-carbon-high",
+        files: ["security/auth-policy.ts"],
+      },
+      {
+        profile: locklessProfile,
+        advisorHome: home,
+        advisorOffline: true,
+        advisorAsOf: AS_OF,
+      }
+    );
+    assert.equal(gemCriticalPr.decision.isCriticalDomain, true);
+    assert.equal(gemCriticalPr.decision.exclusiveResourceLock, false);
+    assert.equal(gemCriticalPr.decision.argonDesignAudit, false);
+    assert.equal(gemCriticalPr.decision.reviewAdvisor.source, "profile");
+    assert.equal(gemCriticalPr.decision.reviewAdvisor.benchmarkSource?.riskMode, "quality_first");
+    assert.equal(gemCriticalPr.decision.reviewWorker.model, "claude-sonnet-5-5-high");
+    assert.equal(gemCriticalPr.decision.fallbackReviewWorker?.model, "gemini-4-neon-xhigh");
+
+    // 2) Claude / Codex 작성 lockless security_infra_db PR (argonDesignAudit: false)
+    //    -> applyAuthorAgentCrossReview & applyModelAdvisorReviewOverlay 모두 gemini-4-carbon-high 고위험 반전 감사 유지
+    for (const authorAgent of ["claude|claude-sonnet-5-5", "codex|gpt-6.2-sol"]) {
+      const crossRes = runTriage(
+        {
+          event: "pr_opened",
+          project: "lockless-minimal",
+          authorAgent,
+          files: ["security/auth-policy.ts"],
+        },
+        {
+          profile: locklessProfile,
+          advisorHome: home,
+          advisorOffline: true,
+          advisorAsOf: AS_OF,
+        }
+      );
+      assert.equal(crossRes.decision.isCriticalDomain, true);
+      assert.equal(crossRes.decision.exclusiveResourceLock, false);
+      assert.equal(crossRes.decision.argonDesignAudit, false);
+      assert.equal(crossRes.decision.reviewAdvisor.benchmarkSource?.riskMode, "quality_first");
+      assert.equal(
+        crossRes.decision.reviewWorker.model,
+        "gemini-4-carbon-high",
+        `lockless 고위험 ${authorAgent} PR은 gemini-4-carbon-high 반전 감사 필수`
+      );
+    }
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});

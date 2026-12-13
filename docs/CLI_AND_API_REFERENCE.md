@@ -204,12 +204,12 @@ node ./src/decision-gate.mjs \
 | `RUN_ADVISORY_PANEL_LOCKED` | `TIER_2` | `Track A` 사전 심사 — `TIER_2` 잠금을 유지한 채 Gemini 4 Carbon + Claude Opus 5.5 블라인드 패널 소집 |
 | `NEED_FACT_CHECK` | `TIER_1` | 핵심 객관 사실 누락(`>= 0.70`) — 추측 결정 중단, 호출 봇에 사실 확인 항목 반환 |
 | `FAST_PATH_SINGLE` | `TIER_0` | 가역적·저위험 단순 결정 — 2인 패널 생략, `tier0_auto`/`delegated` 모드에서 즉시 경량 처리 |
-| `RUN_BLIND_PANEL` | `TIER_0` / `TIER_1` | 정책 선호·설계 트레이드오프 — Gemini 4 Carbon(일반 `TIER_1` Neon XHigh) × Claude Opus 5.5(폴백 Sonnet 5.5) 블라인드 2인 패널 기동 |
+| `RUN_BLIND_PANEL` | `TIER_0` / `TIER_1` | 정책 선호·설계 트레이드오프 — Gemini 4 (일반 `TIER_1` `gemini-4-neon-high` · 고위험 `gemini-4-carbon-high`) × 1순위 Antigravity 3P `claude-sonnet-5-5-high` (2순위 비상 `codex` `gpt-6.2-sol`, 3순위 서브모델 반전 `Gemini 4`) 블라인드 2인 패널 기동 |
 | `ERROR_FALLBACK_MANUAL` | `TIER_2` | 시크릿 필드 감지, `advisoryOnly` PR 식별자 누락, 또는 Jev 호출 오류 — Fail-Closed로 소유자 수동 판단 전환 |
 
 ### 2.3 출력 JSON 예시 및 `PANEL_PROFILES` 기본 스펙
 
-`RUN_BLIND_PANEL` 또는 `RUN_ADVISORY_PANEL_LOCKED` 반환 시 `gate.panels`에는 코드 상수 `PANEL_PROFILES`가 그대로 포함됩니다(`Panelist C` 폐지, 2인 이종 가문 블라인드 대결 · Panelist B 1순위 로컬 OAuth `claude` CLI / 2순위 정상 쿼터 소진 시 Antigravity 3P 상한 `claude-sonnet-5-5-high`, `allow3pOpus: false`):
+`RUN_BLIND_PANEL` 또는 `RUN_ADVISORY_PANEL_LOCKED` 반환 시 `gate.panels`에는 코드 상수 `PANEL_PROFILES`가 그대로 포함됩니다(`Panelist C` 폐지, 2인 이종 가문 블라인드 대결 · Panelist A 고위험 `gemini-4-carbon-high` / 일반 `gemini-4-neon-high` · Panelist B 1순위 Antigravity 3P 상한 `claude-sonnet-5-5-high` → 2순위 비상 `codex` `gpt-6.2-sol`(`effort: "medium"`, `emergencyOnly: true`) → 3순위 동일 가문 서브모델 반전 `Gemini 4`, `allow3pOpus: false`):
 
 ```json
 {
@@ -225,32 +225,55 @@ node ./src/decision-gate.mjs \
     "panels": {
       "panelistA": {
         "id": "carbon-4",
+        "standardId": "neon-4",
         "agent": "antigravity",
         "model": "gemini-4-carbon-high",
-        "standardModel": "gemini-4-neon-xhigh",
+        "standardModel": "gemini-4-neon-high",
         "effort": "high",
-        "standardEffort": "xhigh",
+        "standardEffort": "high",
         "cliArgs": ["--model", "gemini-4-carbon-high", "--effort", "high"],
-        "standardCliArgs": ["--model", "gemini-4-neon-xhigh"],
+        "standardCliArgs": ["--model", "gemini-4-neon-high", "--effort", "high"],
         "lens": "아키텍처·정책 일관성·시스템 리스크"
       },
       "panelistB": {
-        "id": "opus-5.5",
-        "agent": "claude",
-        "model": "claude-opus-5-5",
-        "standardModel": "claude-sonnet-5-5",
+        "id": "sonnet-5.5",
+        "agent": "antigravity",
+        "model": "claude-sonnet-5-5-high",
+        "standardModel": "claude-sonnet-5-5-high",
         "effort": "high",
-        "timeoutMs": 600000,
-        "cliArgs": ["--model", "claude-opus-5-5", "--effort", "high"],
-        "standardCliArgs": ["--model", "claude-sonnet-5-5", "--effort", "high"],
-        "fallbackAgent": "antigravity",
-        "fallbackModel": "claude-sonnet-5-5-high",
-        "fallbackEffort": "high",
-        "fallbackCliArgs": ["--model", "claude-sonnet-5-5-high", "--effort", "high"],
+        "cliArgs": ["--model", "claude-sonnet-5-5-high", "--effort", "high"],
+        "standardCliArgs": ["--model", "claude-sonnet-5-5-high", "--effort", "high"],
         "allow3pOpus": false,
         "max3pModel": "claude-sonnet-5-5-high",
         "quotaBucket": "3p-weekly",
         "blockOnSubscriptionError": true,
+        "secondaryFallback": {
+          "agent": "codex",
+          "model": "gpt-6.2-sol",
+          "effort": "medium",
+          "emergencyOnly": true,
+          "maxCodexModel": "gpt-6.2-sol",
+          "cliArgs": ["--model", "gpt-6.2-sol", "--effort", "medium"]
+        },
+        "tertiaryFallback": {
+          "agent": "antigravity",
+          "model": "gemini-4-neon-xhigh",
+          "standardModel": "gemini-4-hydrogen-high",
+          "effort": "xhigh",
+          "standardEffort": "high",
+          "cliArgs": ["--model", "gemini-4-neon-xhigh"],
+          "standardCliArgs": ["--model", "gemini-4-hydrogen-high", "--effort", "high"],
+          "sameFamilyFallback": true,
+          "requiresTrackAOnFallback": true,
+          "requiresOwnerConfirmationOnFallback": true
+        },
+        "fallbackAgent": "codex",
+        "fallbackModel": "gpt-6.2-sol",
+        "fallbackEffort": "medium",
+        "fallbackCliArgs": ["--model", "gpt-6.2-sol", "--effort", "medium"],
+        "emergencyOnly": false,
+        "maxCodexModel": "gpt-6.2-sol",
+        "sameFamilyFallback": false,
         "lens": "구현 타당성·보안 경계·엣지 케이스·반대 논거"
       }
     }
@@ -262,7 +285,7 @@ node ./src/decision-gate.mjs \
 
 ## 3. `arbiter-eval.mjs` — 의사결정 위원회 Stage 3 합의 판정기
 
-Stage 2의 두 블라인드 패널(`panelA`: `carbon-4` / `neon-4`, `panelB`: `opus-5.5` / `sonnet-5.5`; 과거 `argon-4`·`astra-6.2` 레거시 원장 하위 호환)이 독립 제출한 JSON을 합산하여 최종 판정(`verdict`)을 내리고, `--append-log` 지정 시 정규화 메타데이터(`caseId`, `project`, `advisoryOnly`, `prNumber`, `headSha`, `patchId`, `prs[]` 등)와 함께 월별 감사 로그(`YYYY-MM.jsonl`)를 자동 기록합니다.
+Stage 2의 두 블라인드 패널(`panelA`: `carbon-4` / `neon-4`, `panelB`: `sonnet-5.5` / 비상 `codex` · 재가입 시 `opus-5.5`; 과거 `argon-4`·`astra-6.2` 레거시 원장 하위 호환)이 독립 제출한 JSON을 합산하여 최종 판정(`verdict`)을 내리고, `--append-log` 지정 시 정규화 메타데이터(`caseId`, `project`, `advisoryOnly`, `prNumber`, `headSha`, `patchId`, `prs[]` 등)와 함께 월별 감사 로그(`YYYY-MM.jsonl`)를 자동 기록합니다.
 
 ### 3.1 CLI 사용법 및 입력 JSON 포맷
 

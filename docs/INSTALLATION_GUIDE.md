@@ -141,7 +141,7 @@ npm --prefix ~/orca/projects/gon-orca-bots run doctor:with-tts
    orca bot create --offer --name "dev-orchestrator" --purpose "전 프로젝트(gon-stock03 개발 포함) 총괄 트리아지·세션 격리·PR 감시 오케스트레이터"
    orca bot create --offer --name "dev-core"         --purpose "전 프로젝트 공용 백엔드(TS/Rust/Docker·KIS/원장)·설계 문서·주간 구조 점검·CI 복구 구현 봇"
    orca bot create --offer --name "dev-ui"           --purpose "전 프로젝트 공용 프론트엔드(React/Next/Vite)·접근성·브라우저 E2E 검증 봇"
-   orca bot create --offer --name "dev-reviewer"     --purpose "전 프로젝트 공용 PR·보안 이종 가문(로컬 Claude CLI 우선 · 쿼터 소진 시 Gemini 폴백) 독립 교차 감사 봇"
+   orca bot create --offer --name "dev-reviewer"     --purpose "전 프로젝트 공용 PR·보안 3단계 이종 가문(1순위 Antigravity 3P Sonnet 5.5 → 2순위 비상 Codex gpt-6.2-sol → 3순위 반전 Gemini 4) 독립 교차 감사 봇"
    orca bot create --offer --name "decision-arbiter" --purpose "네임스페이스 원장 기반 고위험 의사결정 2인 블라인드 심사 위원회 봇"
    orca bot create --offer --name "orca-optimizer"   --purpose "멀티프로젝트 스칼라 정량 채점·격리 RSI 등반·주간 토큰/위생 감사 봇"
    ```
@@ -166,8 +166,8 @@ npm --prefix ~/orca/projects/gon-orca-bots run doctor:with-tts
    | `dev-orchestrator` | `Antigravity` | **`Gemini 4 Neon (XHigh)`** | 프로젝트 자동 식별 트리아지, `[<slug>]` 세션 격리 조율 |
    | `dev-core` | `Antigravity` | **`Gemini 4 Neon (High)`** | 백엔드·Rust·Docker·문서 구현, 오프라인 검증 |
    | `dev-ui` | `Antigravity` | **`Gemini 4 Neon (High)`** | 프론트엔드 구현 및 동적 포트 브라우저 E2E 실측 |
-   | `dev-reviewer` | `Antigravity` *(감사 워커: 로컬 `claude` 우선)* | **`Gemini 4 Hydrogen (High)`** | 초동 분기 후 로컬 Claude CLI(`Sonnet/Opus 5.5`) 우선 감사 · 쿼터 소진 시 Gemini 폴백(동일 가문 폴백 표기 + Track A 가드) |
-   | `decision-arbiter` | `Antigravity` | **`Gemini 4 Hydrogen (High)`** | `Gemini 4` × `Claude 5.5` 2인 블라인드 위원회 진행 |
+   | `dev-reviewer` | `Antigravity` *(감사 워커: ① 3P `Sonnet 5.5` → ② `codex` `gpt-6.2-sol` → ③ 반전 `Gemini 4`)* | **`Gemini 4 Hydrogen (High)`** | 초동 분기 후 ① Antigravity 3P `claude-sonnet-5-5-high` → ② 3P 소진 시 비상 `codex` `gpt-6.2-sol(medium)` → ③ 모두 소진 시 서브모델 반전 `Gemini 4`(동일 가문 표기 + Track A 가드) |
+   | `decision-arbiter` | `Antigravity` | **`Gemini 4 Hydrogen (High)`** | `Gemini 4 (Neon/Carbon)` × ① 3P `Claude Sonnet 5.5` / ② 비상 `Codex GPT-6.2-Sol` 2인 블라인드 위원회 진행 |
    | `orca-optimizer` | `Antigravity` | **`Gemini 4 Hydrogen (High)`** | 스칼라 채점, Compose 검사, 격리 RSI, 주간 위생 감사 |
    | `생성봇` | `Antigravity` | **`Gemini 4 Neon (XHigh)`** | 신규 봇 설계·생성 카드 발행 및 자동화 허용목록 관리 |
 
@@ -182,7 +182,7 @@ npm --prefix ~/orca/projects/gon-orca-bots run doctor:with-tts
      --name "범용 프로젝트 PR 오픈 감지" \
      --on "github.pr_opened in=github:<설치ID>:<저장소ID>" \
      --agent antigravity --model gemini-4-hydrogen-high \
-     --prompt "열린 PR의 저장소(<owner/repo>), Author-Agent, 변경 파일을 확인해 동일 PR+head SHA 중복이면 NO_REPLY로 종료하고, 작성 가문 반대 모델(Gemini 작성->로컬 Claude Code CLI --agent claude 일반 claude-sonnet-5-5 / 고위험 claude-opus-5-5 --effort high 우선 · Claude 쿼터 소진 시 antigravity Gemini 폴백(동일 가문 폴백 감사 표기 및 Track A 가드 유지), Claude 작성->Gemini 4 Carbon/Neon XHigh 반전)로 읽기 전용 교차 감사(원격 CI 미구축 저장소는 격리 오프라인 검증 1회 포함) 후 총괄 Item에 보고하라."
+     --prompt "열린 PR의 저장소(<owner/repo>), Author-Agent, 변경 파일을 확인해 동일 PR+head SHA 중복이면 NO_REPLY로 종료하고, 작성 가문 반대 모델(Gemini 작성->1순위 Antigravity 3P --agent antigravity --model claude-sonnet-5-5-high --effort high [고위험 포함 3P Opus 금지] -> 2순위 3P 정상 소진 시 비상 --agent codex --model gpt-6.2-sol --effort medium [gpt-6.3-astra 금지] -> 3순위 모두 소진 시 서브모델 반전 Gemini 4 [동일 가문 폴백 감사 표기 및 Track A·소유자 확인 가드 유지], Claude/Codex 작성->일반 gemini-4-neon-high / 고위험 gemini-4-carbon-high --effort high 반전)로 읽기 전용 교차 감사(원격 CI 미구축 저장소는 격리 오프라인 검증 1회 포함) 후 총괄 Item에 보고하라."
 
    # 2) 범용 CI 실패 초동 감시 -> dev-core
    orca automations create --bot dev-core \
