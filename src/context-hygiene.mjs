@@ -112,9 +112,9 @@ export const DEFAULT_POLICY = Object.freeze({
     }),
     P2: Object.freeze({
       sonnet:
-        "**로컬 Claude Code CLI `--agent claude --model claude-sonnet-5-5 --effort high`** 워커로 교차 감사한다. Claude 쿼터 소진이 확인된 경우에만 작성 서브모델을 반전해 `--agent antigravity --model gemini-4-carbon-high --effort high`로 폴백하며, 작성자가 Gemini 계열인 경우 판정문에 **동일 가문 폴백 감사**임을 명시하고 Track A / 소유자 확인 가드를 유지한다.",
+        "1순위 Antigravity 3P `--agent antigravity --model claude-sonnet-5-5-high --effort high` 워커로 교차 감사한다(3P Opus 금지). 3P 소진 시 2순위 비상 이종 가문 `--agent codex --model gpt-6.2-sol --effort medium`(`gpt-6.3-astra` 금지), 3P·Codex 모두 소진 시에만 3순위 작성 서브모델을 반전해 `--agent antigravity --model gemini-4-hydrogen-high --effort high`로 폴백하며, 작성자가 Gemini 계열인 경우 판정문에 **동일 가문 폴백 감사**임을 명시하고 Track A / 소유자 확인 가드를 유지한다.",
       opus:
-        "**로컬 Claude Code CLI `--agent claude --model claude-opus-5-5 --effort high`** 워커로 적대적 심층 감사를 수행한다. Claude 쿼터 소진이 확인된 경우에만 작성 서브모델을 반전해 `--agent antigravity --model gemini-4-neon-xhigh --effort xhigh`(작성자가 `Neon`인 대형 설계 PR은 `gemini-4-carbon-high --effort high`)로 폴백하며, 작성자가 Gemini 계열인 경우 판정문에 **동일 가문 폴백 감사**임을 명시하고 Track A / 소유자 확인 가드를 유지한다.",
+        "1순위 Antigravity 3P `--agent antigravity --model claude-sonnet-5-5-high --effort high` 워커로 적대적 심층 감사를 수행한다(고위험 포함 3P Opus 금지). 3P 소진 시 2순위 비상 이종 가문 `--agent codex --model gpt-6.2-sol --effort medium`(`gpt-6.3-astra` 금지), 3P·Codex 모두 소진 시에만 3순위 작성 서브모델을 반전해 `--agent antigravity --model gemini-4-neon-xhigh`(작성자가 `Neon`인 고위험 PR은 `gemini-4-carbon-high --effort high`)로 폴백하며, 작성자가 Gemini 계열인 경우 판정문에 **동일 가문 폴백 감사**임을 명시하고 Track A / 소유자 확인 가드를 유지한다.",
     }),
     P3: Object.freeze({
       dev_orchestrator_memory:
@@ -1477,6 +1477,24 @@ function stripJsCommentsPreserveLines(src) {
   let out = "";
   let i = 0;
   let quote = null;
+  let lastSigChar = "";
+  let lastSigWord = "";
+  const REGEX_PRE_WORDS = new Set([
+    "return",
+    "throw",
+    "case",
+    "in",
+    "of",
+    "typeof",
+    "void",
+    "delete",
+    "new",
+    "yield",
+    "await",
+    "else",
+    "do",
+  ]);
+  const REGEX_PRE_CHARS = new Set(["", "(", "=", ",", ":", ";", "[", "!", "&", "|", "?", "{", "}", "~", "+", "-", "*", "%", "^", "<", ">"]);
   while (i < src.length) {
     const ch = src[i];
     const next = src[i + 1];
@@ -1487,7 +1505,11 @@ function stripJsCommentsPreserveLines(src) {
         i += 2;
         continue;
       }
-      if (ch === quote) quote = null;
+      if (ch === quote) {
+        quote = null;
+        lastSigChar = ch;
+        lastSigWord = "";
+      }
       i += 1;
       continue;
     }
@@ -1517,7 +1539,53 @@ function stripJsCommentsPreserveLines(src) {
       }
       continue;
     }
+    // JS 정규식 리터럴(`/.../` 및 `[...]` 문자 클래스) 내부의 따옴표·백틱이 문자열 상태를 오염시키지 않도록 건너뛴다.
+    if (
+      ch === "/" &&
+      (REGEX_PRE_CHARS.has(lastSigChar) || REGEX_PRE_WORDS.has(lastSigWord))
+    ) {
+      let j = i + 1;
+      let inClass = false;
+      let closed = false;
+      while (j < src.length && src[j] !== "\n") {
+        const rc = src[j];
+        if (rc === "\\" && j + 1 < src.length && src[j + 1] !== "\n") {
+          j += 2;
+          continue;
+        }
+        if (rc === "[") inClass = true;
+        else if (rc === "]" && inClass) inClass = false;
+        else if (rc === "/" && !inClass) {
+          closed = true;
+          j += 1;
+          break;
+        }
+        j += 1;
+      }
+      if (closed) {
+        out += src.slice(i, j);
+        i = j;
+        lastSigChar = "/";
+        lastSigWord = "";
+        continue;
+      }
+    }
     out += ch;
+    if (/[A-Za-z0-9_$]/.test(ch)) {
+      let wEnd = i + 1;
+      while (wEnd < src.length && /[A-Za-z0-9_$]/.test(src[wEnd])) {
+        out += src[wEnd];
+        wEnd += 1;
+      }
+      lastSigWord = src.slice(i, wEnd);
+      lastSigChar = src[wEnd - 1];
+      i = wEnd;
+      continue;
+    }
+    if (!/\s/.test(ch)) {
+      lastSigChar = ch;
+      lastSigWord = "";
+    }
     i += 1;
   }
   return out;
@@ -2063,12 +2131,23 @@ function parseReviewWorkerRhsStatic(rhsText, fullText, rhsStartOffset, selfIdent
         unresolved = true;
         return;
       }
+      if (
+        parsed.props.requiresTrackAOnFallback !== undefined &&
+        parsed.props.requiresTrackAOnFallback.kind !== "boolean"
+      ) {
+        unresolved = true;
+        return;
+      }
       workers.push({
         agent: String(parsed.props.agent.value),
         model: String(parsed.props.model.value),
         sameFamilyFallback:
           parsed.props.sameFamilyFallback?.kind === "boolean"
             ? Boolean(parsed.props.sameFamilyFallback.value)
+            : null,
+        requiresTrackAOnFallback:
+          parsed.props.requiresTrackAOnFallback?.kind === "boolean"
+            ? Boolean(parsed.props.requiresTrackAOnFallback.value)
             : null,
         line: offsetToLine(fullText, absStart),
         branchGuards: [...branchGuards],
@@ -6751,15 +6830,39 @@ export function scanDocuments(input) {
           status: analysis.reviewWorkersUnresolved ? "unavailable" : "ok",
           reason: analysis.reviewWorkersUnresolved ? "STATIC_UNRESOLVED_VALUE" : null,
         });
+        // 1순위 reviewWorker 정상 기준:
+        // - Antigravity 3P `claude-sonnet-5-5-high` (`sameFamilyFallback !== true`, 3P Opus 금지)
+        // - 또는 명시적 Claude primary와 쌍을 이루는 반전 감사 `antigravity` Gemini (`pairedWithExplicitClaudePrimary === true`)
+        // 드리프트 탐지:
+        // - 3P `claude-opus-5-5-high` 자동 배정 (`THREE_P_OPUS_FORBIDDEN`)
+        // - 미가입 로컬 `--agent claude` 1순위 하드코딩 (`UNSUBSCRIBED_LOCAL_CLAUDE_PRIMARY`)
+        // - 고비용 `codex` `gpt-6.3-astra` 자동 배정 (`CODEX_ASTRA_FORBIDDEN`)
+        // - 1순위 동일 가문 Gemini 폴백 배정 (`PRIMARY_REVIEWER_USES_ANTIGRAVITY_FALLBACK`)
         for (const rw of analysis.reviewWorkers) {
-          const isAntigravityClaude = /claude/i.test(rw.model) && rw.agent === "antigravity";
-          const isFallbackAsPrimary =
+          const isValid3pSonnet =
             rw.agent === "antigravity" &&
-            !isAntigravityClaude &&
-            (rw.sameFamilyFallback === true || !rw.pairedWithExplicitClaudePrimary);
-          if (isAntigravityClaude || isFallbackAsPrimary) {
+            /^claude-sonnet-5-5-high$/i.test(rw.model) &&
+            rw.sameFamilyFallback !== true;
+          const isValidPairedReverseGemini =
+            rw.agent === "antigravity" &&
+            !/claude/i.test(rw.model) &&
+            rw.sameFamilyFallback !== true &&
+            Boolean(rw.pairedWithExplicitClaudePrimary);
+          if (!isValid3pSonnet && !isValidPairedReverseGemini) {
+            let messageKey = "PRIMARY_REVIEWER_USES_ANTIGRAVITY_FALLBACK";
+            if (rw.agent === "antigravity" && /claude/i.test(rw.model) && /opus/i.test(rw.model)) {
+              messageKey = "THREE_P_OPUS_FORBIDDEN";
+            } else if (rw.agent === "claude") {
+              messageKey = "UNSUBSCRIBED_LOCAL_CLAUDE_PRIMARY";
+            } else if (rw.agent === "codex" && /astra/i.test(rw.model)) {
+              messageKey = "CODEX_ASTRA_FORBIDDEN";
+            } else if (rw.agent === "antigravity" && /claude/i.test(rw.model)) {
+              messageKey = "THREE_P_OPUS_FORBIDDEN";
+            }
             const lineText = lines[rw.line - 1] ?? "";
-            const normText = normalizeForCompare(lineText);
+            const normText = normalizeForCompare(
+              `primary:${rw.agent}:${rw.model}:${String(rw.sameFamilyFallback)}:${lineText}`
+            );
             findings.push({
               fingerprint: nextFingerprint(findingFpCounter, "CH002", doc.path, normText),
               ruleId: "CH002",
@@ -6775,20 +6878,25 @@ export function scanDocuments(input) {
               },
               evidence: [{ path: doc.path, line: rw.line, sha256: doc.fileSha256 }],
               guards: [],
-              messageKey: isAntigravityClaude
-                ? "CLAUDE_REVIEWER_USES_ANTIGRAVITY"
-                : "PRIMARY_REVIEWER_USES_ANTIGRAVITY_FALLBACK",
+              messageKey,
               proposalKey: null,
             });
           }
         }
-        // secondaryReviewWorker는 Antigravity 3P 동일 Claude 모델(agent === "antigravity", model /^claude-(opus|sonnet)-5-5-high$/i, sameFamilyFallback !== true) 필수
+        // 2순위 secondaryReviewWorker 정상 기준:
+        // - 비상 이종 가문 `codex` `gpt-6.2-sol` (`sameFamilyFallback !== true`, 고비용 `gpt-6.3-astra` 금지)
         for (const sw of analysis.secondaryReviewWorkers) {
           const isValidSecondary =
-            sw.agent === "antigravity" &&
-            /^claude-(opus|sonnet)-5-5-high$/i.test(sw.model) &&
+            sw.agent === "codex" &&
+            /^gpt-6\.2-sol$/i.test(sw.model) &&
             sw.sameFamilyFallback !== true;
           if (!isValidSecondary) {
+            let messageKey = "SECONDARY_REVIEWER_NOT_CODEX_SOL";
+            if (sw.agent === "codex" && /astra/i.test(sw.model)) {
+              messageKey = "CODEX_ASTRA_FORBIDDEN";
+            } else if (sw.agent === "antigravity" && /claude/i.test(sw.model) && /opus/i.test(sw.model)) {
+              messageKey = "THREE_P_OPUS_FORBIDDEN";
+            }
             const lineText = lines[sw.line - 1] ?? "";
             const normText = normalizeForCompare(
               `secondary:${sw.agent}:${sw.model}:${String(sw.sameFamilyFallback)}:${lineText}`
@@ -6808,20 +6916,22 @@ export function scanDocuments(input) {
               },
               evidence: [{ path: doc.path, line: sw.line, sha256: doc.fileSha256 }],
               guards: [],
-              messageKey: "SECONDARY_REVIEWER_NOT_ANTIGRAVITY_CLAUDE",
+              messageKey,
               proposalKey: null,
             });
           }
         }
-        // fallbackReviewWorker는 소유자 확정 Gemini 폴백(agent === "antigravity", model /^gemini-/i, sameFamilyFallback === true)
-        // 및 primaryWorker와의 서브모델 반전(동일 모델/서브모델 폴백 금지) 필수
+        // 3순위 fallbackReviewWorker 정상 기준:
+        // - 동일 가문 서브모델 반전 Gemini 폴백(`agent === "antigravity"`, `model /^gemini-/i`, `sameFamilyFallback === true`, `requiresTrackAOnFallback !== false`)
+        // - 및 `primaryWorker`와의 서브모델 반전(동일 모델/서브모델 폴백 금지) 필수
         for (const fb of analysis.fallbackReviewWorkers) {
           const isGeminiFallback = fb.agent === "antigravity" && /^gemini-/i.test(fb.model);
           const hasSameFamilyFlag = fb.sameFamilyFallback === true;
-          if (!isGeminiFallback || !hasSameFamilyFlag) {
+          const missingTrackAGuard = fb.requiresTrackAOnFallback === false;
+          if (!isGeminiFallback || !hasSameFamilyFlag || missingTrackAGuard) {
             const lineText = lines[fb.line - 1] ?? "";
             const normText = normalizeForCompare(
-              `fallback:${fb.agent}:${fb.model}:${String(fb.sameFamilyFallback)}:${lineText}`
+              `fallback:${fb.agent}:${fb.model}:${String(fb.sameFamilyFallback)}:${String(fb.requiresTrackAOnFallback)}:${lineText}`
             );
             findings.push({
               fingerprint: nextFingerprint(findingFpCounter, "CH002", doc.path, normText),
@@ -6840,7 +6950,9 @@ export function scanDocuments(input) {
               guards: [],
               messageKey: !isGeminiFallback
                 ? "FALLBACK_REVIEWER_NOT_GEMINI"
-                : "FALLBACK_REVIEWER_MISSING_SAME_FAMILY_FLAG",
+                : !hasSameFamilyFlag
+                  ? "FALLBACK_REVIEWER_MISSING_SAME_FAMILY_FLAG"
+                  : "FALLBACK_REVIEWER_MISSING_TRACK_A_GUARD",
               proposalKey: null,
             });
           }
@@ -7447,45 +7559,73 @@ export function scanDocuments(input) {
         continue;
       }
 
-      // --- CH002 (SOUL): dev-reviewer/SOUL.md의 감사 단위가 로컬 Claude CLI 대신 antigravity를 기본 실행기로 지정하거나 비-폴백 혼선 (조건부 Gemini/Antigravity 폴백은 정상 인정) ---
-      if (
-        doc.layer === "soul" &&
-        (doc.botName === "dev-reviewer" || doc.botDirName === "dev-reviewer") &&
-        !isG4 &&
-        !isG5
-      ) {
-        const hasLocalClaudeCliRef = /--agent\s+claude\b/i.test(normBounded);
-        const hasClaudeAuditRef =
-          /claude(?:-|\s+)(?:sonnet|opus)/i.test(normBounded) || hasLocalClaudeCliRef;
-        const CH002_LOCAL_NEG_RE =
-          /(?:쓰지\s*않|사용하지\s*않|실행하지\s*않|사용\s*중단|중단(?:하|하고|하며|함|됨)|폐지|폐기|금지|말고|제외|안\s*쓰|미사용|비활성|잦(?:으므로|아서|아|기\s*때문)|부족하(?:므로|여|기\s*때문)|불안정하(?:므로|여)|느리(?:므로|기\s*때문)|대신|never|do\s+not|don['’]t|stop\s+using|deprecated)/i;
+      // --- CH002 (SOUL/템플릿): dev-reviewer SOUL이 새 3단계 구독 사다리(1순위 3P Sonnet → 2순위 Codex gpt-6.2-sol → 3순위 반전 Gemini 4)에서 이탈한 드리프트 탐지 ---
+      // 탐지 대상:
+      // 1) 3P `claude-opus-5-5-high` 활성 배정/자동 폴백 (`THREE_P_OPUS_FORBIDDEN`)
+      // 2) 고비용 `codex` `gpt-6.3-astra` 활성 배정/자동 폴백 (`CODEX_ASTRA_FORBIDDEN`)
+      // 3) 미가입 로컬 `--agent claude` 기본 1순위 하드코딩 (`UNSUBSCRIBED_LOCAL_CLAUDE_PRIMARY`)
+      // 4) Gemini 작성 코드 PR에 동일 가문 `gemini-*`를 1순위로 배정 (`PRIMARY_REVIEWER_USES_ANTIGRAVITY_FALLBACK`)
+      const isDevReviewerDoc =
+        (doc.layer === "soul" && (doc.botName === "dev-reviewer" || doc.botDirName === "dev-reviewer")) ||
+        (doc.layer === "template" && doc.templateName === "dev-reviewer.SOUL.md");
+      if (isDevReviewerDoc && !isG4 && !isG5) {
+        const CH002_PROHIBIT_RE =
+          /(?:금지|불가|차단|제외|제거|안\s*쓰|쓰지\s*않|사용하지\s*않|실행하지\s*않|사용\s*중단|중단(?:하|하고|하며|함|됨)|폐지|폐기|미사용|비활성|미가입|forbid|prohibit|never|do\s+not|don['’]t|stop\s+using|deprecated)/i;
+        const CH002_REENABLE_COND_RE =
+          /(?:재가입|claude\s*:\s*enabled|model-advisor[^.\n;]{0,40}(?:추천|활성)|활성화(?:된|한)\s*경우(?:에만|만)?|enabled\s*로\s*(?:전환|활성|재가입))/i;
 
-        // `antigravity`와 Claude 모델/감사가 같은 실행 지정에 결합된 절이 있는지 확인
-        // (`구현은 antigravity로, 감사는 로컬 --agent claude로 한다`처럼 역할 분리 절은 오탐 제외)
-        const hasAntigravityClaude = normClauses.some((clObj) => {
+        /**
+         * 문장 내 특정 매칭 구간이 금지·부정·제외 스코프에 속하는지 판정한다.
+         * @param {string} clauseText
+         * @param {number} matchStart
+         * @param {number} matchEnd
+         */
+        const isMatchProhibited = (clauseText, matchStart, matchEnd) => {
+          const left = clauseText.slice(Math.max(0, matchStart - 40), matchStart);
+          const right = clauseText.slice(matchEnd, Math.min(clauseText.length, matchEnd + 44));
+          const localRight = right.split(/[.;!?。\n,()（）]|→|->|=>|하고\s|하며\s|하되\s/)[0];
+          const localLeft = left.split(/[.;!?。\n,()（）]|→|->|=>|하고\s|하며\s|하되\s/).pop() ?? left;
+          return CH002_PROHIBIT_RE.test(localRight) || CH002_PROHIBIT_RE.test(localLeft);
+        };
+
+        // 1) 3P `claude-opus-5-5-high` 활성 사용 탐지 (금지 문맥 제외)
+        const hasActive3pOpus = normClauses.some((clObj) => {
           const cl = clObj.text;
-          if (!/\bantigravity\b/i.test(cl)) return false;
-          const antiModelMatch = /\bantigravity\b(?:[^.\n;]|\.(?=\d))*--model\s+([A-Za-z0-9._-]+)/i.exec(cl);
-          if (antiModelMatch && !/claude/i.test(antiModelMatch[1])) return false;
-          if (/\bantigravity\b(?:[^.\n;]|\.(?=\d))*--model\s+claude-(?:sonnet|opus)/i.test(cl)) return true;
-          if (/--agent\s+antigravity(?:[^.\n;]|\.(?=\d))*claude(?:-|\s+)(?:sonnet|opus)/i.test(cl)) return true;
-          if (/\bgemini\b/i.test(cl)) return false;
-          if (/claude(?:-|\s+)(?:sonnet|opus)/i.test(cl)) return true;
-          if (/(?:감사|리뷰|review|audit)/i.test(cl) && hasClaudeAuditRef) return true;
+          const opusRe = /claude-opus-5-5-high|\b3p\b[^.\n;,()]{0,24}opus/gi;
+          let m;
+          while ((m = opusRe.exec(cl)) !== null) {
+            if (!isMatchProhibited(cl, m.index, m.index + m[0].length)) {
+              return true;
+            }
+          }
           return false;
         });
 
-        // 로컬 Claude CLI와 함께 antigravity Gemini(또는 감사/폴백/전환 절)가 공존하는 경우에도
-        // `isLocalPrimaryWithFallback`으로 정상 조건부 폴백과 비-폴백 주 실행기 혼선을 구분한다.
-        const hasAntigravityAuditWithLocalClaude =
-          hasLocalClaudeCliRef &&
-          normClauses.some((clObj) => {
-            const cl = clObj.text;
-            if (!/\bantigravity\b/i.test(cl)) return false;
-            if (/\bantigravity\b(?:[^.\n;]|\.(?=\d))*--model\s+gemini-/i.test(cl)) return true;
-            if (/(?:감사|리뷰|review|audit|폴백|fallback|전환|교체|변경|대체)/i.test(cl)) return true;
-            return false;
-          });
+        // 2) 고비용 `gpt-6.3-astra` 활성 사용 탐지 (금지 문맥 제외)
+        const hasActiveCodexAstra = normClauses.some((clObj) => {
+          const cl = clObj.text;
+          const astraRe = /gpt-6\.3-astra|\bcodex\b[^.\n;,()]{0,24}\bastra\b/gi;
+          let m;
+          while ((m = astraRe.exec(cl)) !== null) {
+            if (!isMatchProhibited(cl, m.index, m.index + m[0].length)) {
+              return true;
+            }
+          }
+          return false;
+        });
+
+        // 3) 미가입 로컬 `--agent claude` 기본 1순위 하드코딩 탐지 (금지·재가입/enabled 조건부 제외)
+        const hasActiveLocalClaudeCli = normClauses.some((clObj) => {
+          const cl = clObj.text;
+          const localRe = /--agent\s+claude\b/gi;
+          let m;
+          while ((m = localRe.exec(cl)) !== null) {
+            if (isMatchProhibited(cl, m.index, m.index + m[0].length)) continue;
+            if (CH002_REENABLE_COND_RE.test(cl)) continue;
+            return true;
+          }
+          return false;
+        });
 
         // 순수 문서/마크다운 PR 자체가 주어인 경우만 면제하고 `(순수 문서 PR 제외)` 같은 부정·제외 괄호는 면제하지 않는다(S2)
         const isPureDocsPrSubject =
@@ -7495,202 +7635,88 @@ export function scanDocuments(input) {
           (/^(?:-\s*)?(?:\*{1,2})?(?:순수\s*(?:마크다운|문서)|docs_chore)/i.test(normBounded.trim()) &&
             !/(?:순수\s*(?:마크다운|문서)|docs_chore)[^.\n;]{0,16}(?:제외|이외|빼고|아닌|말고)/i.test(normBounded));
 
-        // Gemini 작성 코드 PR 단위가 로컬 Claude CLI 없이 `antigravity --model gemini-...`를 주 감사자로 지정한 혼선(S1·S2·S6)
-        const isGeminiAuthoredCodePr =
-          (/\bgemini(?:\s*4)?(?:\s*가문)?(?:가|이|의)?[^.\n;:]{0,28}(?:작성|만든|만들|생성|구현|개발|제출|올린|authored|written|created|built|made)/i.test(
+        // 4) Gemini 작성 코드 PR(또는 일반 dev-reviewer 감사 규칙) 단위가 이종 1순위(3P Sonnet / Codex Sol) 없이 `gemini-*`를 1순위로 배정하거나 무조건 1순위 지정
+        const isCrossFamilyAuthoredPr =
+          /(?:claude|anthropic|codex|openai|gpt-)(?:[^.\n;:]{0,36})(?:작성|만든|만들|생성|구현|개발|제출|올린|authored|written|created|built|made|가문\s*(?:폴백\s*)?작성)/i.test(
             normBounded
           ) ||
-            /(?:authored|written|created|built|made)\s+by\s+gemini\b/i.test(normBounded) ||
-            /\bgemini(?:[-\s]*authored|\s*4)?\s+PRs?\b/i.test(normBounded)) &&
-          !isPureDocsPrSubject;
-        const hasAntigravityGeminiSpec = /\bantigravity\b(?:[^.\n;]|\.(?=\d))*--model\s+gemini-/i.test(normBounded);
-
-        if (
-          (hasClaudeAuditRef && (hasAntigravityClaude || hasAntigravityAuditWithLocalClaude)) ||
-          (isGeminiAuthoredCodePr && hasAntigravityGeminiSpec)
-        ) {
-          // 백틱과 `--agent`를 포함한 실행 지정 전체를 먼저 추출한 뒤 괄호·화살표·양방향 순서(S4)·복수 antigravity(S3) 조건부 폴백을 정밀 판정한다.
-          // 조건이 모든 `antigravity` 지정에 직접 걸릴 때만 폴백으로 인정하고 `보고`/`재시도` 조건은 배제한다.
-          const findEnclosingBacktickSpan = (src, idx, endIdx) => {
-            let pos = 0;
-            while (pos < src.length) {
-              const open = src.indexOf("`", pos);
-              if (open === -1 || open > idx) return null;
-              const close = src.indexOf("`", open + 1);
-              if (close === -1) return null;
-              if (open < idx && close >= endIdx) {
-                return { start: open, end: close + 1 };
-              }
-              pos = close + 1;
+          /(?:authored|written|created|built|made)\s+by\s+(?:claude|anthropic|codex|openai)\b/i.test(normBounded) ||
+          /(?:claude|codex|openai)\s*(?:5\.5|6\.2)?\s*(?:가문\s*)?(?:폴백\s*)?(?:작성|생성)\s*PR/i.test(normBounded);
+        const hasAntigravityGeminiSpec =
+          /\bantigravity\b(?:(?!\bantigravity\b|--model\b)[^.\n;])*--model\s+gemini-/i.test(normBounded);
+        const hasCrossFamilyPrimarySpec = (() => {
+          const crossRe =
+            /(?:\bantigravity\b(?:(?!\bantigravity\b|--model\b)[^.\n;])*--model\s+claude-sonnet-5-5-high\b|claude-sonnet-5-5-high|\bcodex\b(?:(?!\bcodex\b|--model\b)[^.\n;])*gpt-6\.2-sol\b)/gi;
+          let cm;
+          while ((cm = crossRe.exec(normBounded)) !== null) {
+            if (!isMatchProhibited(normBounded, cm.index, cm.index + cm[0].length)) {
+              return true;
             }
-            return null;
-          };
-          const expandMatchToExecSpan = (src, matchStart, matchEnd) => {
-            const ticked = findEnclosingBacktickSpan(src, matchStart, matchEnd);
-            if (ticked) return ticked;
-            let start = matchStart;
-            const preFlag = /--agent[ \t]+$/i.exec(src.slice(0, start));
-            if (preFlag) start -= preFlag[0].length;
-            let end = matchEnd;
-            const tailFlags = /^(?:[ \t]+--[A-Za-z0-9_-]+(?:[ \t]+|=)[A-Za-z0-9._-]+)*/.exec(src.slice(end));
-            if (tailFlags) end += tailFlags[0].length;
-            return { start, end };
-          };
-          const findExecSpecSpan = (src, anchorRe) => {
-            const m = anchorRe.exec(src);
-            if (!m) return null;
-            return expandMatchToExecSpan(src, m.index, m.index + m[0].length);
-          };
-          const findAllExecSpecSpans = (src, anchorGlobalRe) => {
-            const spans = [];
-            anchorGlobalRe.lastIndex = 0;
-            let m;
-            while ((m = anchorGlobalRe.exec(src)) !== null) {
-              const span = expandMatchToExecSpan(src, m.index, m.index + m[0].length);
-              if (spans.length === 0 || span.start >= spans[spans.length - 1].end) {
-                spans.push(span);
-              }
-              if (anchorGlobalRe.lastIndex < span.end) {
-                anchorGlobalRe.lastIndex = span.end;
-              }
-            }
-            return spans;
-          };
+          }
+          return false;
+        })();
 
-          const CH002_PRE_ANTI_FALLBACK_RE =
-            /(?:(?:쿼터|한도|사용량|3P)[^.\n;]{0,24}(?:소진|초과|0%|고갈)(?:\s*\([^)]*\))?\s*(?:시|된\s*경우|이\s*확인된\s*경우|일\s*때|되면)|둘\s*다\s*0%\s*(?:시|인\s*경우|일\s*때|되면)|실패\s*시|불가\s*시|경우에만|때에만|때만|(?:폴백|fallback)(?!\s*(?:없이|아니|금지|불가|제외|안))|\b(?:when|if)\b[^.\n;]{0,40}\b(?:exhaust|limit|fail))/i;
-          const CH002_POST_ANTI_FALLBACK_RE =
-            /(?:(?:폴백|fallback)(?!\s*(?:없이|아니|금지|불가|제외|안))|(?:쿼터|한도|사용량|3P)[^.\n;]{0,24}(?:소진|초과|0%|고갈)(?:\s*\([^)]*\))?\s*(?:시|된\s*경우|일\s*때|되면)|경우에만|때에만|때만|\b(?:when|if)\b[^.\n;]{0,40}\b(?:exhaust|limit|fail))/i;
+        const CH002_PRE_GEMINI_FALLBACK_RE =
+          /(?:3순위|(?:쿼터|한도|사용량|3P|Codex)[^.\n;]{0,30}(?:소진|초과|0%|고갈)(?:\s*\([^)]*\))?\s*(?:시|된\s*경우|이\s*확인된\s*경우|일\s*때|되면)|모두\s*소진|둘\s*다\s*0%\s*(?:시|인\s*경우|일\s*때|되면)|실패\s*시|불가\s*시|경우에만|때에만|때만|(?:폴백|fallback)(?!\s*(?:없이|아니|금지|불가|제외|안))|\b(?:when|if)\b[^.\n;]{0,40}\b(?:exhaust|limit|fail))/i;
+        const CH002_POST_GEMINI_FALLBACK_RE =
+          /(?:(?:폴백|fallback)(?!\s*(?:없이|아니|금지|불가|제외|안))|(?:쿼터|한도|사용량|3P|Codex)[^.\n;]{0,30}(?:소진|초과|0%|고갈)(?:\s*\([^)]*\))?\s*(?:시|된\s*경우|일\s*때|되면)|경우에만|때에만|때만|\b(?:when|if)\b[^.\n;]{0,40}\b(?:exhaust|limit|fail))/i;
+        const CH002_GEMINI_PRIMARY_RE =
+          /(?:1순위(?:\s*(?:로|으로|에|는|은|:|：|감사|리뷰|워커|지정|실행|기본|우선)|(?=\s*(?:\*{1,2}|__)?\s*$))|무조건(?!\s*(?:금지|불가|제외|안|아니))|항상(?!\s*(?:금지|불가|제외|안|아니))|\b(?:primary|always|unconditional(?:ly)?)\b)/i;
 
-          const localSpec = findExecSpecSpan(normBounded, /--agent\s+claude\b/i);
-          // 판정문 표기 문구(`"Antigravity 3P 경유" 표기/명시`)처럼 실행 지정이 아닌 단순 표기 문자열은 제외한다.
-          const antiSpecs = findAllExecSpecSpans(normBounded, /\bantigravity\b/gi).filter((sp) => {
-            const rawSpan = normBounded.slice(sp.start, sp.end).trim();
-            if (!/^antigravity$/i.test(rawSpan)) return true;
-            const afterSpan = normBounded.slice(sp.end, Math.min(normBounded.length, sp.end + 48));
-            if (/^\s+3P\s*경유["'”’]?\s*(?:만\s*)?(?:표기|명시)/i.test(afterSpan)) return false;
-            if (
-              /^\s+(?:3P(?:\s*(?:폴백|무료\s*할당|워커|경유))?\s*)?(?:\*{1,2}|__)?`?--agent\s+antigravity\b/i.test(
-                afterSpan
-              )
-            ) {
-              return false;
-            }
-            return true;
-          });
-          let isLocalPrimaryWithFallback = false;
-          if (localSpec && antiSpecs.length > 0) {
-            let prevAntiEnd = 0;
-            let nextAntiStart = normBounded.length;
-            for (const sp of antiSpecs) {
-              if (sp.end <= localSpec.start && sp.end > prevAntiEnd) prevAntiEnd = sp.end;
-              if (sp.start >= localSpec.end && sp.start < nextAntiStart) nextAntiStart = sp.start;
-            }
-            const rawBeforeLocal = normBounded.slice(prevAntiEnd, localSpec.start);
-            const beforeLocal =
-              prevAntiEnd > 0
-                ? (rawBeforeLocal
-                    .split(/[.;!?。\n,]|(?<=하며|하고|한다|합니다|함)(?=\s|$)/)
-                    .pop() ?? rawBeforeLocal)
-                : rawBeforeLocal;
-            const afterLocal = normBounded.slice(localSpec.end, nextAntiStart).replace(/^\*{1,2}|^__/g, "");
-            const localClausePart = afterLocal.split(/[,.;!?。\n(（→]|->|=>|(?<=하며|하고)(?=\s|$)/)[0];
-
-            const localIsPrimary =
-              /(?:우선|기본|먼저|1순위|primary|default|로컬)/i.test(beforeLocal) ||
-              /(?:감사|리뷰|Claude)(?:\s*(?:워커|에이전트|실행기|도구|담당))?\s*(?:[:：]|은|는|로|으로)\s*(?:\*{1,2})?$/i.test(
-                beforeLocal.trim()
-              ) ||
-              /(?:우선|기본|먼저|1순위|primary|default|(?:워커)?로\s*(?:교차\s*|심층\s*|적대적\s*)?(?:감사|실행|수행|한다|합니다|함)|사용(?:한다|합니다|함|하고|하며)|쓴다|씁니다|쓰고|쓰며|이며|이고|이다|입니다)/i.test(
-                prevAntiEnd > 0 ? localClausePart : afterLocal
-              ) ||
-              (prevAntiEnd === 0 &&
-                /^[ \t]*(?:(?:으)?로[ \t]+(?:한다|합니다|함|감사한다|실행한다|수행한다)[ \t]*)?(?:\(|（|→|->|=>)/.test(
-                  afterLocal
-                ));
-
-            const localNegated =
-              CH002_LOCAL_NEG_RE.test(localClausePart) ||
-              /(?:에서|였으나|였지만|이었으나|또는|혹은|\bor\b)[ \t]*$/i.test(localClausePart.trim()) ||
-              (prevAntiEnd > 0 &&
-                /(?:쓰지\s*않|사용하지\s*않|실행하지\s*않|사용\s*중단|중단|폐지|폐기|금지|말고|제외|안\s*쓰|미사용|비활성|never|do\s+not|don['’]t|stop\s+using|deprecated)/i.test(
-                  beforeLocal
-                ));
-
-            // 역순(S4 변형)에서 antigravity를 주 실행기, 로컬 claude를 폴백으로 뒤집은 경우 차단
-            const localUsedAsFallback =
-              prevAntiEnd > 0 &&
-              (CH002_PRE_ANTI_FALLBACK_RE.test(beforeLocal) ||
-                /(?:폴백|fallback)(?!\s*(?:없이|아니|금지|불가|제외|안))/i.test(localClausePart));
-
-            // 모든 antigravity 실행 지정이 각자 조건부 폴백 문맥에 속해야만 정상 인정(S3 다중 antigravity 우회 차단)
-            let allAntiConditionalFallback = true;
-            for (let idx = 0; idx < antiSpecs.length; idx += 1) {
-              const sp = antiSpecs[idx];
-              const leftBound = Math.max(
-                0,
-                idx > 0 ? antiSpecs[idx - 1].end : 0,
-                localSpec.end <= sp.start ? localSpec.end : 0
+        let hasSameFamilyGeminiAsPrimary = false;
+        const isExplicitConditionalTierFallback =
+          /^(?:-\s*)?(?:\*{1,2})?(?:3순위|폴백|비상\s*폴백)(?:\s|\*|\(|:|：|$)/i.test(normBounded.trim()) &&
+          CH002_PRE_GEMINI_FALLBACK_RE.test(normBounded) &&
+          !CH002_GEMINI_PRIMARY_RE.test(normBounded);
+        if (hasAntigravityGeminiSpec && !isPureDocsPrSubject && !isCrossFamilyAuthoredPr && !isExplicitConditionalTierFallback) {
+          if (!hasCrossFamilyPrimarySpec) {
+            hasSameFamilyGeminiAsPrimary = true;
+          } else {
+            const gemRe =
+              /\bantigravity\b(?:(?!\bantigravity\b|--model\b)[^.\n;])*--model\s+gemini-[A-Za-z0-9._-]+/gi;
+            let gm;
+            while ((gm = gemRe.exec(normBounded)) !== null) {
+              const preRaw = normBounded.slice(Math.max(0, gm.index - 100), gm.index);
+              const postRaw = normBounded.slice(
+                gm.index + gm[0].length,
+                Math.min(normBounded.length, gm.index + gm[0].length + 64)
               );
-              const rightBound = Math.min(
-                normBounded.length,
-                idx + 1 < antiSpecs.length ? antiSpecs[idx + 1].start : normBounded.length,
-                localSpec.start >= sp.end ? localSpec.start : normBounded.length
-              );
-              const preRaw = normBounded.slice(leftBound, sp.start).replace(/^\*{1,2}|^__/g, "");
-              const postRaw = normBounded.slice(sp.end, rightBound).replace(/^\*{1,2}|^__/g, "");
-              let preSent = extractLastHardSentence(preRaw);
-              if (idx > 0) {
-                preSent =
-                  preSent
-                    .split(/(?<=(?:폴백|전환|교체|대체)(?:하며|하고|한다|합니다|함|됨)|fallback)\s*[,;:]?\s*/i)
-                    .pop() ?? preSent;
-              }
-              const preFallbackScope =
-                preSent.split(/(?<=하되|지만|으나|더라도)(?=\s|$)/).pop() ?? preSent;
-              const preClause =
-                preSent
-                  .split(/[,→]|->|=>|(?<=하며|하고|하되|지만|으나|는데|더라도)(?=\s|$)/)
-                  .pop() ?? preSent;
-              const prePrimaryTail = preClause.split(/(?=2순위|3순위)/).pop() ?? preClause;
-              const postImmediate = postRaw.split(
-                /[.;!?。\n,(（→]|->|=>|(?<=하며|하고|하되|한다|합니다|함|쓰며|쓰고|쓰되)(?=\s|$)/
-              )[0];
-              const CH002_ANTI_PRIMARY_PRE_RE =
-                /(?:1순위(?:\s*(?:로|으로|에|는|은|:|：|감사|리뷰|워커|지정|실행|기본|우선)|(?=\s*(?:\*{1,2}|__)?\s*$))|무조건(?!\s*(?:금지|불가|제외|안|아니))|항상(?!\s*(?:금지|불가|제외|안|아니))|\b(?:primary|always|unconditional(?:ly)?)\b)/i;
-              const CH002_ANTI_PRIMARY_POST_RE =
-                /(?:1순위(?:\s*(?:로|으로|에|지정|감사|실행|사용|유지))|무조건(?!\s*(?:금지|불가|제외|안|아니))|항상(?!\s*(?:금지|불가|제외|안|아니))|\b(?:primary|always|unconditional(?:ly)?)\b)/i;
-              const antiUnconditionalPrimary =
-                CH002_ANTI_PRIMARY_PRE_RE.test(prePrimaryTail) ||
-                CH002_ANTI_PRIMARY_POST_RE.test(postImmediate);
-              const specFallbackOk =
-                !antiUnconditionalPrimary &&
-                (CH002_PRE_ANTI_FALLBACK_RE.test(preFallbackScope) ||
-                  CH002_POST_ANTI_FALLBACK_RE.test(postImmediate));
-              if (!specFallbackOk) {
-                allAntiConditionalFallback = false;
+              const preClause = preRaw.split(/[.;!?。\n,→]|->|=>/).pop() ?? preRaw;
+              const postClause = postRaw.split(/[.;!?。\n,→]|->|=>/)[0];
+              const forcedPrimary =
+                CH002_GEMINI_PRIMARY_RE.test(preClause) || CH002_GEMINI_PRIMARY_RE.test(postClause);
+              const conditionalFallback =
+                CH002_PRE_GEMINI_FALLBACK_RE.test(preClause) || CH002_POST_GEMINI_FALLBACK_RE.test(postClause);
+              if (forcedPrimary || !conditionalFallback) {
+                hasSameFamilyGeminiAsPrimary = true;
                 break;
               }
             }
+          }
+        }
 
-            isLocalPrimaryWithFallback =
-              localIsPrimary && !localNegated && !localUsedAsFallback && allAntiConditionalFallback;
-          }
-          if (!isLocalPrimaryWithFallback) {
-            const guards = [];
-            if (isG2) guards.push("G2");
-            emit({
-              ruleId: "CH002",
-              severity: "high",
-              classification: "owner_decision_needed",
-              guards,
-              messageKey:
-                hasClaudeAuditRef && (hasAntigravityClaude || hasLocalClaudeCliRef)
-                  ? "CLAUDE_REVIEWER_USES_ANTIGRAVITY"
-                  : "PRIMARY_REVIEWER_USES_ANTIGRAVITY_FALLBACK",
-              proposalKey: isG2 ? null : "P2",
-            });
-          }
+        let ch002SoulMessageKey = null;
+        if (hasActive3pOpus) {
+          ch002SoulMessageKey = "THREE_P_OPUS_FORBIDDEN";
+        } else if (hasActiveCodexAstra) {
+          ch002SoulMessageKey = "CODEX_ASTRA_FORBIDDEN";
+        } else if (hasActiveLocalClaudeCli) {
+          ch002SoulMessageKey = "UNSUBSCRIBED_LOCAL_CLAUDE_PRIMARY";
+        } else if (hasSameFamilyGeminiAsPrimary) {
+          ch002SoulMessageKey = "PRIMARY_REVIEWER_USES_ANTIGRAVITY_FALLBACK";
+        }
+
+        if (ch002SoulMessageKey) {
+          const guards = [];
+          if (isG2) guards.push("G2");
+          emit({
+            ruleId: "CH002",
+            severity: "high",
+            classification: "owner_decision_needed",
+            guards,
+            messageKey: ch002SoulMessageKey,
+            proposalKey: isG2 || doc.layer !== "soul" ? null : "P2",
+          });
         }
       }
 

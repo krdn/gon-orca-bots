@@ -31,11 +31,11 @@ flowchart LR
 
     subgraph Core["코어 레지스트리 & 라우터 (~/.local/opt/gon-orca-bots)"]
         PR["project-registry.mjs\n(Zero-Exec 스캔 · SQLX_OFFLINE 격리)"]
-        TR["triage-router.mjs\n(Q4 dev-* 개발 라우팅 · 3단계 리뷰: 로컬 Claude CLI → 3P → Gemini 폴백)"]
+        TR["triage-router.mjs\n(Q4 dev-* 개발 라우팅 · 3단계 리뷰: 3P Sonnet → Codex Sol → Gemini 반전)"]
     end
 
     subgraph Fleet["실행 · 감사 군단 (Q4 역할 분담 기준선)"]
-        DEV["전 프로젝트 공용 개발 4봇\ndev-orchestrator · dev-core(문서·주간점검 겸임)\ndev-ui · dev-reviewer(로컬 Claude CLI 우선)"]
+        DEV["전 프로젝트 공용 개발 4봇\ndev-orchestrator · dev-core(문서·주간점검 겸임)\ndev-ui · dev-reviewer(3P Sonnet → Codex Sol)"]
         FIN["gon-stock03 정기 주식 작업 전용 2봇\ngon-stock03-ops (08:30·15:40)\ngon-stock03-analyst (08:15·15:45)"]
     end
 
@@ -71,17 +71,18 @@ flowchart LR
     DEV & FIN <-->|"Needs you 승인 · 3줄 다이제스트"| Owner
 ```
 
-### 역할 · 모델 (`Gemini 4 ↔ 로컬 Claude CLI` 반전 감사) · 격리 경계 매트릭스
+### 역할 · 모델 (고사양 다이어트 · `3P Sonnet → Codex Sol → Gemini 4 반전` 사다리) · 격리 경계 매트릭스
 
 | 구분 | 봇 이름 | 권장 모델 · 추론 수준 | 핵심 책임 및 격리 경계 |
 | :---: | --- | --- | --- |
-| **공용 개발 4봇** | `dev-orchestrator` | 본체 단독 **`Neon (High/XHigh)`** · 초대형 `Carbon (High)` *(구현 워커 단독 `Gemini 4` 유지)* | `gon-stock03` 개발 포함 전 프로젝트 `--require-explicit-project` 트리아지, Direct Fast-Path(`--setup skip`)·기상 `--type handoff`/`reply --id` 규약·`80턴`/`15만 토큰` 회전, `FAST_TRACK_OWNER_APPROVAL_LOCKED` 단락 조율 |
-| **공용 개발 4봇** | `dev-core` | 일반 단독 **`Neon (High)`** · 고위험/KIS/대형설계 단독 **`Carbon (High)`** · 문서/초동 CI 단독 **`Hydrogen (Medium)`** | TS/Node·Rust(`Cargo`/Axum/SQLx)·Docker·KIS/원장 백엔드 구현, 설계 스펙(`docs/plans/*`)·문서·주간 점검 겸임, `--setup skip`·원격 CI 유무별 로컬 검증 이원화(`SQLX_OFFLINE=true`), 3회 무진전 조기 보고 |
-| **공용 개발 4봇** | `dev-ui` | 일반 단독 **`Neon (High)`** · 대형설계 단독 **`Carbon (High)`** · 문구/문서 단독 **`Hydrogen (High/Medium)`** | `gon-stock03` 포함 전 웹 프로젝트 React/Next/Vite UI·접근성 구현, `127.0.0.1` 동적 빈 포트 E2E 및 Orca 내장 브라우저 4중 격리 실측, 원격 CI 시 단일 Playwright 스펙 경량 검증 |
-| **공용 개발 4봇** | `dev-reviewer` | 기동 `Hydrogen (High)` + ① 1순위 로컬 OAuth **`--agent claude`** (일반 **`claude-sonnet-5-5`** / 고위험·외부 **`claude-opus-5-5`**, `--timeout-ms 600000`) → ② 2순위 정상 소진 시 **`Antigravity 3P`** 상한 **`claude-sonnet-5-5-high`** (`secondaryReviewWorker`, 3P Opus 및 결제·인증 오류 우회 금지) → ③ 3순위 **`Carbon ↔ Neon`** Gemini 4 동일 가문 폴백 (`fallbackReviewWorker`) | `-R <owner/repo>` 고정 읽기 전용 이종 가문 교차 감사(레거시 `gemini-pro-orchestrator*` 호환), **1R `Blocker=0·Major=0` 즉시 `PASS`·R2 증분 델타**, 비신뢰 브랜치 로컬 실행 금지, 원격 CI 부재 신뢰 PR만 격리 검증 1회 |
-| **전 프로젝트 공용** | `orca-optimizer` | 일상 **`Hydrogen/Neon (High)`** · 등반 **`Neon (XHigh)` / `Carbon (High)`** | `universal-eval` 스칼라 채점, Compose 15종 정적 검증, 격리 링크 워크트리 `rsi-runner` 등반, `rsi-reflect`·`token-audit`·`context-hygiene` 주간/일일 위생 감사, 기상 `--type handoff` 회신 |
-| **전 프로젝트 공용** | `decision-arbiter` | 본체 **`Hydrogen (High)`** + `Panelist A` `Carbon/Neon (XHigh)` × `Panelist B` `Claude Opus/Sonnet 5.5 (High)` *(Antigravity 패널 불변)* | `canonicalRepoKey` 네임스페이스 원장·멱등 캐시(`--ledger`) 기반 블라인드 2인 심사 (`TIER_0`·위임 `TIER_1` 자율 확정, 비금융·비보안 `FAST_TRACK_OWNER_APPROVAL_LOCKED` 단락, `TIER_2` 영구 잠금) |
-| **전 프로젝트 공용** | `생성봇` | 설계 **`Carbon (High)` / `Neon (XHigh)`** · 조회 `Neon/Hydrogen (High)` | 신규 다중 봇 토폴로지 설계·생성 카드 발행 및 GitHub 자동화 저장소 ID 허용목록 온보딩 |
+| **공용 개발 4봇** | `dev-orchestrator` | 일상 조율 **`Hydrogen/Neon (High)`** · 비금융 대형 설계 `Neon (XHigh)` *(`Carbon`은 고위험 경계 전용)* | `gon-stock03` 개발 포함 전 프로젝트 `--require-explicit-project` 트리아지, Direct Fast-Path(`--setup skip`)·기상 `--type handoff`/`reply --id` 규약·`80턴`/`15만 토큰` 회전, `FAST_TRACK_OWNER_APPROVAL_LOCKED` 단락 조율 |
+| **공용 개발 4봇** | `dev-core` | 일반 단독 **`Neon (High)`** · 비금융 대형 설계 **`Neon (XHigh)`** · 고위험(KIS·보안·DB·`build.rs`) 전용 **`Carbon (High)`** · 문서/초동 CI **`Hydrogen (Medium)`** | TS/Node·Rust(`Cargo`/Axum/SQLx)·Docker·KIS/원장 백엔드 구현, 설계 스펙(`docs/plans/*`)·문서·주간 점검 겸임, `--setup skip`·원격 CI 유무별 로컬 검증 이원화(`SQLX_OFFLINE=true`), 3회 무진전 조기 보고 |
+| **공용 개발 4봇** | `dev-ui` | 일반 단독 **`Neon (High)`** · 대형설계 단독 **`Neon (XHigh)`** · 문구/ARIA/문서 단독 **`Hydrogen (High/Medium)`** | `gon-stock03` 포함 전 웹 프로젝트 React/Next/Vite UI·접근성 구현, `127.0.0.1` 동적 빈 포트 E2E 및 Orca 내장 브라우저 4중 격리 실측, 원격 CI 시 단일 Playwright 스펙 경량 검증 |
+| **공용 개발 4봇** | `dev-reviewer` | 기동 `Hydrogen (High)` + ① 1순위 **`Antigravity 3P`** 상한 **`claude-sonnet-5-5-high`** (`reviewWorker`, 3P Opus 금지) → ② 2순위(3P 소진 시) 비상 이종 **`codex` `gpt-6.2-sol`** (`effort: medium`, `gpt-6.3-astra` 금지, `secondaryReviewWorker`) → ③ 3순위 서브모델 반전 **`Gemini 4`** 동일 가문 폴백 (`fallbackReviewWorker`, 고위험만 `Carbon`/`Neon XHigh`, 일반 `Neon`/`Hydrogen High`) | `-R <owner/repo>` 고정 읽기 전용 이종 가문 교차 감사(로컬 `claude: disabled`, `codex: emergency_only` 기준; 재가입 `claude: enabled` 시 `model-advisor` 하위 호환), **1R `Blocker=0·Major=0` 즉시 `PASS`·R2 증분 델타**, 비신뢰 브랜치 로컬 실행 금지 |
+| **전 프로젝트 공용** | `orca-optimizer` | 일상·위생 **`Hydrogen (High)`** · RSI 등반 **`Neon (High/XHigh)`** *(`Carbon`은 고위험 경계 전용)* | `universal-eval` 스칼라 채점, Compose 15종 정적 검증, 격리 링크 워크트리 `rsi-runner` 등반, `rsi-reflect`·`token-audit`·`context-hygiene` 주간/일일 위생 감사, 기상 `--type handoff` 회신 |
+| **전 프로젝트 공용** | `decision-arbiter` | 본체 **`Hydrogen (High)`** + `Panelist A` 비금융 `Neon (High/XHigh)` / 고위험 전용 `Carbon (High)` × `Panelist B` 1순위 `3P Sonnet 5.5` → 2순위 비상 `Codex GPT-6.2-Sol` | `canonicalRepoKey` 네임스페이스 원장·멱등 캐시(`--ledger`) 기반 블라인드 2인 심사 (`TIER_0`·위임 `TIER_1` 자율 확정, 비금융·비보안 `FAST_TRACK_OWNER_APPROVAL_LOCKED` 단락, `TIER_2` 영구 잠금) |
+| **전 프로젝트 공용** | `model-advisor` | 본체 **`Hydrogen (High)`** (`claude: disabled`, `codex: emergency_only`, `maxCodexModel: gpt-6.2-sol`) | 로컬 OAuth·할당량·Artificial Analysis 지표 1회 수집 및 0-토큰 실시간 추천(`pr_review`·`decision_panel`·`design_consult`) |
+| **전 프로젝트 공용** | `생성봇` | 설계 **`Neon (XHigh)`** *(고위험만 `Carbon`)* · 조회 `Hydrogen/Neon (High)` | 신규 다중 봇 토폴로지 설계·생성 카드 발행 및 GitHub 자동화 저장소 ID 허용목록 온보딩 |
 | **금융 정기 작업 2봇** | `gon-stock03-ops` · `gon-stock03-analyst` | `ops`: `Hydrogen (Medium)` · `analyst`: `Neon (High/XHigh)` | `krdn/gon-stock03` 평일 장전 브리핑(`08:15`)·장전 점검(`08:30`)·장후 시세 동기화(`15:40`)·장후 성과 평가(`15:45`) 전담 유지 (`/tmp/gon-stock03-kis.lock` 및 실거래·`4303`/`4304`·SQLite 원장 Hard Gate 불변) |
 
 ---
@@ -354,7 +355,7 @@ GitHub 이벤트 자동화는 `in=workspace`(계정 전체 기동) 대신 **명�
 
 | 구분 | 트리거 / 스케줄 (KST) | 담당 봇 | 실행 방식 및 0-토큰 보호 |
 | --- | --- | :---: | --- |
-| **PR 오픈 감지** | `github.pr_opened` *(저장소 ID 허용목록 · `gon-stock03` 포함)* | `dev-reviewer` | `automation-precheck.mjs pr-opened`로 종료(`CLOSED`/`MERGED`)·기감사 `headRefOid` 0-토큰 스킵. 유일한 최초 PR 감사 트리거로 **3단계 리뷰 우선순위**(① 1순위 로컬 OAuth Claude Code CLI 일반 `Sonnet 5.5` / 고위험·미기재 `Opus 5.5`, `--timeout-ms 600000` → ② 2순위 정상 한도 소진 시 `worker-stop` 후 Antigravity 3P 상한 `claude-sonnet-5-5-high` `secondaryReviewWorker`, 3P Opus 및 결제·인증 오류 우회 금지 → ③ 3순위 Gemini 4 동일 가문 폴백 `fallbackReviewWorker`, 1R `PASS`·R2 증분 델타) 감사 후 기상 `--type handoff` 1회 보고 |
+| **PR 오픈 감지** | `github.pr_opened` *(저장소 ID 허용목록 · `gon-stock03` 포함)* | `dev-reviewer` | `automation-precheck.mjs pr-opened`로 종료(`CLOSED`/`MERGED`)·기감사 `headRefOid` 0-토큰 스킵. 유일한 최초 PR 감사 트리거로 **3단계 리뷰 사다리**(① 1순위 Antigravity 3P 상한 `claude-sonnet-5-5-high`, 3P Opus 금지 → ② 2순위 3P 소진 시 비상 이종 `codex` `gpt-6.2-sol` `effort: medium`, `gpt-6.3-astra` 금지 → ③ 3순위 Gemini 4 서브모델 반전 동일 가문 폴백 `fallbackReviewWorker` + Track A/소유자 확인 가드, 1R `PASS`·R2 증분 델타) 감사 후 기상 `--type handoff` 1회 보고 |
 | **CI 실패 감시** | `github.ci_failed` *(저장소 ID 허용목록)* | `dev-core` | `automation-precheck.mjs ci-failed` Fail-Closed 가드(활성 `working` 워커·유효 `watch-pr` 보유 비기본 브랜치만 `SKIP`, 고아·기본 브랜치 `RUN`) + `Hydrogen (Medium)` 초동 분류 후 제품 코드 결함만 단독 `Gemini 4` 격리 워커로 분기 |
 | **보안 경보 감시** | `github.security_alert` *(저장소 ID 허용목록)* | `dev-reviewer` | Dependabot · Code Scanning · Secret Scanning 경보 심각도와 영향 범위를 분석해 `dev-orchestrator`에 기상 `--type handoff` 1회 보고(기존 Item 중복 시 `NO_REPLY`) |
 | **멀티프로젝트 주간 토큰·원장·Compose·RSI 반성·컨텍스트 정화 감사** | 매주 월요일 `07:45` | `orca-optimizer` | 자동화 카드의 `token-audit` 기반 `--precheck`가 최근 7일 활성 세션·RSI 이력·위생 경고를 사전 검사해 모두 없을 때 0-토큰 스킵(`exit 1`). 실행 시 `token-audit` · `MEMORY.md` 3KB · 결정 원장 중복 · Compose 정적 드리프트 · `rsi-reflect` 주간 실패 부검 · `context-hygiene` ⑥단계 주간 감사를 일괄 점검 |

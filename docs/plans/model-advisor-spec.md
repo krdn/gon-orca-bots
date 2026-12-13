@@ -44,7 +44,7 @@
     }
     ```
   - `policies`: `{ antigravity: "enabled"|"emergency_only"|"disabled", claude: ..., codex: ..., opencode: ... }`
-    (기본값: `antigravity: "enabled"`, `claude: "enabled"`, `codex: "disabled"`, `opencode: "disabled"`)
+    (기본값: `antigravity: "enabled"`, `claude: "disabled"`, `codex: "emergency_only"`, `opencode: "disabled"`)
   - `manualPlanOverrides`: `{ [provider]: string }` (재수집 시 보존·병합)
   - `guardrails`:
     ```json
@@ -52,7 +52,9 @@
       "allow3pOpus": false,
       "max3pModel": "claude-sonnet-5-5-high",
       "min3pWeeklyFraction": 0.1,
-      "blockOnSubscriptionError": true
+      "blockOnSubscriptionError": true,
+      "allowCodexAstra": false,
+      "maxCodexModel": "gpt-6.2-sol"
     }
     ```
   - `missingPlanTiers`: OAuth 적격이나 `effectivePlanTier`가 미확인인 공급자 목록 (`string[]`)
@@ -107,6 +109,7 @@ model-advisor status    [--home <dir>] [--as-of <ISO>] [--live] [--format json|m
 model-advisor policy    --provider <antigravity|claude|codex|opencode>
                         [--mode <enabled|emergency_only|disabled>] [--plan <tier>]
                         [--allow-3p-opus <true|false>] [--min-3p-weekly <0..1>]
+                        [--allow-codex-astra <true|false>]
                         [--home <dir>] [--as-of <ISO>] [--compact]
 
 model-advisor cooldown  --provider <antigravity|claude|codex|opencode>
@@ -133,9 +136,9 @@ model-advisor cooldown  --provider <antigravity|claude|codex|opencode>
    - `agy models`를 파싱해 `google`(`gemini-*`)·`anthropic` 3P(`claude-*`)·`openai` 3P(`gpt-*`)로 분리 저장한다.
    - `agy usage --json`에서 `gemini-weekly`, `gemini-5h`, `3p-weekly`, `3p-5h` 잔여율·리셋 시각·`disabled` 플래그를 수집한다.
    - `orca account list`에서 관리 계정 수(`managedAccountCount`)와 활성 계정 존재 여부(`hasActiveAccount`)만 추출하고 계정 이메일/UUID는 폐기한다. `orca account select`는 절대 호출하지 않는다.
-2. **`claude`** (기본 `enabled`):
+2. **`claude`** (기본 `disabled` — 로컬 Claude 미가입 기준; 재가입 시 `policy --provider claude --mode enabled`로 하위 호환 복귀):
    - `claude auth status`에서 `loggedIn === true` 및 OAuth(`claude.ai` 등, API 키 제외, 만료 전)를 확인하고 `planTier`/`subscriptionType`만 보존한다(`email`, `orgId`, `orgName`, `storedLoginOrganizationUuid` 즉시 폐기).
-3. **`codex`** (기본 `disabled`):
+3. **`codex`** (기본 `emergency_only`, `allowCodexAstra: false`, `maxCodexModel: "gpt-6.2-sol"`):
    - `codex login status`는 출력이 `stderr`로 나오는 CLI 특성을 반영해 `stdout`+`stderr` 결합 문자열에서 `Logged in using ChatGPT`를 판별하며 API 키 로그인은 `oauthEligible: false`로 제외한다.
    - `~/.codex/config.toml`에서 `model`, `model_reasoning_effort`, `model_context_window` 3줄만 비비밀 정규식 파싱한다.
    - `~/.codex/sessions/**/*.jsonl` 최근 정규 파일에서 `rate_limits` 메타(`primary`, `secondary`, `plan_type`, `rate_limit_reached_type`)만 추출하며 대화 본문/프롬프트는 읽지 않는다.
@@ -169,10 +172,11 @@ model-advisor cooldown  --provider <antigravity|claude|codex|opencode>
 
 ## 5. 추천 알고리즘 & PR #26(Option A) 호환 가드
 
-### 5-1. Option A 호환 가드 기본값
+### 5-1. Option A · Codex 상한 가드 기본값
 - `allow3pOpus: false` (`max3pModel: "claude-sonnet-5-5-high"`): 기본 상태에서 Antigravity 3P는 `claude-sonnet-5-5-high` 상한을 넘지 않는다(`allow3pOpus: true` 설정 시에만 고위험 3P `claude-opus-5-5-high` 허용).
+- `allowCodexAstra: false` (`maxCodexModel: "gpt-6.2-sol"`): 기본 상태에서 Codex 후보(고위험 포함)는 `$16` `gpt-6.3-astra` 대신 **`gpt-6.2-sol` (`effort: "medium"`)**으로 상한을 제한한다(`guardrails.allowCodexAstra === true` 명시 시에만 Astra 허용).
 - `min3pWeeklyFraction: 0.10`: `3p-weekly <= 0.10`이면 3P 후보를 비가용(`quota:3p-weekly_below_threshold`)으로 차단한다.
-- `blockOnSubscriptionError: true`: 로컬 `claude`에 `billing_error` 또는 `auth_error` 활성 쿨다운이 등록되어 있으면 3P 우회를 차단(`subscriptionErrorBlocked: true`, `secondary: null`)한다. 반면 `usage_limit` 쿨다운일 때는 3P 할당량이 가드 기준을 넘으면 정상적으로 2순위 3P로 전환한다.
+- `blockOnSubscriptionError: true`: 로컬 `claude`에 `billing_error` 또는 `auth_error` 활성 쿨다운이 등록되어 있으면 3P 우회를 차단(`subscriptionErrorBlocked: true`)한다. 반면 `usage_limit` 쿨다운일 때는 3P 할당량이 가드 기준을 넘으면 정상적으로 3P로 전환한다.
 
 ### 5-2. 작업별 AA 점수화 (`DEFAULT_AA_TASK_WEIGHTS` · 3:1 효율 공식) & 추천 규칙
 - **작업별 가중치 (`DEFAULT_AA_TASK_WEIGHTS`)**:
@@ -186,11 +190,12 @@ model-advisor cooldown  --provider <antigravity|claude|codex|opencode>
 
 1. **`pr_review`**:
    - `authorAgent`에서 가문(`google` / `anthropic` / `openai` / `unknown`)을 판별하며 `unknown`은 `effectiveRisk: "high"`로 승격한다.
-   - `anthropic` 작성물 → 반대 가문 `antigravity` Gemini 풀 내 AA 점수 정렬 1순위(`gemini-4-carbon-high` vs `gemini-4-neon-xhigh`/`high`).
-   - `google` / `unknown` 작성물 → ① 로컬 `claude` 풀(`claude-opus-5-5` / `claude-sonnet-5-5`, `effort: "high"`, `timeoutMs: 600000`) → ② Option A 가드 통과 시 `antigravity` 3P(`allow3pOpus: false` 시 Sonnet 상한 내 정렬) → ③ 정책상 허용(`enabled` / `emergency_only`)된 이종 가문(`codex` 해금 시 `gpt-6.3-astra` vs `gpt-6.2-sol` 등 AA 정렬 / 비-google `opencode`) 우선 확인, 없으면 작성자 서브모델 반전(`Carbon ↔ Neon`) Gemini (`sameFamilyFallback: true`, `requiresTrackAOnFallback: true`, `requiresOwnerConfirmationOnFallback: true`).
+   - `anthropic` / `openai` 작성물 → 반대 가문 `antigravity` Gemini 풀 내 AA 점수 정렬 1순위(고위험 `gemini-4-carbon-high`/`neon-xhigh`, 일반 `gemini-4-neon-high` 우선).
+   - `google` / `unknown` 작성물(기본 `claude: disabled`, `codex: emergency_only`): ① Antigravity 3P 상한 `claude-sonnet-5-5-high` (`quotaBucket: "3p-weekly"`, `max3pModel: "claude-sonnet-5-5-high"`, `sameFamilyFallback: false`) → ② 3P 소진 시 비상 이종 `codex` `gpt-6.2-sol` (`effort: "medium"`, `gpt-6.3-astra` 차단) → ③ 3P·Codex 모두 소진 시 작성자 서브모델 반전 `Gemini 4` (`sameFamilyFallback: true`, `requiresTrackAOnFallback: true`, `requiresOwnerConfirmationOnFallback: true`; 일반 Neon 작성물은 `Hydrogen High` 반전으로 Carbon 남용 방지).
+   - **하위 호환 (`claude: enabled` 재가입 시)**: ① 로컬 `claude` 풀(`claude-opus-5-5` 고위험 하한 `opusFloorPreserved` / `claude-sonnet-5-5` 일반) → ② Option A 3P → ③ 허용 이종/반전 Gemini 체인이 그대로 작동한다.
 2. **`decision_panel`**:
-   - `panelistA`: Google 가문 `antigravity` 풀 AA 정렬 1위.
-   - `panelistB`: ① `enabled` 이종 가문(로컬 `claude` 및 `enabled` `codex`/`opencode` 중 AA 정렬 1위) → ② Option A 통과 `antigravity` 3P → ③ `emergency_only` 허용 이종 가문 → ④ 모두 불가 시 서브모델 반전 Gemini + `crossFamilyDegraded: true` 경고.
+   - `panelistA`: Google 가문 `antigravity` 풀(비금융/일반 `risk !== "high"`은 `Carbon High`를 제외하고 `Neon` 계열 우선, 고위험만 `Carbon High` 또는 `Neon XHigh` 허용).
+   - `panelistB`: ① `enabled` 이종 가문(기본 `claude: disabled`이므로 비어 있음) → ② Option A 통과 `antigravity` 3P `claude-sonnet-5-5-high` → ③ `emergency_only` 허용 이종 가문 `codex` `gpt-6.2-sol` (`effort: "medium"`) → ④ 모두 불가 시 서브모델 반전 Gemini + `crossFamilyDegraded: true` 경고.
 3. **`design_consult`**:
    - 허용된 `enabled` 전체 OAuth 풀에서 AA 정렬 1위 `primary` + 반대 가문 `counterpart`(로컬 `claude` → Option A 3P → 허용 이종, 불가 시 `null`) + `evaluationBasis` + `policyBlockedTopCandidates` + `reasons` 및 `warnings`를 반환한다.
 

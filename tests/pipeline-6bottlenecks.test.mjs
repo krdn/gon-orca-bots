@@ -245,9 +245,9 @@ test("p6-4. Item #591: SOUL 템플릿 4종·decideRoute의 단독 Gemini 4 복�
   assert.match(orch, /payment is past due/);
 
   assert.match(rev, /gemini-pro-orchestrator\*/);
-  assert.match(rev, /claude-sonnet-5-5/);
-  assert.match(rev, /claude-opus-5-5/);
   assert.match(rev, /claude-sonnet-5-5-high/);
+  assert.match(rev, /gpt-6\.2-sol/);
+  assert.match(rev, /gpt-6\.3-astra.*금지/);
   assert.doesNotMatch(rev, /claude-opus-5-5-high/);
   assert.match(rev, /prev_head/);
   assert.match(rev, /payment is past due/);
@@ -261,18 +261,19 @@ test("p6-5. [Item #601 템플릿 SOUL 가드] decision-arbiter 3P Sonnet 상한 
   const ui = readSoulTemplate("dev-ui.SOUL.md");
   const rev = readSoulTemplate("dev-reviewer.SOUL.md");
 
-  // 1) decision-arbiter.SOUL.md: 3P claude-opus-5-5-high 허용 문구 완전 부재, 로컬 OAuth 1순위 + 3P Sonnet 상한 + Panelist A 품질 경계 보존
+  // 1) decision-arbiter.SOUL.md: 3P claude-opus-5-5-high 허용 문구 완전 부재, 1순위 3P Sonnet + 2순위 Codex gpt-6.2-sol + Panelist A 고사양 다이어트 경계 보존
   assert.doesNotMatch(
     arbiter,
     /claude-opus-5-5-high/,
     "decision-arbiter.SOUL.md에 3P claude-opus-5-5-high 허용 문구가 남아 있으면 안 됨"
   );
   assert.match(arbiter, /allow3pOpus:\s*false/);
-  assert.match(arbiter, /--agent claude --model claude-opus-5-5 --effort high/);
-  assert.match(arbiter, /--agent claude --model claude-sonnet-5-5 --effort high/);
+  assert.match(arbiter, /allowCodexAstra:\s*false/);
   assert.match(arbiter, /--agent antigravity --model claude-sonnet-5-5-high --effort high/);
+  assert.match(arbiter, /--agent codex --model gpt-6\.2-sol --effort medium/);
   assert.match(arbiter, /payment is past due/);
   assert.match(arbiter, /--agent antigravity --model gemini-4-carbon-high --effort high/);
+  assert.match(arbiter, /--agent antigravity --model gemini-4-neon-high --effort high/);
   assert.match(arbiter, /--agent antigravity --model gemini-4-neon-xhigh/);
   assert.doesNotMatch(arbiter, /gemini-4-hydrogen-xhigh/);
 

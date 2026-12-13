@@ -10,11 +10,11 @@ description: krdn/gon-orca-bots v2.1.2 19종 모듈(스택 레지스트리, 트�
 ## 1. 핵심 원칙 · 단독 모델 · 3P 상한 · 안전 불변식
 
 - **경로·무의존성**: `~/orca/projects/gon-orca-bots` (`~/.local/opt/gon-orca-bots`, `decision-arbiter`), 외부 npm `0개`(Node `>=20`), 유휴 토큰 `0`.
-- **단독 모델·과독·폭주·경계**: 본체·구현·감사 모두 단독 `Gemini 4` 유지(일반 `gemini-4-neon-high`, 비금융·비보안 대형설계 `gemini-4-neon-xhigh` [`-xhigh` 접미 모델 `--effort` 생략], 고위험·`kis_order_ledger`·`security_infra_db`·DB 마이그레이션·`build.rs` `gemini-4-carbon-high`, `docs_chore` `gemini-4-hydrogen-medium`). 3회 무진전 조기 보고, 500줄 초과 통읽기 금지, `/swarm`·`/teamwork`는 대화형 전용(`disable-model-invocation`, `Quota Heavy`).
+- **단독 모델·다이어트·경계**: 본체·구현·감사 모두 단독 모델 유지(일반 `gemini-4-neon-high`, 비금융 대형설계 `gemini-4-neon-xhigh` [`--effort` 생략], 고위험·`kis_order_ledger`·`security_infra_db`·DB 마이그레이션·`build.rs` 전용 `gemini-4-carbon-high`, 문서·위생 `gemini-4-hydrogen-medium`/`high`). 3회 무진전 조기 보고, 500줄 초과 통읽기 금지, `/swarm`·`/teamwork` 대화형 전용.
 - **파이프라인 4대 규칙**:
   1. **Q4·KIS 경계**: `gon-stock03` 개발·리뷰는 `dev-*`, 정기 주식은 `ops`·`analyst`가 맡고 `/tmp/gon-stock03-kis.lock`·실거래·4303/4304·원장 Hard Gate를 강제한다.
   2. **Direct Fast-Path·기상 `handoff`**: 단일 영역 `--worktree new-child --setup skip` 직통 기동, 원격 CI 유무별 검증 이원화(`SQLX_OFFLINE=true`), `--type handoff`/`reply --id`로 보고한다.
-  3. **1R 감사·3P Sonnet 상한**: `Author-Agent`(`gemini-pro-orchestrator*` 호환) 가문 반전. 일반 `claude-sonnet-5-5`, 고위험·외부 `claude-opus-5-5`(`--timeout-ms 600000`) 우선, 정상 소진 시 `worker-stop` 후 3P 상한 `claude-sonnet-5-5-high`(3P Opus·결제 오류 우회 금지), `Blocker=0·Major=0` 시 1R `PASS`·R2 증분 델타 적용.
+  3. **1R 감사·3단계 이종 사다리**: `Author-Agent` 가문 반전. 1순위 3P 상한 `claude-sonnet-5-5-high`(3P Opus 금지) → 2순위 `codex` `gpt-6.2-sol`(`effort: medium`, `gpt-6.3-astra` 금지) → 3순위 반전 `Gemini 4`(+Track A 가드), `Blocker=0·Major=0` 시 1R `PASS`·R2 증분 델타.
   4. **시각 카드**: `ORCA_CHAT_SCRATCH_DIR` 설정 시 `orca-chat-visuals/SKILL.md` HTML 카드를 병행 제공한다.
 
 ## 2. 작업별 실행 명령 (19종 모듈 · `OPT=~/.local/opt/gon-orca-bots`)
@@ -71,7 +71,7 @@ node "$OPT/token-audit.mjs" --days 7 --compact && npm --prefix ~/orca/projects/g
 ```
 
 ### ⑦ OAuth 모델·할당량·AA 어드바이저 (`model-advisor.mjs`)
-OAuth·할당량·Artificial Analysis 기준을 무비밀(`0700`/`0600`) 저장하고 리뷰·패널·협의 모델을 추천(`codex`·`opencode` 기본 `disabled`).
+OAuth·할당량·AA 기준을 무비밀(`0700`/`0600`) 저장·추천(기본 `claude: disabled`, `codex: emergency_only`, `maxCodexModel: gpt-6.2-sol`, `allowCodexAstra: false`).
 
 ```bash
 node "$OPT/model-advisor.mjs" collect --write-summary --compact

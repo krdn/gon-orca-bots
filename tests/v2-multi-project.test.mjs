@@ -264,7 +264,7 @@ test("v2-4. Rust Cargo 워크스페이스 + React/TS 서브패키지 + Docker �
         event: "pr_opened",
         files: ["crates/api/build.rs", "crates/api/src/auth/jwt.rs"],
       },
-      { baseRef: "HEAD", trustedRoots: [tmpBase], jevBin: "/nonexistent/jev" }
+      { baseRef: "HEAD", trustedRoots: [tmpBase], jevBin: "/nonexistent/jev", useModelAdvisor: false }
     );
     assert.equal(rustCritical.ok, true);
     assert.equal(rustCritical.profile, "nexus-platform");
@@ -273,13 +273,6 @@ test("v2-4. Rust Cargo 워크스페이스 + React/TS 서브패키지 + Docker �
     assert.equal(rustCritical.decision.primaryWorker?.model, "gemini-4-carbon-high");
     assert.equal(rustCritical.decision.primaryWorker?.effort, "high");
     assert.deepEqual(rustCritical.decision.reviewWorker, {
-      agent: "claude",
-      model: "claude-opus-5-5",
-      effort: "high",
-      timeoutMs: 600000,
-      cliArgs: ["--model", "claude-opus-5-5", "--effort", "high"],
-    });
-    assert.deepEqual(rustCritical.decision.secondaryReviewWorker, {
       agent: "antigravity",
       model: "claude-sonnet-5-5-high",
       effort: "high",
@@ -287,6 +280,16 @@ test("v2-4. Rust Cargo 워크스페이스 + React/TS 서브패키지 + Docker �
       quotaBucket: "3p-weekly",
       max3pModel: "claude-sonnet-5-5-high",
       blockOnSubscriptionError: true,
+      cliArgs: ["--model", "claude-sonnet-5-5-high", "--effort", "high"],
+    });
+    assert.deepEqual(rustCritical.decision.secondaryReviewWorker, {
+      agent: "codex",
+      model: "gpt-6.2-sol",
+      effort: "medium",
+      sameFamilyFallback: false,
+      emergencyOnly: true,
+      maxCodexModel: "gpt-6.2-sol",
+      cliArgs: ["--model", "gpt-6.2-sol", "--effort", "medium"],
     });
     assert.deepEqual(rustCritical.decision.fallbackReviewWorker, {
       agent: "antigravity",
@@ -311,7 +314,7 @@ test("v2-4. Rust Cargo 워크스페이스 + React/TS 서브패키지 + Docker �
         event: "pr_opened",
         files: ["web/src/components/Dashboard.tsx"],
       },
-      { baseRef: "HEAD", trustedRoots: [tmpBase], jevBin: "/nonexistent/jev" }
+      { baseRef: "HEAD", trustedRoots: [tmpBase], jevBin: "/nonexistent/jev", useModelAdvisor: false }
     );
     assert.equal(webUi.ok, true);
     assert.equal(webUi.decision.targetBot, "bot:dev-ui");
@@ -319,13 +322,13 @@ test("v2-4. Rust Cargo 워크스페이스 + React/TS 서브패키지 + Docker �
     assert.equal(webUi.decision.primaryWorker?.model, "gemini-4-neon-high");
     assert.equal(webUi.decision.primaryWorker?.effort, "high");
     assert.deepEqual(webUi.decision.secondaryReviewWorker, {
-      agent: "antigravity",
-      model: "claude-sonnet-5-5-high",
-      effort: "high",
+      agent: "codex",
+      model: "gpt-6.2-sol",
+      effort: "medium",
       sameFamilyFallback: false,
-      quotaBucket: "3p-weekly",
-      max3pModel: "claude-sonnet-5-5-high",
-      blockOnSubscriptionError: true,
+      emergencyOnly: true,
+      maxCodexModel: "gpt-6.2-sol",
+      cliArgs: ["--model", "gpt-6.2-sol", "--effort", "medium"],
     });
   } finally {
     await rm(tmpBase, { recursive: true, force: true });
@@ -776,7 +779,7 @@ test("v2-9. Q4 역할 분담(dev-* 개발 라우팅 vs 정기 작업 전용 봇 
 
   const stockPr = runTriage(
     { repo: "krdn/gon-stock03", event: "pr_opened", files: ["server/kis.ts"] },
-    { jevBin: "/nonexistent/jev" }
+    { jevBin: "/nonexistent/jev", useModelAdvisor: false }
   );
   assert.equal(stockPr.decision.targetBot, "bot:dev-core");
   assert.equal(stockPr.decision.reviewBot, "bot:dev-reviewer");
@@ -785,13 +788,6 @@ test("v2-9. Q4 역할 분담(dev-* 개발 라우팅 vs 정기 작업 전용 봇 
   assert.equal(stockPr.decision.primaryWorker?.model, "gemini-4-carbon-high");
   assert.equal(stockPr.decision.primaryWorker?.effort, "high");
   assert.deepEqual(stockPr.decision.reviewWorker, {
-    agent: "claude",
-    model: "claude-opus-5-5",
-    effort: "high",
-    timeoutMs: 600000,
-    cliArgs: ["--model", "claude-opus-5-5", "--effort", "high"],
-  });
-  assert.deepEqual(stockPr.decision.secondaryReviewWorker, {
     agent: "antigravity",
     model: "claude-sonnet-5-5-high",
     effort: "high",
@@ -799,6 +795,16 @@ test("v2-9. Q4 역할 분담(dev-* 개발 라우팅 vs 정기 작업 전용 봇 
     quotaBucket: "3p-weekly",
     max3pModel: "claude-sonnet-5-5-high",
     blockOnSubscriptionError: true,
+    cliArgs: ["--model", "claude-sonnet-5-5-high", "--effort", "high"],
+  });
+  assert.deepEqual(stockPr.decision.secondaryReviewWorker, {
+    agent: "codex",
+    model: "gpt-6.2-sol",
+    effort: "medium",
+    sameFamilyFallback: false,
+    emergencyOnly: true,
+    maxCodexModel: "gpt-6.2-sol",
+    cliArgs: ["--model", "gpt-6.2-sol", "--effort", "medium"],
   });
   assert.deepEqual(stockPr.decision.fallbackReviewWorker, {
     agent: "antigravity",

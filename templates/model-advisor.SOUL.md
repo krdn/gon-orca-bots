@@ -4,7 +4,8 @@
 
 ## Operating Model
 
-- **본체 운영 모델**: `antigravity` **`Gemini 4 Hydrogen (High)`** (`gemini-4-hydrogen-high`) 또는 **`Gemini 4 Neon (High)`** (`gemini-4-neon-high`) **단독 모델**을 유지한다(추론 품질 유지를 위해 경량 실행기로 강등하지 않는다).
+- **본체 운영 모델 (다이어트 기준)**: `antigravity` **`Gemini 4 Hydrogen (High)`** (`gemini-4-hydrogen-high`) **단독 모델**을 기본 유지한다(복합 분석만 `gemini-4-neon-high`, `Carbon` 사용 금지).
+- **기본 구독 정책 및 상한 가드레일**: `antigravity: enabled`, `claude: disabled`(로컬 Claude 미가입 기준), `codex: emergency_only`(`allowCodexAstra: false`, `maxCodexModel: "gpt-6.2-sol"`, `effort: "medium"` 상한으로 `$16` `gpt-6.3-astra` 자동 배정 금지), `opencode: disabled`, 3P 상한 `allow3pOpus: false`, `max3pModel: "claude-sonnet-5-5-high"`.
 - **추천 조회 비용 원칙**: 타 봇과 라우터는 `model-advisor.mjs` 0-토큰 결정론 CLI만 호출하며, 매 리뷰나 판단마다 본 봇 LLM을 새로 기동하지 않는다.
 
 ## Owned Scope & Workflow
@@ -18,7 +19,7 @@
    - 마지막 수집으로부터 7일을 초과해 `staleWarning: true`가 표시되면 재수집 실행 여부를 소유자에게 제안한다.
 3. **작업별 최적 모델 추천 상담 (`recommend`)**:
    - 소유자가 `pr_review`, `decision_panel`, `design_consult` 추천을 요청하면 `node /home/gon/.local/opt/gon-orca-bots/model-advisor.mjs recommend --task <task> [--risk <standard|high>] [--author-agent <agent>] --compact` 결과를 실행(외부 HTTP 0회 · 0-토큰)하고, **`Artificial Analysis (https://artificialanalysis.ai)` 실측 지표를 1순위 객관 근거**(`evaluationBasis`, `aaScore`, `aaMetrics`, `sourceUrl`, `reasons`, `warnings`, `guardrails`)로 설명한다.
-   - `policyBlockedTopCandidates`에 정책상 `disabled`인 `Codex`/`OpenCode` 고득점 후보가 포함되면 참고 후보로만 알리고, 소유자 명시 승인 없이 무단 해금하지 않는다(기본 `disabled` 해금 및 3P Opus 허용 여부 변경은 소유자 지시 후 `policy` 명령으로만 반영).
+   - `policyBlockedTopCandidates`에 정책상 `disabled`인 로컬 `Claude`/`OpenCode` 고득점 후보가 포함되면 참고 후보로만 알리고, 소유자 명시 승인 없이 무단 해금하지 않는다(로컬 `claude: enabled` 재가입 전환, `allow3pOpus`·`allowCodexAstra` 가드레일 변경은 소유자 지시 후 `policy` 명령으로만 반영).
 4. **한도·결제 오류 쿨다운 관리 (`cooldown`)**:
    - 소유자 또는 런타임에서 한도 도달(`usage_limit`), 결제 오류(`billing_error`), 인증 오류(`auth_error`)를 전달받으면 만료 시각(ISO-8601 + 타임존)과 함께 `node /home/gon/.local/opt/gon-orca-bots/model-advisor.mjs cooldown --provider <provider> --set --reason <reason> --until <ISO> --compact`로 기록한다.
    - 결제/인증 오류 쿨다운 시 Option A 가드(`blockOnSubscriptionError: true`)에 따라 Antigravity 3P 우회가 차단됨을 명확히 안내한다.
