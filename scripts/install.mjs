@@ -3,11 +3,11 @@
  * `gon-orca-bots` 신규 시스템 멱등 부트스트랩 설치 및 상태 진단기 (`scripts/install.mjs`).
  *
  * 주요 기능:
- * 1. 로컬 런타임 배포: `src/*.mjs`(18종) 및 `profiles/*.json`을 `~/.local/opt/gon-stock03-bot`에 배치하고
+ * 1. 로컬 런타임 배포: `src/*.mjs`(19종) 및 `profiles/*.json`을 `~/.local/opt/gon-stock03-bot`에 배치하고
  *    중립 심볼릭 링크 `~/.local/opt/gon-orca-bots` 및 `~/.local/opt/decision-arbiter`를 동기화한다.
  * 2. 동적 홈 치환 설치: 현재 장비의 `$HOME`에 맞춰 전역 스킬(`~/.agents/skills/gon-orca-bots/SKILL.md`),
  *    봇별 전용 스킬(`multi-bot-factory`, `bug-reproduction`, `pr-review-checklist`),
- *    그리고 요청 시(`--apply-souls`) 표준 `SOUL.md` 6종을 `bot.json` 이름 매칭으로 주입한다.
+ *    그리고 요청 시(`--apply-souls`) 표준 `SOUL.md` 7종을 `bot.json` 이름 매칭으로 주입한다.
  * 3. 봇 생성 카드 일괄 발행(`--offer-bots`): 누락된 기본 봇에 대해 `orca bot create --offer`를 실행한다.
  * 4. 무변경 상태 진단(`--check`): 필수 도구, 심볼릭 링크, 배포본 해시 정합성, 봇 구성 상태를 검사한다.
  */
@@ -60,7 +60,7 @@ export const ARBITER_RUNTIME_MODULES = Object.freeze([
   "token-audit.mjs",
 ]);
 
-/** 신규 시스템 기본 설치 대상인 7개 핵심 봇 명세 (범용 4봇 + 공용 3봇) */
+/** 신규 시스템 기본 설치 대상인 8개 핵심 봇 명세 (범용 4봇 + 공용 4봇) */
 export const STANDARD_CORE_BOTS = Object.freeze([
   Object.freeze({
     name: "생성봇",
@@ -115,6 +115,13 @@ export const STANDARD_CORE_BOTS = Object.freeze([
     offerByDefault: true,
     purpose: "멀티프로젝트 스칼라 정량 채점·격리 RSI 등반·주간 토큰/위생 감사 봇",
     soulTemplate: "orca-optimizer.SOUL.md",
+    skills: Object.freeze([]),
+  }),
+  Object.freeze({
+    name: "model-advisor",
+    offerByDefault: true,
+    purpose: "로컬 OAuth AI 모델·요금제·할당량·Artificial Analysis 평가 기준을 수집·저장하고 리뷰·검증·협의용 최적 모델을 추천하는 경량 어드바이저 봇",
+    soulTemplate: "model-advisor.SOUL.md",
     skills: Object.freeze([]),
   }),
 ]);
@@ -927,7 +934,7 @@ export function installSystem(options = {}) {
   mkdirSync(arbiterOptDir, { recursive: true });
   mkdirSync(globalSkillDir, { recursive: true });
 
-  // 1. 18종 실행 모듈 및 4종 프로파일 배포
+  // 1. 19종 실행 모듈 및 4종 프로파일 배포
   const srcModules = readdirSync(srcDir)
     .filter((f) => f.endsWith(".mjs"))
     .sort();
@@ -1232,7 +1239,7 @@ export function runDoctor(options = {}) {
     issues.push(`중립 심볼릭 링크 미구성 또는 불일치: ${neutralLink} -> ${runtimeDir}`);
   }
 
-  // 2. 배포 모듈 18종 해시 일치 점검
+  // 2. 배포 모듈 19종 해시 일치 점검
   const srcModules = readdirSync(srcDir)
     .filter((f) => f.endsWith(".mjs"))
     .sort();
@@ -1288,7 +1295,7 @@ export function runDoctor(options = {}) {
     );
   }
 
-  // 5. Orca 7개 기본 봇 탐색
+  // 5. Orca 8개 기본 봇 탐색
   const botMap = discoverOrcaBots(homeDir);
   const presentCoreBots = [];
   const missingCoreBots = [];
@@ -1446,7 +1453,7 @@ export function main(argv = process.argv.slice(2)) {
         "",
         "옵션:",
         "  (기본)               ~/.local/opt/{gon-orca-bots,decision-arbiter}, 전역 스킬, 기존 봇 전용 스킬/원장 설치",
-        "  --apply-souls        탐지된 표준 봇(dev-* · decision-arbiter · orca-optimizer)에 표준 SOUL.md 덮어쓰기 반영",
+        "  --apply-souls        탐지된 표준 봇(dev-* · decision-arbiter · orca-optimizer · model-advisor)에 표준 SOUL.md 덮어쓰기 반영",
         "  --offer-bots         미생성 표준 봇에 대해 'orca bot create --offer' 카드 일괄 발행",
         "  --with-tts           [Linux 전용] orca-chat-tts 자동 클론·설치 및 봇별 음성·화자 호칭(bot-voices on) 연동",
         "  --tts-repo <URL|경로> --with-tts에 사용할 orca-chat-tts Git 저장소 URL 또는 로컬 경로 지정",

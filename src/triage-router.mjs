@@ -27,6 +27,24 @@ import {
   validateProjectSlug,
 } from "./project-registry.mjs";
 
+/** @type {((options?: Record<string, any>) => any) | null} */
+let recommendModelsFn = null;
+/** @type {string | null} */
+let modelAdvisorLoadError = null;
+try {
+  const advisorMod = await import("./model-advisor.mjs");
+  if (typeof advisorMod?.recommendModels === "function") {
+    recommendModelsFn = advisorMod.recommendModels;
+  } else {
+    modelAdvisorLoadError = "model_advisor_export_missing";
+  }
+} catch (err) {
+  modelAdvisorLoadError =
+    err && typeof err === "object" && "code" in err && err.code
+      ? String(err.code)
+      : "model_advisor_unavailable";
+}
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -2025,6 +2043,248 @@ function applyAuthorAgentCrossReview(decision, inputState, context = {}) {
 }
 
 /**
+ * `model-advisor` 후보 객체를 `triage-router` `reviewWorker` 스펙으로 변환한다.
+ * 로컬 `claude` `timeoutMs: 600000`, 3P 상한/구독오류 가드, 동일 가문 폴백 가드 및 `cliArgs` 계약을 보존한다.
+ * @param {any} cand
+ * @returns {Record<string, any> | null}
+ */
+function formatAdvisorReviewWorker(cand) {
+  if (!cand || typeof cand !== "object") return null;
+  const effort = cand.effort ?? null;
+  /** @type {Record<string, any>} */
+  const worker = {
+    agent: cand.agent,
+    model: cand.model,
+    effort,
+  };
+  if (cand.agent === "claude") {
+    worker.timeoutMs =
+      Number.isInteger(cand.timeoutMs) && cand.timeoutMs > 0 ? cand.timeoutMs : 600000;
+  } else if (Number.isInteger(cand.timeoutMs) && cand.timeoutMs > 0) {
+    worker.timeoutMs = cand.timeoutMs;
+  }
+  const is3p =
+    cand.quotaBucket === "3p-weekly" ||
+    Boolean(cand.max3pModel) ||
+    (cand.agent === "antigravity" && cand.family === "anthropic");
+  if (cand.quotaBucket || is3p) {
+    worker.quotaBucket = cand.quotaBucket || "3p-weekly";
+  }
+  if (cand.max3pModel || is3p) {
+    worker.max3pModel = cand.max3pModel || "claude-sonnet-5-5-high";
+  }
+  if (cand.blockOnSubscriptionError !== undefined || is3p) {
+    worker.blockOnSubscriptionError = cand.blockOnSubscriptionError !== false;
+  }
+  if (cand.sameFamilyFallback) {
+    worker.sameFamilyFallback = true;
+    worker.requiresTrackAOnFallback = true;
+    worker.requiresOwnerConfirmationOnFallback = true;
+  }
+  worker.cliArgs = buildWorkerModelCliArgs({ model: worker.model, effort });
+  return worker;
+}
+
+/**
+ * `model-advisor` 2순위 후보를 `secondaryReviewWorker` 스펙으로 변환한다.
+ * @param {any} cand
+ * @returns {Record<string, any> | null}
+ */
+function formatAdvisorSecondaryWorker(cand) {
+  if (!cand || typeof cand !== "object") return null;
+  const effort = cand.effort ?? null;
+  const is3p =
+    cand.quotaBucket === "3p-weekly" ||
+    Boolean(cand.max3pModel) ||
+    (cand.agent === "antigravity" && cand.family === "anthropic");
+  return {
+    agent: cand.agent,
+    model: cand.model,
+    effort,
+    sameFamilyFallback: Boolean(cand.sameFamilyFallback),
+    ...(cand.quotaBucket || is3p ? { quotaBucket: cand.quotaBucket || "3p-weekly" } : {}),
+    ...(cand.max3pModel || is3p ? { max3pModel: cand.max3pModel || "claude-sonnet-5-5-high" } : {}),
+    ...(cand.blockOnSubscriptionError !== undefined || is3p
+      ? { blockOnSubscriptionError: cand.blockOnSubscriptionError !== false }
+      : {}),
+    cliArgs: buildWorkerModelCliArgs({ model: cand.model, effort }),
+  };
+}
+
+/**
+ * `model-advisor` 폴백 후보를 `fallbackReviewWorker` 스펙으로 변환한다.
+ * 동일 가문 폴백 시 `requiresTrackAOnFallback`·`requiresOwnerConfirmationOnFallback` 가드를 보존한다.
+ * @param {any} cand
+ * @param {any} prevFallback
+ * @param {boolean} highRisk
+ * @returns {Record<string, any> | null}
+ */
+function formatAdvisorFallbackWorker(cand, prevFallback, highRisk) {
+  if (!cand || typeof cand !== "object") return null;
+  const effort = cand.effort ?? null;
+  const sameFamily = Boolean(cand.sameFamilyFallback);
+  const requiresTrackA = sameFamily
+    ? true
+    : Boolean(cand.requiresTrackAOnFallback ?? false);
+  const requiresOwnerConfirm = sameFamily
+    ? Boolean(
+        cand.requiresOwnerConfirmationOnFallback ??
+          prevFallback?.requiresOwnerConfirmationOnFallback ??
+          true
+      ) || highRisk
+    : Boolean(cand.requiresOwnerConfirmationOnFallback ?? false);
+  return {
+    agent: cand.agent,
+    model: cand.model,
+    effort,
+    sameFamilyFallback: sameFamily,
+    requiresTrackAOnFallback: requiresTrackA,
+    requiresOwnerConfirmationOnFallback: requiresOwnerConfirm,
+    cliArgs: buildWorkerModelCliArgs({ model: cand.model, effort }),
+  };
+}
+
+/**
+ * `decideRoute` + `applyAuthorAgentCrossReview` 결과 위에 로컬 OAuth `model-advisor` 추천을
+ * Fail-Safe로 오버레이한다.
+ *
+ * - `options.useModelAdvisor === false`이거나 `decision.reviewWorker`가 없으면 원 결정을 그대로 반환한다.
+ * - 저장 프로파일이 유효(`rec.ok && !rec.fallbackToStaticDefaults`)할 때만 리뷰 워커 체인을 동적 갱신한다.
+ * - 프로파일 부재·손상·예외 시 기존 정적 워커 객체를 1바이트도 변경하지 않고 `reviewAdvisor`에 폴백 사유만 첨부한다.
+ *
+ * @param {Record<string, any>} decision
+ * @param {string | Record<string, unknown>} inputState
+ * @param {{
+ *   useModelAdvisor?: boolean,
+ *   advisorHome?: string,
+ *   advisorOffline?: boolean,
+ *   advisorAsOf?: string,
+ *   advisorRunner?: Function,
+ * }} [options]
+ * @returns {Record<string, any>}
+ */
+export function applyModelAdvisorReviewOverlay(decision, inputState, options = {}) {
+  if (!decision || typeof decision !== "object") return decision;
+  if (options?.useModelAdvisor === false) return decision;
+  if (!decision.reviewWorker) return decision;
+
+  const highRisk = Boolean(
+    decision.reviewWorker.model === "claude-opus-5-5" ||
+      decision.reviewWorker.model === "gemini-4-carbon-high" ||
+      decision.argonDesignAudit ||
+      decision.exclusiveResourceLock ||
+      decision.singleKisSessionLock ||
+      decision.authorModelFamily === "unknown"
+  );
+
+  // applyAuthorAgentCrossReview가 비신뢰/스푸핑 본문을 null로 차단한 경우 원문을 재추출하지 않는다.
+  const authorAgent = Object.prototype.hasOwnProperty.call(decision, "authorAgent")
+    ? (decision.authorAgent ?? "")
+    : (extractAuthorAgentFromState(inputState) ?? "");
+
+  if (typeof recommendModelsFn !== "function") {
+    return {
+      ...decision,
+      reviewAdvisor: {
+        source: "static_fallback",
+        reason: modelAdvisorLoadError || "model_advisor_unavailable",
+      },
+    };
+  }
+
+  let rec;
+  try {
+    rec = recommendModelsFn({
+      task: "pr_review",
+      risk: highRisk ? "high" : "standard",
+      authorAgent: typeof authorAgent === "string" ? authorAgent : "",
+      ...(options.advisorHome ? { homeDir: options.advisorHome } : {}),
+      offline: Boolean(options.advisorOffline),
+      ...(options.advisorAsOf ? { asOf: options.advisorAsOf } : {}),
+      ...(typeof options.advisorRunner === "function" ? { runner: options.advisorRunner } : {}),
+      skipLiveOverlayOnFallback: true,
+    });
+  } catch (err) {
+    const reason =
+      err && typeof err === "object" && "code" in err && err.code
+        ? String(err.code)
+        : err instanceof Error
+          ? err.message
+          : "advisor_exception";
+    return {
+      ...decision,
+      reviewAdvisor: {
+        source: "static_fallback",
+        reason,
+      },
+    };
+  }
+
+  if (!rec || !rec.ok || rec.fallbackToStaticDefaults) {
+    return {
+      ...decision,
+      reviewAdvisor: {
+        source: "static_fallback",
+        reason: rec?.profileLoadReason || "profile_not_found",
+      },
+    };
+  }
+
+  const sameSlot = (a, b) =>
+    Boolean(a && b && a.provider === b.provider && a.agent === b.agent && a.model === b.model);
+  let selectedSlot = "none";
+  if (rec.selected) {
+    if (sameSlot(rec.selected, rec.primary)) selectedSlot = "primary";
+    else if (sameSlot(rec.selected, rec.secondary)) selectedSlot = "secondary";
+    else if (sameSlot(rec.selected, rec.fallback)) selectedSlot = "fallback";
+  }
+
+  const nextReviewWorker = formatAdvisorReviewWorker(rec.selected || rec.primary);
+  if (!nextReviewWorker) {
+    return {
+      ...decision,
+      reviewAdvisor: {
+        source: "static_fallback",
+        reason: "empty_recommendation",
+      },
+    };
+  }
+
+  const nextSecondaryReviewWorker =
+    selectedSlot === "secondary" || selectedSlot === "fallback"
+      ? null
+      : formatAdvisorSecondaryWorker(rec.secondary);
+  const nextFallbackReviewWorker = formatAdvisorFallbackWorker(
+    rec.fallback,
+    decision.fallbackReviewWorker,
+    highRisk
+  );
+
+  return {
+    ...decision,
+    reviewWorker: nextReviewWorker,
+    secondaryReviewWorker: nextSecondaryReviewWorker,
+    fallbackReviewWorker: nextFallbackReviewWorker,
+    reviewAdvisor: {
+      source: "profile",
+      profileCollectedAt: rec.profileCollectedAt ?? null,
+      selectedSlot,
+      sameFamilyFallback: Boolean(rec.sameFamilyFallback),
+      subscriptionErrorBlocked: Boolean(rec.subscriptionErrorBlocked),
+      warnings: Array.isArray(rec.warnings) ? rec.warnings : [],
+      benchmarkSource: rec.evaluationBasis
+        ? {
+            primarySource: rec.evaluationBasis.primarySource ?? null,
+            sourceMode: rec.evaluationBasis.sourceMode ?? "static_fallback",
+            fetchedAt: rec.evaluationBasis.fetchedAt ?? null,
+            riskMode: rec.evaluationBasis.riskMode ?? null,
+          }
+        : null,
+    },
+  };
+}
+
+/**
  * fail-closed 기본 폴백 응답 객체를 생성한다.
  * @param {string} errorMessage - 실패 사유
  * @param {string} [profileName] - 프로파일 이름
@@ -2075,6 +2335,11 @@ function buildFailClosedResult(errorMessage, profileName = DEFAULT_PROFILE_NAME)
  *   enforceTrustedRoot?: boolean,
  *   trustedRoots?: string[],
  *   baseRef?: string,
+ *   useModelAdvisor?: boolean,
+ *   advisorHome?: string,
+ *   advisorOffline?: boolean,
+ *   advisorAsOf?: string,
+ *   advisorRunner?: Function,
  * }} [options] - 실행 옵션
  * @returns {Record<string, unknown>} 트리아지 결과
  */
@@ -2222,8 +2487,15 @@ export function runTriage(inputState, options = {}) {
       planDocOnlyDesignAudit: fileClassification.planDocOnlyDesignAudit,
       designAuditReasons: fileClassification.designAuditReasons,
     };
-    const decision = applyAuthorAgentCrossReview(baseDecision, inputState, {
+    const crossDecision = applyAuthorAgentCrossReview(baseDecision, inputState, {
       riskDomain: fileClassification.domain,
+    });
+    const decision = applyModelAdvisorReviewOverlay(crossDecision, inputState, {
+      useModelAdvisor: options.useModelAdvisor,
+      advisorHome: options.advisorHome,
+      advisorOffline: options.advisorOffline,
+      advisorAsOf: options.advisorAsOf,
+      advisorRunner: options.advisorRunner,
     });
     if (fileClassification.failClosed) {
       decision.failClosed = true;
@@ -2308,8 +2580,15 @@ export function runTriage(inputState, options = {}) {
 
   let decision;
   try {
-    decision = applyAuthorAgentCrossReview(decideRoute(answers, profile), inputState, {
+    const crossDecision = applyAuthorAgentCrossReview(decideRoute(answers, profile), inputState, {
       riskDomain: answers.risk_domain?.choice,
+    });
+    decision = applyModelAdvisorReviewOverlay(crossDecision, inputState, {
+      useModelAdvisor: options.useModelAdvisor,
+      advisorHome: options.advisorHome,
+      advisorOffline: options.advisorOffline,
+      advisorAsOf: options.advisorAsOf,
+      advisorRunner: options.advisorRunner,
     });
   } catch (err) {
     return buildFailClosedResult(err instanceof Error ? err.message : String(err), profile.project);
@@ -2383,15 +2662,21 @@ function parseCliStateInput(rawText) {
  *   file?: string,
  *   profile?: string,
  *   config?: string,
+ *   baseRef?: string,
+ *   noAdvisor: boolean,
+ *   advisorHome?: string,
+ *   advisorOffline: boolean,
  * }}
  */
 export function parseCliArgs(argv) {
-  /** @type {{ help: boolean, listProfiles: boolean, compact: boolean, requireExplicitProject: boolean, state?: string, file?: string, profile?: string, config?: string, baseRef?: string }} */
+  /** @type {{ help: boolean, listProfiles: boolean, compact: boolean, requireExplicitProject: boolean, noAdvisor: boolean, advisorOffline: boolean, state?: string, file?: string, profile?: string, config?: string, baseRef?: string, advisorHome?: string }} */
   const parsed = {
     help: false,
     listProfiles: false,
     compact: false,
     requireExplicitProject: false,
+    noAdvisor: false,
+    advisorOffline: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -2409,6 +2694,24 @@ export function parseCliArgs(argv) {
     }
     if (arg === "--require-explicit-project") {
       parsed.requireExplicitProject = true;
+      continue;
+    }
+    if (arg === "--no-advisor") {
+      parsed.noAdvisor = true;
+      continue;
+    }
+    if (arg === "--advisor-offline") {
+      parsed.advisorOffline = true;
+      continue;
+    }
+    if (arg.startsWith("--advisor-home=")) {
+      parsed.advisorHome = arg.slice("--advisor-home=".length);
+      continue;
+    }
+    if (arg === "--advisor-home") {
+      const next = argv[++i];
+      if (next === undefined) throw new Error("--advisor-home 옵션 값이 필요합니다.");
+      parsed.advisorHome = next;
       continue;
     }
     if (arg.startsWith("--base-ref=")) {
@@ -2483,7 +2786,7 @@ async function main() {
   const args = parseCliArgs(process.argv.slice(2));
   if (args.help) {
     console.log(
-      "사용법: triage-router.mjs [--profile <이름> | --config <JSON경로>] [--list-profiles] [--state <JSON|텍스트> | --file <경로>] (미지정 시 표준 입력 사용)"
+      "사용법: triage-router.mjs [--profile <이름> | --config <JSON경로>] [--list-profiles] [--no-advisor] [--advisor-home <경로>] [--advisor-offline] [--state <JSON|텍스트> | --file <경로>] (미지정 시 표준 입력 사용)"
     );
     return;
   }
@@ -2507,6 +2810,9 @@ async function main() {
     configPath: args.config,
     requireExplicitProject: args.requireExplicitProject,
     baseRef: args.baseRef,
+    useModelAdvisor: !args.noAdvisor,
+    advisorHome: args.advisorHome,
+    advisorOffline: args.advisorOffline,
   });
   console.log(args.compact ? JSON.stringify(result) : JSON.stringify(result, null, 2));
   if (!result.ok) {

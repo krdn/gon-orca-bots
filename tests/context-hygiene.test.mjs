@@ -5803,7 +5803,7 @@ test("ch-45. PR-B 통합 검증: 임시 HOME에 실제 저장소 프로필·템�
   const tmp = await mkdtemp(path.join(os.tmpdir(), "gon-ch-45-prb-"));
   const fakeHome = path.join(tmp, "home");
   try {
-    // 1) 임시 HOME에 표준 7봇 디렉터리(bot.json + Q4 정상 MEMORY.md) 구성
+    // 1) 임시 HOME에 표준 8봇 디렉터리(bot.json + Q4 정상 MEMORY.md) 구성
     const botSpecs = [
       { dir: "bot-2", id: "id-fac", name: "생성봇" },
       { dir: "dev-orchestrator", id: "id-orch", name: "dev-orchestrator" },
@@ -5812,6 +5812,7 @@ test("ch-45. PR-B 통합 검증: 임시 HOME에 실제 저장소 프로필·템�
       { dir: "dev-reviewer", id: "id-rev", name: "dev-reviewer" },
       { dir: "decision-arbiter", id: "id-arb", name: "decision-arbiter" },
       { dir: "orca-optimizer", id: "id-opt", name: "orca-optimizer" },
+      { dir: "model-advisor", id: "id-ma", name: "model-advisor" },
     ];
     for (const b of botSpecs) {
       const botDir = path.join(fakeHome, ".orca/bots", b.dir);

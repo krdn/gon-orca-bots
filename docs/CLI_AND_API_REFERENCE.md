@@ -1,6 +1,6 @@
 # CLI 및 프로그래밍 API 상세 레퍼런스 (`CLI_AND_API_REFERENCE.md`)
 
-`gon-orca-bots` (`v2.1.2`, 중립 배포 경로 `~/.local/opt/gon-orca-bots`)의 `src/` 디렉터리에 포함된 **18개 실행 모듈**은 모두 **독립 실행 가능한 CLI 도구(`package.json` `bin` 16개 + 보조 CLI/코어 라이브러리 3종 `rsi-guard`·`rsi-exec`·`rsi-program`, 심볼릭 링크 `realpathSync` 호환)**이자 **다른 스크립트에서 `import`하여 사용할 수 있는 표준 Node.js ESM 모듈**입니다.
+`gon-orca-bots` (`v2.1.2`, 중립 배포 경로 `~/.local/opt/gon-orca-bots`)의 `src/` 디렉터리에 포함된 **19개 실행 모듈**은 모두 **독립 실행 가능한 CLI 도구(`package.json` `bin` 17개 + 보조 CLI/코어 라이브러리 3종 `rsi-guard`·`rsi-exec`·`rsi-program`, 심볼릭 링크 `realpathSync` 호환)**이자 **다른 스크립트에서 `import`하여 사용할 수 있는 표준 Node.js ESM 모듈**입니다.
 
 - 요구 런타임: **Node.js `>= 20.0.0`** (외부 npm 패키지 의존성 **0개** — 순수 Node 내장 모듈만 사용)
 - 선택 런타임: TypeSafe Jev CLI (`~/.local/bin/jev`, 미설치 환경에서도 `project-registry`, PR 경로 결정론 분기, `universal-eval`, `advisoryOnly` 게이트·원장 캐시, `token-audit`, `post-close-sync`는 단독 동작)
@@ -12,7 +12,7 @@
 0. **[v2.1 핵심 멀티프로젝트 모듈 요약 (`project-registry.mjs` · `universal-eval.mjs`)]**
    - **`project-registry.mjs`**: `scan --repo <경로> [--base-ref <ref>] [--compact]` (Rust Cargo 워크스페이스·Node/TS 모노레포·Docker 무실행 스캔, `GENERIC_FLEET_BOTS`/`GON_STOCK03_FLEET_BOTS` Q4 공용 개발 라우팅(`dev-*`)과 `GON_STOCK03_REGULAR_OPS_BOTS` 장전·장후 정기 주식 작업 분리 및 `verifyCommands`·`buildSafeExecEnv` 산출) / `resolve --state '<JSON>' [--require-explicit] [--compact]` (구조화 단서 정규화·충돌 검증)
    - **`universal-eval.mjs`**: `compose-check --repo <경로> [--compact]` (`127.0.0.1`/`::1` 루프백 바인딩·DB `./data`·`./volumes` 볼륨·미해석 변수 Fail-Closed 정적 검증) / `score --file <report.json> [--taste-ledger <경로>] [--use-jev] [--compact]` (빈 증거·테스트 삭제·억제 주석 추가 차단 + `0~100` 연속 스칼라 채점)
-1. [`triage-router.mjs` — 범용 프로파일 기반 트리아지 라우터 (`--require-explicit-project` · `--base-ref` 지원)](#1-triage-routermjs--범용-프로파일-기반-트리아지-라우터)
+1. [`triage-router.mjs` — 범용 프로파일 기반 트리아지 라우터 (`--require-explicit-project` · `--base-ref` · `--no-advisor`/`--advisor-home`/`--advisor-offline` 지원)](#1-triage-routermjs--범용-프로파일-기반-트리아지-라우터)
 2. [`decision-gate.mjs` — 의사결정 위원회 Stage 1 게이트](#2-decision-gatemjs--의사결정-위원회-stage-1-게이트)
 3. [`arbiter-eval.mjs` — 의사결정 위원회 Stage 3 합의 판정기](#3-arbiter-evalmjs--의사결정-위원회-stage-3-합의-판정기)
 4. [`taste-ledger.mjs` — 인간의 5% 안목(Taste) 원장 및 루브릭 변환기](#4-taste-ledgermjs--인간의-5-안목taste-원장-및-루브릭-변환기)
@@ -25,6 +25,7 @@
 11. [`rsi-runner.mjs` (및 `rsi-guard` · `rsi-exec` · `rsi-program`) — 샌드박스 무인 RSI 드라이버 & 계통 원장 v2](#11-rsi-runnermjs--샌드박스-무인-rsi-드라이버--계통-원장-v2)
 12. [`rsi-reflect.mjs` — 0-토큰 실패 부검 클러스터링 · 격리 Holdout 대기열 · 압축 게이트](#12-rsi-reflectmjs--0-토큰-실패-부검-클러스터링--격리-holdout-대기열--압축-게이트)
 13. [`context-hygiene.mjs` — 0-토큰 컨텍스트 모순 탐지 · 로컬 교체안 · 라벨링 큐 · 일일 게이트](#13-context-hygienemjs--0-토큰-컨텍스트-모순-탐지--로컬-교체안--라벨링-큐--일일-게이트)
+14. [`model-advisor.mjs` — 로컬 OAuth 모델·할당량·Artificial Analysis 평가 어드바이저](#14-model-advisormjs--로컬-oauth-모델할당량artificial-analysis-평가-어드바이저)
 
 ---
 
@@ -61,6 +62,9 @@ node ./src/triage-router.mjs \
 | `--state <JSON\|text>` | 선택 | 트리아지할 JSON 문자열 또는 일반 자연어 텍스트 |
 | `--file <path>` | 선택 | 트리아지할 입력 파일 경로 (`--state`, `--file` 모두 생략 시 `stdin`에서 읽음) |
 | `--compact` | 선택 | 공백·들여쓰기 없는 단일 행 JSON 출력 (봇 컨텍스트 토큰 절감) |
+| `--no-advisor` | 선택 | `model-advisor` Fail-Safe 동적 오버레이 생략 (정적 `decideRoute`+`applyAuthorAgentCrossReview` 결과만 반환) |
+| `--advisor-home <dir>` | 선택 | `model-advisor` 상태 디렉터리 기준 홈 재정의 (`<dir>/.local/state/gon-orca-bots/model-advisor`) |
+| `--advisor-offline` | 선택 | `model-advisor` 오버레이 시 외부 CLI 실시간 프로브(`agy usage --json` 등) 생략 |
 | `--list-profiles` | 선택 | 내장 표준 프로파일 목록을 JSON으로 출력하고 종료 |
 | `-h`, `--help` | 선택 | 도움말 출력 |
 
@@ -117,6 +121,7 @@ node ./src/triage-router.mjs \
 | `reviewWorker` | 1순위 | `object \| null` | 로컬 OAuth Claude Code CLI(`agent: "claude"`, `claude-opus-5-5` / `claude-sonnet-5-5`, `effort: "high"`, `timeoutMs: 600000`). 비리뷰·차단 경로는 `null` |
 | `secondaryReviewWorker` | 2순위 | `object \| null` | 1순위 정상 쿼터 소진 시 소비자가 `3p-weekly > 0.10` 및 `3p-5h disabled \|\| > 0.10` 확인 후 선택하는 Antigravity 3P Claude 상한 `claude-sonnet-5-5-high`(`agent: "antigravity"`, `effort: "high"`, `sameFamilyFallback: false`, `quotaBucket: "3p-weekly"`, `max3pModel: "claude-sonnet-5-5-high"`, `blockOnSubscriptionError: true`, 3P `Opus` 자동 폴백 금지). `reviewWorker === null` 및 Claude 작성 반전 경로는 `null` |
 | `fallbackReviewWorker` | 3순위 | `object \| null` | 1·2순위 모두 0% 소진 시 서브모델 반전(`Carbon ↔ Neon`) Gemini 동일 가문 폴백(`sameFamilyFallback: true`, `requiresTrackAOnFallback: true`, `requiresOwnerConfirmationOnFallback: true`). 비리뷰 경로는 `null` |
+| `reviewAdvisor` | 메타 | `object` | `applyModelAdvisorReviewOverlay` 결과 메타. 유효 프로파일 적용 시 `{ source: "profile", profileCollectedAt, selectedSlot, sameFamilyFallback, subscriptionErrorBlocked, warnings, benchmarkSource }`, 프로파일 부재·손상·예외 시 정적 워커 1바이트 무변경 + `{ source: "static_fallback", reason }` (`--no-advisor` 시 미첨부) |
 
 ### 1.3 프로파일 JSON 작성 명세 (`profiles/<project>.json`)
 
@@ -134,7 +139,8 @@ node ./src/triage-router.mjs \
 - `MAX_TRIAGE_PATH_LENGTH` (`1024`), `MAX_TRIAGE_FILES` (`500`): 정규식 매칭 전 ReDoS Fail-Closed 입력 상한(초과 시 절단·`docs_chore` 하향·리뷰 생략 없이 보수적 `criticalDomainKey` + `designAudit: true` + `failClosed: true` 반환)
 - `PURE_DOC_ALLOW_PATTERN`: 순수 문서 확장자(`.md`, `.mdx`, `.markdown`, `.txt`, `.rst`, `.adoc`, `.asciidoc`) 및 확장자 없는 표준 문서명(`README`, `CHANGELOG`, `CONTRIBUTING`, `LICENSE`, `NOTICE`, `AUTHORS`, `COPYING`)만 허용(숨김 도트 디렉터리 `.github/*`·`.claude/*`·`.agents/*`·`.husky/*`, 도트파일, 상대·트래버설 경로 `./*`·`../*`, 백슬래시 경로, `license.ts`/`README.js`/`changelog.py`/`docs/helper.ts` 등 코드 확장자 배제)
 - `EMBEDDED_STANDARD_WEB_DOCKER_PROFILE`, `loadBundledStandardWebDockerProfile(options?)`, `BUNDLED_STANDARD_WEB_DOCKER_STATUS`: 초기화 시 `profiles/standard-web-docker.json`을 SSOT로 로드하며, 로드 실패 시 명시적 경고와 보수적 리뷰 강제(`failClosedForceReview: true`)를 수행하는 내장 SSOT 폴백 제공
-- `runTriage(inputState, options?)`: 전체 트리아지 실행 (`options`: `{ profile, configPath, profilesDir, jevBin, timeoutMs }`)
+- `runTriage(inputState, options?)`: 전체 트리아지 실행 (`options`: `{ profile, configPath, profilesDir, jevBin, timeoutMs, useModelAdvisor, advisorHome, advisorOffline, advisorAsOf, advisorRunner }`)
+- `applyModelAdvisorReviewOverlay(decision, inputState, options?)`: `applyAuthorAgentCrossReview` 직후 호출되는 Fail-Safe 동적 리뷰 워커 오버레이 함수 (유효 프로파일 시 동적 갱신, 미존재·손상·예외 시 정적 워커 1바이트 무변경 + `reviewAdvisor: { source: "static_fallback", reason }`)
 - `classifyFilesByPath(files, profile?)`: 변경 파일 경로 목록으로부터 결정론적 도메인과 설계 감사 필요 여부 계산
 - `decideRoute(answers, profile?)`: Jev 응답 객체를 라우팅 결정 객체로 변환
 - `isOrchestratorModel(modelId)`: `gemini-pro-orchestrator*`·`Orchestrator (Neon/Carbon)` 등 `--effort` 미지원 Orchestrator 모델 판별
@@ -654,7 +660,38 @@ node ./src/context-hygiene.mjs mark-notified --report "$REPORT" --notified "$STA
 
 ---
 
-## 14. 전체 테스트 검증 (174종) 및 관련 문서
+## 14. `model-advisor.mjs` — 로컬 OAuth 모델·할당량·Artificial Analysis 평가 어드바이저
+
+로컬 OAuth 적격 공급자(`antigravity`, `claude`, `codex`, `opencode`; 비OAuth API 키·독립 `gemini` CLI 제외, `codex`·`opencode` 기본 `disabled`)의 모델·요금제·할당량과 Artificial Analysis(`api_v2` → `public_leaderboard` → `cached_snapshot`/`static_fallback`) 역량/단가 지표를 `~/.local/state/gon-orca-bots/model-advisor/`(`0700`/`0600`, 무비밀·무PII)에 저장하고 `pr_review` · `decision_panel` · `design_consult` 최적 모델을 추천합니다.
+
+### 14.1 CLI 사용법
+
+```bash
+# 1) OAuth 스냅샷 + Artificial Analysis 평가 수집 (ARTIFICIAL_ANALYSIS_API_KEY 환경변수 폴백 지원)
+node ./src/model-advisor.mjs collect --write-summary --compact
+
+# 2) 작업별 최적 모델 추천 (0-네트워크 · 2계층 실시간 할당량/쿨다운 보정)
+node ./src/model-advisor.mjs recommend --task pr_review --risk high --author-agent "antigravity|gemini-4-carbon-high" --compact
+node ./src/model-advisor.mjs recommend --task decision_panel --risk high --compact
+node ./src/model-advisor.mjs recommend --task design_consult --risk standard --compact
+
+# 3) 현재 상태·할당량·노후 경고 조회 (JSON / Markdown)
+node ./src/model-advisor.mjs status --live --format md
+
+# 4) 공급자 정책 전환(codex/opencode 해금 포함) 및 쿨다운 기록/해제
+node ./src/model-advisor.mjs policy --provider codex --mode enabled --compact
+node ./src/model-advisor.mjs cooldown --provider claude --set --reason usage_limit --until "2026-12-12T20:00:00+09:00" --compact
+node ./src/model-advisor.mjs cooldown --provider claude --clear --compact
+```
+
+### 14.2 주요 Export 및 설치 등록
+- `DEFAULT_ADVISOR_POLICY`, `DEFAULT_AA_TASK_WEIGHTS`, `DEFAULT_COOLDOWN_REASONS`, `ARTIFICIAL_ANALYSIS_URLS`, `PROFILE_SCHEMA`, `COOLDOWNS_SCHEMA`, `RECOMMENDATION_SCHEMA`, `collectOAuthProfile`, `applyLiveOverlay`, `recommendModels`, `updateProviderPolicy`, `updateCooldown`, `getAdvisorStatus`, `formatStatusMarkdown`, `fetchArtificialAnalysisBenchmarks`, `parseArtificialAnalysisLeaderboardHtml`, `matchArtificialAnalysisModel`, `computeArtificialAnalysisTaskScores`, `resolveStateDir`, `loadProfileSafe`, `main`.
+- `scripts/install.mjs`의 `STANDARD_CORE_BOTS`에 `model-advisor`(`offerByDefault: true`, `soulTemplate: "model-advisor.SOUL.md"`)가 등록되어 있으며 `ARBITER_RUNTIME_MODULES`(8종)는 변경하지 않습니다.
+- 상세 설계·보안 경계·PR-B 연동 규약은 **[`docs/plans/model-advisor-spec.md`](./plans/model-advisor-spec.md)**를 참조하세요.
+
+---
+
+## 15. 전체 테스트 검증 및 관련 문서
 
 ```bash
 npm test

@@ -26,6 +26,7 @@
      - **`3p-weekly <= 0.10`이거나 `3p-5h`가 `disabled !== true`이면서 `<= 0.10` 또는 `null`/미상이면 3P `Opus`(`claude-opus-5-5-high`) 기동을 전면 금지**하고 `claude-sonnet-5-5-high`로 대체하거나 잔여 0% 시 소유자에게 회부한다.
      - `3p-weekly < 0.15`이면 일반 안건은 `claude-sonnet-5-5-high`로 낮추고 한도 고갈 임박을 호출자에게 알린다.
      - 위 보호 경계를 통과한 고위험 `TIER_1`·`Track A`만 `--agent antigravity --model claude-opus-5-5-high --effort high`를 사용하고, 일반 표준 설계·`docs_chore`는 `--agent antigravity --model claude-sonnet-5-5-high --effort high`를 사용한다.
+   - **어드바이저 연동 (`model-advisor.mjs`)**: 소집 전 `node /home/gon/.local/opt/gon-orca-bots/model-advisor.mjs recommend --task decision_panel --risk <standard|high> --compact`를 1순위 참조해 가용 패널 A/B를 확인(프로파일 미존재 시 위 정적 규칙 Fail-Safe 폴백)하고, 한도·결제오류 시 `cooldown --set --reason <usage_limit|billing_error> --until <ISO>`를 기록한다.
    - 착수 시 `orca bot item list --here --status in_progress,needs-you,waiting`으로 진행 안건을 확인해 동일 PR+`patchId`는 합류, 다른 안건 진행 중이면 원 질문 경로를 보존해 `--to bot:decision-arbiter --chat new`로 자기 분기한다. 임시 파일은 `scratch/<caseId>/`에 격리하고, 패널은 상호 비공개·외부 실행 금지·`worker_done` 1회 보고만 허용한다.
    - 출력 JSON: `{ panelist, lens, decisions: [{ case_id, choice, confidence, recommended_tier, rationale, must_have_conditions[], strongest_counterargument, evidence_gaps[] }] }`.
 3. **Stage 3 — 결정론 합의 판정 (`Panelist C` 폐지)**

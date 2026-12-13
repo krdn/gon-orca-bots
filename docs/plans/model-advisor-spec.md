@@ -161,7 +161,8 @@ model-advisor cooldown  --provider <antigravity|claude|codex|opencode>
 ### 4-3. 무비밀·무PII & 경로 감옥(`0700`/`0600`·원자적 교체)
 - `~/.claude/.credentials.json`, `~/.codex/auth.json`, `~/.local/share/opencode/auth.json` 원본 자격증명 파일은 절대 열지 않는다.
 - 모든 외부 CLI는 고정 화이트리스트 7종만 `spawnSync(..., { shell: false })`로 실행한다.
-- 모든 저장·출력 텍스트/객체는 토큰 패턴(`sk-`, `ghp_`, `gho_`, `AIza`, `Bearer `, JWT `eyJ...`) 및 이메일 레닥션(`redactDeep`)을 거친다.
+- 모든 저장·출력 텍스트/객체는 토큰 패턴(`sk-`, `ghp_`, `gho_`, `AIza`, `aa_`, `Bearer `, JWT `eyJ...`) 및 이메일 레닥션(`redactDeep`)을 거친다.
+- `collectOAuthProfile`은 `--offline`/`--skip-benchmarks`가 아닐 때 `options.apiKey ?? process.env.ARTIFICIAL_ANALYSIS_API_KEY` 환경변수 폴백을 안전하게 지원하며, 에러·경고·저장물에서 키 원문을 `scrubSecretFromText`로 전량 제거한다.
 - 쓰기 대상은 `resolveStateDir`로 `<home>/.local/state/gon-orca-bots/model-advisor/` 감옥 내부임과 경로 구성 요소 내 심볼릭 링크·`..` 부재를 검증하고, 디렉터리 `0700`·파일 `0600` 권한으로 같은 폴더 임시 파일(`O_EXCL | O_NOFOLLOW`) 작성 후 `renameSync` 원자적 교체를 강제한다.
 
 ---
@@ -195,10 +196,18 @@ model-advisor cooldown  --provider <antigravity|claude|codex|opencode>
 
 ---
 
-## 6. 전용 경량 봇 운영 및 2단계 PR-B 연동 인터페이스
+## 6. 전용 경량 봇 운영 및 2단계 PR-B 연동 인터페이스 (구현 완료)
 
 - **전용 봇 (`templates/model-advisor.SOUL.md`)**: 본체는 `antigravity` **`Gemini 4 Hydrogen (High)`** (`gemini-4-hydrogen-high`) 또는 **`Gemini 4 Neon (High)`** (`gemini-4-neon-high`) 단독 모델을 유지해 수집·분석·상담 품질을 확보한다.
-- **PR-B 연동 설계 (이번 PR-A에서는 미수정)**:
-  - `src/triage-router.mjs`의 리뷰 워커 선택 경로에서 1순위로 `model-advisor`(`recommendModels` 또는 CLI `node ... model-advisor.mjs recommend --task pr_review --compact`)를 호출해 실시간 쿨다운·3P 한도·정책 변경을 자동 반영한다.
-  - 프로파일 미수집·손상·예외 발생 시 `triage-router.mjs`는 즉시 기존 정적 `resolveCrossReviewer` 규칙으로 Fail-Safe 폴백한다.
-  - `scripts/install.mjs`에 `model-advisor.mjs` 배포, `templates/model-advisor.SOUL.md` 복사, `orca bot create --offer` 등록을 추가하는 작업은 PR-B 및 소유자 별도 승인 후 진행한다.
+- **PR-B Track A 보완 (`src/model-advisor.mjs`)**:
+  - `evaluateAvailability(profile, activeCooldowns, asOfMs)`: `resetTime <= asOfMs`로 이미 경과한 Codex(`primary`/`secondary`) 및 Antigravity(`3p-5h`/`3p-weekly`/`gemini-5h`/`gemini-weekly`) 과거 소진 스냅샷을 해제하고 스냅샷 경과 경고를 병기한다.
+  - `opencode` 집계형 공급자(`github-copilot/*`, `google-vertex/*` 등)는 `/` 뒤 모델 슬러그(`gemini*` → `google`, `claude*` → `anthropic`, `gpt*`/`o1*`/`o3*`/`o4*`/`codex*` → `openai`)로 가문을 최우선 판별해 동일 가문 누출을 차단한다.
+  - `pr_review`·`decision_panel` 최상위 `requiresTrackAOnFallback`·`requiresOwnerConfirmationOnFallback` 계약을 통일하고(`sameFamilyFallback: false`일 때 `false`, 폴백 슬롯 자체 가드 보존), `decision_panel`에서 `!panelistA.availableNow || !panelistB.availableNow` 시 패널 비가용/에스컬레이션 경고를 추가한다.
+- **PR-B `triage-router.mjs` Fail-Safe 1순위 연동 (`applyModelAdvisorReviewOverlay`)**:
+  - `decideRoute` 내부 정적 리터럴과 `CH002` 정적 분석기 계약을 100% 보존하면서, `runTriage`에서 `applyAuthorAgentCrossReview` 직후 `applyModelAdvisorReviewOverlay(decision, inputState, options)`를 실행한다.
+  - CLI 플래그: `--no-advisor`, `--advisor-home <dir>`, `--advisor-offline` (`options`: `useModelAdvisor`, `advisorHome`, `advisorOffline`).
+  - 저장 프로파일이 유효(`rec.ok && !rec.fallbackToStaticDefaults`)할 때만 `reviewWorker`·`secondaryReviewWorker`·`fallbackReviewWorker`를 동적 갱신하고 `decision.reviewAdvisor = { source: "profile", profileCollectedAt, selectedSlot, sameFamilyFallback, subscriptionErrorBlocked, warnings, benchmarkSource }`를 첨부한다.
+  - 프로파일 미수집·손상·모듈 부재·예외 시에는 기존 정적 워커 객체를 1바이트도 변경하지 않고 `decision.reviewAdvisor = { source: "static_fallback", reason }`만 첨부한다.
+- **PR-B 설치·템플릿 등록 (`scripts/install.mjs` · `SOUL.md` · `SKILL.md`)**:
+  - `STANDARD_CORE_BOTS`에 `model-advisor`(`offerByDefault: true`, `soulTemplate: "model-advisor.SOUL.md"`)를 등록하고 `ARBITER_RUNTIME_MODULES`(8종)는 불변 유지한다.
+  - `dev-reviewer.SOUL.md`·`decision-arbiter.SOUL.md`·`dev-orchestrator.SOUL.md`·`gon-orca-bots.SKILL.md`에 `model-advisor.mjs recommend` / `cooldown --set` 연동을 반영한다(실제 `$HOME` 반영은 PR 병합 및 소유자 별도 승인 후 수행).

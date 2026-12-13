@@ -21,6 +21,7 @@ import {
   renderTemplateForHome,
   resolveTtsPathsForHome,
   runDoctor,
+  STANDARD_CORE_BOTS,
   validateTtsRepoUrl,
 } from "../scripts/install.mjs";
 import { computeImportClosure } from "../src/rsi-guard.mjs";
@@ -68,7 +69,12 @@ test("install-1. 타 계정 임시 HOME에 2회 연속 멱등 설치 시 미치�
     assert.equal(first.ok, true);
     assert.equal(first.deployedModulesCount, EXPECTED_SRC_MODULE_COUNT);
     assert.equal(first.configuredBots.length, 4);
-    assert.deepEqual(first.missingBots.sort(), ["dev-orchestrator", "dev-ui", "orca-optimizer"]);
+    assert.deepEqual(first.missingBots.sort(), [
+      "dev-orchestrator",
+      "dev-ui",
+      "model-advisor",
+      "orca-optimizer",
+    ]);
 
     // bot-1(생성봇), bot-7(dev-core), dev-reviewer, decision-arbiter 산출물 및 미치환 '/home/gon/' 0건 검증
     const checkFiles = [
@@ -1441,6 +1447,92 @@ test("install-13. [N-1/N-2/엣지] announce 정규화·git 원격 헬퍼 차단�
     assert.equal(bvFailRes.ok, false);
     assert.match(bvFailRes.error, /orca-tts bot-voices on 실행 실패/);
     assert.match(bvFailRes.error, /bot-voices write refused/);
+  } finally {
+    await rm(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test("install-14. model-advisor 런타임 배포·해시 검사·SOUL.md 주입·--offer-bots 카드 발행 및 ARBITER_RUNTIME_MODULES 8종 불변을 검증한다", async () => {
+  const tmpBase = await mkdtemp(path.join(os.tmpdir(), "gon-orca-ma-install-"));
+  const fakeHome = path.join(tmpBase, "bob-host");
+  try {
+    assert.equal(ARBITER_RUNTIME_MODULES.length, 8);
+    assert.equal(ARBITER_RUNTIME_MODULES.includes("model-advisor.mjs"), false);
+    const maSpec = STANDARD_CORE_BOTS.find((b) => b.name === "model-advisor");
+    assert.ok(maSpec);
+    assert.equal(maSpec.offerByDefault, true);
+    assert.equal(maSpec.soulTemplate, "model-advisor.SOUL.md");
+
+    // 1) model-advisor 미생성 상태에서 --offer-bots 모의 orca 바이너리 호출 검증
+    const fakeBinDir = path.join(tmpBase, "bin");
+    const offerLog = path.join(tmpBase, "orca-offer.log");
+    await mkdir(fakeBinDir, { recursive: true });
+    const fakeOrca = path.join(fakeBinDir, "orca");
+    await writeFile(
+      fakeOrca,
+      `#!/usr/bin/env bash\necho "$@" >> "${offerLog}"\nexit 0\n`,
+      "utf8"
+    );
+    await chmod(fakeOrca, 0o755);
+
+    const offeredRes = installSystem({
+      homeDir: fakeHome,
+      repoRoot: DEFAULT_REPO_ROOT,
+      offerBots: true,
+      orcaBin: fakeOrca,
+    });
+    assert.equal(offeredRes.ok, true);
+    assert.ok(offeredRes.missingBots.includes("model-advisor"));
+    assert.ok(
+      offeredRes.offeredBots.some((b) => b.name === "model-advisor" && b.ok === true),
+      "model-advisor offer 카드 발행 성공 필요"
+    );
+    const offerLogText = readFileSync(offerLog, "utf8");
+    assert.match(offerLogText, /bot create --offer --name model-advisor --purpose/);
+
+    // model-advisor.mjs가 런타임 디렉터리에 배포되고 중립 링크로 접근 가능함
+    const deployedMa = path.join(fakeHome, ".local/opt/gon-orca-bots/model-advisor.mjs");
+    assert.equal(existsSync(deployedMa), true);
+    assert.equal(
+      existsSync(path.join(fakeHome, ".local/opt/decision-arbiter/model-advisor.mjs")),
+      false,
+      "decision-arbiter 런타임에 model-advisor.mjs가 혼입되면 안 됩니다."
+    );
+
+    // 2) model-advisor 봇 폴더 존재 시 --apply-souls로 model-advisor.SOUL.md 치환 주입 검증
+    const maBotDir = path.join(fakeHome, ".orca/bots/model-advisor");
+    await mkdir(maBotDir, { recursive: true });
+    await writeFile(
+      path.join(maBotDir, "bot.json"),
+      JSON.stringify({ id: "id-ma", name: "model-advisor", agent: "antigravity" }),
+      "utf8"
+    );
+    const soulRes = installSystem({
+      homeDir: fakeHome,
+      repoRoot: DEFAULT_REPO_ROOT,
+      applySouls: true,
+    });
+    assert.equal(soulRes.ok, true);
+    assert.equal(soulRes.missingBots.includes("model-advisor"), false);
+    const maSoulPath = path.join(maBotDir, "SOUL.md");
+    assert.equal(existsSync(maSoulPath), true);
+    const maSoulText = readFileSync(maSoulPath, "utf8");
+    assert.match(maSoulText, /model-advisor/);
+    assert.equal(maSoulText.includes("/home/gon/"), false, "model-advisor SOUL.md 내 미치환 /home/gon/ 잔재 발견");
+
+    // 3) runDoctor가 model-advisor.mjs 해시 불일치를 정확히 탐지함
+    const docClean = runDoctor({ homeDir: fakeHome, repoRoot: DEFAULT_REPO_ROOT });
+    assert.equal(docClean.ok, true, `doctor 실패: ${JSON.stringify(docClean.issues)}`);
+    assert.ok(docClean.presentCoreBots.includes("model-advisor"));
+
+    await writeFile(
+      path.join(fakeHome, ".local/opt/gon-stock03-bot/model-advisor.mjs"),
+      "// tampered\n",
+      "utf8"
+    );
+    const docTampered = runDoctor({ homeDir: fakeHome, repoRoot: DEFAULT_REPO_ROOT });
+    assert.equal(docTampered.ok, false);
+    assert.ok(docTampered.issues.some((m) => m.includes("model-advisor.mjs")));
   } finally {
     await rm(tmpBase, { recursive: true, force: true });
   }
