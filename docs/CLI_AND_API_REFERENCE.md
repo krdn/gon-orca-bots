@@ -208,7 +208,7 @@ node ./src/decision-gate.mjs \
 
 ### 2.3 출력 JSON 예시 및 `PANEL_PROFILES` 기본 스펙
 
-`RUN_BLIND_PANEL` 또는 `RUN_ADVISORY_PANEL_LOCKED` 반환 시 `gate.panels`에는 코드 상수 `PANEL_PROFILES`가 그대로 포함됩니다(`Panelist C` 폐지, 순수 `Antigravity` 내 2인 이종 가문 블라인드 대결):
+`RUN_BLIND_PANEL` 또는 `RUN_ADVISORY_PANEL_LOCKED` 반환 시 `gate.panels`에는 코드 상수 `PANEL_PROFILES`가 그대로 포함됩니다(`Panelist C` 폐지, 2인 이종 가문 블라인드 대결 · Panelist B 1순위 로컬 OAuth `claude` CLI / 2순위 정상 쿼터 소진 시 Antigravity 3P 상한 `claude-sonnet-5-5-high`, `allow3pOpus: false`):
 
 ```json
 {
@@ -228,14 +228,23 @@ node ./src/decision-gate.mjs \
         "model": "gemini-4-carbon-high",
         "standardModel": "gemini-4-neon-xhigh",
         "effort": "high",
+        "standardEffort": "xhigh",
         "lens": "아키텍처·정책 일관성·시스템 리스크"
       },
       "panelistB": {
         "id": "opus-5.5",
-        "agent": "antigravity",
-        "model": "claude-opus-5-5-high",
-        "fallbackModel": "claude-sonnet-5-5-high",
+        "agent": "claude",
+        "model": "claude-opus-5-5",
+        "standardModel": "claude-sonnet-5-5",
         "effort": "high",
+        "timeoutMs": 600000,
+        "fallbackAgent": "antigravity",
+        "fallbackModel": "claude-sonnet-5-5-high",
+        "fallbackEffort": "high",
+        "allow3pOpus": false,
+        "max3pModel": "claude-sonnet-5-5-high",
+        "quotaBucket": "3p-weekly",
+        "blockOnSubscriptionError": true,
         "lens": "구현 타당성·보안 경계·엣지 케이스·반대 논거"
       }
     }

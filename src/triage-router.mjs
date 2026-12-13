@@ -1723,14 +1723,14 @@ export function decideRoute(answers, profileInput) {
     });
   }
 
-  // 규칙 4: UI/UX 프론트엔드 화면·접근성 영역
+  // 규칙 4: UI/UX 프론트엔드 화면·접근성 영역 (비금융·비보안)
   // - 일반: 단독 Gemini 4 Neon High (`gemini-4-neon-high`, `effort: "high"`) ↔ ① 로컬 Claude CLI Sonnet 5.5 → ② 3P 상한 Sonnet 5.5 → ③ Gemini Carbon 폴백
-  // - 대형 설계 감사: 단독 Gemini 4 Carbon High (`gemini-4-carbon-high`, `effort: "high"`) ↔ ① 로컬 Claude CLI Opus 5.5 → ② 3P 상한 Sonnet 5.5 → ③ Gemini Neon XHigh 폴백
+  // - 비금융·비보안 대형 설계 감사: 단독 Gemini 4 Neon XHigh (`gemini-4-neon-xhigh`, `effort: "xhigh"`) ↔ ① 로컬 Claude CLI Opus 5.5 → ② 3P 상한 Sonnet 5.5 → ③ 서브모델 반전 Gemini Carbon High 폴백
   if (riskDomain === "ui_ux_frontend") {
     return withMeta({
       action: "DISPATCH_ISOLATED_WORKER",
       reason: argonDesignAudit
-        ? "대형 설계 감사가 포함된 UI/UX 화면 작업으로 Gemini 4 Carbon High 구현·Orca 브라우저 실측과 Claude Opus 5.5 이종 가문 교차 리뷰 배정"
+        ? "대형 설계 감사가 포함된 UI/UX 화면 작업으로 Gemini 4 Neon XHigh 구현·Orca 브라우저 실측과 Claude Opus 5.5 이종 가문 교차 리뷰 배정"
         : "UI/UX 화면 작업으로 Gemini 4 Neon High 구현·Orca 브라우저 실측과 Claude Sonnet 5.5 이종 가문 교차 리뷰 배정",
       profile: profile.project,
       targetBot: uiBot,
@@ -1740,9 +1740,9 @@ export function decideRoute(answers, profileInput) {
       primaryWorker: argonDesignAudit
         ? {
             agent: "antigravity",
-            model: "gemini-4-carbon-high",
-            effort: "high",
-            cliArgs: buildWorkerModelCliArgs({ model: "gemini-4-carbon-high", effort: "high" }),
+            model: "gemini-4-neon-xhigh",
+            effort: "xhigh",
+            cliArgs: buildWorkerModelCliArgs({ model: "gemini-4-neon-xhigh", effort: "xhigh" }),
           }
         : {
             agent: "antigravity",
@@ -1784,23 +1784,15 @@ export function decideRoute(answers, profileInput) {
             max3pModel: "claude-sonnet-5-5-high",
             blockOnSubscriptionError: true,
           },
-      fallbackReviewWorker: argonDesignAudit
-        ? {
-            agent: "antigravity",
-            model: "gemini-4-neon-xhigh",
-            effort: "xhigh",
-            sameFamilyFallback: true,
-            requiresTrackAOnFallback: true,
-            requiresOwnerConfirmationOnFallback: true,
-          }
-        : {
-            agent: "antigravity",
-            model: "gemini-4-carbon-high",
-            effort: "high",
-            sameFamilyFallback: true,
-            requiresTrackAOnFallback: true,
-            requiresOwnerConfirmationOnFallback: true,
-          },
+      // 구현 워커가 Neon 계열(Neon High / Neon XHigh)이므로 동일 가문 폴백 시 Carbon High로 서브모델 반전 유지
+      fallbackReviewWorker: {
+        agent: "antigravity",
+        model: "gemini-4-carbon-high",
+        effort: "high",
+        sameFamilyFallback: true,
+        requiresTrackAOnFallback: true,
+        requiresOwnerConfirmationOnFallback: true,
+      },
       argonDesignAudit,
       singleKisSessionLock: false,
       exclusiveResourceLock: false,
@@ -1809,14 +1801,16 @@ export function decideRoute(answers, profileInput) {
     });
   }
 
-  // 규칙 5: 일반 백엔드·테스트·스크립트 영역 또는 대형 설계 감사가 필요한 문서/설정
+  // 규칙 5: 일반 백엔드·테스트·스크립트 영역 또는 비금융·비보안 대형 설계 감사가 필요한 문서/설정
+  // - 비금융·비보안 대형 설계(`argonDesignAudit === true`): 단독 Gemini 4 Neon XHigh (`effort: "xhigh"`) ↔ ① 로컬 Claude Opus 5.5 → ② 3P 상한 Sonnet 5.5 → ③ 서브모델 반전 Gemini Carbon High 폴백
+  // - 일반 백엔드(`argonDesignAudit === false`): 단독 Gemini 4 Neon High (`effort: "high"`) ↔ ① 로컬 Claude Sonnet 5.5 → ② 3P 상한 Sonnet 5.5 → ③ 서브모델 반전 Gemini Carbon High 폴백
   if (riskDomain === "backend_general" || argonDesignAudit) {
     const primaryWorker = argonDesignAudit
       ? {
           agent: "antigravity",
-          model: "gemini-4-carbon-high",
-          effort: "high",
-          cliArgs: buildWorkerModelCliArgs({ model: "gemini-4-carbon-high", effort: "high" }),
+          model: "gemini-4-neon-xhigh",
+          effort: "xhigh",
+          cliArgs: buildWorkerModelCliArgs({ model: "gemini-4-neon-xhigh", effort: "xhigh" }),
         }
       : {
           agent: "antigravity",
@@ -1858,27 +1852,19 @@ export function decideRoute(answers, profileInput) {
           max3pModel: "claude-sonnet-5-5-high",
           blockOnSubscriptionError: true,
         };
-    const fallbackReviewWorker = argonDesignAudit
-      ? {
-          agent: "antigravity",
-          model: "gemini-4-neon-xhigh",
-          effort: "xhigh",
-          sameFamilyFallback: true,
-          requiresTrackAOnFallback: true,
-          requiresOwnerConfirmationOnFallback: true,
-        }
-      : {
-          agent: "antigravity",
-          model: "gemini-4-carbon-high",
-          effort: "high",
-          sameFamilyFallback: true,
-          requiresTrackAOnFallback: true,
-          requiresOwnerConfirmationOnFallback: true,
-        };
+    // 구현 워커가 Neon 계열(Neon High / Neon XHigh)이므로 동일 가문 폴백 시 Carbon High로 서브모델 반전 유지
+    const fallbackReviewWorker = {
+      agent: "antigravity",
+      model: "gemini-4-carbon-high",
+      effort: "high",
+      sameFamilyFallback: true,
+      requiresTrackAOnFallback: true,
+      requiresOwnerConfirmationOnFallback: true,
+    };
     const reason = argonDesignAudit
       ? riskDomain === "docs_chore"
-        ? "대형 설계·마이그레이션 감사가 포함되어 Gemini 4 Carbon High 정밀 작성과 Claude Opus 5.5 이종 가문 교차 리뷰로 승격 배정"
-        : "대형 설계 감사가 포함된 백엔드 작업으로 Gemini 4 Carbon High 구현과 Claude Opus 5.5 이종 가문 교차 리뷰 배정"
+        ? "대형 설계 감사가 포함되어 Gemini 4 Neon XHigh 정밀 작성과 Claude Opus 5.5 이종 가문 교차 리뷰로 승격 배정"
+        : "대형 설계 감사가 포함된 비금융·비보안 백엔드 작업으로 Gemini 4 Neon XHigh 구현과 Claude Opus 5.5 이종 가문 교차 리뷰 배정"
       : "일반 백엔드·테스트 작업으로 Gemini 4 Neon High 구현과 Claude Sonnet 5.5 이종 가문 교차 리뷰 배정";
 
     return withMeta({
