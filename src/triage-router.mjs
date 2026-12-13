@@ -1154,10 +1154,36 @@ export function isOrchestratorModel(modelId) {
 }
 
 /**
- * 워커 스펙(`{ model, effort }`)으로부터 CLI 모델 인자 배열을 조립한다.
- * `Orchestrator` 계열 모델은 호출자가 실수로 `effort`를 전달해도 방어적으로 `--effort`를 절대 붙이지 않는다.
+ * Antigravity `-xhigh` 접미 모델(`gemini-4-neon-xhigh`, `gemini-4-hydrogen-xhigh` 등) 여부를 판별한다.
+ * Orca CLI는 `-xhigh` 접미 모델을 자동으로 `effort: "xhigh"`로 해석하므로 `--effort`를 중복 전달하면
+ * `invalid_argument` 오류가 발생한다.
  *
- * @param {{ model?: unknown, effort?: unknown } | null | undefined} worker
+ * @param {unknown} modelId
+ * @param {unknown} [agent]
+ * @returns {boolean}
+ */
+export function isAntigravityXHighSuffixModel(modelId, agent) {
+  if (typeof modelId !== "string") return false;
+  const normalizedAgent = typeof agent === "string" ? agent.trim().toLowerCase() : "";
+  if (normalizedAgent && normalizedAgent !== "antigravity") return false;
+  const stripped = modelId
+    .trim()
+    .replace(/^author[-_\s]*agent\s*:\s*/i, "")
+    .trim()
+    .toLowerCase();
+  if (!stripped) return false;
+  const pipeIdx = stripped.lastIndexOf("|");
+  const modelPart = (pipeIdx >= 0 ? stripped.slice(pipeIdx + 1) : stripped).trim();
+  return /-xhigh$/i.test(modelPart);
+}
+
+/**
+ * 워커 스펙(`{ agent, model, effort }`)으로부터 CLI 모델 인자 배열을 조립한다.
+ * - `Orchestrator` 계열 모델은 호출자가 `effort`를 전달해도 `--effort`를 절대 붙이지 않는다.
+ * - Antigravity `-xhigh` 접미 모델(`gemini-4-neon-xhigh`, `gemini-4-hydrogen-xhigh` 등)은
+ *   Orca CLI가 자동으로 `effort: "xhigh"`로 해석하므로 `--effort`를 중복 추가하지 않는다.
+ *
+ * @param {{ agent?: unknown, model?: unknown, effort?: unknown } | null | undefined} worker
  * @returns {string[]}
  */
 export function buildWorkerModelCliArgs(worker) {
@@ -1166,7 +1192,11 @@ export function buildWorkerModelCliArgs(worker) {
   if (!model) return [];
   const args = ["--model", model];
   const effort = typeof worker.effort === "string" ? worker.effort.trim() : "";
-  if (effort && !isOrchestratorModel(model)) {
+  if (
+    effort &&
+    !isOrchestratorModel(model) &&
+    !isAntigravityXHighSuffixModel(model, worker.agent)
+  ) {
     args.push("--effort", effort);
   }
   return args;
@@ -1742,7 +1772,11 @@ export function decideRoute(answers, profileInput) {
             agent: "antigravity",
             model: "gemini-4-neon-xhigh",
             effort: "xhigh",
-            cliArgs: buildWorkerModelCliArgs({ model: "gemini-4-neon-xhigh", effort: "xhigh" }),
+            cliArgs: buildWorkerModelCliArgs({
+              agent: "antigravity",
+              model: "gemini-4-neon-xhigh",
+              effort: "xhigh",
+            }),
           }
         : {
             agent: "antigravity",
@@ -1800,7 +1834,11 @@ export function decideRoute(answers, profileInput) {
           agent: "antigravity",
           model: "gemini-4-neon-xhigh",
           effort: "xhigh",
-          cliArgs: buildWorkerModelCliArgs({ model: "gemini-4-neon-xhigh", effort: "xhigh" }),
+          cliArgs: buildWorkerModelCliArgs({
+            agent: "antigravity",
+            model: "gemini-4-neon-xhigh",
+            effort: "xhigh",
+          }),
         }
       : {
           agent: "antigravity",
@@ -1971,7 +2009,7 @@ function applyAuthorAgentCrossReview(decision, inputState, context = {}) {
     model: cross.model,
     effort: cross.effort,
     ...(cross.timeoutMs !== undefined ? { timeoutMs: cross.timeoutMs } : {}),
-    cliArgs: buildWorkerModelCliArgs({ model: cross.model, effort: cross.effort }),
+    cliArgs: buildWorkerModelCliArgs({ agent: cross.agent, model: cross.model, effort: cross.effort }),
   };
 
   const preserveOwnerConfirmGuard = Boolean(
@@ -2052,7 +2090,7 @@ function formatAdvisorReviewWorker(cand) {
     worker.requiresTrackAOnFallback = true;
     worker.requiresOwnerConfirmationOnFallback = true;
   }
-  worker.cliArgs = buildWorkerModelCliArgs({ model: worker.model, effort });
+  worker.cliArgs = buildWorkerModelCliArgs({ agent: worker.agent, model: worker.model, effort });
   return worker;
 }
 
@@ -2078,7 +2116,7 @@ function formatAdvisorSecondaryWorker(cand) {
     ...(cand.blockOnSubscriptionError !== undefined || is3p
       ? { blockOnSubscriptionError: cand.blockOnSubscriptionError !== false }
       : {}),
-    cliArgs: buildWorkerModelCliArgs({ model: cand.model, effort }),
+    cliArgs: buildWorkerModelCliArgs({ agent: cand.agent, model: cand.model, effort }),
   };
 }
 
@@ -2111,22 +2149,29 @@ function formatAdvisorFallbackWorker(cand, prevFallback, highRisk) {
     sameFamilyFallback: sameFamily,
     requiresTrackAOnFallback: requiresTrackA,
     requiresOwnerConfirmationOnFallback: requiresOwnerConfirm,
-    cliArgs: buildWorkerModelCliArgs({ model: cand.model, effort }),
+    cliArgs: buildWorkerModelCliArgs({ agent: cand.agent, model: cand.model, effort }),
   };
 }
 
 /**
  * Gemini 서브모델 패밀리(`"neon"` | `"carbon"` | `null`)를 판별한다.
+ * `<agent>|` 접두(`antigravity|gemini-pro-orchestrator` 등) 및 `Author-Agent:` 접두를 정규화해 비교한다.
  * @param {unknown} model
  * @returns {"neon" | "carbon" | null}
  */
 function detectGeminiSubmodel(model) {
-  const normalized = String(model ?? "").trim().toLowerCase();
-  if (!normalized) return null;
-  if (normalized === "gemini-pro-orchestrator" || normalized.includes("carbon")) {
+  const stripped = String(model ?? "")
+    .trim()
+    .replace(/^author[-_\s]*agent\s*:\s*/i, "")
+    .trim()
+    .toLowerCase();
+  if (!stripped) return null;
+  const pipeIdx = stripped.lastIndexOf("|");
+  const modelPart = (pipeIdx >= 0 ? stripped.slice(pipeIdx + 1) : stripped).trim();
+  if (modelPart === "gemini-pro-orchestrator" || modelPart.includes("carbon")) {
     return "carbon";
   }
-  if (normalized.includes("neon")) {
+  if (modelPart.includes("neon")) {
     return "neon";
   }
   return null;
@@ -2157,7 +2202,11 @@ function enforceInvertedSameFamilyFallback(worker, primaryWorkerModel) {
     ...worker,
     model: invertedModel,
     effort: invertedEffort,
-    cliArgs: buildWorkerModelCliArgs({ model: invertedModel, effort: invertedEffort }),
+    cliArgs: buildWorkerModelCliArgs({
+      agent: worker.agent,
+      model: invertedModel,
+      effort: invertedEffort,
+    }),
   };
 }
 

@@ -909,10 +909,42 @@ test("mai-7. [PR #29 R2 Major-1] 동적 오버레이에서 비금융 대형 Neon
     assert.deepEqual(highRiskFallback.decision.reviewWorker.cliArgs, [
       "--model",
       "gemini-4-neon-xhigh",
-      "--effort",
-      "xhigh",
     ]);
+    assert.equal(highRiskFallback.decision.reviewWorker.cliArgs.includes("--effort"), false);
     assert.equal(highRiskFallback.decision.fallbackReviewWorker.model, "gemini-4-neon-xhigh");
+    assert.deepEqual(highRiskFallback.decision.fallbackReviewWorker.cliArgs, [
+      "--model",
+      "gemini-4-neon-xhigh",
+    ]);
+
+    // 6) [PR #29 R2 Minor-1] <agent>| 접두 레거시 Carbon Orchestrator 작성자("antigravity|gemini-pro-orchestrator") 정규화:
+    //    backend_general(primaryWorker=gemini-4-neon-high)이라도 실제 작성자가 Carbon이므로 폴백이 Neon XHigh를 유지한다.
+    const legacyCarbonAuthorFallback = runTriage(
+      {
+        project: "krdn/gon-orca-bots",
+        event: "pr_opened",
+        files: ["src/demo.mjs"],
+        authorAgent: "antigravity|gemini-pro-orchestrator",
+        isCrossRepository: false,
+        isExternalAuthor: false,
+      },
+      {
+        profile: "standard-web-docker",
+        useModelAdvisor: true,
+        advisorHome: home,
+        advisorOffline: true,
+        advisorAsOf: AS_OF,
+      }
+    );
+    assert.equal(legacyCarbonAuthorFallback.decision.primaryWorker.model, "gemini-4-neon-high");
+    assert.equal(legacyCarbonAuthorFallback.decision.reviewAdvisor.selectedSlot, "fallback");
+    assert.equal(legacyCarbonAuthorFallback.decision.reviewWorker.model, "gemini-4-neon-xhigh");
+    assert.equal(legacyCarbonAuthorFallback.decision.reviewWorker.effort, "xhigh");
+    assert.deepEqual(legacyCarbonAuthorFallback.decision.reviewWorker.cliArgs, [
+      "--model",
+      "gemini-4-neon-xhigh",
+    ]);
+    assert.equal(legacyCarbonAuthorFallback.decision.fallbackReviewWorker.model, "gemini-4-neon-xhigh");
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }

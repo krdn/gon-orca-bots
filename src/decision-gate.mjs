@@ -91,8 +91,29 @@ export const QUESTIONS = Object.freeze({
 const VALID_CATEGORIES = new Set(Object.keys(QUESTIONS.decision_category.criteria));
 
 /**
+ * 패널 워커 스펙으로부터 CLI 모델 인자 배열을 조립한다.
+ * Antigravity `-xhigh` 접미 모델(`gemini-4-neon-xhigh`, `gemini-4-hydrogen-xhigh` 등)은
+ * Orca CLI가 자동으로 `effort: "xhigh"`로 해석하므로 `--effort`를 중복 추가하지 않는다.
+ * @param {{ agent?: unknown, model?: unknown, effort?: unknown } | null | undefined} worker
+ * @returns {readonly string[]}
+ */
+export function buildPanelModelCliArgs(worker) {
+  if (!worker || typeof worker !== "object") return Object.freeze([]);
+  const model = typeof worker.model === "string" ? worker.model.trim() : "";
+  if (!model) return Object.freeze([]);
+  const args = ["--model", model];
+  const agent = typeof worker.agent === "string" ? worker.agent.trim().toLowerCase() : "";
+  const effort = typeof worker.effort === "string" ? worker.effort.trim() : "";
+  const isAntigravityXHigh = (!agent || agent === "antigravity") && /-xhigh$/i.test(model);
+  if (effort && !isAntigravityXHigh) {
+    args.push("--effort", effort);
+  }
+  return Object.freeze(args);
+}
+
+/**
  * 고정 패널 정의 (Google Gemini 4 ↔ Anthropic Claude 5.5 이종 가문 2인 블라인드 대결, C 타이브레이커 폐지).
- * - Panelist A (`Google`): 고위험(KIS·보안·Track A) `gemini-4-carbon-high` 유지, 표준 `TIER_1` `gemini-4-neon-xhigh` 유지(하향 금지).
+ * - Panelist A (`Google`): 고위험(KIS·보안·Track A) `gemini-4-carbon-high` 유지, 표준 `TIER_1` `gemini-4-neon-xhigh` 유지(하향 금지; `-xhigh` 접미 모델 `cliArgs`는 `--effort` 생략).
  * - Panelist B (`Anthropic`): 1순위 로컬 OAuth `claude` CLI(고위험 `claude-opus-5-5` 유지 / 일반 `claude-sonnet-5-5`),
  *   2순위 정상 Claude 쿼터 소진이 확인된 경우에만 Antigravity 3P 상한 `claude-sonnet-5-5-high` 폴백(`allow3pOpus: false`, 결제·인증·원인 미상 시 차단).
  */
@@ -104,6 +125,16 @@ export const PANEL_PROFILES = Object.freeze({
     standardModel: "gemini-4-neon-xhigh",
     effort: "high",
     standardEffort: "xhigh",
+    cliArgs: buildPanelModelCliArgs({
+      agent: "antigravity",
+      model: "gemini-4-carbon-high",
+      effort: "high",
+    }),
+    standardCliArgs: buildPanelModelCliArgs({
+      agent: "antigravity",
+      model: "gemini-4-neon-xhigh",
+      effort: "xhigh",
+    }),
     lens: "아키텍처·정책 일관성·시스템 리스크",
   }),
   panelistB: Object.freeze({
@@ -113,9 +144,24 @@ export const PANEL_PROFILES = Object.freeze({
     standardModel: "claude-sonnet-5-5",
     effort: "high",
     timeoutMs: 600000,
+    cliArgs: buildPanelModelCliArgs({
+      agent: "claude",
+      model: "claude-opus-5-5",
+      effort: "high",
+    }),
+    standardCliArgs: buildPanelModelCliArgs({
+      agent: "claude",
+      model: "claude-sonnet-5-5",
+      effort: "high",
+    }),
     fallbackAgent: "antigravity",
     fallbackModel: "claude-sonnet-5-5-high",
     fallbackEffort: "high",
+    fallbackCliArgs: buildPanelModelCliArgs({
+      agent: "antigravity",
+      model: "claude-sonnet-5-5-high",
+      effort: "high",
+    }),
     allow3pOpus: false,
     max3pModel: "claude-sonnet-5-5-high",
     quotaBucket: "3p-weekly",

@@ -254,11 +254,12 @@ test("p6-4. Item #591: SOUL 템플릿 4종·decideRoute의 단독 Gemini 4 복�
   assert.match(rev, /500줄 초과/);
 });
 
-test("p6-5. [Item #601 템플릿 SOUL 가드] decision-arbiter 3P Sonnet 상한 통일·품질 경계 보존 및 dev-* 비금융 대형 Neon XHigh vs 고위험 Carbon High 정합을 검증한다", () => {
+test("p6-5. [Item #601 템플릿 SOUL 가드] decision-arbiter 3P Sonnet 상한 통일·품질 경계 보존, dev-* 비금융 대형 Neon XHigh vs 고위험 Carbon High 정합 및 -xhigh --effort 생략을 검증한다", () => {
   const arbiter = readSoulTemplate("decision-arbiter.SOUL.md");
   const orch = readSoulTemplate("dev-orchestrator.SOUL.md");
   const core = readSoulTemplate("dev-core.SOUL.md");
   const ui = readSoulTemplate("dev-ui.SOUL.md");
+  const rev = readSoulTemplate("dev-reviewer.SOUL.md");
 
   // 1) decision-arbiter.SOUL.md: 3P claude-opus-5-5-high 허용 문구 완전 부재, 로컬 OAuth 1순위 + 3P Sonnet 상한 + Panelist A 품질 경계 보존
   assert.doesNotMatch(
@@ -272,10 +273,25 @@ test("p6-5. [Item #601 템플릿 SOUL 가드] decision-arbiter 3P Sonnet 상한 
   assert.match(arbiter, /--agent antigravity --model claude-sonnet-5-5-high --effort high/);
   assert.match(arbiter, /payment is past due/);
   assert.match(arbiter, /--agent antigravity --model gemini-4-carbon-high --effort high/);
-  assert.match(arbiter, /--agent antigravity --model gemini-4-neon-xhigh --effort xhigh/);
+  assert.match(arbiter, /--agent antigravity --model gemini-4-neon-xhigh/);
   assert.doesNotMatch(arbiter, /gemini-4-hydrogen-xhigh/);
 
-  // 2) dev-orchestrator / dev-core / dev-ui SOUL: 비금융 대형 Neon XHigh(xhigh) vs 고위험 Carbon High(high) 정합
+  // 2) [PR #29 R3 회귀] 모든 SOUL 템플릿에서 -xhigh 접미 모델과 --effort xhigh 중복 전달 문자열 전면 금지
+  for (const [label, text] of [
+    ["decision-arbiter", arbiter],
+    ["dev-orchestrator", orch],
+    ["dev-core", core],
+    ["dev-ui", ui],
+    ["dev-reviewer", rev],
+  ]) {
+    assert.doesNotMatch(
+      text,
+      /gemini-4-[a-z0-9-]+-xhigh\s+--effort\s+xhigh/i,
+      `${label} SOUL에 -xhigh 모델과 --effort xhigh 중복 전달 문구가 존재하면 안 됨`
+    );
+  }
+
+  // 3) dev-orchestrator / dev-core / dev-ui SOUL: 비금융 대형 Neon XHigh(--effort 생략) vs 고위험 Carbon High(high) 정합
   for (const [label, text] of [
     ["dev-orchestrator", orch],
     ["dev-core", core],
@@ -283,8 +299,8 @@ test("p6-5. [Item #601 템플릿 SOUL 가드] decision-arbiter 3P Sonnet 상한 
   ]) {
     assert.match(
       text,
-      /gemini-4-neon-xhigh --effort xhigh/,
-      `${label} SOUL에 비금융·비보안 대형 구현 gemini-4-neon-xhigh --effort xhigh 명시 필수`
+      /--agent antigravity --model gemini-4-neon-xhigh/,
+      `${label} SOUL에 비금융·비보안 대형 구현 --agent antigravity --model gemini-4-neon-xhigh 명시 필수`
     );
     assert.match(
       text,
@@ -298,8 +314,8 @@ test("p6-5. [Item #601 템플릿 SOUL 가드] decision-arbiter 3P Sonnet 상한 
     );
     assert.match(
       text,
-      /argonDesignAudit === true[^\n]*gemini-4-neon-xhigh --effort xhigh/,
-      `${label} SOUL에서 비금융 대형 argonDesignAudit === true는 gemini-4-neon-xhigh --effort xhigh로 매핑되어야 함`
+      /argonDesignAudit === true[^\n]*--agent antigravity --model gemini-4-neon-xhigh/,
+      `${label} SOUL에서 비금융 대형 argonDesignAudit === true는 --agent antigravity --model gemini-4-neon-xhigh로 매핑되어야 함`
     );
   }
 

@@ -763,7 +763,7 @@ test("17. backend_general 일반 작업은 단독 Gemini 4 Neon High·로컬 Cla
     agent: "antigravity",
     model: "gemini-4-neon-xhigh",
     effort: "xhigh",
-    cliArgs: ["--model", "gemini-4-neon-xhigh", "--effort", "xhigh"],
+    cliArgs: ["--model", "gemini-4-neon-xhigh"],
   });
   assert.deepEqual(backendWithDesignAudit.reviewWorker, {
     agent: "claude",
@@ -811,7 +811,7 @@ test("17. backend_general 일반 작업은 단독 Gemini 4 Neon High·로컬 Cla
     agent: "antigravity",
     model: "gemini-4-neon-xhigh",
     effort: "xhigh",
-    cliArgs: ["--model", "gemini-4-neon-xhigh", "--effort", "xhigh"],
+    cliArgs: ["--model", "gemini-4-neon-xhigh"],
   });
   assert.deepEqual(docsWithDesignAudit.reviewWorker, {
     agent: "claude",
@@ -949,13 +949,11 @@ test("18. Orchestrator 배정 시 effort === null 및 buildWorkerModelCliArgs --
     agent: "antigravity",
     model: "gemini-4-neon-xhigh",
     effort: "xhigh",
-    cliArgs: ["--model", "gemini-4-neon-xhigh", "--effort", "xhigh"],
+    cliArgs: ["--model", "gemini-4-neon-xhigh"],
   });
   assert.deepEqual(buildWorkerModelCliArgs(uiDesignAudit.primaryWorker), [
     "--model",
     "gemini-4-neon-xhigh",
-    "--effort",
-    "xhigh",
   ]);
   assert.equal(uiDesignAudit.reviewWorker?.model, "claude-opus-5-5");
   assert.equal(uiDesignAudit.secondaryReviewWorker?.model, "claude-sonnet-5-5-high");
@@ -1312,19 +1310,14 @@ test("24. [m2·n1 회귀 5] primaryWorker.cliArgs는 Orchestrator에 --effort를
     })
   );
 
-  for (const [d, expectedEffort] of [
-    [backendStd, "high"],
-    [uiStd, "high"],
-    [secInfra, "high"],
-    [designAudit, "xhigh"],
+  for (const [d, expectedEffort, expectedCliArgs] of [
+    [backendStd, "high", ["--model", backendStd.primaryWorker?.model, "--effort", "high"]],
+    [uiStd, "high", ["--model", uiStd.primaryWorker?.model, "--effort", "high"]],
+    [secInfra, "high", ["--model", secInfra.primaryWorker?.model, "--effort", "high"]],
+    [designAudit, "xhigh", ["--model", "gemini-4-neon-xhigh"]],
   ]) {
     assert.equal(d.primaryWorker?.effort, expectedEffort);
-    assert.deepEqual(d.primaryWorker?.cliArgs, [
-      "--model",
-      d.primaryWorker?.model,
-      "--effort",
-      expectedEffort,
-    ]);
+    assert.deepEqual(d.primaryWorker?.cliArgs, expectedCliArgs);
     assert.equal(isOrchestratorModel(d.primaryWorker?.model), false);
     assert.ok(d.reviewWorker?.cliArgs?.includes("--effort"));
   }
@@ -1963,7 +1956,7 @@ test("32. [Item #601 회귀 가드] 비금융·비보안 대형 구현은 Neon X
       agent: "antigravity",
       model: "gemini-4-neon-xhigh",
       effort: "xhigh",
-      cliArgs: ["--model", "gemini-4-neon-xhigh", "--effort", "xhigh"],
+      cliArgs: ["--model", "gemini-4-neon-xhigh"],
     });
     assert.equal(dec.reviewWorker?.agent, "claude");
     assert.equal(dec.reviewWorker?.model, "claude-opus-5-5");
@@ -1986,7 +1979,7 @@ test("32. [Item #601 회귀 가드] 비금융·비보안 대형 구현은 Neon X
     agent: "antigravity",
     model: "gemini-4-neon-xhigh",
     effort: "xhigh",
-    cliArgs: ["--model", "gemini-4-neon-xhigh", "--effort", "xhigh"],
+    cliArgs: ["--model", "gemini-4-neon-xhigh"],
   });
   assert.equal(designPlanPr.decision.fallbackReviewWorker?.model, "gemini-4-carbon-high");
 
@@ -2051,4 +2044,22 @@ test("32. [Item #601 회귀 가드] 비금융·비보안 대형 구현은 Neon X
     effort: "medium",
     cliArgs: ["--model", "gemini-4-hydrogen-medium", "--effort", "medium"],
   });
+
+  // 4) [PR #29 R3 회귀] Antigravity -xhigh 접미 모델은 cliArgs에 --effort를 중복 추가하지 않음(메타 effort: "xhigh"는 유지)
+  assert.deepEqual(
+    buildWorkerModelCliArgs({ agent: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh" }),
+    ["--model", "gemini-4-neon-xhigh"]
+  );
+  assert.deepEqual(
+    buildWorkerModelCliArgs({ agent: "antigravity", model: "gemini-4-hydrogen-xhigh", effort: "xhigh" }),
+    ["--model", "gemini-4-hydrogen-xhigh"]
+  );
+  assert.deepEqual(
+    buildWorkerModelCliArgs({ model: "gemini-4-neon-xhigh", effort: "xhigh" }),
+    ["--model", "gemini-4-neon-xhigh"]
+  );
+  assert.equal(
+    buildWorkerModelCliArgs({ agent: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh" }).includes("--effort"),
+    false
+  );
 });

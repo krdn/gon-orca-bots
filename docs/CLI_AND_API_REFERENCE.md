@@ -109,7 +109,7 @@ node ./src/triage-router.mjs \
 ```
 
 - **예시 B — 일반 백엔드·UI (`backend_general` / `ui_ux_frontend`, `argonDesignAudit: false` → 단독 `gemini-4-neon-high` `effort: "high"` 구현 + ① 로컬 Claude CLI `claude-sonnet-5-5` `timeoutMs: 600000` → ② Antigravity 3P 상한 `claude-sonnet-5-5-high` → ③ `gemini-4-carbon-high`)**:
-  - `primaryWorker`: `{ "agent": "antigravity", "model": "gemini-4-neon-high", "effort": "high" }` (비금융·비보안 대형 설계 `needs_argon_design_audit >= 0.70`일 때는 `{ "agent": "antigravity", "model": "gemini-4-neon-xhigh", "effort": "xhigh" }` 구현 + `claude / claude-opus-5-5` 감사로 승격)
+  - `primaryWorker`: `{ "agent": "antigravity", "model": "gemini-4-neon-high", "effort": "high" }` (비금융·비보안 대형 설계 `needs_argon_design_audit >= 0.70`일 때는 `{ "agent": "antigravity", "model": "gemini-4-neon-xhigh", "effort": "xhigh", "cliArgs": ["--model", "gemini-4-neon-xhigh"] }` 구현 [`-xhigh` 접미 모델은 Orca CLI가 자동으로 `effort: xhigh` 해석하므로 `--effort` 중복 생략] + `claude / claude-opus-5-5` 감사로 승격)
   - `reviewWorker`: `{ "agent": "claude", "model": "claude-sonnet-5-5", "effort": "high", "timeoutMs": 600000 }` (대형 설계 및 작성 가문 미기재·외부 PR은 `claude-opus-5-5` 승격)
   - `secondaryReviewWorker`: `{ "agent": "antigravity", "model": "claude-sonnet-5-5-high", "effort": "high", "sameFamilyFallback": false, "quotaBucket": "3p-weekly", "max3pModel": "claude-sonnet-5-5-high", "blockOnSubscriptionError": true }` (고위험 포함 전 경로 3P 상한 `claude-sonnet-5-5-high` 고정, 3P `Opus` 자동 폴백 금지 및 결제·인증 오류 시 `blockOnSubscriptionError: true`로 우회 차단; `reviewWorker === null` 경로는 `null`)
   - `fallbackReviewWorker`: `{ "agent": "antigravity", "model": "gemini-4-carbon-high", "effort": "high", "sameFamilyFallback": true, "requiresTrackAOnFallback": true, "requiresOwnerConfirmationOnFallback": true }` (비금융·비보안 대형 설계 `argonDesignAudit: true`에서도 구현이 `gemini-4-neon-xhigh`이므로 서브모델 반전 `gemini-4-carbon-high`/`effort: "high"` 유지; 고위험 `Carbon High` 구현 경로만 `gemini-4-neon-xhigh`/`effort: "xhigh"`로 반전하며, 작성자가 Gemini 계열이면 판정문에 **"동일 가문 폴백 감사"** 표기 및 전 경로 `Track A` / 소유자 확인 가드 유지; 상세는 [`docs/MODEL_SELECTION_GUIDE.md`](./MODEL_SELECTION_GUIDE.md) 참조)
@@ -229,6 +229,8 @@ node ./src/decision-gate.mjs \
         "standardModel": "gemini-4-neon-xhigh",
         "effort": "high",
         "standardEffort": "xhigh",
+        "cliArgs": ["--model", "gemini-4-carbon-high", "--effort", "high"],
+        "standardCliArgs": ["--model", "gemini-4-neon-xhigh"],
         "lens": "아키텍처·정책 일관성·시스템 리스크"
       },
       "panelistB": {
@@ -238,9 +240,12 @@ node ./src/decision-gate.mjs \
         "standardModel": "claude-sonnet-5-5",
         "effort": "high",
         "timeoutMs": 600000,
+        "cliArgs": ["--model", "claude-opus-5-5", "--effort", "high"],
+        "standardCliArgs": ["--model", "claude-sonnet-5-5", "--effort", "high"],
         "fallbackAgent": "antigravity",
         "fallbackModel": "claude-sonnet-5-5-high",
         "fallbackEffort": "high",
+        "fallbackCliArgs": ["--model", "claude-sonnet-5-5-high", "--effort", "high"],
         "allow3pOpus": false,
         "max3pModel": "claude-sonnet-5-5-high",
         "quotaBucket": "3p-weekly",

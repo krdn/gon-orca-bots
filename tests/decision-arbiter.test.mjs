@@ -6,6 +6,7 @@ import test from "node:test";
 import { appendDecisionLog, evaluatePanel, maxTier } from "../src/arbiter-eval.mjs";
 import {
   buildDecisionPayload,
+  buildPanelModelCliArgs,
   decideGate,
   PANEL_PROFILES,
   runDecisionGate,
@@ -82,6 +83,8 @@ test("4. 정책 선호·설계 트레이드오프면 RUN_BLIND_PANEL(Gemini 4 Ca
     standardModel: "gemini-4-neon-xhigh",
     effort: "high",
     standardEffort: "xhigh",
+    cliArgs: ["--model", "gemini-4-carbon-high", "--effort", "high"],
+    standardCliArgs: ["--model", "gemini-4-neon-xhigh"],
     lens: "아키텍처·정책 일관성·시스템 리스크",
   });
   assert.deepEqual(res.panels.panelistB, {
@@ -91,9 +94,12 @@ test("4. 정책 선호·설계 트레이드오프면 RUN_BLIND_PANEL(Gemini 4 Ca
     standardModel: "claude-sonnet-5-5",
     effort: "high",
     timeoutMs: 600000,
+    cliArgs: ["--model", "claude-opus-5-5", "--effort", "high"],
+    standardCliArgs: ["--model", "claude-sonnet-5-5", "--effort", "high"],
     fallbackAgent: "antigravity",
     fallbackModel: "claude-sonnet-5-5-high",
     fallbackEffort: "high",
+    fallbackCliArgs: ["--model", "claude-sonnet-5-5-high", "--effort", "high"],
     allow3pOpus: false,
     max3pModel: "claude-sonnet-5-5-high",
     quotaBucket: "3p-weekly",
@@ -754,10 +760,17 @@ test("20. [Item #601 회귀 가드] PANEL_PROFILES는 3P Opus를 금지하고 1�
   assert.equal(PANEL_PROFILES.panelistB.quotaBucket, "3p-weekly");
   assert.equal(PANEL_PROFILES.panelistB.blockOnSubscriptionError, true);
 
-  // 3) Panelist A 품질 보호 경계: 고위험 Carbon High, 표준 TIER_1 Neon XHigh 유지 (Hydrogen XHigh 하향 금지)
+  // 3) Panelist A 품질 보호 경계: 고위험 Carbon High, 표준 TIER_1 Neon XHigh 유지 (Hydrogen XHigh 하향 금지) 및 -xhigh cliArgs --effort 생략
   assert.equal(PANEL_PROFILES.panelistA.agent, "antigravity");
   assert.equal(PANEL_PROFILES.panelistA.model, "gemini-4-carbon-high");
   assert.equal(PANEL_PROFILES.panelistA.standardModel, "gemini-4-neon-xhigh");
   assert.equal(PANEL_PROFILES.panelistA.standardEffort, "xhigh");
+  assert.deepEqual(PANEL_PROFILES.panelistA.cliArgs, ["--model", "gemini-4-carbon-high", "--effort", "high"]);
+  assert.deepEqual(PANEL_PROFILES.panelistA.standardCliArgs, ["--model", "gemini-4-neon-xhigh"]);
+  assert.equal(PANEL_PROFILES.panelistA.standardCliArgs.includes("--effort"), false);
+  assert.deepEqual(
+    buildPanelModelCliArgs({ agent: "antigravity", model: "gemini-4-hydrogen-xhigh", effort: "xhigh" }),
+    ["--model", "gemini-4-hydrogen-xhigh"]
+  );
   assert.notEqual(PANEL_PROFILES.panelistA.standardModel, "gemini-4-hydrogen-xhigh");
 });
