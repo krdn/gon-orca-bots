@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -135,6 +135,20 @@ test("mai-1. parseCliArgs는 --no-advisor, --advisor-home, --advisor-offline 옵
   assert.equal(b.advisorHome, "/tmp/eq-home");
 
   assert.throws(() => parseCliArgs(["--advisor-home"]), /--advisor-home/);
+  assert.throws(() => parseCliArgs(["--advisor-home="]), /--advisor-home/);
+  assert.throws(() => parseCliArgs(["--advisor-home=   "]), /--advisor-home/);
+  assert.throws(() => parseCliArgs(["--advisor-home", ""]), /--advisor-home/);
+
+  // CLI 서브프로세스에서 --advisor-home= 빈 값 거부(종료 코드 1) 검증 (n-3)
+  const emptyFlagProc = spawnSync(
+    "node",
+    [TRIAGE_CLI_PATH, "--advisor-home=", "--state", "{}"],
+    { encoding: "utf8", shell: false }
+  );
+  assert.equal(emptyFlagProc.status, 1);
+  const emptyFlagOut = JSON.parse(emptyFlagProc.stdout);
+  assert.equal(emptyFlagOut.ok, false);
+  assert.match(emptyFlagOut.error, /--advisor-home/);
 });
 
 test("mai-2. 프로파일 부재·손상·비활성화(--no-advisor) 시 정적 리뷰 워커 객체를 1바이트도 변경하지 않고 Fail-Safe 폴백한다", async () => {
@@ -381,6 +395,286 @@ test("mai-4. 비신뢰 본문 Author-Agent 스푸핑 차단 보존 및 CLI 플�
     assert.equal(cliNoAdvisor.status, 0, cliNoAdvisor.stderr);
     const parsedNo = JSON.parse(cliNoAdvisor.stdout);
     assert.equal(parsedNo.decision.reviewAdvisor, undefined);
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("mai-5. [M-1] 고위험 PR에서 AA 미매칭·점수 역전·프로파일 누락 시에도 정적 claude-opus-5-5 하한을 보장하고 usage_limit 3P 상한 계약을 유지한다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "mai-t5-"));
+  try {
+    const highRiskPr = {
+      project: "krdn/gon-orca-bots",
+      event: "pr_opened",
+      files: ["Dockerfile", "docker-compose.yml"],
+      authorAgent: "antigravity|gemini-4-carbon-high",
+      isCrossRepository: false,
+      isExternalAuthor: false,
+    };
+
+    // ① AA 카탈로그에 claude-sonnet-5-5만 매칭되고 claude-opus-5-5는 미매칭인 경우
+    {
+      const { home, runner } = setupAdvisorHomeAndRunner(path.join(tmp, "case1"));
+      const fetchSonnetOnly = async () =>
+        new Response(
+          JSON.stringify({
+            pagination: { page: 1, page_size: 100, total_pages: 1, has_more: false },
+            data: [
+              {
+                id: "aa-sonnet-5-5",
+                slug: "claude-sonnet-5-5",
+                name: "Claude Sonnet 5.5",
+                model_creator: { name: "Anthropic" },
+                context_window_tokens: 200000,
+                evaluations: { artificial_analysis_intelligence_index: 78.5 },
+                pricing: { price_1m_input_tokens: 3, price_1m_output_tokens: 15 },
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+
+      await collectOAuthProfile({
+        home,
+        asOf: AS_OF,
+        apiKey: "aa_dummy_key_for_m1_case1",
+        runner,
+        fetchFn: fetchSonnetOnly,
+      });
+
+      const res = runTriage(highRiskPr, {
+        profile: "standard-web-docker",
+        advisorHome: home,
+        advisorOffline: true,
+        advisorAsOf: AS_OF,
+      });
+      assert.equal(res.ok, true);
+      assert.equal(res.decision.reviewAdvisor.source, "profile");
+      assert.equal(res.decision.reviewAdvisor.benchmarkSource.sourceMode, "api_v2");
+      assert.equal(res.decision.reviewWorker.agent, "claude");
+      assert.equal(res.decision.reviewWorker.model, "claude-opus-5-5");
+      assert.equal(res.decision.reviewAdvisor.opusFloorPreserved, true);
+      assert.ok(res.decision.reviewAdvisor.warnings.includes("high_risk_opus_floor_preserved"));
+    }
+
+    // ② AA 카탈로그에서 claude-sonnet-5-5 AA 점수가 claude-opus-5-5보다 높은 경우
+    {
+      const { home, runner } = setupAdvisorHomeAndRunner(path.join(tmp, "case2"));
+      const fetchSonnetHigher = async () =>
+        new Response(
+          JSON.stringify({
+            pagination: { page: 1, page_size: 100, total_pages: 1, has_more: false },
+            data: [
+              {
+                id: "aa-sonnet-5-5",
+                slug: "claude-sonnet-5-5",
+                name: "Claude Sonnet 5.5",
+                model_creator: { name: "Anthropic" },
+                context_window_tokens: 200000,
+                evaluations: { artificial_analysis_intelligence_index: 89.0 },
+                pricing: { price_1m_input_tokens: 3, price_1m_output_tokens: 15 },
+              },
+              {
+                id: "aa-opus-5-5",
+                slug: "claude-opus-5-5",
+                name: "Claude Opus 5.5",
+                model_creator: { name: "Anthropic" },
+                context_window_tokens: 200000,
+                evaluations: { artificial_analysis_intelligence_index: 71.0 },
+                pricing: { price_1m_input_tokens: 15, price_1m_output_tokens: 75 },
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+
+      await collectOAuthProfile({
+        home,
+        asOf: AS_OF,
+        apiKey: "aa_dummy_key_for_m1_case2",
+        runner,
+        fetchFn: fetchSonnetHigher,
+      });
+
+      const res = runTriage(highRiskPr, {
+        profile: "standard-web-docker",
+        advisorHome: home,
+        advisorOffline: true,
+        advisorAsOf: AS_OF,
+      });
+      assert.equal(res.ok, true);
+      assert.equal(res.decision.reviewAdvisor.source, "profile");
+      assert.equal(res.decision.reviewWorker.agent, "claude");
+      assert.equal(res.decision.reviewWorker.model, "claude-opus-5-5");
+      assert.equal(res.decision.reviewAdvisor.opusFloorPreserved, true);
+      assert.ok(res.decision.reviewAdvisor.warnings.includes("high_risk_opus_floor_preserved"));
+
+      // ③ 프로파일에 Opus가 아예 빠져 Sonnet만 남아 있어도 triage-router 하한 방어가 정적 Opus 유지
+      const profilePath = path.join(resolveStateDir({ home }), "profile.json");
+      const rawProfile = JSON.parse(readFileSync(profilePath, "utf8"));
+      rawProfile.providers.claude.models = ["claude-sonnet-5-5"];
+      writeFileSync(profilePath, JSON.stringify(rawProfile, null, 2), "utf8");
+
+      const resNoOpusInProfile = runTriage(highRiskPr, {
+        profile: "standard-web-docker",
+        advisorHome: home,
+        advisorOffline: true,
+        advisorAsOf: AS_OF,
+      });
+      assert.equal(resNoOpusInProfile.decision.reviewWorker.agent, "claude");
+      assert.equal(resNoOpusInProfile.decision.reviewWorker.model, "claude-opus-5-5");
+      assert.equal(resNoOpusInProfile.decision.reviewAdvisor.opusFloorPreserved, true);
+      assert.ok(resNoOpusInProfile.decision.reviewAdvisor.warnings.includes("high_risk_opus_floor_preserved"));
+
+      // ④ 정상 usage_limit 시에는 Option A 3P Sonnet 상한 규칙 유지 + opusFloorPreserved/warnings 맥락 명시
+      updateCooldown({
+        home,
+        asOf: AS_OF,
+        provider: "claude",
+        action: "set",
+        reason: "usage_limit",
+        until: "2026-12-12T20:00:00+09:00",
+      });
+      const resUsageLimit = runTriage(highRiskPr, {
+        profile: "standard-web-docker",
+        advisorHome: home,
+        advisorOffline: true,
+        advisorAsOf: AS_OF,
+      });
+      assert.equal(resUsageLimit.decision.reviewAdvisor.selectedSlot, "secondary");
+      assert.equal(resUsageLimit.decision.reviewWorker.agent, "antigravity");
+      assert.equal(resUsageLimit.decision.reviewWorker.model, "claude-sonnet-5-5-high");
+      assert.equal(resUsageLimit.decision.reviewWorker.max3pModel, "claude-sonnet-5-5-high");
+      assert.equal(resUsageLimit.decision.secondaryReviewWorker, null);
+      assert.equal(resUsageLimit.decision.reviewAdvisor.opusFloorPreserved, false);
+      assert.equal(resUsageLimit.decision.reviewAdvisor.availableNow, true);
+      assert.ok(resUsageLimit.decision.reviewAdvisor.warnings.includes("high_risk_3p_sonnet_cap_applied"));
+    }
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("mai-6. [m-1·m-2·n-1·n-2] 고위험 billing_error 즉시 중지·전 모델 소진 구조화 필드·authorAgent 추출·예외 레닥션을 검증한다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "mai-t6-"));
+  try {
+    const { home, runner } = setupAdvisorHomeAndRunner(tmp);
+    await collectOAuthProfile({ home, asOf: AS_OF, skipBenchmarks: true, runner });
+
+    const highRiskPr = {
+      project: "krdn/gon-orca-bots",
+      event: "pr_opened",
+      files: ["Dockerfile", "docker-compose.yml"],
+      authorAgent: "antigravity|gemini-4-carbon-high",
+      isCrossRepository: false,
+      isExternalAuthor: false,
+    };
+
+    // 1) m-1: 고위험 + billing_error -> highRiskSubscriptionErrorHalt & ownerEscalationRequired 명시, Opus 하한·3P 차단
+    updateCooldown({
+      home,
+      asOf: AS_OF,
+      provider: "claude",
+      action: "set",
+      reason: "billing_error",
+      until: "2026-12-12T20:00:00+09:00",
+    });
+    const highRiskBilling = runTriage(highRiskPr, {
+      profile: "standard-web-docker",
+      advisorHome: home,
+      advisorOffline: true,
+      advisorAsOf: AS_OF,
+    });
+    assert.equal(highRiskBilling.decision.reviewAdvisor.source, "profile");
+    assert.equal(highRiskBilling.decision.reviewAdvisor.subscriptionErrorBlocked, true);
+    assert.equal(highRiskBilling.decision.reviewAdvisor.highRiskSubscriptionErrorHalt, true);
+    assert.equal(highRiskBilling.decision.reviewAdvisor.ownerEscalationRequired, true);
+    assert.equal(highRiskBilling.decision.reviewAdvisor.availableNow, false);
+    assert.equal(highRiskBilling.decision.reviewAdvisor.opusFloorPreserved, true);
+    assert.equal(highRiskBilling.decision.reviewWorker.agent, "claude");
+    assert.equal(highRiskBilling.decision.reviewWorker.model, "claude-opus-5-5");
+    assert.equal(highRiskBilling.decision.secondaryReviewWorker, null);
+    assert.ok(highRiskBilling.decision.reviewAdvisor.warnings.includes("high_risk_subscription_error_halt"));
+
+    // 2) m-2: 전 모델 소진(claude billing_error + antigravity cooldown) -> selectedSlot: "none" 구조화 필드
+    updateCooldown({
+      home,
+      asOf: AS_OF,
+      provider: "antigravity",
+      action: "set",
+      reason: "usage_limit",
+      until: "2026-12-12T20:00:00+09:00",
+    });
+    // 고위험 전 모델 소진: Opus 하한 유지 + allReviewersUnavailable/availableNow/ownerEscalationRequired
+    const highRiskNone = runTriage(highRiskPr, {
+      profile: "standard-web-docker",
+      advisorHome: home,
+      advisorOffline: true,
+      advisorAsOf: AS_OF,
+    });
+    assert.equal(highRiskNone.decision.reviewAdvisor.selectedSlot, "none");
+    assert.equal(highRiskNone.decision.reviewAdvisor.allReviewersUnavailable, true);
+    assert.equal(highRiskNone.decision.reviewAdvisor.availableNow, false);
+    assert.equal(highRiskNone.decision.reviewAdvisor.ownerEscalationRequired, true);
+    assert.equal(highRiskNone.decision.reviewAdvisor.opusFloorPreserved, true);
+    assert.equal(highRiskNone.decision.reviewWorker.model, "claude-opus-5-5");
+
+    // 표준 위험 전 모델 소진
+    const stdNone = runTriage(
+      {
+        project: "krdn/gon-orca-bots",
+        event: "pr_opened",
+        files: ["src/demo.mjs"],
+        authorAgent: "antigravity|gemini-4-carbon-high",
+        isCrossRepository: false,
+        isExternalAuthor: false,
+      },
+      {
+        profile: "standard-web-docker",
+        advisorHome: home,
+        advisorOffline: true,
+        advisorAsOf: AS_OF,
+      }
+    );
+    assert.equal(stdNone.decision.reviewAdvisor.selectedSlot, "none");
+    assert.equal(stdNone.decision.reviewAdvisor.allReviewersUnavailable, true);
+    assert.equal(stdNone.decision.reviewAdvisor.availableNow, false);
+    assert.equal(stdNone.decision.reviewAdvisor.ownerEscalationRequired, true);
+
+    // 3) n-1: decision에 authorAgent 자체 속성이 없는 경우 extractAuthorAgentFromState(inputState).value 정확 추출
+    updateCooldown({ home, asOf: AS_OF, provider: "claude", action: "clear" });
+    updateCooldown({ home, asOf: AS_OF, provider: "antigravity", action: "clear" });
+    const overlaidFromState = applyModelAdvisorReviewOverlay(
+      {
+        reviewWorker: { agent: "claude", model: "claude-sonnet-5-5", effort: "high" },
+        secondaryReviewWorker: null,
+        fallbackReviewWorker: null,
+      },
+      { authorAgent: "claude|claude-opus-5-5" },
+      { advisorHome: home, advisorOffline: true, advisorAsOf: AS_OF }
+    );
+    assert.equal(overlaidFromState.reviewAdvisor.source, "profile");
+    assert.equal(overlaidFromState.reviewWorker.agent, "antigravity");
+    assert.match(overlaidFromState.reviewWorker.model, /^gemini-/);
+
+    // 4) n-2: 예외 폴백 reason에 민감 키/경로 원문이 노출되지 않음
+    const errFallback = applyModelAdvisorReviewOverlay(
+      {
+        reviewWorker: { agent: "claude", model: "claude-sonnet-5-5", effort: "high" },
+      },
+      {},
+      {
+        advisorHome: home,
+        advisorOffline: false,
+        advisorAsOf: AS_OF,
+        advisorRunner: () => {
+          throw new Error("failed at /home/gon/.secret/key.json with aa_secret_token_1234567890");
+        },
+      }
+    );
+    assert.equal(errFallback.reviewAdvisor.source, "static_fallback");
+    assert.equal(errFallback.reviewAdvisor.reason.includes("aa_secret_token_1234567890"), false);
+    assert.equal(errFallback.reviewAdvisor.reason.includes("/home/gon/.secret/key.json"), false);
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }

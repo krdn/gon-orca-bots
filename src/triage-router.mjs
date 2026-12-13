@@ -29,6 +29,8 @@ import {
 
 /** @type {((options?: Record<string, any>) => any) | null} */
 let recommendModelsFn = null;
+/** @type {((input: unknown) => string) | null} */
+let redactTextFn = null;
 /** @type {string | null} */
 let modelAdvisorLoadError = null;
 try {
@@ -37,6 +39,9 @@ try {
     recommendModelsFn = advisorMod.recommendModels;
   } else {
     modelAdvisorLoadError = "model_advisor_export_missing";
+  }
+  if (typeof advisorMod?.redactText === "function") {
+    redactTextFn = advisorMod.redactText;
   }
 } catch (err) {
   modelAdvisorLoadError =
@@ -2145,12 +2150,38 @@ function formatAdvisorFallbackWorker(cand, prevFallback, highRisk) {
 }
 
 /**
+ * `model-advisor` 예외 객체에서 경로·민감정보를 제거한 안전한 폴백 사유 문자열을 생성한다.
+ * @param {unknown} err
+ * @returns {string}
+ */
+function sanitizeAdvisorErrorReason(err) {
+  const stripPaths = (text) =>
+    text
+      .replace(/(?:\/[^\s:'"`]+){2,}/g, "[REDACTED_PATH]")
+      .replace(/[A-Za-z]:\\[^\s:'"`]+/g, "[REDACTED_PATH]");
+  if (err && typeof err === "object" && "code" in err && err.code) {
+    const rawCode = String(err.code);
+    const safeCode = typeof redactTextFn === "function" ? redactTextFn(rawCode) : rawCode;
+    return stripPaths(safeCode).slice(0, 120) || "advisor_exception";
+  }
+  if (err instanceof Error && err.message) {
+    if (typeof redactTextFn !== "function") {
+      return "advisor_exception";
+    }
+    const safeMsg = stripPaths(redactTextFn(err.message)).trim();
+    return safeMsg.slice(0, 120) || "advisor_exception";
+  }
+  return "advisor_exception";
+}
+
+/**
  * `decideRoute` + `applyAuthorAgentCrossReview` 결과 위에 로컬 OAuth `model-advisor` 추천을
  * Fail-Safe로 오버레이한다.
  *
  * - `options.useModelAdvisor === false`이거나 `decision.reviewWorker`가 없으면 원 결정을 그대로 반환한다.
  * - 저장 프로파일이 유효(`rec.ok && !rec.fallbackToStaticDefaults`)할 때만 리뷰 워커 체인을 동적 갱신한다.
  * - 프로파일 부재·손상·예외 시 기존 정적 워커 객체를 1바이트도 변경하지 않고 `reviewAdvisor`에 폴백 사유만 첨부한다.
+ * - 고위험(`highRisk`)에서 정적 리뷰어가 `claude-opus-5-5`인 경우 Opus 하한과 결제오류 즉시 중지·전 모델 소진 표식을 강제한다.
  *
  * @param {Record<string, any>} decision
  * @param {string | Record<string, unknown>} inputState
@@ -2168,9 +2199,10 @@ export function applyModelAdvisorReviewOverlay(decision, inputState, options = {
   if (options?.useModelAdvisor === false) return decision;
   if (!decision.reviewWorker) return decision;
 
+  const staticReviewWorker = decision.reviewWorker;
   const highRisk = Boolean(
-    decision.reviewWorker.model === "claude-opus-5-5" ||
-      decision.reviewWorker.model === "gemini-4-carbon-high" ||
+    staticReviewWorker.model === "claude-opus-5-5" ||
+      staticReviewWorker.model === "gemini-4-carbon-high" ||
       decision.argonDesignAudit ||
       decision.exclusiveResourceLock ||
       decision.singleKisSessionLock ||
@@ -2178,9 +2210,13 @@ export function applyModelAdvisorReviewOverlay(decision, inputState, options = {
   );
 
   // applyAuthorAgentCrossReview가 비신뢰/스푸핑 본문을 null로 차단한 경우 원문을 재추출하지 않는다.
-  const authorAgent = Object.prototype.hasOwnProperty.call(decision, "authorAgent")
-    ? (decision.authorAgent ?? "")
-    : (extractAuthorAgentFromState(inputState) ?? "");
+  let authorAgent = "";
+  if (Object.prototype.hasOwnProperty.call(decision, "authorAgent")) {
+    authorAgent = typeof decision.authorAgent === "string" ? decision.authorAgent : "";
+  } else {
+    const extracted = extractAuthorAgentFromState(inputState);
+    authorAgent = extracted?.present && typeof extracted.value === "string" ? extracted.value : "";
+  }
 
   if (typeof recommendModelsFn !== "function") {
     return {
@@ -2197,7 +2233,7 @@ export function applyModelAdvisorReviewOverlay(decision, inputState, options = {
     rec = recommendModelsFn({
       task: "pr_review",
       risk: highRisk ? "high" : "standard",
-      authorAgent: typeof authorAgent === "string" ? authorAgent : "",
+      authorAgent,
       ...(options.advisorHome ? { homeDir: options.advisorHome } : {}),
       offline: Boolean(options.advisorOffline),
       ...(options.advisorAsOf ? { asOf: options.advisorAsOf } : {}),
@@ -2205,17 +2241,11 @@ export function applyModelAdvisorReviewOverlay(decision, inputState, options = {
       skipLiveOverlayOnFallback: true,
     });
   } catch (err) {
-    const reason =
-      err && typeof err === "object" && "code" in err && err.code
-        ? String(err.code)
-        : err instanceof Error
-          ? err.message
-          : "advisor_exception";
     return {
       ...decision,
       reviewAdvisor: {
         source: "static_fallback",
-        reason,
+        reason: sanitizeAdvisorErrorReason(err),
       },
     };
   }
@@ -2239,7 +2269,7 @@ export function applyModelAdvisorReviewOverlay(decision, inputState, options = {
     else if (sameSlot(rec.selected, rec.fallback)) selectedSlot = "fallback";
   }
 
-  const nextReviewWorker = formatAdvisorReviewWorker(rec.selected || rec.primary);
+  let nextReviewWorker = formatAdvisorReviewWorker(rec.selected || rec.primary);
   if (!nextReviewWorker) {
     return {
       ...decision,
@@ -2250,8 +2280,58 @@ export function applyModelAdvisorReviewOverlay(decision, inputState, options = {
     };
   }
 
+  const isOpusModel = (model) => typeof model === "string" && model.toLowerCase().includes("opus");
+  const requiresOpusFloor = Boolean(highRisk && staticReviewWorker.model === "claude-opus-5-5");
+  const warnings = Array.isArray(rec.warnings) ? [...rec.warnings] : [];
+  /** @param {string} warning */
+  const pushWarningOnce = (warning) => {
+    if (warning && !warnings.includes(warning)) {
+      warnings.push(warning);
+    }
+  };
+
+  const allReviewersUnavailable = selectedSlot === "none";
+  const highRiskSubscriptionErrorHalt = Boolean(highRisk && rec.subscriptionErrorBlocked === true);
+  let opusFloorPreserved = Boolean(
+    rec.opusFloorPreserved && selectedSlot === "primary" && isOpusModel(nextReviewWorker.model)
+  );
+
+  if (requiresOpusFloor) {
+    if (highRiskSubscriptionErrorHalt) {
+      // 고위험 + 결제/인증 오류: 3P 우회 차단 + 즉시 중지·소유자 handoff, 정적 Opus 하한 유지
+      nextReviewWorker = staticReviewWorker;
+      opusFloorPreserved = true;
+      pushWarningOnce("high_risk_subscription_error_halt");
+      pushWarningOnce("high_risk_opus_floor_preserved");
+    } else if (allReviewersUnavailable) {
+      // 전 모델 소진: 정적 Opus 하한 유지 + 비가용/소유자 에스컬레이션 표식
+      nextReviewWorker = staticReviewWorker;
+      opusFloorPreserved = true;
+      pushWarningOnce("high_risk_opus_floor_preserved");
+    } else if (selectedSlot === "primary" && !isOpusModel(nextReviewWorker.model)) {
+      // 1순위 로컬 Claude가 Opus 미만으로 추천된 경우 정적 Opus 하한을 강제 유지
+      nextReviewWorker = staticReviewWorker;
+      opusFloorPreserved = true;
+      pushWarningOnce("high_risk_opus_floor_preserved");
+    } else if (selectedSlot === "secondary" && !isOpusModel(nextReviewWorker.model)) {
+      // 정상 usage_limit으로 Option A 3P Sonnet 상한 적용 시 기존 계약 유지 + 맥락 명시
+      opusFloorPreserved = false;
+      pushWarningOnce("high_risk_3p_sonnet_cap_applied");
+    }
+  } else if (highRiskSubscriptionErrorHalt) {
+    pushWarningOnce("high_risk_subscription_error_halt");
+  }
+
+  const availableNow = !allReviewersUnavailable && !highRiskSubscriptionErrorHalt;
+  const ownerEscalationRequired = Boolean(
+    allReviewersUnavailable ||
+      highRiskSubscriptionErrorHalt ||
+      (rec.sameFamilyFallback && selectedSlot === "fallback") ||
+      rec.requiresOwnerConfirmationOnFallback
+  );
+
   const nextSecondaryReviewWorker =
-    selectedSlot === "secondary" || selectedSlot === "fallback"
+    selectedSlot === "secondary" || selectedSlot === "fallback" || highRiskSubscriptionErrorHalt
       ? null
       : formatAdvisorSecondaryWorker(rec.secondary);
   const nextFallbackReviewWorker = formatAdvisorFallbackWorker(
@@ -2269,9 +2349,14 @@ export function applyModelAdvisorReviewOverlay(decision, inputState, options = {
       source: "profile",
       profileCollectedAt: rec.profileCollectedAt ?? null,
       selectedSlot,
+      availableNow,
+      allReviewersUnavailable,
+      opusFloorPreserved,
+      highRiskSubscriptionErrorHalt,
+      ownerEscalationRequired,
       sameFamilyFallback: Boolean(rec.sameFamilyFallback),
       subscriptionErrorBlocked: Boolean(rec.subscriptionErrorBlocked),
-      warnings: Array.isArray(rec.warnings) ? rec.warnings : [],
+      warnings,
       benchmarkSource: rec.evaluationBasis
         ? {
             primarySource: rec.evaluationBasis.primarySource ?? null,
@@ -2705,12 +2790,18 @@ export function parseCliArgs(argv) {
       continue;
     }
     if (arg.startsWith("--advisor-home=")) {
-      parsed.advisorHome = arg.slice("--advisor-home=".length);
+      const value = arg.slice("--advisor-home=".length);
+      if (!value.trim()) {
+        throw new Error("--advisor-home 옵션 값이 비어 있습니다.");
+      }
+      parsed.advisorHome = value;
       continue;
     }
     if (arg === "--advisor-home") {
       const next = argv[++i];
-      if (next === undefined) throw new Error("--advisor-home 옵션 값이 필요합니다.");
+      if (next === undefined || !String(next).trim()) {
+        throw new Error("--advisor-home 옵션 값이 필요합니다.");
+      }
       parsed.advisorHome = next;
       continue;
     }

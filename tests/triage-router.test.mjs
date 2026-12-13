@@ -1,11 +1,25 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { after } from "node:test";
 import { fileURLToPath } from "node:url";
+
+// 개발 장비 실제 ~/.local/state/gon-orca-bots/model-advisor 및 실시간 agy 프로브로부터
+// 기존 정적 라우터 단위·CLI 테스트를 완전 격리한다(m-3).
+const PREV_GON_ORCA_BOTS_HOME = process.env.GON_ORCA_BOTS_HOME;
+const ISOLATED_ADVISOR_HOME = mkdtempSync(path.join(os.tmpdir(), "triage-router-test-home-"));
+process.env.GON_ORCA_BOTS_HOME = ISOLATED_ADVISOR_HOME;
+after(() => {
+  if (PREV_GON_ORCA_BOTS_HOME === undefined) {
+    delete process.env.GON_ORCA_BOTS_HOME;
+  } else {
+    process.env.GON_ORCA_BOTS_HOME = PREV_GON_ORCA_BOTS_HOME;
+  }
+  rmSync(ISOLATED_ADVISOR_HOME, { recursive: true, force: true });
+});
 import { PURE_DOC_ALLOW_PATTERN as SCORER_PURE_DOC_ALLOW_PATTERN } from "../examples/rsi/pilot-web-profile/eval/score-routing.mjs";
 import {
   BUILTIN_PROFILES,

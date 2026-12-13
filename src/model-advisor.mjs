@@ -286,7 +286,7 @@ function stripAnsi(input) {
  * @param {unknown} input
  * @returns {string}
  */
-function redactText(input) {
+export function redactText(input) {
   if (input === null || input === undefined) return "";
   return String(input)
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [REDACTED]")
@@ -301,28 +301,38 @@ function redactText(input) {
 
 /**
  * 객체 트리를 순회하며 민감 키를 폐기하고 문자열 값을 레닥션한다.
+ * 순환 참조 객체/배열 입력 시 스택 초과(RangeError) 대신 `"[REDACTED_CIRCULAR]"`를 반환한다.
  * @template T
  * @param {T} node
+ * @param {WeakSet<object>} [seen]
  * @returns {T}
  */
-function redactDeep(node) {
+export function redactDeep(node, seen = new WeakSet()) {
   if (node === null || node === undefined) return node;
   if (typeof node === "string") {
     return /** @type {T} */ (redactText(node));
   }
   if (typeof node !== "object") return node;
-  if (Array.isArray(node)) {
-    return /** @type {T} */ (node.map((item) => redactDeep(item)));
+  if (seen.has(node)) {
+    return /** @type {T} */ ("[REDACTED_CIRCULAR]");
   }
-  /** @type {Record<string, unknown>} */
-  const out = {};
-  for (const [k, v] of Object.entries(node)) {
-    if (FORBIDDEN_SECRET_KEYS.has(k.toLowerCase())) {
-      continue;
+  seen.add(node);
+  try {
+    if (Array.isArray(node)) {
+      return /** @type {T} */ (node.map((item) => redactDeep(item, seen)));
     }
-    out[k] = redactDeep(v);
+    /** @type {Record<string, unknown>} */
+    const out = {};
+    for (const [k, v] of Object.entries(node)) {
+      if (FORBIDDEN_SECRET_KEYS.has(k.toLowerCase())) {
+        continue;
+      }
+      out[k] = redactDeep(v, seen);
+    }
+    return /** @type {T} */ (out);
+  } finally {
+    seen.delete(node);
   }
-  return /** @type {T} */ (out);
 }
 
 /**
@@ -378,15 +388,19 @@ function parseStrictIsoWithTz(raw, flagName = "--as-of") {
 }
 
 /**
- * 선택 ISO 시각 문자열을 안전하게 정규화한다(잘못된 값이면 null).
+ * 선택 ISO-8601+TZ 시각 문자열을 엄격 검증(`parseStrictIsoWithTz`) 후 정규화한다(잘못된 값이면 null).
+ * 비엄격 문자열(예: `"12"`, 타임존 누락 문자열)을 거부해 Fail-Closed 경계를 유지한다.
  * @param {unknown} raw
  * @returns {string | null}
  */
-function sanitizeIsoOrNull(raw) {
+export function sanitizeIsoOrNull(raw) {
   if (typeof raw !== "string" || !raw.trim()) return null;
-  const ms = Date.parse(raw.trim());
-  if (!Number.isFinite(ms)) return null;
-  return new Date(ms).toISOString();
+  try {
+    const parsed = parseStrictIsoWithTz(raw, "timestamp");
+    return new Date(parsed.ms).toISOString();
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -3407,7 +3421,8 @@ function findMostSevereCooldown(activeCooldowns, provider) {
 }
 
 /**
- * 스냅샷 버킷의 `resetTime`이 기준 시각(`asOfMs`) 이하로 이미 경과했는지 판별한다.
+ * 스냅샷 버킷의 `resetTime`이 엄격 ISO-8601+TZ 형식이며 기준 시각(`asOfMs`) 이하로 이미 경과했는지 판별한다.
+ * 비엄격·타임존 누락·잘못된 시각은 Fail-Closed로 `false`(차단 유지)를 반환한다.
  * @param {string | null | undefined} resetTime
  * @param {number} asOfMs
  * @returns {boolean}
@@ -3416,8 +3431,12 @@ function isResetTimeElapsed(resetTime, asOfMs) {
   if (typeof resetTime !== "string" || !resetTime.trim() || !Number.isFinite(asOfMs)) {
     return false;
   }
-  const resetMs = Date.parse(resetTime);
-  return Number.isFinite(resetMs) && resetMs <= asOfMs;
+  try {
+    const parsed = parseStrictIsoWithTz(resetTime, "resetTime");
+    return parsed.ms <= asOfMs;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -3557,11 +3576,23 @@ function evaluateAvailability(profile, activeCooldowns, asOfMs = Date.now()) {
     const cs = codexP.quota.secondary;
     const cpElapsed = isResetTimeElapsed(cp?.resetTime, asOfMs);
     const csElapsed = isResetTimeElapsed(cs?.resetTime, asOfMs);
-    const codexResetTimes = [cp?.resetTime, cs?.resetTime].filter(
-      (rt) => typeof rt === "string" && rt.trim().length > 0
-    );
+    const reachedLower = String(codexP.quota.rateLimitReachedType || "").toLowerCase();
+    const mentionsPrimary = /(?:^|[_-])(primary|5h|hourly|short)(?:$|[_-])/.test(reachedLower);
+    const mentionsSecondary = /(?:^|[_-])(secondary|weekly|7d|week)(?:$|[_-])/.test(reachedLower);
+    /** @type {Array<any>} */
+    const requiredCodexWindows = [];
+    if (mentionsPrimary) requiredCodexWindows.push(cp);
+    if (mentionsSecondary) requiredCodexWindows.push(cs);
+    if (!mentionsPrimary && !mentionsSecondary) {
+      if (!requiredCodexWindows.includes(cp)) requiredCodexWindows.push(cp);
+      if (!requiredCodexWindows.includes(cs)) requiredCodexWindows.push(cs);
+    }
+    if (cp && !requiredCodexWindows.includes(cp)) requiredCodexWindows.push(cp);
+    if (cs && !requiredCodexWindows.includes(cs)) requiredCodexWindows.push(cs);
+    // 확인 필요한 모든 창(한도 도달 창 + 존재하는 primary/secondary 창)의 resetTime이 유효하고 경과했을 때만 해제 (Fail-Closed)
     const allCodexResetsElapsed =
-      codexResetTimes.length > 0 && codexResetTimes.every((rt) => isResetTimeElapsed(rt, asOfMs));
+      requiredCodexWindows.length > 0 &&
+      requiredCodexWindows.every((win) => Boolean(win) && isResetTimeElapsed(win.resetTime, asOfMs));
     let codexResetWarned = false;
 
     if (codexP.quota.rateLimitReachedType) {
@@ -3757,13 +3788,17 @@ function attachAaFields(candidate, aaMetrics, task, effectiveRisk) {
 /**
  * 허용된 후보 목록을 Artificial Analysis 작업별 점수(`high` -> 품질, `standard` -> 3:1 효율)로 정렬한다.
  * AA 매칭이 없는 후보는 뒤로 배치하며, 전체가 미매칭이면 기존 정적 티어 순서(`staticTierRank`)를 유지한다.
+ * `opts.enforceStaticTierFirst === true`인 경우(예: 고위험 `pr_review` 로컬 Claude 풀)에는
+ * AA 매칭 여부나 점수 역전보다 정적 티어(`staticTierRank`)를 최우선으로 보장해 하향 정렬을 차단한다.
  *
  * @param {Array<{ candidate: any, aaMetrics: any | null, staticTierRank: number }>} items
  * @param {"pr_review" | "decision_panel" | "design_consult"} task
  * @param {"standard" | "high"} effectiveRisk
+ * @param {{ enforceStaticTierFirst?: boolean }} [opts]
  * @returns {Array<any>}
  */
-function rankCandidatesByAa(items, task, effectiveRisk) {
+function rankCandidatesByAa(items, task, effectiveRisk, opts = {}) {
+  const enforceStaticTierFirst = Boolean(opts?.enforceStaticTierFirst);
   const enriched = items.map((item) => {
     const scored = item.aaMetrics?.matched
       ? computeArtificialAnalysisTaskScores(item.aaMetrics, { task })
@@ -3780,6 +3815,9 @@ function rankCandidatesByAa(items, task, effectiveRisk) {
   });
 
   enriched.sort((a, b) => {
+    if (enforceStaticTierFirst && a.staticTierRank !== b.staticTierRank) {
+      return a.staticTierRank - b.staticTierRank;
+    }
     if (a.hasAa !== b.hasAa) return a.hasAa - b.hasAa;
     if (a.hasAa === 0 && b.hasAa === 0) {
       if (effectiveRisk === "high") {
@@ -3926,7 +3964,8 @@ function buildLocalClaudePool(profile, avail, task, effectiveRisk, opts = {}) {
     staticTierRank: baseRank + getStaticRank(modelId),
   }));
 
-  return rankCandidatesByAa(items, task, effectiveRisk);
+  const enforceStaticTierFirst = task === "pr_review" && effectiveRisk === "high";
+  return rankCandidatesByAa(items, task, effectiveRisk, { enforceStaticTierFirst });
 }
 
 /**
@@ -4362,6 +4401,7 @@ export function recommendModels(options = {}) {
     let primary = null;
     let secondary = null;
     let fallback = null;
+    let opusFloorPreserved = false;
 
     if (authorFamily === "anthropic") {
       // Claude 작성물 → 반대 가문 Google Gemini 풀에서 AA 점수 순으로 선정
@@ -4396,6 +4436,18 @@ export function recommendModels(options = {}) {
       // Google Gemini / OpenAI / unknown 작성물 → 1순위 로컬 Claude, 2순위 3P(가드 통과 시), 3순위 허용 이종 또는 반전 Gemini
       const localClaudePool = buildLocalClaudePool(profile, avail, task, effectiveRisk);
       primary = localClaudePool[0];
+      if (effectiveRisk === "high" && primary && String(primary.model || "").toLowerCase().includes("opus")) {
+        const aaWouldDowngrade = localClaudePool.slice(1).some((cand) => {
+          if (!cand || String(cand.model || "").toLowerCase().includes("opus")) return false;
+          if (cand.aaScore === null || cand.aaScore === undefined) return false;
+          if (primary.aaScore === null || primary.aaScore === undefined) return true;
+          return cand.aaScore > primary.aaScore;
+        });
+        if (aaWouldDowngrade) {
+          opusFloorPreserved = true;
+          warnings.push("high_risk_opus_floor_preserved");
+        }
+      }
 
       secondary =
         authorFamily === "anthropic"
@@ -4448,6 +4500,10 @@ export function recommendModels(options = {}) {
       ? Boolean(selected?.requiresOwnerConfirmationOnFallback ?? true)
       : false;
 
+    const allReviewersUnavailable = !selected;
+    const availableNow = Boolean(selected);
+    const ownerEscalationRequired = Boolean(allReviewersUnavailable || topRequiresOwnerConfirmation);
+
     return redactDeep({
       ok: true,
       schema: RECOMMENDATION_SCHEMA,
@@ -4466,6 +4522,10 @@ export function recommendModels(options = {}) {
       sameFamilyFallback: topSameFamilyFallback,
       requiresTrackAOnFallback: topRequiresTrackA,
       requiresOwnerConfirmationOnFallback: topRequiresOwnerConfirmation,
+      opusFloorPreserved,
+      allReviewersUnavailable,
+      availableNow,
+      ownerEscalationRequired,
       evaluationBasis,
       selected,
       primary,
