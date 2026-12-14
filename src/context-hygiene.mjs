@@ -3,7 +3,9 @@
  * 멀티 봇 컨텍스트 정화·모순 탐지·교체안 생성·라벨링 큐·일일 게이트 CLI (`context-hygiene.mjs`).
  *
  * 설계 불변식 (Item #313 · 1단계 PR-A):
- * 1. 읽기 전용·무적용 원칙: `apply`·`delete`·`forget`·DB 쓰기·네트워크·자식 프로세스를 일절 구현하지 않는다.
+ * 1. 읽기 전용·무적용 원칙: `apply`·`delete`·`forget`·DB 쓰기·네트워크를 일절 구현하지 않으며,
+ *    자식 프로세스는 `scan` 경로의 `auditAtlas` 호출 시 읽기 전용 `git` 조회(`ls-files`·`rev-parse`·`cat-file`·`merge-base`·`log`)만
+ *    제한적으로 실행하고 쓰기·상태 변경·네트워크·외부 임의 명령 자식 프로세스는 일절 실행하지 않는다(`gate`는 `git` 실행 생략).
  * 2. 의존성 경계: Node.js 내장 모듈(`>=20.0.0`), `./rsi-guard.mjs`(`readRegularFileNoFollow`, `sha256Hex`),
  *    `./project-atlas-core.mjs`(`validateAtlas`, `auditAtlas`, `scanSecurityViolations`)만 import한다.
  *    `scripts/install.mjs`는 import하지 않으며 봇 이름은 각 봇 디렉터리의 `bot.json`에서 직접 읽는다.
@@ -145,7 +147,7 @@ const ALLOWED_LAYERS = new Set(["docs", "native", "claude-mem"]);
 const EXPORTABLE_LABEL_LAYERS = new Set(["memory", "soul", "skill", "bot_note", "template", "routing"]);
 
 /** `critical` 탐지가 가능해 비-ENOENT 오류 시 반드시 complete:false로 강등해야 하는 레이어 */
-const CRITICAL_CAPABLE_LAYERS = new Set(["soul", "memory", "skill", "bot_note", "template"]);
+const CRITICAL_CAPABLE_LAYERS = new Set(["soul", "memory", "skill", "bot_note", "template", "atlas"]);
 
 /** 명시적 타임존 오프셋(`Z` 또는 `±HH:MM`) 필수 ISO-8601 정규식 */
 const STRICT_ISO_TZ_RE =
@@ -3257,18 +3259,6 @@ function listMarkdownFilesSafe(dirPath, boundaryRoot, opts = {}) {
   return results.sort((a, b) => cmpStr(a.absPath, b.absPath));
 }
 
-/**
- * 스캔 대상 문서·라우팅·템플릿·전역·네이티브·이력·Item 소스를 읽기 전용으로 수집한다.
- *
- * @param {{
- *   homeDir?: string,
- *   repoRoot?: string,
- *   layers?: string[],
- *   itemsJsonPath?: string | null,
- *   policy?: any,
- *   budget?: { totalBytes: number, maxTotalBytes: number, startedAt: number, maxDurationMs: number } | null,
- * }} [options]
- */
 /** CH010에서 critical로 승격할 P0 공개 보안·인젝션·심볼릭 링크 위반 코드 */
 const CH010_CRITICAL_RULES = new Set([
   "SECRET_TOKEN_DETECTED",
@@ -3376,32 +3366,83 @@ function sanitizeAtlasFieldPath(rawJsonPath) {
 }
 
 /**
- * `.project-atlas` 디렉터리(`dist` 제외)의 결정론적 트리 SHA-256 다이제스트를 계산한다(심볼릭 링크 미추적).
+ * 지정 디렉터리에 심볼릭 링크가 아닌 `.git`(디렉터리 또는 워크트리 gitfile)이 존재하는지 확인한다.
+ * @param {string} dirPath
+ * @returns {boolean}
+ */
+function hasGitRepoMarker(dirPath) {
+  try {
+    const st = lstatSync(path.join(dirPath, ".git"));
+    return !st.isSymbolicLink() && (st.isDirectory() || st.isFile());
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * `.project-atlas` 디렉터리(`dist` 제외)의 결정론적 트리 SHA-256 다이제스트를 계산하고 읽기 실패·예산 초과를 추적한다(심볼릭 링크 미추적).
  * @param {string} absAtlasDir
  * @param {{ maxFileBytes?: number, budget?: { totalBytes: number, maxTotalBytes: number, startedAt: number, maxDurationMs: number } }} [readOpts]
- * @returns {string}
+ * @returns {{
+ *   sha256: string,
+ *   missing: boolean,
+ *   hasReadError: boolean,
+ *   limitExceeded: boolean,
+ *   errorReason: string | null,
+ *   chargedBytes: number,
+ * }}
  */
-function computeAtlasTreeSha256(absAtlasDir, readOpts = {}) {
+function inspectAndHashAtlasTree(absAtlasDir, readOpts = {}) {
+  const beforeBytes = readOpts.budget ? readOpts.budget.totalBytes : 0;
   let rootSt;
   try {
     rootSt = lstatSync(absAtlasDir);
-  } catch {
-    return sha256Hex("atlas:missing");
+  } catch (err) {
+    const isMissing = Boolean(err && typeof err === "object" && "code" in err && err.code === "ENOENT");
+    return {
+      sha256: sha256Hex(isMissing ? "atlas:missing" : "atlas:stat-error"),
+      missing: isMissing,
+      hasReadError: !isMissing,
+      limitExceeded: false,
+      errorReason: isMissing ? "DIR_NOT_FOUND" : "STAT_ERROR",
+      chargedBytes: 0,
+    };
   }
   if (rootSt.isSymbolicLink() || !rootSt.isDirectory()) {
-    return sha256Hex("atlas:non-directory");
+    return {
+      sha256: sha256Hex("atlas:non-directory"),
+      missing: false,
+      hasReadError: false,
+      limitExceeded: false,
+      errorReason: null,
+      chargedBytes: 0,
+    };
   }
+
   /** @type {string[]} */
   const parts = [];
+  let hasReadError = false;
+  let limitExceeded = false;
+  /** @type {string | null} */
+  let errorReason = null;
+
   const walk = (dirAbs, relPrefix, depth) => {
-    if (depth > 3) return;
+    if (depth > 3 || limitExceeded) return;
+    if (readOpts.budget && Date.now() - readOpts.budget.startedAt > readOpts.budget.maxDurationMs) {
+      limitExceeded = true;
+      errorReason = "TIME_LIMIT_EXCEEDED";
+      return;
+    }
     let entries;
     try {
       entries = readdirSync(dirAbs, { withFileTypes: true }).sort((a, b) => cmpStr(a.name, b.name));
     } catch {
+      hasReadError = true;
+      if (!errorReason) errorReason = "READ_ERROR";
       return;
     }
     for (const ent of entries) {
+      if (limitExceeded) break;
       if (depth === 0 && ent.name === "dist") continue;
       const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
       const full = path.join(dirAbs, ent.name);
@@ -3414,13 +3455,51 @@ function computeAtlasTreeSha256(absAtlasDir, readOpts = {}) {
       } else if (ent.isFile() && ent.name.endsWith(".json")) {
         const rd = safeReadFileInBoundary(full, absAtlasDir, readOpts);
         parts.push(`file:${sanitizeAtlasRelFile(rel)}:${rd.ok ? rd.sha256 : rd.reason}`);
+        if (!rd.ok) {
+          if (
+            rd.reason === "TIME_LIMIT_EXCEEDED" ||
+            rd.reason === "FILE_SIZE_LIMIT_EXCEEDED" ||
+            rd.reason === "TOTAL_SIZE_LIMIT_EXCEEDED"
+          ) {
+            limitExceeded = true;
+            errorReason = rd.reason;
+            break;
+          }
+          if (rd.reason !== "SYMLINK_FORBIDDEN" && rd.reason !== "NON_REGULAR_FILE") {
+            hasReadError = true;
+            if (!errorReason) errorReason = rd.reason;
+          }
+        }
+      } else {
+        parts.push(`other:${sanitizeAtlasRelFile(rel)}`);
       }
     }
   };
   walk(absAtlasDir, "", 0);
-  return sha256Hex(parts.join("\n"));
+  const chargedBytes = readOpts.budget ? Math.max(0, readOpts.budget.totalBytes - beforeBytes) : 0;
+  return {
+    sha256: sha256Hex(parts.join("\n")),
+    missing: false,
+    hasReadError,
+    limitExceeded,
+    errorReason,
+    chargedBytes,
+  };
 }
 
+/**
+ * 스캔 대상 문서·라우팅·템플릿·전역·네이티브·이력·Item·아틀라스 소스를 읽기 전용으로 수집한다.
+ *
+ * @param {{
+ *   homeDir?: string,
+ *   repoRoot?: string,
+ *   layers?: string[],
+ *   itemsJsonPath?: string | null,
+ *   atlasDirs?: string[],
+ *   policy?: any,
+ *   budget?: { totalBytes: number, maxTotalBytes: number, startedAt: number, maxDurationMs: number } | null,
+ * }} [options]
+ */
 export function collectSources(options = {}) {
   const homeDir = path.resolve(options.homeDir || os.homedir());
   const repoRoot = path.resolve(options.repoRoot || path.join(homeDir, "orca/projects/gon-orca-bots"));
@@ -3853,21 +3932,23 @@ export function collectSources(options = {}) {
   // 1) docs 레이어 활성 시 기본 repoRoot/.project-atlas가 디스크에 존재(심볼릭 링크 포함)하면 자동 편입
   // 2) --atlas-dir(options.atlasDirs)로 명시 전달된 경로는 레이어와 무관하게 중복 제거 후 편입
   {
-    /** @type {Map<string, { absPath: string, targetRepoRoot: string, explicit: boolean }>} */
+    /** @type {Map<string, { absPath: string, targetRepoRoot: string, insideRepo: boolean, explicit: boolean }>} */
     const atlasTargetMap = new Map();
     if (layers.has("docs")) {
       const defaultAtlasAbs = path.join(repoRoot, ".project-atlas");
-      let hasDefaultAtlas = false;
+      let includeDefaultAtlas = false;
       try {
         lstatSync(defaultAtlasAbs);
-        hasDefaultAtlas = true;
-      } catch {
-        hasDefaultAtlas = false;
+        includeDefaultAtlas = true;
+      } catch (err) {
+        // ENOENT는 기본 아틀라스 미사용으로 정상 생략하되, 권한 오류 등 비-ENOENT는 fail-closed를 위해 편입
+        includeDefaultAtlas = Boolean(!err || typeof err !== "object" || !("code" in err) || err.code !== "ENOENT");
       }
-      if (hasDefaultAtlas) {
+      if (includeDefaultAtlas) {
         atlasTargetMap.set(defaultAtlasAbs, {
           absPath: defaultAtlasAbs,
           targetRepoRoot: repoRoot,
+          insideRepo: true,
           explicit: false,
         });
       }
@@ -3877,12 +3958,17 @@ export function collectSources(options = {}) {
         if (typeof rawDir !== "string" || !rawDir.trim()) continue;
         const absAtlas = path.resolve(rawDir.trim());
         const relToRepo = path.relative(repoRoot, absAtlas);
-        const insideRepo = Boolean(relToRepo) && !relToRepo.startsWith("..") && !path.isAbsolute(relToRepo);
+        const insideRepo =
+          Boolean(relToRepo) &&
+          relToRepo !== ".." &&
+          !relToRepo.startsWith(".." + path.sep) &&
+          !path.isAbsolute(relToRepo);
         const inferredRepoRoot = insideRepo ? repoRoot : path.dirname(absAtlas);
         const prev = atlasTargetMap.get(absAtlas);
         atlasTargetMap.set(absAtlas, {
           absPath: absAtlas,
           targetRepoRoot: prev ? prev.targetRepoRoot : inferredRepoRoot,
+          insideRepo: prev ? prev.insideRepo : insideRepo,
           explicit: true,
         });
       }
@@ -3892,20 +3978,40 @@ export function collectSources(options = {}) {
     for (const target of sortedAtlasTargets) {
       const displayDir = toAtlasDisplayDir(target.absPath, homeDir, repoRoot);
       const sourceId = `atlas:${displayDir}`;
-      const treeSha = computeAtlasTreeSha256(target.absPath, readOpts);
-      fileHashes.push({ path: displayDir, sha256: treeSha });
+      const treeRes = inspectAndHashAtlasTree(target.absPath, readOpts);
+      if (treeRes.limitExceeded && (options.budget || CRITICAL_CAPABLE_LAYERS.has("atlas"))) {
+        limitExceeded = true;
+      }
+      const isSourceError =
+        treeRes.limitExceeded ||
+        treeRes.hasReadError ||
+        (treeRes.missing && target.explicit);
+      const sourceReason =
+        treeRes.limitExceeded || treeRes.hasReadError
+          ? treeRes.errorReason || "READ_ERROR"
+          : treeRes.missing && target.explicit
+            ? "DIR_NOT_FOUND"
+            : null;
+      fileHashes.push({ path: displayDir, sha256: treeRes.sha256 });
       documents.push({
         id: sourceId,
         layer: "atlas",
         absPath: target.absPath,
         path: displayDir,
         targetRepoRoot: target.targetRepoRoot,
+        insideRepo: target.insideRepo,
         explicit: target.explicit,
+        budgetChargedBytes: treeRes.chargedBytes,
         rawBuffer: Buffer.alloc(0),
         rawText: "",
-        fileSha256: treeSha,
+        fileSha256: treeRes.sha256,
       });
-      sources.push({ id: sourceId, required: false, status: "ok", reason: null });
+      sources.push({
+        id: sourceId,
+        required: false,
+        status: isSourceError ? "error" : "ok",
+        reason: sourceReason,
+      });
     }
   }
 
@@ -8209,6 +8315,9 @@ export function scanDocuments(input) {
   }
 
   // 4단계: project-atlas 위생·보안·드리프트 검사 (CH010 — 원문 0바이트 비반향 원칙 엄수)
+  const atlasMaxFileBytes = budget
+    ? policy.limits.gateMaxFileBytes
+    : policy.limits.scanMaxFileBytes;
   for (const doc of docs) {
     if (budget && Date.now() - budget.startedAt > budget.maxDurationMs) {
       limitExceeded = true;
@@ -8216,10 +8325,60 @@ export function scanDocuments(input) {
     }
     if (doc.layer !== "atlas") continue;
 
-    const valRes = validateAtlas(doc.absPath);
+    const preCharged =
+      budget && typeof doc.budgetChargedBytes === "number" && doc.budgetChargedBytes > 0
+        ? Math.min(doc.budgetChargedBytes, budget.totalBytes)
+        : 0;
+    const localBudget = budget
+      ? {
+          totalBytes: budget.totalBytes - preCharged,
+          maxTotalBytes: budget.maxTotalBytes,
+          startedAt: budget.startedAt,
+          maxDurationMs: budget.maxDurationMs,
+        }
+      : undefined;
+
+    const valRes = validateAtlas(doc.absPath, {
+      maxFileBytes: atlasMaxFileBytes,
+      budget: localBudget,
+    });
+    if (budget && localBudget) {
+      budget.totalBytes = Math.max(budget.totalBytes, localBudget.totalBytes);
+    }
+    if (valRes.limitExceeded) {
+      limitExceeded = true;
+      analyzerStatuses.push({
+        id: doc.id,
+        sourceOverride: true,
+        required: false,
+        status: "error",
+        reason: valRes.limitReason || "TOTAL_SIZE_LIMIT_EXCEEDED",
+      });
+    } else {
+      const failClosedErr = (valRes.errors || []).find(
+        (e) => e?.rule === "FILE_READ_ERROR" || e?.rule === "DIR_NOT_FOUND"
+      );
+      if (failClosedErr) {
+        analyzerStatuses.push({
+          id: doc.id,
+          sourceOverride: true,
+          required: false,
+          status: "error",
+          reason: sanitizeAtlasErrorCode(failClosedErr.rule),
+        });
+      }
+    }
+
     if (!valRes.ok) {
       for (const err of valRes.errors || []) {
         const safeRule = sanitizeAtlasErrorCode(err?.rule);
+        if (
+          safeRule === "FILE_SIZE_LIMIT_EXCEEDED" ||
+          safeRule === "TOTAL_SIZE_LIMIT_EXCEEDED" ||
+          safeRule === "TIME_LIMIT_EXCEEDED"
+        ) {
+          continue;
+        }
         const safeFile = sanitizeAtlasRelFile(err?.file);
         const safeFieldPath = sanitizeAtlasFieldPath(err?.jsonPath);
         const isSecurity = CH010_CRITICAL_RULES.has(safeRule);
@@ -8262,11 +8421,15 @@ export function scanDocuments(input) {
           },
         });
       }
+      if (valRes.limitExceeded) break;
       continue;
     }
 
     // gate(예산 강제 파일 전용 모드)에서는 git 자식 프로세스를 띄우지 않고 validateAtlas만 수행
     if (budget) continue;
+
+    // 외부 --atlas-dir의 부모 디렉터리가 .git을 가지지 않은 비-git 디렉터리라면 무제한 파일 순회(auditAtlas)를 건너뛴다
+    if (doc.insideRepo !== true && !hasGitRepoMarker(doc.targetRepoRoot)) continue;
 
     let auditRes;
     try {
@@ -11185,6 +11348,7 @@ function readNotifiedState(rawNotifiedPath, homeDir, readOpts = {}) {
  *   policyPath?: string,
  *   policy?: any,
  *   notifiedPath?: string,
+ *   atlasDirs?: string[],
  *   maxFileBytes?: number,
  *   maxTotalBytes?: number,
  *   maxDurationMs?: number,
@@ -11580,7 +11744,7 @@ function getUsageText() {
     "                         [--atlas-dir <dir>...] [--since-days 14] [--format json|md] [--out <file>] [--compact]",
     "  propose                --report <report.json> --out-dir <dir> [--policy <json>] [--home <dir>] [--repo-root <dir>] [--compact]",
     "  export-labeling-queue  --report <report.json> --out <jsonl> [--home <dir>] [--repo-root <dir>] [--max 200] [--compact]",
-    "  gate                   --as-of <ISO8601+TZ> [--home <dir>] [--repo-root <dir>] [--policy <json>] [--notified <notified.json>] [--compact]",
+    "  gate                   --as-of <ISO8601+TZ> [--home <dir>] [--repo-root <dir>] [--policy <json>] [--notified <notified.json>] [--atlas-dir <dir>...] [--compact]",
     "  mark-notified          --report <report.json> --notified <notified.json> (--fingerprint <sha256>... | --prune) [--home <dir>] [--compact]",
   ].join("\n");
 }

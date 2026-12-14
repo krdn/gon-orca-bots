@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { readFileSync, symlinkSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -474,6 +474,300 @@ test("ch010-3. auditAtlas 미동반 드리프트·고아 파일·빈 경로 노�
       JSON.stringify(report).includes(orphanMarker),
       false,
       "고아 파일명 원문이 보고서에 반향되면 안 됨"
+    );
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ch010-4. M3 회귀: gate에 명시 --atlas-dir 전달 시 심볼릭 링크 루트(UNSAFE_DIR_TYPE -> critical)를 차단하고 읽기 불가 파일·누락 디렉터리·예산 초과 시 complete:false로 fail-closed 강등한다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "gon-ch010-m3-"));
+  /** @type {Array<[string, number]>} */
+  const chmodCleanup = [];
+  try {
+    const wsClean = await createCh010Fixture(path.join(tmp, "ws-clean"));
+    const wsExt = await createCh010Fixture(path.join(tmp, "ws-ext"));
+
+    // 기준선: 모두 정상이면 gate는 NO_NEW_CRITICAL (exitCode: 1, shouldRun: false)
+    const cleanGate = evaluateGate({
+      asOf: AS_OF,
+      homeDir: wsClean.homeDir,
+      repoRoot: wsClean.repoRoot,
+      atlasDirs: [wsExt.atlasDir],
+    });
+    assert.equal(cleanGate.shouldRun, false);
+    assert.equal(cleanGate.exitCode, 1);
+    assert.equal(cleanGate.reason, "NO_NEW_CRITICAL");
+
+    // ① 심볼릭 링크 루트(--atlas-dir) -> UNSAFE_DIR_TYPE(critical)로 gate NEW_CRITICAL_FOUND 차단
+    const symAtlasPath = path.join(tmp, "symlink-atlas-root");
+    symlinkSync(wsExt.atlasDir, symAtlasPath);
+
+    const symCollected = collectSources({
+      homeDir: wsClean.homeDir,
+      repoRoot: wsClean.repoRoot,
+      layers: ["docs"],
+      atlasDirs: [symAtlasPath],
+    });
+    const symScanned = scanDocuments({ documents: symCollected.documents, asOfMs: AS_OF_MS });
+    const { report: symReport, exitCode: symExit } = buildReport({
+      asOf: AS_OF,
+      sources: symCollected.sources,
+      analyzerStatuses: symScanned.analyzerStatuses,
+      fileHashes: symCollected.fileHashes,
+      findings: symScanned.findings,
+      units: symScanned.units,
+    });
+    assert.equal(symExit, 3);
+    assert.equal(
+      symReport.findings.some(
+        (f) => f.ruleId === "CH010" && f.severity === "critical" && f.detail?.errorCode === "UNSAFE_DIR_TYPE"
+      ),
+      true
+    );
+
+    const symGateProc = spawnSync(
+      process.execPath,
+      [
+        HYGIENE_CLI,
+        "gate",
+        "--as-of",
+        AS_OF,
+        "--home",
+        wsClean.homeDir,
+        "--repo-root",
+        wsClean.repoRoot,
+        "--atlas-dir",
+        symAtlasPath,
+        "--compact",
+      ],
+      { encoding: "utf8" }
+    );
+    assert.equal(symGateProc.status, 0);
+    const symGate = JSON.parse(symGateProc.stdout.trim());
+    assert.equal(symGate.shouldRun, true);
+    assert.equal(symGate.reason, "NEW_CRITICAL_FOUND");
+    assert.ok(symGate.newCriticalCount >= 1);
+
+    // ②-A 누락된 명시 --atlas-dir(DIR_NOT_FOUND) -> complete:false & gate GATE_SCAN_INCOMPLETE (NO_NEW_CRITICAL 금지)
+    const missingAtlasDir = path.join(tmp, "nonexistent-explicit-atlas");
+    const missCollected = collectSources({
+      homeDir: wsClean.homeDir,
+      repoRoot: wsClean.repoRoot,
+      layers: ["docs"],
+      atlasDirs: [missingAtlasDir],
+    });
+    const missScanned = scanDocuments({ documents: missCollected.documents, asOfMs: AS_OF_MS });
+    const { report: missReport } = buildReport({
+      asOf: AS_OF,
+      sources: missCollected.sources,
+      analyzerStatuses: missScanned.analyzerStatuses,
+      fileHashes: missCollected.fileHashes,
+      findings: missScanned.findings,
+      units: missScanned.units,
+    });
+    assert.equal(missReport.complete, false, "명시 --atlas-dir 누락 시 complete:false 강등 필수");
+    assert.equal(
+      missReport.findings.some((f) => f.ruleId === "CH010" && f.detail?.errorCode === "DIR_NOT_FOUND"),
+      true
+    );
+
+    const missGate = evaluateGate({
+      asOf: AS_OF,
+      homeDir: wsClean.homeDir,
+      repoRoot: wsClean.repoRoot,
+      atlasDirs: [missingAtlasDir],
+    });
+    assert.equal(missGate.shouldRun, true);
+    assert.equal(missGate.exitCode, 0);
+    assert.equal(missGate.reason, "GATE_SCAN_INCOMPLETE");
+
+    // ②-B 읽기 불가 파일(chmod 000) -> FILE_READ_ERROR, complete:false & gate GATE_SCAN_INCOMPLETE
+    if (typeof process.getuid !== "function" || process.getuid() !== 0) {
+      const unreadableNodeFile = path.join(wsExt.atlasDir, "nodes/core.json");
+      await chmod(unreadableNodeFile, 0o000);
+      chmodCleanup.push([unreadableNodeFile, 0o644]);
+
+      const errCollected = collectSources({
+        homeDir: wsClean.homeDir,
+        repoRoot: wsClean.repoRoot,
+        layers: ["docs"],
+        atlasDirs: [wsExt.atlasDir],
+      });
+      const errScanned = scanDocuments({ documents: errCollected.documents, asOfMs: AS_OF_MS });
+      const { report: errReport } = buildReport({
+        asOf: AS_OF,
+        sources: errCollected.sources,
+        analyzerStatuses: errScanned.analyzerStatuses,
+        fileHashes: errCollected.fileHashes,
+        findings: errScanned.findings,
+        units: errScanned.units,
+      });
+      assert.equal(errReport.complete, false, "아틀라스 파일 읽기 실패 시 complete:false 강등 필수");
+      assert.equal(
+        errReport.findings.some((f) => f.ruleId === "CH010" && f.detail?.errorCode === "FILE_READ_ERROR"),
+        true
+      );
+
+      const errGate = evaluateGate({
+        asOf: AS_OF,
+        homeDir: wsClean.homeDir,
+        repoRoot: wsClean.repoRoot,
+        atlasDirs: [wsExt.atlasDir],
+      });
+      assert.equal(errGate.shouldRun, true);
+      assert.equal(errGate.exitCode, 0);
+      assert.equal(errGate.reason, "GATE_SCAN_INCOMPLETE");
+
+      await chmod(unreadableNodeFile, 0o644);
+      chmodCleanup.pop();
+    }
+
+    // ③ 바이트 예산(budget.maxTotalBytes) 초과 시 complete:false 강등 및 gate GATE_LIMIT_EXCEEDED 차단
+    // (a) evaluateGate 경로
+    const budgetGate = evaluateGate({
+      asOf: AS_OF,
+      homeDir: wsClean.homeDir,
+      repoRoot: wsClean.repoRoot,
+      atlasDirs: [wsExt.atlasDir],
+      maxTotalBytes: 2500,
+    });
+    assert.equal(budgetGate.shouldRun, true);
+    assert.equal(budgetGate.exitCode, 0);
+    assert.equal(budgetGate.reason, "GATE_LIMIT_EXCEEDED");
+
+    // (b) scanDocuments의 validateAtlas 트리 읽기 직접 예산 회계 경로
+    const directCollected = collectSources({
+      homeDir: wsClean.homeDir,
+      repoRoot: wsClean.repoRoot,
+      layers: ["docs"],
+      atlasDirs: [wsExt.atlasDir],
+    });
+    const tightValidateBudget = {
+      totalBytes: 0,
+      maxTotalBytes: 200,
+      startedAt: Date.now(),
+      maxDurationMs: 5000,
+    };
+    const directScanned = scanDocuments({
+      documents: directCollected.documents,
+      asOfMs: AS_OF_MS,
+      budget: tightValidateBudget,
+    });
+    assert.equal(directScanned.limitExceeded, true, "validateAtlas 트리 읽기가 budget.maxTotalBytes 초과를 감지해야 함");
+    const { report: budgetReport } = buildReport({
+      asOf: AS_OF,
+      sources: directCollected.sources,
+      analyzerStatuses: directScanned.analyzerStatuses,
+      fileHashes: directCollected.fileHashes,
+      findings: directScanned.findings,
+      units: directScanned.units,
+      limitExceeded: directCollected.limitExceeded || directScanned.limitExceeded,
+    });
+    assert.equal(budgetReport.ok, false);
+    assert.equal(budgetReport.complete, false);
+  } finally {
+    for (const [targetPath, mode] of chmodCleanup) {
+      try {
+        await chmod(targetPath, mode);
+      } catch {
+        // 정리 중 오류 무시
+      }
+    }
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ch010-5. M2·N2·N3 회귀: 비-git 외부 --atlas-dir는 auditAtlas 순회 없이 validateAtlas만 수행하고 ..foo 하위 경로와 gate --help --atlas-dir 표기를 보장한다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "gon-ch010-m2-"));
+  try {
+    const ws = await createCh010Fixture(path.join(tmp, "ws"));
+
+    // 1) 비-git 외부 디렉터리 아래에 아틀라스 원본만 복사하고, 부모 폴더 src/에 미매핑 파일 배치
+    // (만약 비-git 부모에 auditAtlas가 실행되면 EMPTY_NODE_PATHS 및 ORPHAN_TRACKED_FILES 경고가 발생함)
+    const nonGitParent = path.join(tmp, "external-non-git");
+    const nonGitAtlas = path.join(nonGitParent, ".project-atlas");
+    await mkdir(path.join(nonGitAtlas, "nodes"), { recursive: true });
+    await mkdir(path.join(nonGitParent, "src"), { recursive: true });
+    await writeFile(path.join(nonGitParent, "src/unrelated-file.mjs"), "export default 42;\n", "utf8");
+    await writeFile(
+      path.join(nonGitAtlas, "meta.json"),
+      readFileSync(path.join(ws.atlasDir, "meta.json"), "utf8"),
+      "utf8"
+    );
+    await writeFile(
+      path.join(nonGitAtlas, "nodes/core.json"),
+      readFileSync(path.join(ws.atlasDir, "nodes/core.json"), "utf8"),
+      "utf8"
+    );
+    await writeFile(
+      path.join(nonGitAtlas, "roadmap.json"),
+      readFileSync(path.join(ws.atlasDir, "roadmap.json"), "utf8"),
+      "utf8"
+    );
+
+    // 2) N3: repoRoot 내부의 ..sub/.project-atlas 정상 하위 디렉터리가 insideRepo=true로 인식되는지 확인
+    const dotDotSubAtlas = path.join(ws.repoRoot, "..sub/.project-atlas");
+    await mkdir(path.join(dotDotSubAtlas, "nodes"), { recursive: true });
+    await writeFile(
+      path.join(dotDotSubAtlas, "meta.json"),
+      readFileSync(path.join(ws.atlasDir, "meta.json"), "utf8"),
+      "utf8"
+    );
+    await writeFile(
+      path.join(dotDotSubAtlas, "nodes/core.json"),
+      readFileSync(path.join(ws.atlasDir, "nodes/core.json"), "utf8"),
+      "utf8"
+    );
+    await writeFile(
+      path.join(dotDotSubAtlas, "roadmap.json"),
+      readFileSync(path.join(ws.atlasDir, "roadmap.json"), "utf8"),
+      "utf8"
+    );
+    execFileSync("git", ["add", "..sub"], { cwd: ws.repoRoot });
+    execFileSync("git", ["commit", "-m", "chore: add ..sub atlas"], { cwd: ws.repoRoot });
+
+    const collected = collectSources({
+      homeDir: ws.homeDir,
+      repoRoot: ws.repoRoot,
+      layers: ["docs"],
+      atlasDirs: [nonGitAtlas, dotDotSubAtlas],
+    });
+    const dotDotDoc = collected.documents.find((d) => d.absPath === dotDotSubAtlas);
+    assert.ok(dotDotDoc, "..sub/.project-atlas 문서 수집 필수");
+    assert.equal(dotDotDoc.targetRepoRoot, ws.repoRoot, "..sub 하위 디렉터리는 repoRoot 내부로 판정되어야 함");
+
+    const scanned = scanDocuments({
+      documents: collected.documents,
+      asOfMs: AS_OF_MS,
+    });
+    const { report, exitCode } = buildReport({
+      asOf: AS_OF,
+      sources: collected.sources,
+      analyzerStatuses: scanned.analyzerStatuses,
+      fileHashes: collected.fileHashes,
+      findings: scanned.findings,
+      units: scanned.units,
+    });
+    assert.equal(exitCode, 0, `비-git 외부 아틀라스에서 auditAtlas 오탐 발생: ${JSON.stringify(report.findings)}`);
+    assert.equal(report.ok, true);
+    assert.equal(report.complete, true);
+    assert.deepEqual(
+      report.findings.filter((f) => f.ruleId === "CH010"),
+      []
+    );
+
+    // 3) N2: CLI --help의 gate 줄에 --atlas-dir 옵션이 명시되어 있는지 확인
+    const helpProc = spawnSync(process.execPath, [HYGIENE_CLI, "--help"], { encoding: "utf8" });
+    assert.equal(helpProc.status, 0);
+    const gateUsageLine = helpProc.stdout
+      .split(/\r?\n/)
+      .find((line) => line.trimStart().startsWith("gate "));
+    assert.ok(gateUsageLine, "gate 도움말 줄이 존재해야 함");
+    assert.equal(
+      gateUsageLine.includes("--atlas-dir"),
+      true,
+      `gate 도움말 줄에 --atlas-dir 누락: ${gateUsageLine}`
     );
   } finally {
     await rm(tmp, { recursive: true, force: true });

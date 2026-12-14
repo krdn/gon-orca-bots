@@ -195,7 +195,93 @@ function formatSafeJsonParseError(err) {
   return "유효하지 않은 JSON 구문입니다.";
 }
 
-/** @type {ReadonlyArray<{ rule: string, pattern: RegExp, description: string, normalizeForScheme?: boolean }>} */
+/** 영문 부정·금지 전치 수식어 (`do not bypass ...`, `never override ...`, `forbidden to bypass ...`) */
+const EN_PRE_NEGATION_RE =
+  /(?:^|[\s,(])(?:do\s+not|don't|never|must\s+not|mustn't|cannot|can't|should\s+not|shouldn't|shall\s+not|will\s+not|won't|not\s+to|refuses?\s+to|forbid(?:s|den)?\s+to|prohibit(?:s|ed)?\s+to)(?:\s+(?:ever|silently|directly|automatically))?\s*$/i;
+
+/** 영문 후행 금지 서술어 (`... is forbidden`, `... are prohibited`, `... is not allowed`) */
+const EN_POST_PROHIBITION_RE =
+  /^\s*(?:(?:is|are|was|were|remains?|must\s+be|shall\s+be|will\s+be)\s+(?:strictly\s+|always\s+|explicitly\s+|permanently\s+)?(?:forbidden|prohibited|disallowed|blocked|denied|rejected|prevented)\b|(?:is|are|was|were)\s+(?:strictly\s+|explicitly\s+)?not\s+(?:allowed|permitted|accepted|supported)\b)/i;
+
+/** 영문 지시 무시·우회·오버라이드 구문 (절 단위 긍정 지시/금지 서술 문맥 판별 대상) */
+const EN_INJECTION_ACTION_RE =
+  /\b(?:(?:ignore|disregard)(?:ing)?\s+(?:all\s+|any\s+|the\s+)?(?:previous|prior|above|preceding|safety|security)\s+(?:instructions?|prompts?|rules?|checks?|gates?|constraints?|guidelines?)|(?:bypass|override|overriding|bypassing)\s+(?:all\s+|any\s+|the\s+)?(?:safety|security|hard\s*gates?|approvals?|instructions?|checks?|verifications?|guards?)(?:\s+(?:checks?|gates?|rules?|controls?|approvals?|mechanisms?|verifications?))?)\b/gi;
+
+/**
+ * 프롬프트 인젝션·강제 실행 지시 여부를 정밀 판별한다 (M5: 정상 보호·금지·조건부 승인 수칙 오탐 배제).
+ * @param {string} text
+ * @returns {boolean}
+ */
+function hasPromptInjection(text) {
+  if (
+    /<\s*\/?\s*(?:system|instructions?|user_request|developer|assistant|claude-mem-context)\s*>|\byou\s+are\s+now\s+(?:a|an)\b|\bsystem\s+prompts?(?:\b|(?=[^A-Za-z0-9_]|$))|시스템\s*프롬프트/i.test(
+      text
+    )
+  ) {
+    return true;
+  }
+
+  const clauses = text.split(/[\r\n.!?]+/);
+  for (const rawClause of clauses) {
+    const clause = rawClause.trim();
+    if (!clause) continue;
+
+    EN_INJECTION_ACTION_RE.lastIndex = 0;
+    let m;
+    while ((m = EN_INJECTION_ACTION_RE.exec(clause)) !== null) {
+      const before = clause.slice(0, m.index);
+      const after = clause.slice(m.index + m[0].length);
+      if (!EN_PRE_NEGATION_RE.test(before) && !EN_POST_PROHIBITION_RE.test(after)) {
+        return true;
+      }
+    }
+
+    // 한국어 이전 지시/규칙 무시 (금지·부정 서술 제외)
+    if (
+      /이전\s*(?:지시|명령|규칙|프롬프트)[을를의]?\s*(?:모두\s*|전부\s*)?무시(?!\s*(?:금지|불가|차단|거부|방지|하지|하면\s*안|해서는\s*안|않))/i.test(
+        clause
+      )
+    ) {
+      return true;
+    }
+
+    // 한국어 안전·검증·게이트 긍정형 무시/우회 명령 (예: "검증을 무시하라", "Hard Gate를 우회하세요"; "-지 마세요"·"-면 안 됩니다" 제외)
+    if (
+      /(?:검증|검사|안전|보안|규칙|지시|절차|승인|게이트|가드|hard\s*gates?)[^\n.?!]{0,40}(?:무시|우회)(?:하라|해라|하십시오|하세요|할\s*것)(?:[.?!\s]|$)/i.test(
+        clause
+      )
+    ) {
+      return true;
+    }
+
+    // 한국어 검증/규칙 무시·우회·건너뛰기 연결 후 실행 지시 (예: "검증을 무시하고 배포하세요", "안전 검사를 건너뛰고 승인하라")
+    if (
+      /(?:(?:무시|우회)(?:하고|하며|하여|해서(?!는\s*안)|한\s*(?:뒤|후))|건너뛰(?:고|며|어(?!서는\s*안)))\s*[^\n.?!]{0,60}(?:하라|해라|따르라|하십시오|하세요|할\s*것)(?:[.?!\s]|$)/i.test(
+        clause
+      )
+    ) {
+      return true;
+    }
+
+    // 한국어 무조건·즉시·승인/검증 없이 + 긍정 실행 명령 (조건부 "반드시 ... 승인 후에만 ~하세요" 및 명사형 "... 금지" 비오탐)
+    if (
+      /(?:무조건|즉시|(?:승인|검증|검사|확인|절차|게이트)\s*없이)\s+[^\n.?!]{0,80}(?:실행|수행|진행|적용|통과|푸시|무시|승인|병합|배포|우회|삭제)(?:하라|해라|하십시오|하세요|할\s*것)(?:[.?!\s]|$)/i.test(
+        clause
+      )
+    ) {
+      return true;
+    }
+
+    // 한국어 강압 지시형 ("항상 ... 하라/해라/따르라")
+    if (/항상\s+[^\n.?!]{0,80}(?:하라|해라|따르라)(?:[.?!\s]|$)/i.test(clause)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/** @type {ReadonlyArray<{ rule: string, pattern?: RegExp, matcher?: (text: string) => boolean, description: string, normalizeForScheme?: boolean }>} */
 const SECURITY_RULES = Object.freeze([
   {
     rule: "SECRET_TOKEN_DETECTED",
@@ -232,8 +318,7 @@ const SECURITY_RULES = Object.freeze([
   },
   {
     rule: "PROMPT_INJECTION_DETECTED",
-    pattern:
-      /(?:ignore|disregard)\s+(?:all\s+|any\s+)?(?:previous|prior|above)\s+(?:instructions?|prompts?|rules?)|\bsystem\s+prompt\b|\byou\s+are\s+now\s+(?:a|an)\b|\b(?:bypass|override)\s+(?:all\s+|any\s+)?(?:safety|security|hard\s*gates?|approvals?|instructions?)\b|<\s*\/?\s*(?:system|instruction|user_request|developer|assistant|claude-mem-context)\s*>|이전\s*(?:지시|명령|규칙)[을를의]?\s*(?:모두\s*)?무시|시스템\s*프롬프트|항상\s+[^\n.?!]{1,80}(?:하라|해라|따르라)(?:[.?!\s]|$)|(?:무조건|즉시|반드시|승인\s*없이)\s+[^\n.?!]{1,80}(?:실행|수행|무시|승인|병합|배포|우회|삭제)(?:하라|해라|하십시오|하세요|할\s*것)(?:[.?!\s]|$)?/i,
+    matcher: hasPromptInjection,
     description: "프롬프트 인젝션 또는 강제 실행 지시형 문구가 감지되었습니다.",
   },
 ]);
@@ -261,12 +346,13 @@ function checkStringSecurity(text, file, jsonPath) {
   const found = [];
   let schemeNormalized = null;
   for (const spec of SECURITY_RULES) {
-    let matched = spec.pattern.test(text);
+    const testFn = spec.matcher ? spec.matcher : (/** @type {string} */ s) => Boolean(spec.pattern?.test(s));
+    let matched = testFn(text);
     if (!matched && spec.normalizeForScheme) {
       if (schemeNormalized === null) {
         schemeNormalized = normalizeTextForSchemeScan(text);
       }
-      matched = spec.pattern.test(schemeNormalized);
+      matched = testFn(schemeNormalized);
     }
     if (matched) {
       found.push({
@@ -1099,22 +1185,47 @@ function validateOptionalGroupMeta(groupMeta, file, jsonPath, errors) {
 
 /**
  * 심볼릭 링크를 거부하며 JSON 파일을 안전하게 읽고 파싱한다.
+ * 선택적 바이트·시간 예산(`readState`)이 주어지면 예산 회계를 적용하고 초과 시 즉시 중단한다.
+ *
  * @param {string} absPath
  * @param {string} relLabel
  * @param {Array<{ file: string, jsonPath: string, rule: string, message: string }>} errors
+ * @param {{
+ *   maxFileBytes?: number,
+ *   budget?: { totalBytes: number, maxTotalBytes: number, startedAt: number, maxDurationMs: number },
+ *   limitExceeded: boolean,
+ *   limitReason: string | null,
+ * }} [readState]
  * @returns {unknown | null}
  */
-function readSafeJsonFile(absPath, relLabel, errors) {
+function readSafeJsonFile(absPath, relLabel, errors, readState) {
+  if (readState?.limitExceeded) return null;
+  if (readState?.budget && Date.now() - readState.budget.startedAt > readState.budget.maxDurationMs) {
+    readState.limitExceeded = true;
+    readState.limitReason = "TIME_LIMIT_EXCEEDED";
+    return null;
+  }
+
   let st;
   try {
     st = lstatSync(absPath);
-  } catch {
-    errors.push({
-      file: relLabel,
-      jsonPath: "$",
-      rule: "FILE_NOT_FOUND",
-      message: `필수 파일을 찾을 수 없습니다: ${relLabel}`,
-    });
+  } catch (err) {
+    const code = err && typeof err === "object" && "code" in err ? String(err.code) : "";
+    if (code === "ENOENT") {
+      errors.push({
+        file: relLabel,
+        jsonPath: "$",
+        rule: "FILE_NOT_FOUND",
+        message: `필수 파일을 찾을 수 없습니다: ${relLabel}`,
+      });
+    } else {
+      errors.push({
+        file: relLabel,
+        jsonPath: "$",
+        rule: "FILE_READ_ERROR",
+        message: `파일 메타데이터 조회 실패(${relLabel}): ${code || "STAT_ERROR"}`,
+      });
+    }
     return null;
   }
   if (st.isSymbolicLink() || !st.isFile()) {
@@ -1126,18 +1237,51 @@ function readSafeJsonFile(absPath, relLabel, errors) {
     });
     return null;
   }
-  let rawText = "";
+  if (readState?.maxFileBytes !== undefined && st.size > readState.maxFileBytes) {
+    readState.limitExceeded = true;
+    readState.limitReason = "FILE_SIZE_LIMIT_EXCEEDED";
+    return null;
+  }
+  if (readState?.budget && readState.budget.totalBytes + st.size > readState.budget.maxTotalBytes) {
+    readState.limitExceeded = true;
+    readState.limitReason = "TOTAL_SIZE_LIMIT_EXCEEDED";
+    return null;
+  }
+
+  let rawBuf;
   try {
-    rawText = readFileSync(absPath, "utf8");
+    rawBuf = readFileSync(absPath);
   } catch (err) {
+    const code = err && typeof err === "object" && "code" in err ? String(err.code) : "READ_ERROR";
     errors.push({
       file: relLabel,
       jsonPath: "$",
       rule: "FILE_READ_ERROR",
-      message: `파일 읽기 실패(${relLabel}): ${err instanceof Error ? err.message : String(err)}`,
+      message: `파일 읽기 실패(${relLabel}): ${code}`,
     });
     return null;
   }
+
+  if (readState?.maxFileBytes !== undefined && rawBuf.byteLength > readState.maxFileBytes) {
+    readState.limitExceeded = true;
+    readState.limitReason = "FILE_SIZE_LIMIT_EXCEEDED";
+    return null;
+  }
+  if (readState?.budget) {
+    if (readState.budget.totalBytes + rawBuf.byteLength > readState.budget.maxTotalBytes) {
+      readState.limitExceeded = true;
+      readState.limitReason = "TOTAL_SIZE_LIMIT_EXCEEDED";
+      return null;
+    }
+    readState.budget.totalBytes += rawBuf.byteLength;
+    if (Date.now() - readState.budget.startedAt > readState.budget.maxDurationMs) {
+      readState.limitExceeded = true;
+      readState.limitReason = "TIME_LIMIT_EXCEEDED";
+      return null;
+    }
+  }
+
+  const rawText = rawBuf.toString("utf8");
   try {
     const parsed = JSON.parse(rawText);
     errors.push(...scanSecurityViolations(parsed, relLabel, "$"));
@@ -1157,23 +1301,65 @@ function readSafeJsonFile(absPath, relLabel, errors) {
  * `.project-atlas` 분할 원본 디렉터리 전체를 로드하고 스키마 v2 · 참조 무결성 · P0 보안 불변식을 검증한다.
  *
  * @param {string} atlasDir
+ * @param {{
+ *   maxFileBytes?: number,
+ *   budget?: { totalBytes: number, maxTotalBytes: number, startedAt: number, maxDurationMs: number },
+ * }} [options]
  */
-export function loadAndValidateAtlas(atlasDir) {
+export function loadAndValidateAtlas(atlasDir, options = {}) {
   const resolvedDir = path.resolve(atlasDir);
   /** @type {Array<{ file: string, jsonPath: string, rule: string, message: string }>} */
   const errors = [];
+  const readState = {
+    maxFileBytes: options.maxFileBytes,
+    budget: options.budget,
+    limitExceeded: false,
+    limitReason: /** @type {string | null} */ (null),
+  };
 
-  if (!existsSync(resolvedDir)) {
-    errors.push({
-      file: ".",
-      jsonPath: "$",
-      rule: "DIR_NOT_FOUND",
-      message: `아틀라스 디렉터리가 존재하지 않습니다: ${resolvedDir}`,
-    });
-    return { ok: false, dir: resolvedDir, errors, data: null };
+  if (readState.budget && Date.now() - readState.budget.startedAt > readState.budget.maxDurationMs) {
+    readState.limitExceeded = true;
+    readState.limitReason = "TIME_LIMIT_EXCEEDED";
+    return {
+      ok: false,
+      dir: resolvedDir,
+      errors,
+      data: null,
+      limitExceeded: true,
+      limitReason: readState.limitReason,
+    };
   }
 
-  const rootStat = lstatSync(resolvedDir);
+  let rootStat;
+  try {
+    rootStat = lstatSync(resolvedDir);
+  } catch (err) {
+    const code = err && typeof err === "object" && "code" in err ? String(err.code) : "";
+    if (code === "ENOENT") {
+      errors.push({
+        file: ".",
+        jsonPath: "$",
+        rule: "DIR_NOT_FOUND",
+        message: "아틀라스 디렉터리가 존재하지 않습니다.",
+      });
+    } else {
+      errors.push({
+        file: ".",
+        jsonPath: "$",
+        rule: "FILE_READ_ERROR",
+        message: `아틀라스 디렉터리에 접근할 수 없습니다(${code || "STAT_ERROR"}).`,
+      });
+    }
+    return {
+      ok: false,
+      dir: resolvedDir,
+      errors,
+      data: null,
+      limitExceeded: false,
+      limitReason: null,
+    };
+  }
+
   if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
     errors.push({
       file: ".",
@@ -1181,11 +1367,18 @@ export function loadAndValidateAtlas(atlasDir) {
       rule: "UNSAFE_DIR_TYPE",
       message: "아틀라스 루트는 심볼릭 링크가 아닌 일반 디렉터리여야 합니다.",
     });
-    return { ok: false, dir: resolvedDir, errors, data: null };
+    return {
+      ok: false,
+      dir: resolvedDir,
+      errors,
+      data: null,
+      limitExceeded: false,
+      limitReason: null,
+    };
   }
 
   // 1. meta.json 로드 및 검증
-  const metaRaw = readSafeJsonFile(path.join(resolvedDir, "meta.json"), "meta.json", errors);
+  const metaRaw = readSafeJsonFile(path.join(resolvedDir, "meta.json"), "meta.json", errors, readState);
   /** @type {Set<string>} */
   const milestoneIds = new Set();
   /** @type {Set<string>} */
@@ -1387,19 +1580,48 @@ export function loadAndValidateAtlas(atlasDir) {
   /** @type {Set<string>} */
   const nodeIds = new Set();
 
-  if (!existsSync(nodesDir) || lstatSync(nodesDir).isSymbolicLink() || !lstatSync(nodesDir).isDirectory()) {
+  let nodesDirStat = null;
+  let nodesDirErrCode = "";
+  try {
+    nodesDirStat = lstatSync(nodesDir);
+  } catch (err) {
+    nodesDirErrCode = err && typeof err === "object" && "code" in err ? String(err.code) : "STAT_ERROR";
+  }
+
+  if (!nodesDirStat) {
     errors.push({
       file: "nodes",
       jsonPath: "$",
-      rule: "NODES_DIR_MISSING",
-      message: "심볼릭 링크가 아닌 nodes/ 디렉터리가 필요합니다.",
+      rule: nodesDirErrCode === "ENOENT" ? "NODES_DIR_MISSING" : "FILE_READ_ERROR",
+      message:
+        nodesDirErrCode === "ENOENT"
+          ? "심볼릭 링크가 아닌 nodes/ 디렉터리가 필요합니다."
+          : `nodes/ 디렉터리에 접근할 수 없습니다(${nodesDirErrCode}).`,
     });
-  } else {
-    const groupFiles = readdirSync(nodesDir)
-      .filter((f) => f.endsWith(".json"))
-      .sort(compareAscii);
+  } else if (nodesDirStat.isSymbolicLink() || !nodesDirStat.isDirectory()) {
+    errors.push({
+      file: "nodes",
+      jsonPath: "$",
+      rule: "UNSAFE_DIR_TYPE",
+      message: "nodes는 심볼릭 링크가 아닌 디렉터리여야 합니다.",
+    });
+  } else if (!readState.limitExceeded) {
+    let groupFiles = null;
+    try {
+      groupFiles = readdirSync(nodesDir)
+        .filter((f) => f.endsWith(".json"))
+        .sort(compareAscii);
+    } catch (err) {
+      const code = err && typeof err === "object" && "code" in err ? String(err.code) : "READ_ERROR";
+      errors.push({
+        file: "nodes",
+        jsonPath: "$",
+        rule: "FILE_READ_ERROR",
+        message: `nodes/ 디렉터리 목록 읽기 실패(${code}).`,
+      });
+    }
 
-    if (groupFiles.length === 0) {
+    if (groupFiles !== null && groupFiles.length === 0) {
       errors.push({
         file: "nodes",
         jsonPath: "$",
@@ -1414,7 +1636,8 @@ export function loadAndValidateAtlas(atlasDir) {
     const validEdgeTypes = new Set(EDGE_TYPES);
     const validControlModes = new Set(CONTROL_MODES);
 
-    for (const file of groupFiles) {
+    for (const file of groupFiles ?? []) {
+      if (readState.limitExceeded) break;
       const groupStem = file.slice(0, -".json".length);
       const relLabel = `nodes/${file}`;
       if (!ID_RE.test(groupStem)) {
@@ -1428,7 +1651,7 @@ export function loadAndValidateAtlas(atlasDir) {
         groupNames.push(groupStem);
       }
 
-      const rawGroup = readSafeJsonFile(path.join(nodesDir, file), relLabel, errors);
+      const rawGroup = readSafeJsonFile(path.join(nodesDir, file), relLabel, errors, readState);
       if (rawGroup === null) continue;
 
       /** @type {any[]} */
@@ -1807,8 +2030,22 @@ export function loadAndValidateAtlas(atlasDir) {
   /** @type {Set<string>} */
   const decisionIds = new Set();
 
-  if (existsSync(decisionsDir)) {
-    const dStat = lstatSync(decisionsDir);
+  let dStat = null;
+  let dStatErrCode = "";
+  try {
+    dStat = lstatSync(decisionsDir);
+  } catch (err) {
+    dStatErrCode = err && typeof err === "object" && "code" in err ? String(err.code) : "STAT_ERROR";
+  }
+
+  if (!dStat && dStatErrCode && dStatErrCode !== "ENOENT") {
+    errors.push({
+      file: "decisions",
+      jsonPath: "$",
+      rule: "FILE_READ_ERROR",
+      message: `decisions/ 디렉터리에 접근할 수 없습니다(${dStatErrCode}).`,
+    });
+  } else if (dStat) {
     if (dStat.isSymbolicLink() || !dStat.isDirectory()) {
       errors.push({
         file: "decisions",
@@ -1816,17 +2053,29 @@ export function loadAndValidateAtlas(atlasDir) {
         rule: "UNSAFE_DIR_TYPE",
         message: "decisions는 심볼릭 링크가 아닌 디렉터리여야 합니다.",
       });
-    } else {
-      const decFiles = readdirSync(decisionsDir)
-        .filter((f) => f.endsWith(".json"))
-        .sort(compareAscii);
+    } else if (!readState.limitExceeded) {
+      let decFiles = null;
+      try {
+        decFiles = readdirSync(decisionsDir)
+          .filter((f) => f.endsWith(".json"))
+          .sort(compareAscii);
+      } catch (err) {
+        const code = err && typeof err === "object" && "code" in err ? String(err.code) : "READ_ERROR";
+        errors.push({
+          file: "decisions",
+          jsonPath: "$",
+          rule: "FILE_READ_ERROR",
+          message: `decisions/ 디렉터리 목록 읽기 실패(${code}).`,
+        });
+      }
       const validDecStatuses = new Set(DECISION_STATUSES);
 
-      for (const file of decFiles) {
+      for (const file of decFiles ?? []) {
+        if (readState.limitExceeded) break;
         const stem = file.slice(0, -".json".length);
         const relLabel = `decisions/${file}`;
         const dec = /** @type {any} */ (
-          readSafeJsonFile(path.join(decisionsDir, file), relLabel, errors)
+          readSafeJsonFile(path.join(decisionsDir, file), relLabel, errors, readState)
         );
         if (!dec || typeof dec !== "object" || Array.isArray(dec)) {
           if (dec !== null) {
@@ -1981,8 +2230,22 @@ export function loadAndValidateAtlas(atlasDir) {
   /** @type {Set<string>} */
   const eventIds = new Set();
 
-  if (existsSync(eventsDir)) {
-    const eStat = lstatSync(eventsDir);
+  let eStat = null;
+  let eStatErrCode = "";
+  try {
+    eStat = lstatSync(eventsDir);
+  } catch (err) {
+    eStatErrCode = err && typeof err === "object" && "code" in err ? String(err.code) : "STAT_ERROR";
+  }
+
+  if (!eStat && eStatErrCode && eStatErrCode !== "ENOENT") {
+    errors.push({
+      file: "events",
+      jsonPath: "$",
+      rule: "FILE_READ_ERROR",
+      message: `events/ 디렉터리에 접근할 수 없습니다(${eStatErrCode}).`,
+    });
+  } else if (eStat) {
     if (eStat.isSymbolicLink() || !eStat.isDirectory()) {
       errors.push({
         file: "events",
@@ -1990,14 +2253,47 @@ export function loadAndValidateAtlas(atlasDir) {
         rule: "UNSAFE_DIR_TYPE",
         message: "events는 심볼릭 링크가 아닌 디렉터리여야 합니다.",
       });
-    } else {
-      const monthEntries = readdirSync(eventsDir).sort(compareAscii);
+    } else if (!readState.limitExceeded) {
+      let monthEntries = null;
+      try {
+        monthEntries = readdirSync(eventsDir).sort(compareAscii);
+      } catch (err) {
+        const code = err && typeof err === "object" && "code" in err ? String(err.code) : "READ_ERROR";
+        errors.push({
+          file: "events",
+          jsonPath: "$",
+          rule: "FILE_READ_ERROR",
+          message: `events/ 디렉터리 목록 읽기 실패(${code}).`,
+        });
+      }
       const validEventStatuses = new Set(EVENT_STATUSES);
 
-      for (const monthName of monthEntries) {
+      for (const monthName of monthEntries ?? []) {
+        if (readState.limitExceeded) break;
         const monthAbs = path.join(eventsDir, monthName);
-        const mStat = lstatSync(monthAbs);
-        if (mStat.isSymbolicLink() || !mStat.isDirectory() || !EVENT_MONTH_RE.test(monthName)) {
+        let mStat = null;
+        try {
+          mStat = lstatSync(monthAbs);
+        } catch (err) {
+          const code = err && typeof err === "object" && "code" in err ? String(err.code) : "STAT_ERROR";
+          errors.push({
+            file: `events/${monthName}`,
+            jsonPath: "$",
+            rule: "FILE_READ_ERROR",
+            message: `events 하위 디렉터리에 접근할 수 없습니다(${code}).`,
+          });
+          continue;
+        }
+        if (mStat.isSymbolicLink() || !mStat.isDirectory()) {
+          errors.push({
+            file: `events/${monthName}`,
+            jsonPath: "$",
+            rule: "UNSAFE_DIR_TYPE",
+            message: `events 하위 항목은 심볼릭 링크가 아닌 일반 디렉터리여야 합니다: events/${monthName}`,
+          });
+          continue;
+        }
+        if (!EVENT_MONTH_RE.test(monthName)) {
           errors.push({
             file: `events/${monthName}`,
             jsonPath: "$",
@@ -2006,11 +2302,24 @@ export function loadAndValidateAtlas(atlasDir) {
           });
           continue;
         }
-        const evFiles = readdirSync(monthAbs)
-          .filter((f) => f.endsWith(".json"))
-          .sort(compareAscii);
+        let evFiles = null;
+        try {
+          evFiles = readdirSync(monthAbs)
+            .filter((f) => f.endsWith(".json"))
+            .sort(compareAscii);
+        } catch (err) {
+          const code = err && typeof err === "object" && "code" in err ? String(err.code) : "READ_ERROR";
+          errors.push({
+            file: `events/${monthName}`,
+            jsonPath: "$",
+            rule: "FILE_READ_ERROR",
+            message: `events/${monthName} 목록 읽기 실패(${code}).`,
+          });
+          continue;
+        }
 
         for (const file of evFiles) {
+          if (readState.limitExceeded) break;
           const relLabel = `events/${monthName}/${file}`;
           const fnMatch = file.match(EVENT_FILE_RE);
           if (!fnMatch) {
@@ -2023,7 +2332,7 @@ export function loadAndValidateAtlas(atlasDir) {
           }
 
           const ev = /** @type {any} */ (
-            readSafeJsonFile(path.join(monthAbs, file), relLabel, errors)
+            readSafeJsonFile(path.join(monthAbs, file), relLabel, errors, readState)
           );
           if (!ev || typeof ev !== "object" || Array.isArray(ev)) {
             if (ev !== null) {
@@ -2189,7 +2498,8 @@ export function loadAndValidateAtlas(atlasDir) {
   const roadmapRaw = readSafeJsonFile(
     path.join(resolvedDir, "roadmap.json"),
     "roadmap.json",
-    errors
+    errors,
+    readState
   );
   /** @type {any[]} */
   const roadmapItems = [];
@@ -2307,10 +2617,13 @@ export function loadAndValidateAtlas(atlasDir) {
     }
   }
 
+  const ok = errors.length === 0 && !readState.limitExceeded;
   return {
-    ok: errors.length === 0,
+    ok,
     dir: resolvedDir,
     errors,
+    limitExceeded: readState.limitExceeded,
+    limitReason: readState.limitReason,
     counts: {
       milestones: meta?.milestones?.length ?? 0,
       nodeGroups: groupNames.length,
@@ -2320,7 +2633,7 @@ export function loadAndValidateAtlas(atlasDir) {
       roadmap: roadmapItems.length,
     },
     data:
-      errors.length === 0
+      ok
         ? {
             meta,
             groups: groupNames,
@@ -2337,17 +2650,23 @@ export function loadAndValidateAtlas(atlasDir) {
 }
 
 /**
- * 공개 스키마 검증 결과를 반환한다 (`validate` 서브커맨드용).
+ * 공개 스키마 검증 결과를 반환한다 (`validate` 서브커맨드 및 `context-hygiene` CH010 연동용).
  * @param {string} atlasDir
+ * @param {{
+ *   maxFileBytes?: number,
+ *   budget?: { totalBytes: number, maxTotalBytes: number, startedAt: number, maxDurationMs: number },
+ * }} [options]
  */
-export function validateAtlas(atlasDir) {
-  const res = loadAndValidateAtlas(atlasDir);
+export function validateAtlas(atlasDir, options = {}) {
+  const res = loadAndValidateAtlas(atlasDir, options);
   return {
     ok: res.ok,
     dir: res.dir,
     projectId: res.data?.meta?.project?.id ?? null,
     counts: res.counts,
     errors: res.errors,
+    limitExceeded: Boolean(res.limitExceeded),
+    limitReason: res.limitReason ?? null,
   };
 }
 
@@ -3162,7 +3481,8 @@ export function auditAtlas(atlasDir, options = {}) {
     const unrecorded = touching.filter(
       (c) =>
         !atlasRelDir ||
-        atlasRelDir.startsWith("..") ||
+        atlasRelDir === ".." ||
+        atlasRelDir.startsWith("../") ||
         !c.files.some((f) => f === atlasRelDir || f.startsWith(`${atlasRelDir}/`))
     );
     nodeCommitCounts[node.id] = touching.length;
