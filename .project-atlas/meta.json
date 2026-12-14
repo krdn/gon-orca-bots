@@ -10,6 +10,316 @@
   "domainKinds": [
     "bot-role"
   ],
+  "story": {
+    "analogy": "gon-orca-bots는 내 지시를 받으면 '반장 AI'가 일을 배정하고, '실무 AI'가 격리된 작업실에서 코드를 만든 뒤, '다른 회사 출신 검수 AI'가 깐깐하게 확인하고, 최종 반영만 내 허락을 기다리는 자율 AI 개발팀 운영 본부입니다.",
+    "audienceNote": "복잡한 코드나 전문 용어를 몰라도 지금 AI 팀이 어디까지 자동으로 처리하고, 어디서 내 승인을 기다리며, 어떤 안전장치가 나를 지켜 주는지 30초 만에 이해할 수 있습니다.",
+    "canDoNow": [
+      "새 작업이나 PR이 들어오면 위험도와 프로젝트 성격을 자동 판별해 알맞은 AI 봇과 모델을 0토큰으로 배정합니다.",
+      "원본 코드를 건드리지 않는 격리 작업실(워크트리)에서 백엔드·화면 코드를 작성하고 자동 테스트를 돌립니다.",
+      "코드를 만든 AI와 다른 계열의 AI가 3단계 리뷰 사다리로 버그·보안 허점을 읽기 전용 교차 검수합니다.",
+      "주간 토큰 비용, 봇 지침서 모순, 코드-지도 불일치를 0토큰으로 점검해 요약 보고서를 올립니다."
+    ],
+    "ownerApprovalOnly": [
+      "기본 브랜치(master) 최종 병합과 강제 푸시는 어떤 AI도 직접 실행할 수 없으며 반드시 내 승인이 필요합니다.",
+      "실제 주식 주문·정정·취소, 전략 기동, 거래 원장 초기화는 영구 잠금되어 소유자 직접 승인 없이는 절대 실행되지 않습니다.",
+      "봇의 행동 헌법(SOUL.md) 덮어쓰기, 로컬 런타임 재설치, 운영 서버(192.168.0.5) 원격 배포는 내 허락 없이는 불가능합니다.",
+      "보안·금전·데이터 삭제 등 TIER_2 고위험 결정은 AI 심의 위원회 두 패널이 만장일치로 찬성해도 자동 확정되지 않습니다."
+    ],
+    "recentWins": [
+      "로컬 Claude 미가입 환경에 맞춰 3단계 이종 리뷰 사다리(3P Sonnet → Codex Sol → Gemini 4 반전)와 고사양 모델 다이어트를 완료해 무중단 감사를 달성했습니다.",
+      "OAuth 모델 어드바이저와 실시간 토큰 감사기를 연결해 구독 한도 초과 사고 없이 비용 효율을 투명하게 관리할 수 있게 됐습니다.",
+      "project-atlas 시각 지도와 2KB AI 기억 슬라이스를 도입하고, 비개발자도 30초 만에 파악하는 스토리 가이드·큰 그림 2단계 맵으로 업그레이드했습니다."
+    ]
+  },
+  "scenarios": [
+    {
+      "id": "feature-request-flow",
+      "title": "내가 '새 기능 만들어줘'라고 시켰을 때 벌어지는 5단계",
+      "subtitle": "요청 접수부터 격리 제작·자동 검증·교차 검수·최종 승인 대기까지의 표준 여정",
+      "triggerExample": "소유자: \"웹 화면에 새 필터 기능을 추가하고 테스트까지 확인해 줘\"",
+      "steps": [
+        {
+          "step": 1,
+          "title": "요청 접수 · 담당 AI 배정",
+          "actorLabel": "업무 배정 반장 (트리아지 라우터) · 총괄 작업 반장 AI",
+          "controlMode": "auto",
+          "nodeIds": [
+            "triage-router",
+            "project-registry",
+            "bot-dev-orchestrator"
+          ],
+          "explanation": "업무 배정 반장이 프로젝트 설명서(설정 파일)를 안전하게 읽고, 이번 일이 백엔드인지 화면인지, 고위험 영역인지 0토큰으로 판별해 총괄 작업 반장에게 넘깁니다.",
+          "outcome": "위험도와 작업 종류에 딱 맞는 실무 AI와 검수 AI 조합이 결정됩니다."
+        },
+        {
+          "step": 2,
+          "title": "격리 작업실(워크트리)에서 코드 제작",
+          "actorLabel": "코드·화면 제작 실무 AI (dev-core · dev-ui)",
+          "controlMode": "auto",
+          "nodeIds": [
+            "bot-dev-workers"
+          ],
+          "explanation": "실무 AI가 본체 폴더를 건드리지 않고 따로 복제한 격리 작업실(자식 워크트리)에서 코드를 수정하고, 재현 테스트와 브라우저 화면 확인까지 마칩니다.",
+          "outcome": "원본 master 브랜치는 100% 깨끗한 상태로 유지되면서 새 작업 브랜치가 완성됩니다."
+        },
+        {
+          "step": 3,
+          "title": "자동 테스트 · 운영 서버 차단 검증",
+          "actorLabel": "자동 품질·도커 채점관 · 운영 서버 접근 차단막",
+          "controlMode": "safety_gate",
+          "nodeIds": [
+            "universal-scalar-eval",
+            "offline-verify-gate"
+          ],
+          "explanation": "자동 채점관이 테스트를 삭제하거나 경고 무시 주석을 숨기지 않았는지 검사하고, 안전 차단막이 운영 서버·실제 DB 접속을 물리적으로 막은 채 오프라인 테스트를 통과시킵니다.",
+          "outcome": "치팅이나 운영 데이터 접촉 위험이 없는 검증된 변경안만 다음 단계로 올라갑니다."
+        },
+        {
+          "step": 4,
+          "title": "다른 계열 AI가 깐깐하게 교차 검수",
+          "actorLabel": "다른 회사 출신 검수 AI (dev-reviewer)",
+          "controlMode": "auto",
+          "nodeIds": [
+            "bot-dev-reviewer",
+            "model-advisor"
+          ],
+          "explanation": "구독·한도 체크 매니저가 지금 쓸 수 있는 최적의 다른 가문 AI를 고르면, 검수 AI가 코드를 실행하지 않고 읽기 전용으로 버그와 보안 허점을 꼼꼼히 따져 봅니다.",
+          "outcome": "같은 AI가 자기 실수를 놓치는 확증 편향을 막고 결함을 미리 잡아냅니다."
+        },
+        {
+          "step": 5,
+          "title": "초안 PR 제출 및 내 최종 승인 대기",
+          "actorLabel": "최종 반영·헌법 변경 승인 잠금 (소유자)",
+          "controlMode": "owner_approval",
+          "nodeIds": [
+            "soul-merge-hard-gate",
+            "bot-dev-orchestrator"
+          ],
+          "explanation": "모든 검사를 마친 작업은 정식 반영이 아니라 '초안 PR(Draft PR)'로 올라가고, 총괄 반장이 핵심 변경점과 검증 결과를 3줄로 요약해 보고한 뒤 멈춥니다.",
+          "outcome": "내가 직접 확인하고 승인(머지) 버튼을 누르기 전에는 본체 코드가 절대 바뀌지 않습니다."
+        }
+      ]
+    },
+    {
+      "id": "cross-review-safety-flow",
+      "title": "다른 AI가 코드를 검수하고 안전장치를 통과하는 4단계",
+      "subtitle": "읽기 전용 3단계 리뷰 사다리부터 TIER_2·금융 Hard Gate 최종 잠금까지",
+      "triggerExample": "GitHub에 새 PR이 열리거나 추가 수정 커밋이 올라왔을 때",
+      "steps": [
+        {
+          "step": 1,
+          "title": "PR 감지 · 중복 호출 스킵 및 모델 선택",
+          "actorLabel": "업무 배정 반장 · 구독·한도 체크 매니저",
+          "controlMode": "auto",
+          "nodeIds": [
+            "triage-router",
+            "model-advisor"
+          ],
+          "explanation": "이미 닫혔거나 방금 검수한 커밋이면 0토큰으로 즉시 건너뛰고, 새로 검수가 필요하면 코드를 쓴 AI와 다른 계열의 가용 리뷰 모델을 자동 추천합니다.",
+          "outcome": "토큰 낭비 없이 즉시 이종 교차 검수 경로가 열립니다."
+        },
+        {
+          "step": 2,
+          "title": "3단계 리뷰 모델 사다리로 읽기 전용 검수",
+          "actorLabel": "다른 회사 출신 검수 AI (dev-reviewer)",
+          "controlMode": "auto",
+          "nodeIds": [
+            "bot-dev-reviewer"
+          ],
+          "explanation": "1순위 3P Sonnet 5.5, 한도 부족 시 2순위 Codex Sol, 비상 시 3순위 Gemini 4 서브모델 반전 사다리로 내려가며 보안·로직·테스트 누락을 검사합니다.",
+          "outcome": "특정 구독 한도가 다 닳아도 검수가 멈추지 않고 중대 결함 0건 여부를 판정합니다."
+        },
+        {
+          "step": 3,
+          "title": "결함 보완 및 설계 쟁점 블라인드 심사",
+          "actorLabel": "실무 AI · 2인 블라인드 심의 위원회",
+          "controlMode": "auto",
+          "nodeIds": [
+            "bot-dev-workers",
+            "decision-committee",
+            "taste-ledger"
+          ],
+          "explanation": "결함이 발견되면 실무 AI가 최소 범위만 고쳐 재검수를 받고, 중요한 설계 선택이 갈릴 때는 두 AI 패널이 내 취향 원장(Taste)을 참고해 서로 모른 채 독립 심사합니다.",
+          "outcome": "사소한 수정은 빠르게 닫히고 쟁점이 남은 사안만 찬반 근거와 함께 정리됩니다."
+        },
+        {
+          "step": 4,
+          "title": "Hard Gate 최종 점검 및 내 승인 대기",
+          "actorLabel": "고위험 결정·실거래·병합 소유자 승인 잠금",
+          "controlMode": "owner_approval",
+          "nodeIds": [
+            "tier2-owner-lock-gate",
+            "kis-ledger-hard-gate",
+            "soul-merge-hard-gate"
+          ],
+          "explanation": "보안·금전·주식 주문 원장·봇 헌법 영역에 닿은 변경은 AI 패널이 만장일치여도 자동 확정하지 않고 Hard Gate 앞에서 반드시 멈춥니다.",
+          "outcome": "최종 책임과 병합·배포 승인 권한이 100% 소유자에게 유지됩니다."
+        }
+      ]
+    },
+    {
+      "id": "self-audit-rsi-flow",
+      "title": "AI가 토큰 낭비와 규칙 충돌을 스스로 점검·개선하는 4단계",
+      "subtitle": "주간 0토큰 건강검진부터 커널 샌드박스(bwrap) 자가 개선 실험까지",
+      "triggerExample": "매주 월요일 아침 정기 위생 점검 또는 품질 개선 실험 실행 시",
+      "steps": [
+        {
+          "step": 1,
+          "title": "주간 0토큰 비용 · 메모리 건강검진",
+          "actorLabel": "주간 품질·효율 점검반장 · 토큰 비용 가계부",
+          "controlMode": "auto",
+          "nodeIds": [
+            "bot-orca-optimizer",
+            "token-hygiene-audit"
+          ],
+          "explanation": "AI 호출 비용을 한 푼도 쓰지 않고 지난 7일간 봇별 토큰 사용량, 구독 한도 오류, 3KB를 넘긴 비대한 메모리 파일을 한눈에 집계합니다.",
+          "outcome": "변화가 없는 조용한 주에는 0토큰으로 쉬고, 낭비 징후가 있을 때만 정확히 짚어냅니다."
+        },
+        {
+          "step": 2,
+          "title": "봇 규칙 모순 탐지 및 과거 실패 복기",
+          "actorLabel": "규칙 모순 탐지 린터 · 실패 복기 도우미",
+          "controlMode": "auto",
+          "nodeIds": [
+            "context-hygiene-linter",
+            "rsi-program-reflect"
+          ],
+          "explanation": "여러 봇 지침서 사이에 앞뒤가 다른 규칙이 없는지 정밀 스캔하고, 과거 실패 기록을 묶어 반복 실수를 막을 개선 후보를 추립니다.",
+          "outcome": "원본 문서를 임의로 고치지 않고 안전한 검토 제안서(REVIEW.md)를 준비합니다."
+        },
+        {
+          "step": 3,
+          "title": "커널 안전 실험실(bwrap)에서 가설 검증",
+          "actorLabel": "자동 개선 실험 진행자 · 격리된 커널 안전 실험실",
+          "controlMode": "safety_gate",
+          "nodeIds": [
+            "rsi-sandbox-runner",
+            "rsi-bwrap-isolation"
+          ],
+          "explanation": "리눅스 커널 격리막(bwrap)으로 인터넷·홈 폴더·비공개 정답지 접근을 물리적으로 차단한 실험실에서 개선안을 돌려 보고, 점수가 떨어지면 즉시 되돌립니다.",
+          "outcome": "정답지 훔쳐보기나 저장소 오염 같은 치팅 가능성 0%로 진짜 실력 향상만 걸러냅니다."
+        },
+        {
+          "step": 4,
+          "title": "점수가 오른 개선안만 내 승인용으로 제안",
+          "actorLabel": "정답지 보호 잠금 · 최종 승인 잠금",
+          "controlMode": "owner_approval",
+          "nodeIds": [
+            "rsi-cas-holdout-gate",
+            "soul-merge-hard-gate"
+          ],
+          "explanation": "공개 문제와 비공개 검증 점수가 모두 오르고 문서 용량 상한(1-in-1-out)을 지킨 개선안만 따로 정리해 소유자 검토용으로 올립니다.",
+          "outcome": "내가 확인해 승인한 개선안만 공식 규칙과 정답셋에 반영됩니다."
+        }
+      ]
+    }
+  ],
+  "glossary": [
+    {
+      "term": "PR (Pull Request)",
+      "plainName": "코드 변경 제안서",
+      "oneLine": "실무 AI가 격리 작업실에서 고친 내용을 바로 본체에 합치지 않고 '이렇게 고쳤는데 확인해 주세요'라고 제출하는 검토 요청서입니다."
+    },
+    {
+      "term": "Hard Gate",
+      "plainName": "절대 안전 잠금 장치",
+      "oneLine": "AI가 아무리 확신하거나 만장일치로 찬성해도 소유자 허락이나 필수 조건 없이는 절대 통과할 수 없는 물리적 안전선입니다."
+    },
+    {
+      "term": "트리아지 (Triage)",
+      "plainName": "응급실식 업무 분류·배정",
+      "oneLine": "새 요청이 들어왔을 때 위험도와 분야를 0토큰으로 즉시 분류해 가장 알맞은 담당 봇과 AI 모델에게 배정하는 과정입니다."
+    },
+    {
+      "term": "샌드박스 (bwrap)",
+      "plainName": "완전 격리 안전 실험실",
+      "oneLine": "실험 중인 코드가 내 개인 폴더, 인터넷, 비공개 정답지를 절대 보거나 건드리지 못하도록 리눅스 커널 수준에서 벽을 세운 공간입니다."
+    },
+    {
+      "term": "RSI (자가 개선)",
+      "plainName": "점수 기반 자동 성능 등반",
+      "oneLine": "AI가 설정이나 규칙 개선안을 안전 실험실에서 시험해 객관적 점수가 실제로 오를 때만 채택(KEEP)하고 아니면 즉시 취소(REVERT)하는 방식입니다."
+    },
+    {
+      "term": "드리프트 (Drift)",
+      "plainName": "코드와 지도의 어긋남",
+      "oneLine": "실제 프로그램 파일은 바뀌었는데 설명 지도나 문서가 옛날 상태에 머물러 서로 맞지 않게 된 현상으로, audit 명령이 자동 적발합니다."
+    },
+    {
+      "term": "2KB 슬라이스",
+      "plainName": "AI용 초압축 1장 요약표",
+      "oneLine": "AI에게 긴 문서 전체를 먹여 토큰을 낭비하는 대신, 지금 수정할 파일과 꼭 지켜야 할 안전 잠금(Hard Gate)만 2KB 이내로 콕 집어 전달하는 기억 조각입니다."
+    },
+    {
+      "term": "이종 교차 감사",
+      "plainName": "다른 회사 AI의 교차 검수",
+      "oneLine": "코드를 작성한 AI(예: Gemini)와 다른 가문 AI(예: Claude·Codex)가 검수를 맡아 자기 실수를 못 보는 확증 편향을 원천 차단하는 방식입니다."
+    },
+    {
+      "term": "Track A",
+      "plainName": "비상 교차 심사 보완 절차",
+      "oneLine": "외부 다른 가문 AI 구독 한도가 모두 바닥나 부득이 같은 계열 서브모델로 검수할 때, 추가 심사 위원회와 소유자 확인 경고를 의무화하는 안전장치입니다."
+    },
+    {
+      "term": "워크트리 (Worktree)",
+      "plainName": "복제된 격리 작업실",
+      "oneLine": "멀쩡한 본체 폴더(master)를 건드리지 않고 새 기능을 안전하게 실험·개발할 수 있도록 Git으로 분리해 만든 독립 작업 공간입니다."
+    },
+    {
+      "term": "SOUL.md",
+      "plainName": "AI 봇의 행동 헌법",
+      "oneLine": "각 AI 봇이 무엇을 해야 하고 무엇은 절대 하면 안 되는지 적어 둔 핵심 지침서로, AI 스스로는 절대 덮어쓸 수 없습니다."
+    },
+    {
+      "term": "Taste 원장",
+      "plainName": "소유자의 품질 취향 기록장",
+      "oneLine": "내가 한 번 교정한 품질·운영 기준을 수치로 누적 기록해 다음 작업에서도 똑같은 잔소리를 반복하지 않게 해 주는 기준표입니다."
+    }
+  ],
+  "groupMeta": {
+    "routing": {
+      "humanTitle": "요청 접수 · 배정 팀",
+      "roleTag": "1단계 · 접수/배정",
+      "oneLine": "새 요청을 분류하고 프로젝트 설정과 구독 한도를 확인해 알맞은 AI 봇과 모델을 배정합니다.",
+      "order": 1
+    },
+    "fleet": {
+      "humanTitle": "AI 개발 · 검수 실무팀",
+      "roleTag": "2단계 · 제작/검수",
+      "oneLine": "총괄 반장, 백엔드·화면 제작 AI, 다른 가문 검수 AI가 격리 작업실에서 협업해 초안 PR을 만듭니다.",
+      "order": 2
+    },
+    "evaluation": {
+      "humanTitle": "품질 채점 · 금융 안전팀",
+      "roleTag": "3단계 · 채점/금융",
+      "oneLine": "코드와 도커 설정을 0~100점으로 채점하고, 주식 장전·장후 운영과 실거래 영구 잠금을 지킵니다.",
+      "order": 3
+    },
+    "governance": {
+      "humanTitle": "중요 결정 · 취향 기록실",
+      "roleTag": "4단계 · 심의/기준",
+      "oneLine": "중요한 설계 선택을 두 AI가 블라인드 심사하고, 내 품질 취향과 고위험 소유자 승인 잠금을 지킵니다.",
+      "order": 4
+    },
+    "rsi": {
+      "humanTitle": "안전 실험실 · 자가 개선팀",
+      "roleTag": "5단계 · 실험/개선",
+      "oneLine": "커널 격리막(bwrap) 안에서 개선안을 실험해 진짜 점수가 오를 때만 제안하고 과거 실패를 복기합니다.",
+      "order": 5
+    },
+    "hygiene": {
+      "humanTitle": "비용 · 규칙 건강검진실",
+      "roleTag": "6단계 · 비용/위생",
+      "oneLine": "AI 호출 비용 0원으로 토큰 소비량, 메모리 비대화, 봇 지침서 사이의 모순을 매주 점검합니다.",
+      "order": 6
+    },
+    "atlas": {
+      "humanTitle": "프로젝트 한눈에 지도실",
+      "roleTag": "7단계 · 시각화/기억",
+      "oneLine": "사람에게는 쉬운 인터랙티브 지도를, AI에게는 2KB 핵심 기억을 제공하고 공개 저장소 보안을 검사합니다.",
+      "order": 7
+    }
+  },
   "milestones": [
     {
       "id": "m1-multi-bot-bootstrap",
@@ -86,14 +396,14 @@
     {
       "id": "m7-project-atlas-pr-a",
       "order": 7,
-      "title": "project-atlas PR-A — 분할 스키마 v2 · 2KB 기억 슬라이스 · 4뷰 인터랙티브 아틀라스",
+      "title": "project-atlas — 분할 스키마 v2 · 2KB 기억 슬라이스 · 인간 중심 스토리 UX",
       "date": "2026-12-14",
       "easy": {
-        "oneLine": "프로젝트 전체 구조와 진화 역사, 의사결정, 안전 제약을 한눈에 탐색하는 시각 지도와 AI 경량 기억 도구를 도입했습니다.",
-        "why": "비개발자 소유자는 직관적인 한글 지도로 현황을 파악하고 AI는 긴 문서 대신 2KB 핵심 요약만 빠르게 읽어야 하기 때문입니다.",
-        "impact": "누구나 클릭만으로 구조와 변경 이유를 이해하고 안전한 수정 요청 초안을 복사할 수 있습니다."
+        "oneLine": "프로젝트 전체 구조와 진화 역사, 의사결정, 안전 제약을 30초 브리핑·상황극·큰 그림 지도로 탐색하고 AI에게 2KB 기억을 제공합니다.",
+        "why": "비개발자 소유자는 사람의 언어로 된 스토리·역할 지도로 현황을 파악하고 AI는 2KB 핵심 요약만 빠르게 읽어야 하기 때문입니다.",
+        "impact": "Solarized Dark 고대비 화면에서 스토리 가이드, 7덩어리 큰 그림, 27개 세부 맵을 오가며 안전하게 이해하고 요청 초안을 복사할 수 있습니다."
       },
-      "prRefs": ["pending"]
+      "prRefs": [31, "pending"]
     }
   ],
   "trackedRoots": [
@@ -103,7 +413,7 @@
     "templates"
   ],
   "basis": {
-    "rev": "8e9f3b2",
+    "rev": "a4af26e",
     "checkedAt": "2026-12-14"
   }
 }

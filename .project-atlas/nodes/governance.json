@@ -4,6 +4,8 @@
     {
       "id": "decision-committee",
       "title": "네임스페이스 2인 블라인드 의사결정 위원회",
+      "humanTitle": "2인 블라인드 심의 위원회",
+      "controlMode": "auto",
       "kind": "capability",
       "group": "governance",
       "layer": "core",
@@ -42,7 +44,7 @@
         ]
       },
       "basis": {
-        "rev": "8e9f3b2",
+        "rev": "a4af26e",
         "checkedAt": "2026-12-14"
       },
       "verification": "observed",
@@ -62,6 +64,8 @@
     {
       "id": "taste-ledger",
       "title": "2단계 계층형 안목(Taste) 원장",
+      "humanTitle": "내 품질 취향 기록장",
+      "controlMode": "owner_approval",
       "kind": "data-store",
       "group": "governance",
       "layer": "data",
@@ -95,7 +99,7 @@
         ]
       },
       "basis": {
-        "rev": "8e9f3b2",
+        "rev": "a4af26e",
         "checkedAt": "2026-12-14"
       },
       "verification": "observed",
@@ -104,6 +108,8 @@
     {
       "id": "tier2-owner-lock-gate",
       "title": "TIER_2 고위험 결정 소유자 승인 잠금 Hard Gate",
+      "humanTitle": "고위험 결정 소유자 최종 잠금",
+      "controlMode": "owner_approval",
       "kind": "constraint",
       "group": "governance",
       "layer": "constraint",
@@ -138,7 +144,7 @@
         ]
       },
       "basis": {
-        "rev": "8e9f3b2",
+        "rev": "a4af26e",
         "checkedAt": "2026-12-14"
       },
       "verification": "observed",

@@ -4,6 +4,8 @@
     {
       "id": "gon-stock03-ops-sync",
       "title": "금융 정기 운영 2봇 & 장후 시세 동기화",
+      "humanTitle": "장전·장후 주식 시세 당번",
+      "controlMode": "auto",
       "kind": "flow",
       "group": "evaluation",
       "layer": "entry",
@@ -42,7 +44,7 @@
         ]
       },
       "basis": {
-        "rev": "8e9f3b2",
+        "rev": "a4af26e",
         "checkedAt": "2026-12-14"
       },
       "verification": "observed",
@@ -62,6 +64,8 @@
     {
       "id": "universal-scalar-eval",
       "title": "범용 스칼라 평가기 & Compose 15종 검증기",
+      "humanTitle": "자동 품질·도커 채점관",
+      "controlMode": "auto",
       "kind": "component",
       "group": "evaluation",
       "layer": "core",
@@ -98,7 +102,7 @@
         ]
       },
       "basis": {
-        "rev": "8e9f3b2",
+        "rev": "a4af26e",
         "checkedAt": "2026-12-14"
       },
       "verification": "observed",
@@ -118,6 +122,8 @@
     {
       "id": "gon-stock03-eval",
       "title": "금융 브리핑 · 리플레이 평가 어댑터",
+      "humanTitle": "주식 브리핑 품질 채점관",
+      "controlMode": "auto",
       "kind": "external",
       "group": "evaluation",
       "layer": "external",
@@ -154,7 +160,7 @@
         ]
       },
       "basis": {
-        "rev": "8e9f3b2",
+        "rev": "a4af26e",
         "checkedAt": "2026-12-14"
       },
       "verification": "observed",
@@ -174,6 +180,8 @@
     {
       "id": "kis-ledger-hard-gate",
       "title": "한국투자증권 실거래 · 단일 잠금 · 원장 보호 Hard Gate",
+      "humanTitle": "실제 주식 주문·원장 영구 잠금",
+      "controlMode": "owner_approval",
       "kind": "constraint",
       "group": "evaluation",
       "layer": "constraint",
@@ -210,7 +218,7 @@
         ]
       },
       "basis": {
-        "rev": "8e9f3b2",
+        "rev": "a4af26e",
         "checkedAt": "2026-12-14"
       },
       "verification": "observed",

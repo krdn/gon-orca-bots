@@ -1,0 +1,24 @@
+{
+  "id": "evt-pending-project-atlas-human-ux",
+  "pr": "pending",
+  "commitSha": null,
+  "date": "2026-12-14",
+  "milestoneId": "m7-project-atlas-pr-a",
+  "type": "feature",
+  "status": "in_progress",
+  "affectedNodes": [
+    "project-atlas-cli",
+    "project-atlas-core",
+    "project-atlas-viewer"
+  ],
+  "decisionRefs": [
+    "dec-atlas-split-v2-schema"
+  ],
+  "easy": {
+    "oneLine": "project-atlas에 30초 스토리 가이드, TV 해설식 상황극, 7덩어리 큰 그림 맵, Solarized Dark 고대비 테마를 도입합니다.",
+    "why": "27개 부품 회로도 대신 비개발자 소유자가 일상어와 통제 경계 배지로 즉시 이해할 수 있게 하기 위해서입니다.",
+    "impact": "스토리·상황극·용어 사전·2단계 구조 맵이 하나의 오프라인 HTML에서 고대비로 동작합니다."
+  },
+  "before": "HTML을 열면 27개 기술 명칭 스윔레인 회로도가 바로 표시되어 비개발자가 전체 흐름과 통제 경계를 한눈에 파악하기 어려웠습니다.",
+  "after": "Solarized Dark Higher Contrast 기본 테마로 스토리 가이드·상황극 3종·용어 사전 12종·7개 역할 덩어리 큰 그림과 27개 세부 맵을 일상어와 통제 배지로 탐색합니다."
+}

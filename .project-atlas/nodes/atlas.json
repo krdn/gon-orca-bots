@@ -4,6 +4,8 @@
     {
       "id": "project-atlas-cli",
       "title": "프로젝트 아틀라스 통합 CLI",
+      "humanTitle": "프로젝트 지도 실행 창구",
+      "controlMode": "auto",
       "kind": "surface",
       "group": "atlas",
       "layer": "entry",
@@ -37,7 +39,7 @@
         ]
       },
       "basis": {
-        "rev": "8e9f3b2",
+        "rev": "a4af26e",
         "checkedAt": "2026-12-14"
       },
       "verification": "observed",
@@ -57,6 +59,8 @@
     {
       "id": "project-atlas-viewer",
       "title": "4뷰 인터랙티브 한국어 HTML 뷰어",
+      "humanTitle": "한눈에 보는 시각 지도 뷰어",
+      "controlMode": "auto",
       "kind": "surface",
       "group": "atlas",
       "layer": "core",
@@ -90,7 +94,7 @@
         ]
       },
       "basis": {
-        "rev": "8e9f3b2",
+        "rev": "a4af26e",
         "checkedAt": "2026-12-14"
       },
       "verification": "observed",
@@ -110,6 +114,8 @@
     {
       "id": "project-atlas-core",
       "title": "분할 스키마 v2 · 2KB 기억 조회 · 드리프트 엔진",
+      "humanTitle": "지도 데이터·2KB 기억 엔진",
+      "controlMode": "auto",
       "kind": "data-store",
       "group": "atlas",
       "layer": "data",
@@ -143,7 +149,7 @@
         ]
       },
       "basis": {
-        "rev": "8e9f3b2",
+        "rev": "a4af26e",
         "checkedAt": "2026-12-14"
       },
       "verification": "observed",
@@ -158,6 +164,8 @@
     {
       "id": "public-repo-security-gate",
       "title": "공개 저장소 시크릿 · 개인 경로 · 인젝션 차단 Hard Gate",
+      "humanTitle": "비밀번호·개인정보 유출 차단막",
+      "controlMode": "safety_gate",
       "kind": "constraint",
       "group": "atlas",
       "layer": "constraint",
@@ -191,7 +199,7 @@
         ]
       },
       "basis": {
-        "rev": "8e9f3b2",
+        "rev": "a4af26e",
         "checkedAt": "2026-12-14"
       },
       "verification": "observed",

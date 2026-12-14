@@ -4,6 +4,8 @@
     {
       "id": "bot-dev-orchestrator",
       "title": "총괄 조율 봇 (dev-orchestrator)",
+      "humanTitle": "총괄 작업 반장 AI",
+      "controlMode": "auto",
       "kind": "bot-role",
       "group": "fleet",
       "layer": "entry",
@@ -43,7 +45,7 @@
         ]
       },
       "basis": {
-        "rev": "8e9f3b2",
+        "rev": "a4af26e",
         "checkedAt": "2026-12-14"
       },
       "verification": "observed",
@@ -68,6 +70,8 @@
     {
       "id": "bot-dev-workers",
       "title": "구현 전담 워커 (dev-core · dev-ui)",
+      "humanTitle": "코드·화면 제작 실무 AI",
+      "controlMode": "auto",
       "kind": "bot-role",
       "group": "fleet",
       "layer": "core",
@@ -107,7 +111,7 @@
         ]
       },
       "basis": {
-        "rev": "8e9f3b2",
+        "rev": "a4af26e",
         "checkedAt": "2026-12-14"
       },
       "verification": "observed",
@@ -132,6 +136,8 @@
     {
       "id": "bot-dev-reviewer",
       "title": "이종 가문 교차 감사 봇 (dev-reviewer)",
+      "humanTitle": "다른 회사 출신 검수 AI",
+      "controlMode": "auto",
       "kind": "bot-role",
       "group": "fleet",
       "layer": "core",
@@ -170,7 +176,7 @@
         ]
       },
       "basis": {
-        "rev": "8e9f3b2",
+        "rev": "a4af26e",
         "checkedAt": "2026-12-14"
       },
       "verification": "observed",
@@ -185,6 +191,8 @@
     {
       "id": "bootstrap-installer",
       "title": "부트스트랩 설치·진단기 & 생성봇",
+      "humanTitle": "원클릭 설치·건강검진 기사",
+      "controlMode": "owner_approval",
       "kind": "automation",
       "group": "fleet",
       "layer": "external",
@@ -223,7 +231,7 @@
         ]
       },
       "basis": {
-        "rev": "8e9f3b2",
+        "rev": "a4af26e",
         "checkedAt": "2026-12-14"
       },
       "verification": "observed",
@@ -238,6 +246,8 @@
     {
       "id": "soul-merge-hard-gate",
       "title": "브랜치 병합 · 런타임/SOUL 배포 소유자 승인 Hard Gate",
+      "humanTitle": "최종 반영·헌법 변경 승인 잠금",
+      "controlMode": "owner_approval",
       "kind": "constraint",
       "group": "fleet",
       "layer": "constraint",
@@ -274,7 +284,7 @@
         ]
       },
       "basis": {
-        "rev": "8e9f3b2",
+        "rev": "a4af26e",
         "checkedAt": "2026-12-14"
       },
       "verification": "observed",

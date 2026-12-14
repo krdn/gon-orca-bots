@@ -22,6 +22,7 @@ import { pathToFileURL } from "node:url";
 import {
   ATLAS_SCHEMA_VERSION,
   COMPILED_SCHEMA_ID,
+  CONTROL_MODES,
   CORE_NODE_KINDS,
   DECISION_STATUSES,
   DEFAULT_QUERY_MAX_BYTES,
@@ -52,6 +53,7 @@ import { escapeHtmlText, escapeJsonForHtmlScript, renderAtlasHtml } from "./proj
 export {
   ATLAS_SCHEMA_VERSION,
   COMPILED_SCHEMA_ID,
+  CONTROL_MODES,
   CORE_NODE_KINDS,
   DECISION_STATUSES,
   DEFAULT_QUERY_MAX_BYTES,

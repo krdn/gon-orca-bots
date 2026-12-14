@@ -4,6 +4,8 @@
     {
       "id": "bot-orca-optimizer",
       "title": "최적화 · 주간 위생 전담 봇 (orca-optimizer)",
+      "humanTitle": "주간 품질·효율 점검반장",
+      "controlMode": "auto",
       "kind": "bot-role",
       "group": "rsi",
       "layer": "entry",
@@ -41,7 +43,7 @@
         ]
       },
       "basis": {
-        "rev": "8e9f3b2",
+        "rev": "a4af26e",
         "checkedAt": "2026-12-14"
       },
       "verification": "observed",
@@ -71,6 +73,8 @@
     {
       "id": "rsi-sandbox-runner",
       "title": "무인 RSI 등반 러너 & Keep-or-Revert 엔진",
+      "humanTitle": "자동 개선 실험 진행자",
+      "controlMode": "auto",
       "kind": "capability",
       "group": "rsi",
       "layer": "core",
@@ -107,7 +111,7 @@
         ]
       },
       "basis": {
-        "rev": "8e9f3b2",
+        "rev": "a4af26e",
         "checkedAt": "2026-12-14"
       },
       "verification": "observed",
@@ -132,6 +136,8 @@
     {
       "id": "rsi-program-reflect",
       "title": "RSI 계약 파서 & 0-토큰 실패 반성 · 압축 게이트",
+      "humanTitle": "실패 복기·문서 다이어트 도우미",
+      "controlMode": "auto",
       "kind": "data-store",
       "group": "rsi",
       "layer": "data",
@@ -166,7 +172,7 @@
         ]
       },
       "basis": {
-        "rev": "8e9f3b2",
+        "rev": "a4af26e",
         "checkedAt": "2026-12-14"
       },
       "verification": "observed",
@@ -181,6 +187,8 @@
     {
       "id": "rsi-bwrap-isolation",
       "title": "bwrap 커널 샌드박스 & Git 변조 방어 가드",
+      "humanTitle": "격리된 커널 안전 실험실",
+      "controlMode": "safety_gate",
       "kind": "external",
       "group": "rsi",
       "layer": "external",
@@ -215,7 +223,7 @@
         ]
       },
       "basis": {
-        "rev": "8e9f3b2",
+        "rev": "a4af26e",
         "checkedAt": "2026-12-14"
       },
       "verification": "observed",
@@ -230,6 +238,8 @@
     {
       "id": "rsi-cas-holdout-gate",
       "title": "봉인 Holdout · 2단계 분리 평가 · 압축 예산 Hard Gate",
+      "humanTitle": "정답지 보호·치팅 차단 잠금",
+      "controlMode": "safety_gate",
       "kind": "constraint",
       "group": "rsi",
       "layer": "constraint",
@@ -264,7 +274,7 @@
         ]
       },
       "basis": {
-        "rev": "8e9f3b2",
+        "rev": "a4af26e",
         "checkedAt": "2026-12-14"
       },
       "verification": "observed",
