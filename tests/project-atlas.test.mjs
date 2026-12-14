@@ -17,11 +17,14 @@ import {
   compileAtlas,
   escapeJsonForHtmlScript,
   importV1Atlas,
+  matchesPathPattern,
   queryAtlas,
   renderAtlasHtml,
   runCli,
+  scanSecurityViolations,
   validateAtlas,
 } from "../src/project-atlas.mjs";
+import { canonicalizeValue } from "../src/project-atlas-core.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1051,5 +1054,377 @@ test("atlas-10. 임시 HOME install.mjs 배포 후 project-atlas 3모듈 해시 
     assert.equal(parsed.ok, true);
   } finally {
     await rm(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test("atlas-11. M1 회귀: 다중 전역 hardGate(6개) 환경에서 직접 시드 보장, slim 포함, 극단 예산 시 omittedHardGates 노출 및 break 차단을 검증한다", async () => {
+  const realAtlasDir = path.join(REPO_ROOT, ".project-atlas");
+
+  // 1) 실제 아틀라스: 직접 시드(--paths src/token-audit.mjs) + 전역 hardGate 6개 slim 동시 포함
+  const p1 = spawnSync(
+    process.execPath,
+    [ATLAS_CLI, "query", "--dir", realAtlasDir, "--paths", "src/token-audit.mjs", "--compact"],
+    { encoding: "utf8" }
+  );
+  assert.equal(p1.status, 0, p1.stderr);
+  assert.ok(
+    Buffer.byteLength(p1.stdout, "utf8") <= 2048,
+    `stdout 크기(${Buffer.byteLength(p1.stdout, "utf8")}B)가 2048B를 초과함`
+  );
+  const s1 = JSON.parse(p1.stdout);
+  assert.equal(
+    s1.nodes.some((n) => n.id === "token-hygiene-audit"),
+    true,
+    "직접 질의한 src/token-audit.mjs 대응 시드 노드가 반드시 반환되어야 함"
+  );
+  const s1HardGates = s1.nodes.filter((n) => n.hardGate).map((n) => n.id);
+  assert.equal(
+    s1HardGates.length + s1.omittedHardGates.length,
+    6,
+    "전역 hardGate 6개 전원이 nodes 또는 omittedHardGates에 누락 없이 집계되어야 함"
+  );
+  assert.deepEqual(s1.omittedHardGates, []);
+
+  // 2) 실제 아틀라스: 인자 없는 기본 query --compact
+  const p2 = spawnSync(
+    process.execPath,
+    [ATLAS_CLI, "query", "--dir", realAtlasDir, "--compact"],
+    { encoding: "utf8" }
+  );
+  assert.equal(p2.status, 0, p2.stderr);
+  assert.ok(Buffer.byteLength(p2.stdout, "utf8") <= 2048);
+  const s2 = JSON.parse(p2.stdout);
+  const s2HardGates = s2.nodes.filter((n) => n.hardGate).map((n) => n.id);
+  assert.equal(s2HardGates.length + s2.omittedHardGates.length, 6);
+  assert.deepEqual(s2.omittedHardGates, []);
+
+  // 3) 극단적 예산 압박(--max-bytes 900 --compact): 직접 시드 생존 + omittedHardGates 정확 명시 + break로 후속 비-HardGate 미추가
+  const tight = queryAtlas(realAtlasDir, {
+    paths: ["src/token-audit.mjs"],
+    maxBytes: 900,
+    compact: true,
+  });
+  assert.ok(Buffer.byteLength(`${JSON.stringify(tight)}\n`, "utf8") <= 900);
+  assert.equal(
+    tight.nodes.some((n) => n.id === "token-hygiene-audit"),
+    true,
+    "예산 압박 시에도 명시적 직접 시드가 무관한 전역 hardGate에 밀려 누락되면 안 됨"
+  );
+  assert.ok(tight.omittedHardGates.length > 0, "탈락한 hardGate ID가 omittedHardGates에 명시되어야 함");
+  assert.equal(
+    tight.nodes.filter((n) => n.hardGate).length + tight.omittedHardGates.length,
+    6
+  );
+  assert.deepEqual(
+    tight.omittedHardGates,
+    [...tight.omittedHardGates].sort(),
+    "omittedHardGates는 정렬되어 있어야 함"
+  );
+  assert.equal(tight.decisions.length, 0, "hardGate 탈락 이후 decisions 후보가 끼어들면 안 됨");
+  assert.equal(tight.roadmap.length, 0, "hardGate 탈락 이후 roadmap 후보가 끼어들면 안 됨");
+});
+
+test("atlas-12. m1 회귀: 객체 키·스키마 오류·INVALID_JSON에 주입된 시크릿 원문이 오류 출력 전체에 절대 반향되지 않는다", async () => {
+  const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "gon-atlas-m1-"));
+  try {
+    // 1) 객체 키 시크릿 마스킹
+    const keySecret = "ghp_KEYLEAKTEST999999";
+    const keyDir = path.join(tmpRoot, "key-secret");
+    await createBaseV2Fixture(keyDir);
+    const metaPath = path.join(keyDir, "meta.json");
+    const metaObj = JSON.parse(readFileSync(metaPath, "utf8"));
+    metaObj[keySecret] = "benign";
+    metaObj.milestones[0].easy[keySecret] = "benign";
+    await writeFile(metaPath, JSON.stringify(metaObj, null, 2), "utf8");
+
+    const keyRes = validateAtlas(keyDir);
+    assert.equal(keyRes.ok, false);
+    assert.equal(
+      JSON.stringify(keyRes).includes(keySecret),
+      false,
+      "객체 키 시크릿 원문이 validateAtlas 출력(jsonPath/message)에 노출됨"
+    );
+    assert.equal(
+      keyRes.errors.some((e) => e.jsonPath.includes("<redacted-key>")),
+      true
+    );
+
+    // 2) 스키마/참조 오류 필드 원문 무노출
+    const schemaSecret = "ghp_SCHEMALEAK888888";
+    const schemaDir = path.join(tmpRoot, "schema-secret");
+    await createBaseV2Fixture(schemaDir);
+    const coreNodesPath = path.join(schemaDir, "nodes/core.json");
+    const coreNodes = JSON.parse(readFileSync(coreNodesPath, "utf8"));
+    coreNodes.nodes[0].kind = schemaSecret;
+    coreNodes.nodes[0].group = schemaSecret;
+    coreNodes.nodes[0].introducedIn = schemaSecret;
+    await writeFile(coreNodesPath, JSON.stringify(coreNodes, null, 2), "utf8");
+
+    const schemaRes = validateAtlas(schemaDir);
+    assert.equal(schemaRes.ok, false);
+    assert.equal(
+      JSON.stringify(schemaRes).includes(schemaSecret),
+      false,
+      "스키마 오류 메시지에 미검증 토큰 원문이 노출됨"
+    );
+
+    // 3) INVALID_JSON 원문 스니펫 무노출
+    const jsonSecret = "ghp_JSONLEAK777777";
+    const jsonDir = path.join(tmpRoot, "invalid-json");
+    await createBaseV2Fixture(jsonDir);
+    await writeFile(path.join(jsonDir, "meta.json"), `{"a": ${jsonSecret}}`, "utf8");
+
+    const jsonRes = validateAtlas(jsonDir);
+    assert.equal(jsonRes.ok, false);
+    assert.equal(
+      jsonRes.errors.some((e) => e.rule === "INVALID_JSON"),
+      true
+    );
+    assert.equal(
+      JSON.stringify(jsonRes).includes(jsonSecret),
+      false,
+      "INVALID_JSON 예외 메시지에 원문 JSON 스니펫이 노출됨"
+    );
+  } finally {
+    await rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("atlas-13. m2 회귀: 확장된 P0 시크릿·URL 자격증명·비안전 스킴 우회(제어문자·전각) 패턴을 전수 차단한다", () => {
+  const cases = [
+    { sample: "xapp-1-A0123456-987654321", rule: "SECRET_TOKEN_DETECTED" },
+    { sample: "xoxs-1234567890-abcdef", rule: "SECRET_TOKEN_DETECTED" },
+    {
+      sample:
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+      rule: "SECRET_TOKEN_DETECTED",
+    },
+    { sample: "glpat-abcdefghij12345678", rule: "SECRET_TOKEN_DETECTED" },
+    { sample: "npm_1234567890abcdefghij12345", rule: "SECRET_TOKEN_DETECTED" },
+    { sample: "https://alice:s3cr3tpass@example.com/repo", rule: "SECRET_TOKEN_DETECTED" },
+    { sample: "https://example.com/callback#access_token=tok_secret_123", rule: "SECRET_TOKEN_DETECTED" },
+    { sample: "/root/.ssh/id_rsa", rule: "HOME_PATH_DETECTED" },
+    { sample: "file:/etc/passwd", rule: "UNSAFE_URI_SCHEME" },
+    { sample: "mailto:owner@example.com", rule: "UNSAFE_URI_SCHEME" },
+    { sample: "java\tscript:alert(1)", rule: "UNSAFE_URI_SCHEME" },
+    { sample: "java\nscript:alert(1)", rule: "UNSAFE_URI_SCHEME" },
+    { sample: "\uff4aavascript:alert(1)", rule: "UNSAFE_URI_SCHEME" },
+  ];
+
+  for (const { sample, rule } of cases) {
+    const violations = scanSecurityViolations({ text: sample }, "sample.json", "$");
+    assert.equal(
+      violations.some((v) => v.rule === rule),
+      true,
+      `패턴 미탐: expected=${rule}, actual=${JSON.stringify(violations)}`
+    );
+    assert.equal(
+      JSON.stringify(violations).includes(sample),
+      false,
+      "보안 위반 출력에 원문 샘플이 포함되면 안 됨"
+    );
+  }
+});
+
+test("atlas-14. m3 회귀: event add에 잘못된 decisionRefs·commit·date·slug 전달 시 파일을 생성하지 않고 기존 아틀라스 무결성을 유지한다", async () => {
+  const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "gon-atlas-m3-"));
+  try {
+    const dir = path.join(tmpRoot, "atlas");
+    await createBaseV2Fixture(dir);
+
+    const invalidCases = [
+      {
+        label: "dangling decisionRefs",
+        input: {
+          pr: 91,
+          slug: "bad-decision-ref",
+          affectedNodes: ["app-entry"],
+          decisionRefs: ["dec-does-not-exist"],
+          oneLine: "요약",
+          why: "이유",
+          date: "2026-12-14",
+        },
+        expectedFile: "events/2026-12/91-bad-decision-ref.json",
+      },
+      {
+        label: "invalid commit SHA",
+        input: {
+          pr: 92,
+          slug: "bad-commit-sha",
+          affectedNodes: ["app-entry"],
+          commitSha: "not-a-valid-sha!",
+          oneLine: "요약",
+          why: "이유",
+          date: "2026-12-14",
+        },
+        expectedFile: "events/2026-12/92-bad-commit-sha.json",
+      },
+      {
+        label: "malformed date",
+        input: {
+          pr: 93,
+          slug: "bad-date-format",
+          affectedNodes: ["app-entry"],
+          oneLine: "요약",
+          why: "이유",
+          date: "2026-12-zzzz",
+        },
+        expectedFile: "events/2026-12/93-bad-date-format.json",
+      },
+      {
+        label: "non-existent calendar date",
+        input: {
+          pr: 94,
+          slug: "bad-feb-30",
+          affectedNodes: ["app-entry"],
+          oneLine: "요약",
+          why: "이유",
+          date: "2026-02-30",
+        },
+        expectedFile: "events/2026-02/94-bad-feb-30.json",
+      },
+      {
+        label: "slug path traversal",
+        input: {
+          pr: 95,
+          slug: "../escape",
+          affectedNodes: ["app-entry"],
+          oneLine: "요약",
+          why: "이유",
+          date: "2026-12-14",
+        },
+        expectedFile: "events/2026-12/95-escape.json",
+      },
+    ];
+
+    for (const tc of invalidCases) {
+      assert.throws(() => addAtlasEvent(dir, tc.input), `거부되어야 함: ${tc.label}`);
+      assert.equal(
+        existsSync(path.join(dir, tc.expectedFile)),
+        false,
+        `검증 실패 시 파일이 생성되면 안 됨: ${tc.label}`
+      );
+    }
+
+    assert.equal(validateAtlas(dir).ok, true, "실패한 event add 이후에도 아틀라스가 유효해야 함");
+  } finally {
+    await rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("atlas-15. m4 회귀: 선형 글롭 매처가 ReDoS 패턴을 200ms 이내에 종료하고 정상 글롭을 정확히 판정한다", () => {
+  const start = performance.now();
+  const matched = matchesPathPattern("a".repeat(40), `${"*a".repeat(14)}*b`);
+  const elapsedMs = performance.now() - start;
+
+  assert.equal(matched, false);
+  assert.ok(elapsedMs < 200, `글롭 매처가 너무 느림: ${elapsedMs.toFixed(2)}ms`);
+
+  // 정상 글롭 회귀 확인
+  assert.equal(matchesPathPattern("src/index.mjs", "src/*.mjs"), true);
+  assert.equal(matchesPathPattern("src/sub/index.mjs", "src/*.mjs"), false);
+  assert.equal(matchesPathPattern("src/sub/deep/index.mjs", "src/**/*.mjs"), true);
+  assert.equal(matchesPathPattern("src/index.mjs", "src/**/*.mjs"), true);
+  assert.equal(matchesPathPattern("tests/a1.mjs", "{src,tests}/a?.mjs"), true);
+  assert.equal(matchesPathPattern("docs/a1.mjs", "{src,tests}/a?.mjs"), false);
+});
+
+test("atlas-16. m5·n1·n2·n3·n6 회귀: 위험 basis.rev, __proto__ 오염, import-v1 덮어쓰기·숫자 SHA 오인, 오타 플래그, 심볼릭 dist 출력을 모두 차단한다", async () => {
+  const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "gon-atlas-m5n-"));
+  try {
+    // 1) m5: 잘못된 basis.rev 거부 및 원문 무반향
+    for (const badRev of ["--output=/tmp/pwn", "HEAD..main", "HEAD@{0}"]) {
+      const dir = path.join(tmpRoot, `rev-${Buffer.from(badRev).toString("hex").slice(0, 8)}`);
+      await createBaseV2Fixture(dir, { basisRev: badRev });
+      const res = validateAtlas(dir);
+      assert.equal(res.ok, false, `위험 basis.rev가 거부되어야 함: ${badRev}`);
+      assert.equal(
+        res.errors.some((e) => e.rule === "SCHEMA_INVALID_BASIS_REV"),
+        true
+      );
+      assert.equal(
+        JSON.stringify(res).includes(badRev),
+        false,
+        "오류 메시지에 미검증 basis.rev 원문이 반향되면 안 됨"
+      );
+    }
+
+    // 2) n1: canonicalizeValue __proto__ 안전 처리
+    const parsedProto = JSON.parse('{"__proto__":{"polluted":true},"b":1,"a":2}');
+    const canonical = /** @type {Record<string, unknown>} */ (canonicalizeValue(parsedProto));
+    assert.equal(/** @type {any} */ ({}).polluted, undefined);
+    assert.deepEqual(Object.keys(canonical), ["__proto__", "a", "b"]);
+
+    // 3) n2: import-v1 덮어쓰기 보호 및 순수 숫자 SHA 오인 방지
+    const v1Path = path.join(tmpRoot, "v1-num.json");
+    const outDir = path.join(tmpRoot, "v1-out");
+    await writeFile(
+      v1Path,
+      JSON.stringify({
+        schema_version: 1,
+        project: {
+          id: "num-basis-demo",
+          title: "숫자 기준선 테스트",
+          description: "순수 숫자 문자열을 SHA로 오인하지 않음",
+          basis: "build 20261214 · 2026-12-14",
+        },
+        nodes: [{ id: "step-1", title: "1단계", short: "요약", summary: "상세", state: "완료" }],
+      }),
+      "utf8"
+    );
+    const firstImport = importV1Atlas(v1Path, outDir);
+    assert.equal(firstImport.ok, true);
+    const importedMeta = JSON.parse(readFileSync(path.join(outDir, "meta.json"), "utf8"));
+    assert.equal(importedMeta.basis.rev, "v1-import", "7자리 이상 순수 숫자를 Git SHA로 오인하면 안 됨");
+    assert.throws(
+      () => importV1Atlas(v1Path, outDir),
+      "비어 있지 않은 출력 디렉터리는 --force 없이 덮어쓰기를 거부해야 함"
+    );
+    assert.equal(importV1Atlas(v1Path, outDir, { force: true }).ok, true);
+
+    // 4) n3: 알 수 없는 플래그(--wirte) 및 --slug ../x CLI 거부
+    const validDir = path.join(tmpRoot, "cli-valid");
+    await createBaseV2Fixture(validDir);
+    const typoErrs = [];
+    const typoCode = runCli(["backfill", "--dir", validDir, "--wirte"], {
+      stderr: (l) => typoErrs.push(l),
+    });
+    assert.equal(typoCode, 1);
+    assert.equal(typoErrs.join("\n").includes("--wirte"), true);
+
+    const slugErrs = [];
+    const slugCode = runCli(
+      [
+        "event",
+        "add",
+        "--dir",
+        validDir,
+        "--pr",
+        "10",
+        "--slug",
+        "../x",
+        "--node",
+        "app-entry",
+        "--one-line",
+        "요약",
+        "--why",
+        "이유",
+      ],
+      { stderr: (l) => slugErrs.push(l) }
+    );
+    assert.equal(slugCode, 1);
+
+    // 5) n6: 심볼릭 링크 dist/ 출력 디렉터리 거부
+    const realOutside = path.join(tmpRoot, "outside-dist");
+    await mkdir(realOutside, { recursive: true });
+    symlinkSync(realOutside, path.join(validDir, "dist"));
+    const renderErrs = [];
+    const renderCode = runCli(["render", "--dir", validDir, "--compact"], {
+      stderr: (l) => renderErrs.push(l),
+    });
+    assert.equal(renderCode, 1, "심볼릭 링크 dist/로의 기본 render 출력은 거부되어야 함");
+    assert.equal(existsSync(path.join(realOutside, "index.html")), false);
+  } finally {
+    await rm(tmpRoot, { recursive: true, force: true });
   }
 });

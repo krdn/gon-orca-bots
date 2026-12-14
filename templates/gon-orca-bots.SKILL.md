@@ -9,75 +9,86 @@ description: krdn/gon-orca-bots v2.1.2 22종 모듈(스택 레지스트리, 트�
 
 ## 1. 핵심 원칙 · 단독 모델 · 3P 상한 · 안전 불변식
 
-- **경로·무의존성**: `~/orca/projects/gon-orca-bots`(`~/.local/opt/gon-orca-bots`, `decision-arbiter`), npm `0개`(Node `>=20`), 유휴 토큰 `0`.
-- **단독 모델·다이어트**: 일반 `gemini-4-neon-high`, 비금융 대형 `gemini-4-neon-xhigh`, 고위험(`kis_order_ledger`·`security_infra_db`·DB 마이그레이션·`build.rs`) 전용 `gemini-4-carbon-high`, 문서·위생 `gemini-4-hydrogen-medium`/`high`. 3회 무진전 보고, 500줄 초과 통읽기 금지, `/swarm`·`/teamwork` 대화형 전용.
-- **4대 규칙**:
+- **경로·무의존성**: `~/orca/projects/gon-orca-bots` (`~/.local/opt/gon-orca-bots`, `decision-arbiter`), 외부 npm `0개`(Node `>=20`), 유휴 토큰 `0`.
+- **단독 모델·다이어트·경계**: 본체·구현·감사 모두 단독 모델 유지(일반 `gemini-4-neon-high`, 비금융 대형설계 `gemini-4-neon-xhigh` [`--effort` 생략], 고위험·`kis_order_ledger`·`security_infra_db`·DB 마이그레이션·`build.rs` 전용 `gemini-4-carbon-high`, 문서·위생 `gemini-4-hydrogen-medium`/`high`). 3회 무진전 조기 보고, 500줄 초과 통읽기 금지, `/swarm`·`/teamwork` 대화형 전용.
+- **파이프라인 4대 규칙**:
   1. **Q4·KIS 경계**: `gon-stock03` 개발·리뷰는 `dev-*`, 정기 주식은 `ops`·`analyst`가 맡고 `/tmp/gon-stock03-kis.lock`·실거래·4303/4304·원장 Hard Gate를 강제한다.
-  2. **Fast-Path·`handoff`**: 단일 영역 `--worktree new-child --setup skip`, CI 유무별 검증(`SQLX_OFFLINE=true`), `--type handoff`/`reply --id` 보고.
-  3. **1R 감사·3단 사다리**: `Author-Agent` 반전. 1순위 3P `claude-sonnet-5-5-high`(Opus 금지) → 2순위 `codex` `gpt-6.2-sol`(`medium`, `gpt-6.3-astra` 금지) → 3순위 반전 `Gemini 4`(+Track A), `Blocker=0·Major=0` 즉시 `PASS`·R2 델타.
-  4. **시각 카드**: `ORCA_CHAT_SCRATCH_DIR` 설정 시 `orca-chat-visuals/SKILL.md` HTML 카드를 병행한다.
+  2. **Direct Fast-Path·기상 `handoff`**: 단일 영역 `--worktree new-child --setup skip` 직통 기동, 원격 CI 유무별 검증 이원화(`SQLX_OFFLINE=true`), `--type handoff`/`reply --id`로 보고한다.
+  3. **1R 감사·3단계 이종 사다리**: `Author-Agent` 가문 반전. 1순위 3P 상한 `claude-sonnet-5-5-high`(3P Opus 금지) → 2순위 `codex` `gpt-6.2-sol`(`effort: medium`, `gpt-6.3-astra` 금지) → 3순위 반전 `Gemini 4`(+Track A 가드), `Blocker=0·Major=0` 시 1R `PASS`·R2 증분 델타.
+  4. **시각 카드**: `ORCA_CHAT_SCRATCH_DIR` 설정 시 `orca-chat-visuals/SKILL.md` HTML 카드를 병행 제공한다.
 
 ## 2. 작업별 실행 명령 (22종 모듈 · `OPT=~/.local/opt/gon-orca-bots`)
 
 ### ① 스택 스캔·트리아지 (`project-registry.mjs` · `triage-router.mjs`)
-`Zero-Exec` 스캔, 단독 `Gemini 4`·3단 감사 및 `model-advisor` 오버레이(`--no-advisor`/`--advisor-home`/`--advisor-offline`).
+`Zero-Exec` 스캔과 단독 `Gemini 4`·3단 감사 및 `model-advisor` Fail-Safe 오버레이(`--no-advisor`/`--advisor-home`/`--advisor-offline`)를 배정한다.
 
 ```bash
-node "$OPT/project-registry.mjs" scan|resolve --repo ~/orca/projects/gon-orca-bots --compact
+node "$OPT/project-registry.mjs" scan --repo ~/orca/projects/gon-orca-bots --compact
+node "$OPT/project-registry.mjs" resolve --require-explicit --compact --state '{"repo":"krdn/orca-chat-tts"}'
 node "$OPT/triage-router.mjs" --require-explicit-project --compact --state '{"repo":"krdn/orca-chat-tts","event":"pr_opened","files":["bin/orca-tts"]}'
 ```
 
-### ② 범용·금융 스칼라 평가 (`universal-eval.mjs` · `eval-harness.mjs` · `gon-stock03-eval.mjs`)
-억제 주석(`@ts-ignore`, `eslint-disable`, `#[allow]`, `.skip`) 0건 및 Compose 루프백(`127.0.0.1`/`::1`)·볼륨(`./data`, `./volumes`) 15종 검증.
+### ② 범용 TS/Rust/Docker 스칼라 평가 (`universal-eval.mjs` · `eval-harness.mjs` · `gon-stock03-eval.mjs`)
+억제 주석(`@ts-ignore`, `eslint-disable`, `#[allow]`, `.skip`) 0건 Hard Gate와 Compose 루프백(`127.0.0.1`/`::1`)·DB 볼륨(`./data`, `./volumes`) 15종을 검증해 `0~100` 채점(`gon-stock03-eval.mjs`는 `briefing`/`replay` 전용).
 
 ```bash
-node "$OPT/universal-eval.mjs" compose-check --repo <경로> --compact
+node "$OPT/universal-eval.mjs" compose-check --repo <저장소경로> --compact
 node "$OPT/universal-eval.mjs" score --file <report.json> --taste-ledger ~/.orca/bots/decision-arbiter/memory/taste-ledger.jsonl --compact
 ```
 
 ### ③ 의사결정 게이트·Taste 원장 (`decision-gate.mjs` · `arbiter-eval.mjs` · `taste-ledger.mjs`)
-`canonicalRepoKey` 캐시 격리, 비금융 `FAST_TRACK_OWNER_APPROVAL_LOCKED` 단락, `global → <project>` Taste 병합(`locked`·`disabled`).
+`canonicalRepoKey` 원장 캐시 격리와 비금융·비보안 `FAST_TRACK_OWNER_APPROVAL_LOCKED` 단락, `global → <project>` Taste 병합(`locked`, `disabled`, `[0.1, 3.0]`)을 수행한다.
 
 ```bash
-node "$OPT/decision-gate.mjs" --ledger ~/.orca/bots/decision-arbiter/memory/decisions --compact --state '{"case_id":"p1","project":"krdn/gon-stock03","advisoryOnly":true,"prNumber":101,"headSha":"abc1234","question":"심사"}'
+node "$OPT/decision-gate.mjs" --ledger ~/.orca/bots/decision-arbiter/memory/decisions --compact --state '{"case_id":"prop-1","project":"krdn/gon-stock03","advisoryOnly":true,"prNumber":101,"headSha":"abc1234","question":"PR #101 심사"}'
 node ~/.local/opt/decision-arbiter/taste-ledger.mjs export-jev --ledger ~/.orca/bots/decision-arbiter/memory/taste-ledger.jsonl --project gon-stock03
 ```
 
 ### ④ 샌드박스 RSI 러너 (`rsi-runner.mjs` · `rsi-program.mjs` · `rsi-exec.mjs` · `rsi-guard.mjs` · `rsi-climber.mjs`)
-매뉴얼 `docs/RSI_GUIDE_AND_PLAYBOOK.md`, 예제 `examples/rsi/`. `bwrap`+3면 잠금, **2단계 `subject`+`scorer`(fd 3 `nonce`)**, 종료 `0`~`4`.
+매뉴얼 `docs/RSI_GUIDE_AND_PLAYBOOK.md`, 예제 `examples/rsi/`. `bwrap`+3면 잠금, **2단계 `subject`+`scorer`(fd 3 `nonce`)**, `requireDeterministicGain`, 종료 `0`~`4` 준수.
 
 ```bash
-node "$OPT/rsi-runner.mjs" lock|run|verify|recover|digest --worktree <링크워크트리> --program-ref HEAD:examples/rsi/program.example.md --holdout-dir <외부Holdout> --compact
+node "$OPT/rsi-runner.mjs" lock --worktree <링크워크트리> --program-ref HEAD:examples/rsi/program.example.md --compact
+node "$OPT/rsi-runner.mjs" run --worktree <링크워크트리> --program-ref HEAD:examples/rsi/program.example.md --holdout-dir <외부Holdout> --dry-run --compact
+node "$OPT/rsi-runner.mjs" verify|recover|digest --run-dir ~/.local/state/gon-orca-bots/rsi/<runId> --worktree <링크워크트리> --compact
 ```
 
-### ⑤ 실패 반성·압축 게이트 (`rsi-reflect.mjs`)
-Union-Find 군집화·격리 Holdout 대기열 및 `check-budget`(`SOUL.md` 차단, `SKILL.md` `12288B/250줄`·80% 1-in-1-out·5-gram 중복 `<= 0.5`).
+### ⑤ 실패 부검 반성·RRSI 압축 게이트 (`rsi-reflect.mjs`)
+Union-Find 군집화·격리 Holdout 대기열 생성 및 `check-budget`(`SOUL.md` 차단, `SKILL.md` `12288B/250줄`·80% 포화 1-in-1-out·5-gram 중복 `<= 0.5`) 검증.
 
 ```bash
 node "$OPT/rsi-reflect.mjs" summarize --as-of 2026-12-01T09:00:00+09:00 --project krdn/gon-orca-bots --decisions-dir ~/.orca/bots/decision-arbiter/memory/decisions --taste-ledger ~/.orca/bots/decision-arbiter/memory/taste-ledger.jsonl --rsi-dir ~/.local/state/gon-orca-bots/rsi --split-salt-file ~/.local/state/gon-orca-bots/sealed/split.salt --out-holdout-queue ~/.local/state/gon-orca-bots/reflect/holdout-candidates.jsonl --compact
+git show master:templates/gon-orca-bots.SKILL.md > /tmp/before-skill.md && node "$OPT/rsi-reflect.mjs" check-budget --path SKILL.md --before-file /tmp/before-skill.md --after-file templates/gon-orca-bots.SKILL.md --compact
 ```
 
-### ⑥ 정화·토큰·사전검사·동기화 (`context-hygiene.mjs` · `token-audit.mjs` · `automation-precheck.mjs` · `post-close-sync.mjs`)
-다중 세션 비용·구독 오류 집계 및 모순 스캔. `install:system`·`install:souls`는 승인 후 실행.
+### ⑥ 정화·토큰·사전검사·장후 동기화 (`context-hygiene.mjs` · `token-audit.mjs` · `automation-precheck.mjs` · `post-close-sync.mjs`)
+`token-audit.mjs`는 Antigravity·Claude CLI·Codex 집계와 전환·구독 오류를 보고한다. `install:system`·`install:souls`는 승인 후 수동 실행.
 
 ```bash
 node "$OPT/automation-precheck.mjs" pr-opened --repo krdn/gon-orca-bots --pr 18 --head-ref-oid abc1234 --compact
-node "$OPT/context-hygiene.mjs" scan --as-of "$(date -Iseconds)" --compact && node "$OPT/token-audit.mjs" --days 7 --compact
+node "$OPT/context-hygiene.mjs" scan --as-of "$(date -Iseconds)" --compact
+node "$OPT/token-audit.mjs" --days 7 --compact && npm --prefix ~/orca/projects/gon-orca-bots run doctor
 ```
 
-### ⑦ OAuth 모델 어드바이저 (`model-advisor.mjs`)
-OAuth·할당량·AA 무비밀(`0700`/`0600`) 추천(기본 `claude: disabled`, `codex: emergency_only`, `maxCodexModel: gpt-6.2-sol`).
+### ⑦ OAuth 모델·할당량·AA 어드바이저 (`model-advisor.mjs`)
+OAuth·할당량·AA 기준을 무비밀(`0700`/`0600`) 저장·추천(기본 `claude: disabled`, `codex: emergency_only`, `maxCodexModel: gpt-6.2-sol`, `allowCodexAstra: false`).
 
 ```bash
 node "$OPT/model-advisor.mjs" collect --write-summary --compact
 node "$OPT/model-advisor.mjs" recommend --task pr_review --risk high --author-agent "antigravity|gemini-4-carbon-high" --compact
-node "$OPT/model-advisor.mjs" status|policy|cooldown --compact
+node "$OPT/model-advisor.mjs" status --live --format md
+node "$OPT/model-advisor.mjs" policy --provider codex --mode enabled --compact
+node "$OPT/model-advisor.mjs" cooldown --provider claude --set --reason usage_limit --until "2026-12-12T20:00:00+09:00" --compact
 ```
 
 ### ⑧ 프로젝트 아틀라스 (`project-atlas.mjs` · `project-atlas-core.mjs` · `project-atlas-viewer.mjs`)
-분할 스키마 v2 검증, 4뷰 한국어 HTML 렌더링, 2KB Hard Gate 우선 `query`, 4규칙 드리프트 `audit`.
+분할 스키마 v2 검증(P0 보안 차단)·결정론 `compile`·4뷰 한국어 HTML `render`/`open`·2KB Hard Gate 우선 `query`·4규칙 드리프트 `audit`·`event add`/`backfill`/`import-v1`을 제공한다.
 
 ```bash
-node "$OPT/project-atlas.mjs" validate|audit|render --dir .project-atlas --compact
+node "$OPT/project-atlas.mjs" validate|compile|render|open --dir .project-atlas --compact
 node "$OPT/project-atlas.mjs" query --dir .project-atlas --paths src/triage-router.mjs --compact
+node "$OPT/project-atlas.mjs" audit --dir .project-atlas --repo . --compact
+node "$OPT/project-atlas.mjs" event add --dir .project-atlas --pr pending --slug <slug> --node <id> --one-line "<요약>" --why "<이유>" --compact
+node "$OPT/project-atlas.mjs" backfill --dir .project-atlas --repo . --write --compact
+node "$OPT/project-atlas.mjs" import-v1 --input <v1-project.json> --out-dir <출력경로> --compact
 ```

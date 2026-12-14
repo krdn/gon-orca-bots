@@ -15,10 +15,13 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
   readFileSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 export const ATLAS_SCHEMA_VERSION = 2;
@@ -67,8 +70,13 @@ const ID_RE = /^[a-z0-9-]{1,80}$/;
 const DOMAIN_KIND_RE = /^[a-z0-9][a-z0-9/-]{0,79}$/;
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,60}$/;
 const EVENT_MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
+const ISO_DATE_RE = /^(\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
 const EVENT_FILE_RE = /^(pending|[1-9]\d*)-([a-z0-9][a-z0-9-]{0,60})\.json$/;
-const COMMIT_SHA_RE = /^[0-9a-f]{7,40}$/i;
+const COMMIT_SHA_RE = /^[0-9a-f]{7,40}$/;
+const SAFE_GIT_REF_RE = /^(?!-)[A-Za-z0-9._/-]{1,128}$/;
+const SAFE_JSON_KEY_RE = /^[A-Za-z0-9_$-]{1,64}$/;
+const MAX_GLOB_PATTERN_LENGTH = 512;
+const MAX_BRACE_EXPANSIONS = 64;
 
 /**
  * 로케일 독립적 ASCII 코드포인트 사전순 비교기.
@@ -94,20 +102,105 @@ export function canonicalizeValue(value) {
     const out = {};
     const keys = Object.keys(/** @type {Record<string, unknown>} */ (value)).sort(compareAscii);
     for (const k of keys) {
-      out[k] = canonicalizeValue(/** @type {Record<string, unknown>} */ (value)[k]);
+      const nextVal = canonicalizeValue(/** @type {Record<string, unknown>} */ (value)[k]);
+      if (k === "__proto__") {
+        Object.defineProperty(out, k, {
+          value: nextVal,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      } else {
+        out[k] = nextVal;
+      }
     }
     return out;
   }
   return value;
 }
 
-/** @type {ReadonlyArray<{ rule: string, pattern: RegExp, description: string }>} */
+/**
+ * `YYYY-MM-DD` 형식의 실존 달력 날짜인지 엄격 검증한다.
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+function isValidIsoDate(value) {
+  if (typeof value !== "string") return false;
+  const m = value.match(ISO_DATE_RE);
+  if (!m) return false;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  return (
+    dt.getUTCFullYear() === year &&
+    dt.getUTCMonth() === month - 1 &&
+    dt.getUTCDate() === day
+  );
+}
+
+/**
+ * `basis.rev`가 안전한 Git SHA 또는 허용된 Git ref 형식인지 검증한다.
+ * (`-` 시작 옵션 주입, `..`, `@{`, 제어문자, `//`, 끝 `.lock` 거부)
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+function isValidBasisRev(value) {
+  if (typeof value !== "string") return false;
+  if (COMMIT_SHA_RE.test(value)) return true;
+  if (!SAFE_GIT_REF_RE.test(value)) return false;
+  if (
+    value.includes("..") ||
+    value.includes("@{") ||
+    value.includes("//") ||
+    value.startsWith("/") ||
+    value.endsWith("/") ||
+    value.endsWith(".") ||
+    value.endsWith(".lock")
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * 미검증 사용자 입력 원문이 오류 메시지에 반향되지 않도록 타입·길이 요약만 반환한다.
+ * @param {unknown} val
+ * @returns {string}
+ */
+function describeSafeValue(val) {
+  if (val === null) return "null";
+  if (val === undefined) return "undefined";
+  if (typeof val === "string") return `string(len=${val.length})`;
+  if (Array.isArray(val)) return `array(len=${val.length})`;
+  return typeof val;
+}
+
+/**
+ * `JSON.parse` 예외에서 Node가 붙이는 원문 스니펫을 제거하고 위치 정보만 안전하게 포맷한다.
+ * @param {unknown} err
+ * @returns {string}
+ */
+function formatSafeJsonParseError(err) {
+  const msg = err instanceof Error ? err.message : "";
+  const lineCol = msg.match(/line\s+(\d+)\s+column\s+(\d+)/i);
+  const pos = msg.match(/position\s+(\d+)/i);
+  if (lineCol && pos) {
+    return `유효하지 않은 JSON 구문입니다 (position ${pos[1]}, line ${lineCol[1]}, column ${lineCol[2]}).`;
+  }
+  if (pos) {
+    return `유효하지 않은 JSON 구문입니다 (position ${pos[1]}).`;
+  }
+  return "유효하지 않은 JSON 구문입니다.";
+}
+
+/** @type {ReadonlyArray<{ rule: string, pattern: RegExp, description: string, normalizeForScheme?: boolean }>} */
 const SECURITY_RULES = Object.freeze([
   {
     rule: "SECRET_TOKEN_DETECTED",
     pattern:
-      /(?:ghp_|gho_|github_pat_|xoxb-|xoxp-)|\bsk-[A-Za-z0-9_-]{3,}|AIza[0-9A-Za-z_-]*|\bBearer\s+\S+|PRIVATE\s+KEY|\bAKIA[0-9A-Z]{16}\b/i,
-    description: "시크릿·토큰 또는 개인키 패턴이 감지되었습니다.",
+      /(?:ghp_|gho_|github_pat_|xox[a-z]-|xapp-)|\bglpat-[A-Za-z0-9_-]{10,}|\bnpm_[A-Za-z0-9]{20,}|\bsk-[A-Za-z0-9_-]{3,}|AIza[0-9A-Za-z_-]*|\bBearer\s+\S+|PRIVATE\s+KEY|\bAKIA[0-9A-Z]{16}\b|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|:\/\/[^/\s:@]+:[^@\s]+@|#[^#\s]*(?:access_token|id_token|token|secret|api_key)=/i,
+    description: "시크릿·토큰, 자격증명 URL 또는 개인키 패턴이 감지되었습니다.",
   },
   {
     rule: "ACCOUNT_NUMBER_DETECTED",
@@ -116,8 +209,8 @@ const SECURITY_RULES = Object.freeze([
   },
   {
     rule: "HOME_PATH_DETECTED",
-    pattern: /\/(?:home|Users)\/[^/\s]+|[A-Za-z]:[\\/]+Users[\\/]+/i,
-    description: "개인 식별 절대 홈 디렉터리 경로가 감지되었습니다.",
+    pattern: /\/(?:home|Users)\/[^/\s]+|\/root\/|[A-Za-z]:[\\/]+Users[\\/]+/i,
+    description: "개인 식별 절대 홈·루트 디렉터리 경로가 감지되었습니다.",
   },
   {
     rule: "URL_QUERY_FORBIDDEN",
@@ -127,8 +220,9 @@ const SECURITY_RULES = Object.freeze([
   {
     rule: "UNSAFE_URI_SCHEME",
     pattern:
-      /\b(?:javascript|vbscript)\s*:|\bdata:\S|^\s*data:\s*$|\b(?!https?:\/\/)[a-z][a-z0-9+.-]{1,15}:\/\/\S+/i,
-    description: "http/https 외 비안전 URI 스킴(javascript:, data:, file:// 등)이 감지되었습니다.",
+      /\b(?:javascript|vbscript)\s*:|\bdata:\S|^\s*data:\s*$|\bfile:\s*\/|\bmailto:|\b(?!https?:\/\/)[a-z][a-z0-9+.-]{1,15}:\/\/\S+/i,
+    description: "http/https 외 비안전 URI 스킴(javascript:, data:, file:/, mailto: 등)이 감지되었습니다.",
+    normalizeForScheme: true,
   },
   {
     rule: "INTERNAL_AUTOMATION_ID_DETECTED",
@@ -144,6 +238,15 @@ const SECURITY_RULES = Object.freeze([
 ]);
 
 /**
+ * 스킴 우회(제어문자 분리·전각 문자) 차단을 위해 NFKC 정규화 및 제어문자 제거를 적용한다.
+ * @param {string} text
+ * @returns {string}
+ */
+function normalizeTextForSchemeScan(text) {
+  return text.normalize("NFKC").replace(/[\x00-\x1f\x7f]+/g, "");
+}
+
+/**
  * 단일 문자열에 대해 P0 공개 저장소 보안 위반 여부를 검사한다.
  * 원문 시크릿이 로그나 에러 출력에 노출되지 않도록 원문은 절대 메시지에 포함하지 않는다.
  *
@@ -155,8 +258,16 @@ const SECURITY_RULES = Object.freeze([
 function checkStringSecurity(text, file, jsonPath) {
   /** @type {Array<{ file: string, jsonPath: string, rule: string, message: string }>} */
   const found = [];
+  let schemeNormalized = null;
   for (const spec of SECURITY_RULES) {
-    if (spec.pattern.test(text)) {
+    let matched = spec.pattern.test(text);
+    if (!matched && spec.normalizeForScheme) {
+      if (schemeNormalized === null) {
+        schemeNormalized = normalizeTextForSchemeScan(text);
+      }
+      matched = spec.pattern.test(schemeNormalized);
+    }
+    if (matched) {
       found.push({
         file,
         jsonPath,
@@ -166,6 +277,17 @@ function checkStringSecurity(text, file, jsonPath) {
     }
   }
   return found;
+}
+
+/**
+ * `jsonPath`에 안전하게 표기할 수 있는 객체 키인지 검증하고, 비안전·시크릿 의심 키는 `<redacted-key>`로 마스킹한다.
+ * @param {string} key
+ * @returns {string}
+ */
+function formatSafeJsonKey(key) {
+  if (!SAFE_JSON_KEY_RE.test(key)) return "<redacted-key>";
+  if (checkStringSecurity(key, "", "").length > 0) return "<redacted-key>";
+  return key;
 }
 
 /**
@@ -191,8 +313,9 @@ export function scanSecurityViolations(value, file, jsonPath = "$") {
   }
   if (value && typeof value === "object") {
     for (const [k, v] of Object.entries(/** @type {Record<string, unknown>} */ (value))) {
-      violations.push(...checkStringSecurity(k, file, `${jsonPath}<key:${k}>`));
-      violations.push(...scanSecurityViolations(v, file, `${jsonPath}.${k}`));
+      const safeKey = formatSafeJsonKey(k);
+      violations.push(...checkStringSecurity(k, file, `${jsonPath}<key:${safeKey}>`));
+      violations.push(...scanSecurityViolations(v, file, `${jsonPath}.${safeKey}`));
     }
   }
   return violations;
@@ -229,58 +352,155 @@ function hasGlobMeta(pattern) {
 }
 
 /**
- * 단일 글롭 패턴(중괄호 확장 완료 후)을 안전한 정규식으로 변환한다.
+ * 단일 글롭 패턴(중괄호 확장 완료 후)을 선형·비백트래킹 NFA 시뮬레이션으로 매칭한다 (ReDoS 원천 차단).
+ * 지원 문법: 이중 별표 디렉터리 세그먼트, 이중 별표(임의 문자열), 단일 별표(`/` 제외 0+자), 물음표(`/` 제외 1자).
+ *
+ * @param {string} file
  * @param {string} pattern
- * @returns {RegExp}
+ * @returns {boolean}
  */
-function singleGlobToRegExp(pattern) {
-  let regexStr = "^";
+function matchSingleGlobLinear(file, pattern) {
+  if (pattern.length > MAX_GLOB_PATTERN_LENGTH) return false;
+
+  /** @type {Array<{ kind: "globstar_dir" | "globstar" | "star" | "qmark" | "lit", ch?: string }>} */
+  const tokens = [];
   let i = 0;
   while (i < pattern.length) {
     const ch = pattern[i];
     if (ch === "*") {
       if (pattern[i + 1] === "*") {
         if (pattern[i + 2] === "/") {
-          regexStr += "(?:.+/)?";
+          if (tokens.length === 0 || tokens[tokens.length - 1].kind !== "globstar_dir") {
+            tokens.push({ kind: "globstar_dir" });
+          }
           i += 3;
           continue;
         }
-        regexStr += ".*";
+        if (tokens.length === 0 || tokens[tokens.length - 1].kind !== "globstar") {
+          tokens.push({ kind: "globstar" });
+        }
         i += 2;
         continue;
       }
-      regexStr += "[^/]*";
+      if (tokens.length === 0 || tokens[tokens.length - 1].kind !== "star") {
+        tokens.push({ kind: "star" });
+      }
       i += 1;
       continue;
     }
     if (ch === "?") {
-      regexStr += "[^/]";
+      tokens.push({ kind: "qmark" });
       i += 1;
       continue;
     }
-    if ("+^$().|[]\\{}".includes(ch)) {
-      regexStr += `\\${ch}`;
-    } else {
-      regexStr += ch;
-    }
+    tokens.push({ kind: "lit", ch });
     i += 1;
   }
-  regexStr += "$";
-  return new RegExp(regexStr);
+
+  const m = tokens.length;
+  const totalStates = 2 * m + 1;
+  let curr = new Uint8Array(totalStates);
+  let next = new Uint8Array(totalStates);
+
+  /** @param {Uint8Array} states */
+  const expandEpsilon = (states) => {
+    for (let j = 0; j < m; j += 1) {
+      if (!states[j]) continue;
+      const tk = tokens[j].kind;
+      if (tk === "star" || tk === "globstar" || tk === "globstar_dir") {
+        states[j + 1] = 1;
+      }
+    }
+  };
+
+  curr[0] = 1;
+  expandEpsilon(curr);
+
+  for (let ci = 0; ci < file.length; ci += 1) {
+    const ch = file[ci];
+    next.fill(0);
+    let anyActive = false;
+
+    for (let j = 0; j < m; j += 1) {
+      const tk = tokens[j];
+      if (curr[j]) {
+        if (tk.kind === "lit") {
+          if (ch === tk.ch) {
+            next[j + 1] = 1;
+            anyActive = true;
+          }
+        } else if (tk.kind === "qmark") {
+          if (ch !== "/") {
+            next[j + 1] = 1;
+            anyActive = true;
+          }
+        } else if (tk.kind === "star") {
+          if (ch !== "/") {
+            next[j] = 1;
+            anyActive = true;
+          }
+        } else if (tk.kind === "globstar") {
+          next[j] = 1;
+          anyActive = true;
+        } else if (tk.kind === "globstar_dir") {
+          next[m + 1 + j] = 1;
+          anyActive = true;
+        }
+      }
+
+      if (tk.kind === "globstar_dir" && curr[m + 1 + j]) {
+        next[m + 1 + j] = 1;
+        anyActive = true;
+        if (ch === "/") {
+          next[j + 1] = 1;
+        }
+      }
+    }
+
+    if (!anyActive) return false;
+    expandEpsilon(next);
+    const tmp = curr;
+    curr = next;
+    next = tmp;
+  }
+
+  return curr[m] === 1;
 }
 
 /**
- * `{a,b}` 단일 레벨 중괄호 패턴을 개별 글롭 배열로 확장한다.
+ * `{a,b}` 단일 레벨 중괄호 패턴을 상한(`MAX_BRACE_EXPANSIONS`) 내에서 개별 글롭 배열로 확장한다.
  * @param {string} pattern
+ * @param {number} [budget]
  * @returns {string[]}
  */
-function expandBraces(pattern) {
-  const m = pattern.match(/^(.*?)\{([^{}]+)\}(.*)$/);
-  if (!m) return [pattern];
-  const [, prefix, body, suffix] = m;
-  const parts = body.split(",").map((s) => s.trim()).filter(Boolean);
+function expandBraces(pattern, budget = MAX_BRACE_EXPANSIONS) {
+  if (pattern.length > MAX_GLOB_PATTERN_LENGTH || budget <= 0) return [];
+  const openIdx = pattern.indexOf("{");
+  if (openIdx === -1) return [pattern];
+  const closeIdx = pattern.indexOf("}", openIdx + 1);
+  if (closeIdx === -1) return [pattern];
+  const body = pattern.slice(openIdx + 1, closeIdx);
+  if (body.includes("{")) return [pattern];
+
+  const prefix = pattern.slice(0, openIdx);
+  const suffix = pattern.slice(closeIdx + 1);
+  const parts = body
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
   if (parts.length === 0) return [pattern];
-  return parts.flatMap((part) => expandBraces(`${prefix}${part}${suffix}`));
+
+  /** @type {string[]} */
+  const out = [];
+  for (const part of parts) {
+    if (out.length >= budget) break;
+    const expanded = expandBraces(`${prefix}${part}${suffix}`, budget - out.length);
+    for (const item of expanded) {
+      if (out.length >= budget) break;
+      out.push(item);
+    }
+  }
+  return out;
 }
 
 /**
@@ -302,7 +522,7 @@ export function matchesPathPattern(relFilePath, rawPattern) {
       if (file === expanded || file.startsWith(`${expanded}/`)) {
         return true;
       }
-    } else if (singleGlobToRegExp(expanded).test(file)) {
+    } else if (matchSingleGlobLinear(file, expanded)) {
       return true;
     }
   }
@@ -368,11 +588,12 @@ function validateEasyBlock(easy, file, jsonPath, errors, opts = {}) {
   const allowedKeys = new Set(["oneLine", "why", "impact"]);
   for (const k of Object.keys(obj)) {
     if (!allowedKeys.has(k)) {
+      const safeKey = formatSafeJsonKey(k);
       errors.push({
         file,
-        jsonPath: `${jsonPath}.${k}`,
+        jsonPath: `${jsonPath}.${safeKey}`,
         rule: "SCHEMA_UNKNOWN_KEY",
-        message: `${file} (${jsonPath}.${k}): easy 블록에 허용되지 않는 키입니다.`,
+        message: `${file} (${jsonPath}.${safeKey}): easy 블록에 허용되지 않는 키입니다.`,
       });
     }
   }
@@ -503,6 +724,13 @@ function validateBasisBlock(basis, file, jsonPath, errors) {
       rule: "SCHEMA_REQUIRED_FIELD",
       message: `${file} (${jsonPath}.rev): 기준 커밋/리비전 문자열이 필요합니다.`,
     });
+  } else if (!isValidBasisRev(rec.rev)) {
+    errors.push({
+      file,
+      jsonPath: `${jsonPath}.rev`,
+      rule: "SCHEMA_INVALID_BASIS_REV",
+      message: `${file} (${jsonPath}.rev): 안전하지 않거나 유효하지 않은 기준 리비전 형식입니다(${describeSafeValue(rec.rev)}).`,
+    });
   }
   if (typeof rec.checkedAt !== "string" || !rec.checkedAt.trim()) {
     errors.push({
@@ -564,7 +792,7 @@ function readSafeJsonFile(absPath, relLabel, errors) {
       file: relLabel,
       jsonPath: "$",
       rule: "INVALID_JSON",
-      message: `JSON 파싱 오류(${relLabel}): ${err instanceof Error ? err.message : String(err)}`,
+      message: `JSON 파싱 오류(${relLabel}): ${formatSafeJsonParseError(err)}`,
     });
     return null;
   }
@@ -617,7 +845,7 @@ export function loadAndValidateAtlas(atlasDir) {
         file: "meta.json",
         jsonPath: "$.schema_version",
         rule: "UNSUPPORTED_SCHEMA_VERSION",
-        message: `meta.json schema_version은 ${ATLAS_SCHEMA_VERSION}여야 합니다(현재=${String(meta.schema_version)}).`,
+        message: `meta.json schema_version은 ${ATLAS_SCHEMA_VERSION}여야 합니다(현재=${describeSafeValue(meta.schema_version)}).`,
       });
     }
 
@@ -665,7 +893,7 @@ export function loadAndValidateAtlas(atlasDir) {
             file: "meta.json",
             jsonPath: `$.domainKinds[${i}]`,
             rule: "SCHEMA_INVALID_DOMAIN_KIND",
-            message: `유효하지 않은 domainKind 형식입니다: ${String(dk)}`,
+            message: `유효하지 않은 domainKind 형식입니다(${describeSafeValue(dk)}).`,
           });
         } else {
           allowedNodeKinds.add(dk);
@@ -732,6 +960,13 @@ export function loadAndValidateAtlas(atlasDir) {
             jsonPath: `${mp}.date`,
             rule: "SCHEMA_REQUIRED_FIELD",
             message: `meta.json (${mp}.date): 날짜 문자열이 필요합니다.`,
+          });
+        } else if (!isValidIsoDate(ms.date)) {
+          errors.push({
+            file: "meta.json",
+            jsonPath: `${mp}.date`,
+            rule: "SCHEMA_INVALID_DATE",
+            message: `meta.json (${mp}.date): 유효한 YYYY-MM-DD 날짜 형식이어야 합니다(${describeSafeValue(ms.date)}).`,
           });
         }
         validateEasyBlock(ms.easy, "meta.json", `${mp}.easy`, errors);
@@ -841,7 +1076,7 @@ export function loadAndValidateAtlas(atlasDir) {
             file: relLabel,
             jsonPath: "$.group",
             rule: "GROUP_NAME_MISMATCH",
-            message: `${relLabel}: 파일명 그룹('${groupStem}')과 group 필드('${String(gObj.group)}')가 일치하지 않습니다.`,
+            message: `${relLabel}: 파일명 그룹과 group 필드(${describeSafeValue(gObj.group)})가 일치하지 않습니다.`,
           });
         }
         if (!Array.isArray(gObj.nodes)) {
@@ -910,7 +1145,7 @@ export function loadAndValidateAtlas(atlasDir) {
             file: relLabel,
             jsonPath: `${np}.kind`,
             rule: "SCHEMA_INVALID_KIND",
-            message: `${relLabel} (${np}.kind): 허용되지 않은 kind('${String(node.kind)}')입니다. 코어 kind 또는 meta.domainKinds에 등록해야 합니다.`,
+            message: `${relLabel} (${np}.kind): 허용되지 않은 kind(${describeSafeValue(node.kind)})입니다. 코어 kind 또는 meta.domainKinds에 등록해야 합니다.`,
           });
         }
 
@@ -919,7 +1154,7 @@ export function loadAndValidateAtlas(atlasDir) {
             file: relLabel,
             jsonPath: `${np}.group`,
             rule: "GROUP_NAME_MISMATCH",
-            message: `${relLabel} (${np}.group): 노드의 group('${String(node.group)}')은 파일 그룹명('${groupStem}')과 같아야 합니다.`,
+            message: `${relLabel} (${np}.group): 노드의 group(${describeSafeValue(node.group)})은 파일 그룹명과 같아야 합니다.`,
           });
         }
 
@@ -985,7 +1220,7 @@ export function loadAndValidateAtlas(atlasDir) {
             file: relLabel,
             jsonPath: `${np}.introducedIn`,
             rule: "INVALID_MILESTONE_REF",
-            message: `${relLabel} (${np}.introducedIn): 존재하지 않는 milestoneId('${String(node.introducedIn)}')입니다.`,
+            message: `${relLabel} (${np}.introducedIn): 존재하지 않는 milestoneId(${describeSafeValue(node.introducedIn)})입니다.`,
           });
         }
 
@@ -1166,7 +1401,7 @@ export function loadAndValidateAtlas(atlasDir) {
             file: relLabel,
             jsonPath: "$.id",
             rule: "DECISION_ID_MISMATCH",
-            message: `${relLabel}: id('${String(dec.id)}')는 파일명('${stem}')과 일치하는 [a-z0-9-]{1,80} 형식이어야 합니다.`,
+            message: `${relLabel}: id(${describeSafeValue(dec.id)})는 파일명과 일치하는 [a-z0-9-]{1,80} 형식이어야 합니다.`,
           });
         } else if (decisionIds.has(dec.id)) {
           errors.push({
@@ -1194,13 +1429,20 @@ export function loadAndValidateAtlas(atlasDir) {
             rule: "SCHEMA_REQUIRED_FIELD",
             message: `${relLabel}: date 문자열이 필요합니다.`,
           });
+        } else if (!isValidIsoDate(dec.date)) {
+          errors.push({
+            file: relLabel,
+            jsonPath: "$.date",
+            rule: "SCHEMA_INVALID_DATE",
+            message: `${relLabel}: date는 유효한 YYYY-MM-DD 형식이어야 합니다(${describeSafeValue(dec.date)}).`,
+          });
         }
         if (typeof dec.milestoneId !== "string" || !milestoneIds.has(dec.milestoneId)) {
           errors.push({
             file: relLabel,
             jsonPath: "$.milestoneId",
             rule: "INVALID_MILESTONE_REF",
-            message: `${relLabel}: 유효하지 않은 milestoneId('${String(dec.milestoneId)}')입니다.`,
+            message: `${relLabel}: 유효하지 않은 milestoneId(${describeSafeValue(dec.milestoneId)})입니다.`,
           });
         }
         if (typeof dec.status !== "string" || !validDecStatuses.has(dec.status)) {
@@ -1236,7 +1478,7 @@ export function loadAndValidateAtlas(atlasDir) {
                 file: relLabel,
                 jsonPath: `$.affectedNodes[${ni}]`,
                 rule: "DANGLING_NODE_REF",
-                message: `${relLabel}: 존재하지 않는 노드('${String(dec.affectedNodes[ni])}')를 참조합니다.`,
+                message: `${relLabel}: 존재하지 않는 노드(${describeSafeValue(dec.affectedNodes[ni])})를 참조합니다.`,
               });
             }
           }
@@ -1410,13 +1652,20 @@ export function loadAndValidateAtlas(atlasDir) {
               rule: "SCHEMA_REQUIRED_FIELD",
               message: `${relLabel}: date 문자열이 필요합니다.`,
             });
+          } else if (!isValidIsoDate(ev.date)) {
+            errors.push({
+              file: relLabel,
+              jsonPath: "$.date",
+              rule: "SCHEMA_INVALID_DATE",
+              message: `${relLabel}: date는 유효한 YYYY-MM-DD 형식이어야 합니다(${describeSafeValue(ev.date)}).`,
+            });
           }
           if (typeof ev.milestoneId !== "string" || !milestoneIds.has(ev.milestoneId)) {
             errors.push({
               file: relLabel,
               jsonPath: "$.milestoneId",
               rule: "INVALID_MILESTONE_REF",
-              message: `${relLabel}: 존재하지 않는 milestoneId('${String(ev.milestoneId)}')입니다.`,
+              message: `${relLabel}: 존재하지 않는 milestoneId(${describeSafeValue(ev.milestoneId)})입니다.`,
             });
           }
           if (typeof ev.type !== "string" || !ev.type.trim()) {
@@ -1450,7 +1699,7 @@ export function loadAndValidateAtlas(atlasDir) {
                   file: relLabel,
                   jsonPath: `$.affectedNodes[${ni}]`,
                   rule: "DANGLING_NODE_REF",
-                  message: `${relLabel}: 존재하지 않는 노드('${String(ev.affectedNodes[ni])}')를 참조합니다.`,
+                  message: `${relLabel}: 존재하지 않는 노드(${describeSafeValue(ev.affectedNodes[ni])})를 참조합니다.`,
                 });
               }
             }
@@ -1470,7 +1719,7 @@ export function loadAndValidateAtlas(atlasDir) {
                   file: relLabel,
                   jsonPath: `$.decisionRefs[${di}]`,
                   rule: "DANGLING_DECISION_REF",
-                  message: `${relLabel}: 존재하지 않는 의사결정('${String(ev.decisionRefs[di])}')을 참조합니다.`,
+                  message: `${relLabel}: 존재하지 않는 의사결정(${describeSafeValue(ev.decisionRefs[di])})을 참조합니다.`,
                 });
               }
             }
@@ -1595,7 +1844,7 @@ export function loadAndValidateAtlas(atlasDir) {
                 file: "roadmap.json",
                 jsonPath: `${rp}.affectedNodes[${ni}]`,
                 rule: "DANGLING_NODE_REF",
-                message: `roadmap.json (${rp}.affectedNodes[${ni}]): 존재하지 않는 노드('${String(item.affectedNodes[ni])}')입니다.`,
+                message: `roadmap.json (${rp}.affectedNodes[${ni}]): 존재하지 않는 노드(${describeSafeValue(item.affectedNodes[ni])})입니다.`,
               });
             }
           }
@@ -1867,9 +2116,10 @@ export function queryAtlas(atlasDir, options = {}) {
 
   // 연결된 hardGate: true 제약 노드 산출:
   // 1차: 시드 자체 또는 1-hop 직접 연결된 hardGate 노드
-  // 2차(1차가 없을 때만): 1-hop 이웃에 걸린 2-hop hardGate 노드 -> 그래도 없으면 전역 hardGate 노드
+  // 2차(1차가 없을 때만): 1-hop 이웃에 걸린 2-hop hardGate 노드 -> 그래도 없으면 전역 hardGate 노드(폴백)
   /** @type {Set<string>} */
   const connectedHardGateIds = new Set();
+  let isGlobalHardGateFallback = false;
   for (const sid of seedIds) {
     const sn = nodeById.get(sid);
     if (sn?.hardGate) connectedHardGateIds.add(sid);
@@ -1891,6 +2141,9 @@ export function queryAtlas(atlasDir, options = {}) {
   if (seedIds.size > 0 && connectedHardGateIds.size === 0) {
     for (const n of compiled.nodes) {
       if (n.hardGate) connectedHardGateIds.add(n.id);
+    }
+    if (connectedHardGateIds.size > 0) {
+      isGlobalHardGateFallback = true;
     }
   }
 
@@ -1941,26 +2194,50 @@ export function queryAtlas(atlasDir, options = {}) {
     .map((id) => nodeById.get(id))
     .filter(Boolean);
 
-  const projectNodeSlice = (n, role, slim = false) =>
-    slim
-      ? {
-          id: n.id,
-          title: n.title,
-          hardGate: n.hardGate,
-          role,
-          oneLine: n.easy.oneLine,
-        }
-      : {
-          id: n.id,
-          title: n.title,
-          kind: n.kind,
-          layer: n.layer,
-          hardGate: n.hardGate,
-          status: n.status,
-          role,
-          paths: n.paths.slice(0, 4),
-          oneLine: n.easy.oneLine,
-        };
+  /**
+   * @param {any} n
+   * @param {string} role
+   * @param {"full" | "slim" | "compact_gate" | "compact_direct"} [mode]
+   */
+  const projectNodeSlice = (n, role, mode = "full") => {
+    if (mode === "compact_gate") {
+      return {
+        id: n.id,
+        title: clampUtf8Bytes(n.title, 72),
+        hardGate: true,
+        oneLine: clampUtf8Bytes(n.easy.oneLine, 96),
+      };
+    }
+    if (mode === "compact_direct") {
+      return {
+        id: n.id,
+        title: clampUtf8Bytes(n.title, 72),
+        hardGate: n.hardGate,
+        role,
+        oneLine: clampUtf8Bytes(n.easy.oneLine, 96),
+      };
+    }
+    if (mode === "slim") {
+      return {
+        id: n.id,
+        title: n.title,
+        hardGate: n.hardGate,
+        role,
+        oneLine: n.easy.oneLine,
+      };
+    }
+    return {
+      id: n.id,
+      title: n.title,
+      kind: n.kind,
+      layer: n.layer,
+      hardGate: n.hardGate,
+      status: n.status,
+      role,
+      paths: n.paths.slice(0, 4),
+      oneLine: n.easy.oneLine,
+    };
+  };
 
   const projectDecisionSlice = (d) => ({
     id: d.id,
@@ -1979,32 +2256,64 @@ export function queryAtlas(atlasDir, options = {}) {
     nextStep: r.nextStep,
   });
 
-  /** @type {Array<{ bucket: "nodes" | "decisions" | "roadmap", payload: any, fallbackPayload?: any }>} */
-  const orderedCandidates = [
-    ...hardGateNodeList.map((n) => ({
-      bucket: /** @type {const} */ ("nodes"),
-      payload: projectNodeSlice(n, "hard_gate", false),
-      fallbackPayload: projectNodeSlice(n, "hard_gate", true),
-    })),
-    ...directNonHardGateList.map((n) => ({
-      bucket: /** @type {const} */ ("nodes"),
-      payload: projectNodeSlice(n, "direct", false),
-      fallbackPayload: projectNodeSlice(n, "direct", true),
-    })),
+  const useCompactHardGateFirst = isGlobalHardGateFallback || hardGateNodeList.length >= 3;
+  const hardGateCandidates = hardGateNodeList.map((n) => ({
+    bucket: /** @type {const} */ ("nodes"),
+    isHardGate: true,
+    hardGateId: /** @type {string} */ (n.id),
+    payloads: useCompactHardGateFirst
+      ? [projectNodeSlice(n, "hard_gate", "compact_gate")]
+      : [
+          projectNodeSlice(n, "hard_gate", "full"),
+          projectNodeSlice(n, "hard_gate", "slim"),
+          projectNodeSlice(n, "hard_gate", "compact_gate"),
+        ],
+  }));
+
+  const directCandidates = directNonHardGateList.map((n) => ({
+    bucket: /** @type {const} */ ("nodes"),
+    isHardGate: false,
+    hardGateId: "",
+    payloads: [
+      projectNodeSlice(n, "direct", "full"),
+      projectNodeSlice(n, "direct", "slim"),
+      projectNodeSlice(n, "direct", "compact_direct"),
+    ],
+  }));
+
+  const lowerPriorityCandidates = [
     ...candidateDecisions.map((d) => ({
       bucket: /** @type {const} */ ("decisions"),
-      payload: projectDecisionSlice(d),
+      isHardGate: false,
+      hardGateId: "",
+      payloads: [projectDecisionSlice(d)],
     })),
     ...neighborNonHardGateList.map((n) => ({
       bucket: /** @type {const} */ ("nodes"),
-      payload: projectNodeSlice(n, "neighbor", false),
-      fallbackPayload: projectNodeSlice(n, "neighbor", true),
+      isHardGate: false,
+      hardGateId: "",
+      payloads: [
+        projectNodeSlice(n, "neighbor", "full"),
+        projectNodeSlice(n, "neighbor", "slim"),
+      ],
     })),
     ...candidateRoadmap.map((r) => ({
       bucket: /** @type {const} */ ("roadmap"),
-      payload: projectRoadmapSlice(r),
+      isHardGate: false,
+      hardGateId: "",
+      payloads: [projectRoadmapSlice(r)],
     })),
   ];
+
+  // 전역 폴백 hardGate(직접 연결 없음) + 명시적 직접 시드가 있을 때는 직접 시드를 최우선 보장 후 전역 hardGate를 slim 배치
+  const orderedCandidates =
+    isGlobalHardGateFallback && directCandidates.length > 0
+      ? [...directCandidates, ...hardGateCandidates, ...lowerPriorityCandidates]
+      : [...hardGateCandidates, ...directCandidates, ...lowerPriorityCandidates];
+
+  /** @type {Set<string>} */
+  const remainingHardGateIds = new Set(hardGateNodeList.map((n) => n.id));
+  const sortedOmittedHardGates = () => [...remainingHardGateIds].sort(compareAscii);
 
   const slice = {
     schema: SLICE_SCHEMA_ID,
@@ -2012,6 +2321,7 @@ export function queryAtlas(atlasDir, options = {}) {
     basis: compiled.meta.basis,
     dataNotice: SLICE_DATA_NOTICE,
     truncated: orderedCandidates.length,
+    omittedHardGates: /** @type {string[]} */ ([]),
     nodes: /** @type {any[]} */ ([]),
     decisions: /** @type {any[]} */ ([]),
     roadmap: /** @type {any[]} */ ([]),
@@ -2024,30 +2334,45 @@ export function queryAtlas(atlasDir, options = {}) {
     throw new Error(`--max-bytes(${maxBytes}B)가 최소 메타데이터 헤더 크기보다 작습니다.`);
   }
 
+  slice.omittedHardGates = sortedOmittedHardGates();
+  if (!fitsBudget(slice)) {
+    throw new Error(
+      `--max-bytes(${maxBytes}B)가 최소 메타데이터 헤더 및 누락 hardGate 목록 크기보다 작습니다.`
+    );
+  }
+
   let includedCount = 0;
   for (let i = 0; i < orderedCandidates.length; i += 1) {
     const cand = orderedCandidates[i];
     const targetArr = slice[cand.bucket];
 
-    targetArr.push(cand.payload);
-    slice.truncated = orderedCandidates.length - (includedCount + 1);
-    if (fitsBudget(slice)) {
-      includedCount += 1;
-      continue;
+    if (cand.isHardGate) {
+      remainingHardGateIds.delete(cand.hardGateId);
+      slice.omittedHardGates = sortedOmittedHardGates();
     }
-    targetArr.pop();
 
-    if (cand.fallbackPayload) {
-      targetArr.push(cand.fallbackPayload);
+    let placed = false;
+    for (const payload of cand.payloads) {
+      targetArr.push(payload);
       slice.truncated = orderedCandidates.length - (includedCount + 1);
       if (fitsBudget(slice)) {
         includedCount += 1;
-        continue;
+        placed = true;
+        break;
       }
       targetArr.pop();
     }
 
-    slice.truncated = orderedCandidates.length - includedCount;
+    if (!placed) {
+      if (cand.isHardGate) {
+        remainingHardGateIds.add(cand.hardGateId);
+        slice.omittedHardGates = sortedOmittedHardGates();
+        slice.truncated = orderedCandidates.length - includedCount;
+        // hardGate가 예산 부족으로 탈락하면 후속 비-HardGate 일반 후보를 끼워 넣지 않도록 즉시 중단한다.
+        break;
+      }
+      slice.truncated = orderedCandidates.length - includedCount;
+    }
   }
 
   return slice;
@@ -2071,7 +2396,6 @@ function listExistingRepoFiles(repoRoot) {
       );
       return out
         .split("\0")
-        .map((s) => s.trim())
         .filter(
           (f) =>
             Boolean(f) &&
@@ -2214,56 +2538,71 @@ export function auditAtlas(atlasDir, options = {}) {
   };
 
   if (headRes.ok) {
-    const catMeta = tryGit(repoRoot, ["cat-file", "-e", `${metaRev}^{commit}`]);
-    if (!catMeta.ok) {
-      if (isShallow && COMMIT_SHA_RE.test(metaRev)) {
-        // GitHub Actions 기본 shallow checkout(fetch-depth: 1)에서는 부모 커밋 오브젝트가 로컬에 없을 수 있음
-        basisAncestor = {
-          rev: metaRev,
-          head: headRes.stdout,
-          isShallow: true,
-          shallowUnverified: true,
-          isAncestor: null,
-          ok: true,
-        };
-      } else {
-        basisAncestor = {
-          rev: metaRev,
-          head: headRes.stdout,
-          isShallow,
-          shallowUnverified: false,
-          isAncestor: false,
-          ok: false,
-        };
-        errors.push({
-          rule: "META_BASIS_NOT_ANCESTOR",
-          message: `meta.basis.rev('${metaRev}') 커밋을 저장소에서 찾을 수 없습니다.`,
-        });
-      }
+    if (!isValidBasisRev(metaRev)) {
+      basisAncestor = {
+        rev: metaRev,
+        head: headRes.stdout,
+        isShallow,
+        shallowUnverified: false,
+        isAncestor: false,
+        ok: false,
+      };
+      errors.push({
+        rule: "META_BASIS_INVALID_REV",
+        message: `meta.basis.rev 형식이 안전하지 않습니다(${describeSafeValue(metaRev)}).`,
+      });
     } else {
-      const ancRes = tryGit(repoRoot, ["merge-base", "--is-ancestor", metaRev, "HEAD"]);
-      if (!ancRes.ok) {
-        basisAncestor = {
-          rev: metaRev,
-          head: headRes.stdout,
-          isShallow,
-          shallowUnverified: false,
-          isAncestor: false,
-          ok: false,
-        };
-        errors.push({
-          rule: "META_BASIS_NOT_ANCESTOR",
-          message: `meta.basis.rev('${metaRev}')가 현재 HEAD('${headRes.stdout.slice(0, 7)}')의 조상이 아닙니다.`,
-        });
+      const catMeta = tryGit(repoRoot, ["cat-file", "-e", `${metaRev}^{commit}`]);
+      if (!catMeta.ok) {
+        if (isShallow && COMMIT_SHA_RE.test(metaRev)) {
+          // GitHub Actions 기본 shallow checkout(fetch-depth: 1)에서는 부모 커밋 오브젝트가 로컬에 없을 수 있음
+          basisAncestor = {
+            rev: metaRev,
+            head: headRes.stdout,
+            isShallow: true,
+            shallowUnverified: true,
+            isAncestor: null,
+            ok: true,
+          };
+        } else {
+          basisAncestor = {
+            rev: metaRev,
+            head: headRes.stdout,
+            isShallow,
+            shallowUnverified: false,
+            isAncestor: false,
+            ok: false,
+          };
+          errors.push({
+            rule: "META_BASIS_NOT_ANCESTOR",
+            message: `meta.basis.rev 커밋을 저장소에서 찾을 수 없습니다(${describeSafeValue(metaRev)}).`,
+          });
+        }
       } else {
-        basisAncestor = {
-          rev: metaRev,
-          head: headRes.stdout,
-          isShallow,
-          shallowUnverified: false,
-          isAncestor: true,
-          ok: true,
-        };
+        const ancRes = tryGit(repoRoot, ["merge-base", "--is-ancestor", metaRev, "HEAD"]);
+        if (!ancRes.ok) {
+          basisAncestor = {
+            rev: metaRev,
+            head: headRes.stdout,
+            isShallow,
+            shallowUnverified: false,
+            isAncestor: false,
+            ok: false,
+          };
+          errors.push({
+            rule: "META_BASIS_NOT_ANCESTOR",
+            message: `meta.basis.rev가 현재 HEAD('${headRes.stdout.slice(0, 7)}')의 조상이 아닙니다.`,
+          });
+        } else {
+          basisAncestor = {
+            rev: metaRev,
+            head: headRes.stdout,
+            isShallow,
+            shallowUnverified: false,
+            isAncestor: true,
+            ok: true,
+          };
+        }
       }
     }
   }
@@ -2278,7 +2617,7 @@ export function auditAtlas(atlasDir, options = {}) {
    */
   const getCommitsSince = (rev) => {
     if (commitsByRevCache.has(rev)) return commitsByRevCache.get(rev) ?? null;
-    if (!headRes.ok) return null;
+    if (!headRes.ok || !isValidBasisRev(rev)) return null;
     const cat = tryGit(repoRoot, ["cat-file", "-e", `${rev}^{commit}`]);
     if (!cat.ok) {
       commitsByRevCache.set(rev, []);
@@ -2294,6 +2633,7 @@ export function auditAtlas(atlasDir, options = {}) {
       "--name-only",
       "--format=__ATLAS_COMMIT__:%H",
       `${rev}..HEAD`,
+      "--",
     ]);
     if (!logRes.ok || !logRes.stdout) {
       commitsByRevCache.set(rev, []);
@@ -2303,8 +2643,7 @@ export function auditAtlas(atlasDir, options = {}) {
     const parsed = [];
     /** @type {{ sha: string, files: string[] } | null} */
     let current = null;
-    for (const rawLine of logRes.stdout.split("\n")) {
-      const line = rawLine.trim();
+    for (const line of logRes.stdout.split(/\r?\n/)) {
       if (!line) continue;
       if (line.startsWith("__ATLAS_COMMIT__:")) {
         current = { sha: line.slice("__ATLAS_COMMIT__:".length), files: [] };
@@ -2351,7 +2690,7 @@ export function auditAtlas(atlasDir, options = {}) {
       if (unrecorded.length > 0) {
         warnings.push({
           rule: "NODE_COMMITS_SINCE_BASIS",
-          message: `노드 '${node.id}' 경로에 basis.rev('${rev}') 이후 아틀라스 미동반 커밋 ${unrecorded.length}건이 있습니다.`,
+          message: `노드 '${node.id}' 경로에 basis.rev 이후 아틀라스 미동반 커밋 ${unrecorded.length}건이 있습니다.`,
           detail: { nodeId: node.id, commitsSinceBasis: touching.length, unrecordedCommits: unrecorded.length },
         });
       }
@@ -2416,7 +2755,8 @@ function getTodayKstDate(now = new Date()) {
  * }} input
  */
 export function addAtlasEvent(atlasDir, input) {
-  const compiled = compileAtlas(atlasDir);
+  const resolvedAtlasDir = path.resolve(atlasDir);
+  const compiled = compileAtlas(resolvedAtlasDir);
   const rawPr = typeof input.pr === "number" ? String(input.pr) : String(input.pr ?? "").trim();
   /** @type {number | "pending"} */
   let prValue;
@@ -2425,12 +2765,16 @@ export function addAtlasEvent(atlasDir, input) {
   } else if (/^[1-9]\d*$/.test(rawPr)) {
     prValue = Number(rawPr);
   } else {
-    throw new Error(`유효하지 않은 --pr 값입니다('${rawPr}'): 양의 정수 또는 'pending'이어야 합니다.`);
+    throw new Error(
+      `유효하지 않은 --pr 값입니다(${describeSafeValue(input.pr)}): 양의 정수 또는 'pending'이어야 합니다.`
+    );
   }
 
   const slug = String(input.slug ?? "").trim();
   if (!SLUG_RE.test(slug)) {
-    throw new Error(`유효하지 않은 --slug 값입니다('${slug}'): [a-z0-9][a-z0-9-]{0,60} 형식이어야 합니다.`);
+    throw new Error(
+      `유효하지 않은 --slug 값입니다(${describeSafeValue(input.slug)}): [a-z0-9][a-z0-9-]{0,60} 형식이어야 합니다.`
+    );
   }
 
   const affectedNodes = [...new Set((input.affectedNodes ?? []).map((s) => s.trim()).filter(Boolean))];
@@ -2440,48 +2784,105 @@ export function addAtlasEvent(atlasDir, input) {
   const existingNodeIds = new Set(compiled.nodes.map((n) => n.id));
   for (const nid of affectedNodes) {
     if (!existingNodeIds.has(nid)) {
-      throw new Error(`존재하지 않는 노드 ID입니다: ${nid}`);
+      throw new Error(`존재하지 않는 노드 ID입니다(${describeSafeValue(nid)}).`);
     }
   }
 
   const latestMilestone = compiled.meta.milestones[compiled.meta.milestones.length - 1];
   const milestoneId = input.milestoneId?.trim() || latestMilestone.id;
   if (!compiled.meta.milestones.some((m) => m.id === milestoneId)) {
-    throw new Error(`존재하지 않는 마일스톤 ID입니다: ${milestoneId}`);
+    throw new Error(`존재하지 않는 마일스톤 ID입니다(${describeSafeValue(milestoneId)}).`);
   }
 
   const date = input.date?.trim() || getTodayKstDate();
+  if (!isValidIsoDate(date)) {
+    throw new Error(
+      `유효하지 않은 날짜 형식입니다(${describeSafeValue(input.date)}): 실존하는 YYYY-MM-DD 형식이어야 합니다.`
+    );
+  }
   const ym = date.slice(0, 7);
   if (!EVENT_MONTH_RE.test(ym)) {
-    throw new Error(`유효하지 않은 날짜 형식입니다('${date}'): YYYY-MM-DD 형식이어야 합니다.`);
+    throw new Error(
+      `유효하지 않은 날짜 형식입니다(${describeSafeValue(input.date)}): YYYY-MM-DD 형식이어야 합니다.`
+    );
   }
 
   const status = input.status ?? (prValue === "pending" ? "in_progress" : "done");
   if (!EVENT_STATUSES.includes(status)) {
-    throw new Error(`유효하지 않은 이벤트 status입니다: ${String(status)}`);
+    throw new Error(`유효하지 않은 이벤트 status입니다(${describeSafeValue(status)}).`);
   }
+
+  const commitSha =
+    input.commitSha === null || input.commitSha === undefined || input.commitSha === ""
+      ? null
+      : String(input.commitSha).trim();
+  if (commitSha !== null && !COMMIT_SHA_RE.test(commitSha)) {
+    throw new Error(
+      `유효하지 않은 --commit SHA 형식입니다(${describeSafeValue(input.commitSha)}): 소문자 16진수 7~40자여야 합니다.`
+    );
+  }
+
+  const decisionRefs = [
+    ...new Set((input.decisionRefs ?? []).map((s) => s.trim()).filter(Boolean)),
+  ].sort(compareAscii);
+  const existingDecisionIds = new Set(compiled.decisions.map((d) => d.id));
+  /** @type {Array<{ file: string, jsonPath: string, rule: string, message: string }>} */
+  const preErrors = [];
 
   const prPrefix = prValue === "pending" ? "pending" : String(prValue);
   const eventId = `evt-${prPrefix}-${slug}`.slice(0, 80).replace(/-+$/, "");
   const relFile = `events/${ym}/${prPrefix}-${slug}.json`;
-  const absFile = path.join(path.resolve(atlasDir), relFile);
+  const eventsDir = path.join(resolvedAtlasDir, "events");
+  const monthDir = path.join(eventsDir, ym);
+  const absFile = path.join(resolvedAtlasDir, relFile);
 
+  if (existsSync(eventsDir) && (lstatSync(eventsDir).isSymbolicLink() || !lstatSync(eventsDir).isDirectory())) {
+    throw new Error("events 경로는 심볼릭 링크가 아닌 디렉터리여야 합니다.");
+  }
+  if (existsSync(monthDir) && (lstatSync(monthDir).isSymbolicLink() || !lstatSync(monthDir).isDirectory())) {
+    throw new Error(`이벤트 월 디렉터리(events/${ym})는 심볼릭 링크가 아닌 일반 디렉터리여야 합니다.`);
+  }
   if (existsSync(absFile)) {
     throw new Error(`이벤트 파일이 이미 존재합니다(append-only 덮어쓰기 금지): ${relFile}`);
   }
+  if (!ID_RE.test(eventId)) {
+    preErrors.push({
+      file: relFile,
+      jsonPath: "$.id",
+      rule: "SCHEMA_INVALID_ID",
+      message: `${relFile}: 생성된 이벤트 id가 [a-z0-9-]{1,80} 형식에 맞지 않습니다.`,
+    });
+  } else if (compiled.events.some((ev) => ev.id === eventId)) {
+    preErrors.push({
+      file: relFile,
+      jsonPath: "$.id",
+      rule: "DUPLICATE_ID",
+      message: `${relFile}: 중복된 이벤트 ID입니다: ${eventId}`,
+    });
+  }
 
+  for (let di = 0; di < decisionRefs.length; di += 1) {
+    if (!existingDecisionIds.has(decisionRefs[di])) {
+      preErrors.push({
+        file: relFile,
+        jsonPath: `$.decisionRefs[${di}]`,
+        rule: "DANGLING_DECISION_REF",
+        message: `${relFile}: 존재하지 않는 의사결정(${describeSafeValue(decisionRefs[di])})을 참조합니다.`,
+      });
+    }
+  }
+
+  const eventType = input.type?.trim() || "feature";
   const eventRecord = {
     id: eventId,
     pr: prValue,
-    commitSha: input.commitSha ?? null,
+    commitSha,
     date,
     milestoneId,
-    type: input.type?.trim() || "feature",
+    type: eventType,
     status,
     affectedNodes: affectedNodes.sort(compareAscii),
-    decisionRefs: [...new Set((input.decisionRefs ?? []).map((s) => s.trim()).filter(Boolean))].sort(
-      compareAscii
-    ),
+    decisionRefs,
     easy: {
       oneLine: String(input.oneLine ?? "").trim(),
       why: String(input.why ?? "").trim(),
@@ -2493,8 +2894,8 @@ export function addAtlasEvent(atlasDir, input) {
     after: String(input.after ?? "").trim(),
   };
 
-  // 쓰기 전 P0 보안 검증 및 easy 바이트 검증 수행
-  const preErrors = [...scanSecurityViolations(eventRecord, relFile, "$")];
+  // 쓰기 전 P0 보안 검증 및 스키마·easy 바이트 검증을 완전히 수행한다.
+  preErrors.push(...scanSecurityViolations(eventRecord, relFile, "$"));
   validateEasyBlock(eventRecord.easy, relFile, "$.easy", preErrors);
   if (preErrors.length > 0) {
     const err = new Error(`이벤트 생성 거부: ${preErrors[0].message}`);
@@ -2566,13 +2967,24 @@ export function backfillAtlasEvents(atlasDir, options = {}) {
 
       const logRes = tryGit(repoRoot, [
         "log",
-        "-n",
-        "1",
         "--fixed-strings",
         `--grep=(#${ev.pr})`,
-        "--format=%H",
+        "--format=%H%x09%s",
       ]);
-      const sha = logRes.ok && COMMIT_SHA_RE.test(logRes.stdout) ? logRes.stdout : "";
+      let sha = "";
+      if (logRes.ok && logRes.stdout) {
+        const candidates = logRes.stdout
+          .split(/\r?\n/)
+          .map((line) => {
+            const tabIdx = line.indexOf("\t");
+            return tabIdx === -1
+              ? { hash: line.trim(), subject: "" }
+              : { hash: line.slice(0, tabIdx).trim(), subject: line.slice(tabIdx + 1) };
+          })
+          .filter((c) => COMMIT_SHA_RE.test(c.hash));
+        const nonRevert = candidates.find((c) => !/^Revert\s+"/i.test(c.subject));
+        sha = (nonRevert ?? candidates[0])?.hash ?? "";
+      }
       if (!sha) {
         unmatched.push({ file: relLabel, eventId: ev.id, pr: ev.pr });
         continue;
@@ -2636,22 +3048,42 @@ function sanitizeAtlasId(raw, fallback) {
 
 /**
  * 기존 `gon-project-map` v1(`schema_version: 1`) JSON 파일을 v2 분할 아틀라스 디렉터리로 변환한다.
+ * 디스크 대상 디렉터리에 쓰기 전에 임시 디렉터리에서 전체 v2 검증을 완료하고, 비어 있지 않은 기존 대상 디렉터리는 `--force` 없이 보호한다.
  *
  * @param {string} inputJsonPath
  * @param {string} outDir
+ * @param {{ force?: boolean }} [options]
  */
-export function importV1Atlas(inputJsonPath, outDir) {
+export function importV1Atlas(inputJsonPath, outDir, options = {}) {
   const resolvedIn = path.resolve(inputJsonPath);
   const resolvedOut = path.resolve(outDir);
+  const force = Boolean(options.force);
 
   if (!existsSync(resolvedIn) || lstatSync(resolvedIn).isSymbolicLink()) {
     throw new Error(`유효한 v1 입력 JSON 파일을 찾을 수 없습니다: ${resolvedIn}`);
   }
 
-  const v1 = JSON.parse(readFileSync(resolvedIn, "utf8"));
+  if (existsSync(resolvedOut)) {
+    const outStat = lstatSync(resolvedOut);
+    if (outStat.isSymbolicLink() || !outStat.isDirectory()) {
+      throw new Error("출력 경로는 심볼릭 링크가 아닌 일반 디렉터리여야 합니다.");
+    }
+    if (!force && readdirSync(resolvedOut).length > 0) {
+      throw new Error(
+        "출력 디렉터리가 비어 있지 않습니다(기존 아틀라스 덮어쓰기 보호). 덮어쓰려면 --force 옵션을 지정하세요."
+      );
+    }
+  }
+
+  let v1;
+  try {
+    v1 = JSON.parse(readFileSync(resolvedIn, "utf8"));
+  } catch (err) {
+    throw new Error(`v1 입력 JSON 파싱 실패: ${formatSafeJsonParseError(err)}`);
+  }
   if (!v1 || typeof v1 !== "object" || v1.schema_version !== 1) {
     throw new Error(
-      `지원되지 않는 v1 입력입니다: schema_version === 1 이어야 합니다(현재=${String(v1?.schema_version)}).`
+      `지원되지 않는 v1 입력입니다: schema_version === 1 이어야 합니다(현재=${describeSafeValue(v1?.schema_version)}).`
     );
   }
   if (!v1.project || typeof v1.project !== "object") {
@@ -2669,11 +3101,14 @@ export function importV1Atlas(inputJsonPath, outDir) {
   }
 
   const rawBasisText = typeof v1.project.basis === "string" ? v1.project.basis : "";
-  const shaMatch = rawBasisText.match(/\b([0-9a-f]{7,40})\b/i);
+  const shaMatch =
+    rawBasisText.match(/(?:\b(?:commit|sha|rev)\s*[:=#]?\s*)([0-9a-f]{7,40})\b/i) ??
+    rawBasisText.match(/\b((?=[0-9a-f]{7,40}\b)(?=.*[a-f])[0-9a-f]{7,40})\b/i);
   const dateMatch = rawBasisText.match(/\b(\d{4}-\d{2}-\d{2})\b/);
+  const matchedDate = dateMatch && isValidIsoDate(dateMatch[1]) ? dateMatch[1] : "2026-01-01";
   const basis = {
-    rev: shaMatch ? shaMatch[1] : "v1-import",
-    checkedAt: dateMatch ? dateMatch[1] : "2026-01-01",
+    rev: shaMatch ? shaMatch[1].toLowerCase() : "v1-import",
+    checkedAt: matchedDate,
   };
 
   const projectId = sanitizeAtlasId(v1.project.id, "imported-project");
@@ -2848,42 +3283,58 @@ export function importV1Atlas(inputJsonPath, outDir) {
     basis,
   };
 
-  mkdirSync(path.join(resolvedOut, "nodes"), { recursive: true });
-  mkdirSync(path.join(resolvedOut, "decisions"), { recursive: true });
-  mkdirSync(path.join(resolvedOut, "events", ym), { recursive: true });
+  /**
+   * @param {string} targetDir
+   */
+  const writeAtlasFiles = (targetDir) => {
+    mkdirSync(path.join(targetDir, "nodes"), { recursive: true });
+    mkdirSync(path.join(targetDir, "decisions"), { recursive: true });
+    mkdirSync(path.join(targetDir, "events", ym), { recursive: true });
 
-  writeFileSync(path.join(resolvedOut, "meta.json"), `${JSON.stringify(meta, null, 2)}\n`, "utf8");
-  writeFileSync(
-    path.join(resolvedOut, "nodes/workflow.json"),
-    `${JSON.stringify({ group: "workflow", nodes: v2Nodes }, null, 2)}\n`,
-    "utf8"
-  );
-  for (const dec of v2Decisions) {
+    writeFileSync(path.join(targetDir, "meta.json"), `${JSON.stringify(meta, null, 2)}\n`, "utf8");
     writeFileSync(
-      path.join(resolvedOut, "decisions", `${dec.id}.json`),
-      `${JSON.stringify(dec, null, 2)}\n`,
+      path.join(targetDir, "nodes/workflow.json"),
+      `${JSON.stringify({ group: "workflow", nodes: v2Nodes }, null, 2)}\n`,
       "utf8"
     );
-  }
-  for (const ev of v2Events) {
+    for (const dec of v2Decisions) {
+      writeFileSync(
+        path.join(targetDir, "decisions", `${dec.id}.json`),
+        `${JSON.stringify(dec, null, 2)}\n`,
+        "utf8"
+      );
+    }
+    for (const ev of v2Events) {
+      writeFileSync(
+        path.join(targetDir, "events", ym, `pending-${ev.slug}.json`),
+        `${JSON.stringify(ev.record, null, 2)}\n`,
+        "utf8"
+      );
+    }
     writeFileSync(
-      path.join(resolvedOut, "events", ym, `pending-${ev.slug}.json`),
-      `${JSON.stringify(ev.record, null, 2)}\n`,
+      path.join(targetDir, "roadmap.json"),
+      `${JSON.stringify({ items: roadmapItems }, null, 2)}\n`,
       "utf8"
     );
-  }
-  writeFileSync(
-    path.join(resolvedOut, "roadmap.json"),
-    `${JSON.stringify({ items: roadmapItems }, null, 2)}\n`,
-    "utf8"
-  );
+  };
 
-  const check = validateAtlas(resolvedOut);
-  if (!check.ok) {
-    const err = new Error(`v1 변환 결과 검증 실패: ${check.errors[0]?.message}`);
-    /** @type {any} */ (err).errors = check.errors;
-    throw err;
+  // 대상 디렉터리에 쓰기 전에 임시 스테이징 디렉터리에서 전체 v2 검증을 선행한다.
+  const stageDir = mkdtempSync(path.join(os.tmpdir(), "gon-atlas-v1-stage-"));
+  /** @type {ReturnType<typeof validateAtlas>} */
+  let check;
+  try {
+    writeAtlasFiles(stageDir);
+    check = validateAtlas(stageDir);
+    if (!check.ok) {
+      const err = new Error(`v1 변환 결과 검증 실패: ${check.errors[0]?.message}`);
+      /** @type {any} */ (err).errors = check.errors;
+      throw err;
+    }
+  } finally {
+    rmSync(stageDir, { recursive: true, force: true });
   }
+
+  writeAtlasFiles(resolvedOut);
 
   return {
     ok: true,

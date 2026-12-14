@@ -1,6 +1,6 @@
 # CLI 및 프로그래밍 API 상세 레퍼런스 (`CLI_AND_API_REFERENCE.md`)
 
-`gon-orca-bots` (`v2.1.2`, 중립 배포 경로 `~/.local/opt/gon-orca-bots`)의 `src/` 디렉터리에 포함된 **19개 실행 모듈**은 모두 **독립 실행 가능한 CLI 도구(`package.json` `bin` 17개 + 보조 CLI/코어 라이브러리 3종 `rsi-guard`·`rsi-exec`·`rsi-program`, 심볼릭 링크 `realpathSync` 호환)**이자 **다른 스크립트에서 `import`하여 사용할 수 있는 표준 Node.js ESM 모듈**입니다.
+`gon-orca-bots` (`v2.1.2`, 중립 배포 경로 `~/.local/opt/gon-orca-bots`)의 `src/` 디렉터리에 포함된 **22개 실행 모듈**은 모두 **독립 실행 가능한 CLI 도구(`package.json` `bin` 18개 + 보조 CLI/코어 라이브러리 5종 `rsi-guard`·`rsi-exec`·`rsi-program`·`project-atlas-core`·`project-atlas-viewer`, 심볼릭 링크 `realpathSync` 호환)**이자 **다른 스크립트에서 `import`하여 사용할 수 있는 표준 Node.js ESM 모듈**입니다.
 
 - 요구 런타임: **Node.js `>= 20.0.0`** (외부 npm 패키지 의존성 **0개** — 순수 Node 내장 모듈만 사용)
 - 선택 런타임: TypeSafe Jev CLI (`~/.local/bin/jev`, 미설치 환경에서도 `project-registry`, PR 경로 결정론 분기, `universal-eval`, `advisoryOnly` 게이트·원장 캐시, `token-audit`, `post-close-sync`는 단독 동작)
@@ -26,6 +26,7 @@
 12. [`rsi-reflect.mjs` — 0-토큰 실패 부검 클러스터링 · 격리 Holdout 대기열 · 압축 게이트](#12-rsi-reflectmjs--0-토큰-실패-부검-클러스터링--격리-holdout-대기열--압축-게이트)
 13. [`context-hygiene.mjs` — 0-토큰 컨텍스트 모순 탐지 · 로컬 교체안 · 라벨링 큐 · 일일 게이트](#13-context-hygienemjs--0-토큰-컨텍스트-모순-탐지--로컬-교체안--라벨링-큐--일일-게이트)
 14. [`model-advisor.mjs` — 로컬 OAuth 모델·할당량·Artificial Analysis 평가 어드바이저](#14-model-advisormjs--로컬-oauth-모델할당량artificial-analysis-평가-어드바이저)
+15. [`project-atlas.mjs` (및 `project-atlas-core` · `project-atlas-viewer`) — 분할 아틀라스 v2 검증 · 4뷰 한국어 HTML 지도 · 2KB AI 기억 슬라이스 · 드리프트 감사](#15-project-atlasmjs--분할-아틀라스-v2-검증--4뷰-한국어-html-지도--2kb-ai-기억-슬라이스--드리프트-감사)
 
 ---
 
@@ -729,7 +730,43 @@ node ./src/model-advisor.mjs cooldown --provider claude --clear --compact
 
 ---
 
-## 15. 전체 테스트 검증 및 관련 문서
+## 15. `project-atlas.mjs` — 분할 아틀라스 v2 검증 · 4뷰 한국어 HTML 지도 · 2KB AI 기억 슬라이스 · 드리프트 감사
+
+분할 원본 디렉터리(`.project-atlas/`, `schema_version: 2`)를 기반으로 공개 저장소 P0 보안 검증(시크릿·JWT·자격증명 URL·계좌번호·절대 홈/루트 경로·URL query·비안전 URI 스킴·프롬프트 인젝션·심볼릭 링크 차단 및 원문 무노출), 100% 결정론적 컴파일, 외부 CDN 0개 4뷰 한국어 단일 HTML 뷰어 렌더링, 2KB(`--max-bytes 2048`) 상한·직접 시드/Hard Gate 우선·`omittedHardGates` 명시 AI 기억 슬라이스 조회, 4규칙 드리프트 감사 및 PR 이벤트 소급·v1 이관을 제공합니다.
+
+### 15.1 CLI 사용법
+
+```bash
+# 1) 분할 아틀라스 스키마 v2 · 참조 무결성 · P0 보안 불변식 검증
+node ./src/project-atlas.mjs validate --dir .project-atlas --compact
+
+# 2) 100% 결정론적 단일 JSON 컴파일 (표준 출력 또는 --out 저장)
+node ./src/project-atlas.mjs compile --dir .project-atlas --compact
+
+# 3) 4뷰 인터랙티브 한국어 단일 HTML 렌더링 및 기본 브라우저 열기 (--no-open 지원)
+node ./src/project-atlas.mjs render --dir .project-atlas --compact
+node ./src/project-atlas.mjs open --dir .project-atlas --no-open --compact
+
+# 4) AI 에이전트용 2KB 경량 기억 슬라이스 조회 (직접 시드·hardGate 우선, superseded 기본 제외)
+node ./src/project-atlas.mjs query --dir .project-atlas --paths src/token-audit.mjs --compact
+node ./src/project-atlas.mjs query --dir .project-atlas --node triage-router --include-superseded --compact
+
+# 5) 코드-지도 4규칙 드리프트 감사 (누락 경로·trackedRoots 고아 파일·basis 이후 커밋·조상 검증)
+node ./src/project-atlas.mjs audit --dir .project-atlas --repo . --compact
+
+# 6) append-only PR 이벤트 추가 · 머지 커밋 SHA 소급 · v1(gon-project-map) JSON 이관
+node ./src/project-atlas.mjs event add --dir .project-atlas --pr pending --slug sample-change --node project-atlas-core --one-line "요약" --why "이유" --compact
+node ./src/project-atlas.mjs backfill --dir .project-atlas --repo . --write --compact
+node ./src/project-atlas.mjs import-v1 --input v1-project.json --out-dir /tmp/atlas-v2 [--force] --compact
+```
+
+### 15.2 주요 Export
+- `src/project-atlas.mjs` (및 `src/project-atlas-core.mjs`, `src/project-atlas-viewer.mjs`): `ATLAS_SCHEMA_VERSION`, `COMPILED_SCHEMA_ID`, `SLICE_SCHEMA_ID`, `SLICE_DATA_NOTICE`, `MAX_EASY_BYTES`, `DEFAULT_QUERY_MAX_BYTES`, `CORE_NODE_KINDS`, `NODE_LAYERS`, `NODE_STATUSES`, `VERIFICATION_STATES`, `EDGE_TYPES`, `EVIDENCE_TYPES`, `DECISION_STATUSES`, `EVENT_STATUSES`, `ROADMAP_STATUSES`, `scanSecurityViolations`, `matchesPathPattern`, `matchesAnyPathPattern`, `loadAndValidateAtlas`, `validateAtlas`, `compileAtlas`, `queryAtlas`, `auditAtlas`, `addAtlasEvent`, `backfillAtlasEvents`, `importV1Atlas`, `escapeHtmlText`, `escapeJsonForHtmlScript`, `renderAtlasHtml`, `runCli`.
+- 기본 HTML 산출 경로(`.project-atlas/dist/index.html`)는 `.gitignore`로 추적에서 제외되며 심볼릭 링크 출력 경로는 `lstat`으로 차단합니다.
+
+---
+
+## 16. 전체 테스트 검증 및 관련 문서
 
 ```bash
 npm test
