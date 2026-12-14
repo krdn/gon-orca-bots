@@ -20,7 +20,7 @@ description: krdn/gon-orca-bots v2.1.2 22종 모듈(스택 레지스트리, 트�
 ## 2. 작업별 실행 명령 (22종 모듈 · `OPT=~/.local/opt/gon-orca-bots`)
 
 ### ① 스택 스캔·트리아지 (`project-registry.mjs` · `triage-router.mjs`)
-`Zero-Exec` 스캔과 단독 `Gemini 4`·3단 감사 및 `model-advisor` Fail-Safe 오버레이(`--no-advisor`/`--advisor-home`/`--advisor-offline`)를 배정한다.
+`Zero-Exec` 스캔·단독 `Gemini 4`·3단 감사·`model-advisor` 오버레이(`--no-advisor`/`--advisor-home`/`--advisor-offline`) 배정.
 
 ```bash
 node "$OPT/project-registry.mjs" scan --repo ~/orca/projects/gon-orca-bots --compact
@@ -29,7 +29,7 @@ node "$OPT/triage-router.mjs" --require-explicit-project --compact --state '{"re
 ```
 
 ### ② 범용 TS/Rust/Docker 스칼라 평가 (`universal-eval.mjs` · `eval-harness.mjs` · `gon-stock03-eval.mjs`)
-억제 주석(`@ts-ignore`, `eslint-disable`, `#[allow]`, `.skip`) 0건 Hard Gate와 Compose 루프백(`127.0.0.1`/`::1`)·DB 볼륨(`./data`, `./volumes`) 15종을 검증해 `0~100` 채점(`gon-stock03-eval.mjs`는 `briefing`/`replay` 전용).
+억제 주석(`@ts-ignore`·`eslint-disable`·`#[allow]`·`.skip`) 0건, Compose 루프백(`127.0.0.1`/`::1`)·볼륨(`./data`·`./volumes`) 15종 `0~100` 채점(`gon-stock03-eval`은 `briefing`/`replay`).
 
 ```bash
 node "$OPT/universal-eval.mjs" compose-check --repo <저장소경로> --compact
@@ -37,7 +37,7 @@ node "$OPT/universal-eval.mjs" score --file <report.json> --taste-ledger ~/.orca
 ```
 
 ### ③ 의사결정 게이트·Taste 원장 (`decision-gate.mjs` · `arbiter-eval.mjs` · `taste-ledger.mjs`)
-`canonicalRepoKey` 원장 캐시 격리와 비금융·비보안 `FAST_TRACK_OWNER_APPROVAL_LOCKED` 단락, `global → <project>` Taste 병합(`locked`, `disabled`, `[0.1, 3.0]`)을 수행한다.
+`canonicalRepoKey` 캐시 격리, 비금융·비보안 `FAST_TRACK_OWNER_APPROVAL_LOCKED` 단락, `global → <project>` Taste 병합(`locked`·`disabled`·`[0.1, 3.0]`).
 
 ```bash
 node "$OPT/decision-gate.mjs" --ledger ~/.orca/bots/decision-arbiter/memory/decisions --compact --state '{"case_id":"prop-1","project":"krdn/gon-stock03","advisoryOnly":true,"prNumber":101,"headSha":"abc1234","question":"PR #101 심사"}'
@@ -62,7 +62,7 @@ git show master:templates/gon-orca-bots.SKILL.md > /tmp/before-skill.md && node 
 ```
 
 ### ⑥ 정화·토큰·사전검사·장후 동기화 (`context-hygiene.mjs` · `token-audit.mjs` · `automation-precheck.mjs` · `post-close-sync.mjs`)
-`token-audit.mjs`는 Antigravity·Claude CLI·Codex 집계와 전환·구독 오류를 보고한다. `install:system`·`install:souls`는 승인 후 수동 실행.
+`token-audit` 비용·구독오류 집계, `context-hygiene` `CH001`~`CH010`(`--atlas-dir`, 원문 비반향) 감사. `install:system`·`install:souls`는 승인 후 실행.
 
 ```bash
 node "$OPT/automation-precheck.mjs" pr-opened --repo krdn/gon-orca-bots --pr 18 --head-ref-oid abc1234 --compact
@@ -71,7 +71,7 @@ node "$OPT/token-audit.mjs" --days 7 --compact && npm --prefix ~/orca/projects/g
 ```
 
 ### ⑦ OAuth 모델·할당량·AA 어드바이저 (`model-advisor.mjs`)
-OAuth·할당량·AA 기준을 무비밀(`0700`/`0600`) 저장·추천(기본 `claude: disabled`, `codex: emergency_only`, `maxCodexModel: gpt-6.2-sol`, `allowCodexAstra: false`).
+OAuth·할당량·AA 무비밀(`0700`/`0600`) 추천(기본 `claude: disabled`, `codex: emergency_only`, `maxCodexModel: gpt-6.2-sol`, `allowCodexAstra: false`).
 
 ```bash
 node "$OPT/model-advisor.mjs" collect --write-summary --compact
@@ -82,7 +82,7 @@ node "$OPT/model-advisor.mjs" cooldown --provider claude --set --reason usage_li
 ```
 
 ### ⑧ 프로젝트 아틀라스 (`project-atlas.mjs` · `project-atlas-core.mjs` · `project-atlas-viewer.mjs`)
-분할 스키마 v2 검증(P0 보안 차단)·결정론 `compile`·4뷰 한국어 HTML `render`/`open`·2KB Hard Gate 우선 `query`·4규칙 드리프트 `audit`·`event add`/`backfill`/`import-v1`을 제공한다.
+분할 v2(P0 보안 차단)·`compile`·HTML `render`/`open`. 구현 전 `query --paths <대상> --compact`(≤2KB `hardGate` 우선·HTML 통읽기 금지), 기능·구조 PR `event add --pr pending`+`validate`, 병합 후 `backfill --write`·`render`, 주간 `audit`+`CH010` 감사.
 
 ```bash
 node "$OPT/project-atlas.mjs" validate|compile|render|open --dir .project-atlas --compact

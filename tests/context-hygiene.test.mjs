@@ -1787,9 +1787,9 @@ test("ch-13. 종료 코드 0~3(critical+필수 소스 실패 시 3 및 complete:
 test("ch-14. --policy 전체 교체, 상대 import 폐포(rsi-guard.mjs 단독), 실제 저장소 .mjs 정적 파싱 및 backtick 6봇 CH006 탐지를 검증한다", async () => {
   const tmp = await mkdtemp(path.join(os.tmpdir(), "gon-ch-14-"));
   try {
-    // 1) 상대 import 폐포가 context-hygiene.mjs + rsi-guard.mjs에만 닫혀 있는지 확인
+    // 1) 상대 import 폐포가 context-hygiene.mjs + project-atlas-core.mjs + rsi-guard.mjs에만 닫혀 있는지 확인
     const closure = computeImportClosure([CLI_PATH], { relativeTo: path.join(REPO_ROOT, "src") });
-    assert.deepEqual([...closure].sort(), ["context-hygiene.mjs", "rsi-guard.mjs"]);
+    assert.deepEqual([...closure].sort(), ["context-hygiene.mjs", "project-atlas-core.mjs", "rsi-guard.mjs"]);
 
     // 2) --policy 커스텀 전체 교체 검증
     const ws = await createSyntheticWorkspace(path.join(tmp, "pol"), {
