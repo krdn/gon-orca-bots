@@ -1,40 +1,24 @@
 {
   "items": [
     {
-      "id": "rm-project-atlas-pr-a",
-      "title": "project-atlas PR-A 1차 MVP 검증 및 이종 교차 감사 완료",
-      "status": "in_progress",
-      "priority": "P0",
-      "affectedNodes": [
-        "project-atlas-cli",
-        "project-atlas-core",
-        "project-atlas-viewer",
-        "public-repo-security-gate"
-      ],
-      "easy": {
-        "oneLine": "기존 봇 런타임 동작을 건드리지 않고 분할 아틀라스 코어·4뷰 한국어 뷰어·초기 지도 데이터를 완성해 교차 감사를 받습니다.",
-        "why": "1단계에서 스키마 보안 검증과 시각 탐색 품질을 먼저 단단히 다져야 2단계 봇 자동 연동이 안전하기 때문입니다.",
-        "impact": "소유자가 브라우저에서 gon-orca-bots의 전체 구조와 7단계 진화 역사를 즉시 탐색하고 검수할 수 있습니다."
-      },
-      "nextStep": "브라우저 실측 검증 및 전체 단위 테스트 통과 후 Draft PR 생성·교차 감사 진행"
-    },
-    {
       "id": "rm-project-atlas-pr-b-bot-wiring",
-      "title": "project-atlas PR-B — 개발·최적화 봇 경량 기억 조회 및 PR 이벤트 자동 기록 연동",
-      "status": "planned",
+      "title": "project-atlas PR-B — 봇 2KB 기억 조회 · 주간 드리프트 · CH010 위생 감사 연동",
+      "status": "in_progress",
       "priority": "P1",
       "affectedNodes": [
         "bot-dev-orchestrator",
         "bot-dev-workers",
         "bot-orca-optimizer",
-        "project-atlas-cli"
+        "context-hygiene-linter",
+        "project-atlas-core",
+        "project-atlas-viewer"
       ],
       "easy": {
-        "oneLine": "구현 워커가 코드 수정 전 2KB 아틀라스 슬라이스로 Hard Gate를 먼저 확인하고 PR 생성 시 변화 카드를 함께 남기도록 연결합니다.",
-        "why": "지도가 한 번 만든 박제 문서로 남지 않고 새 PR이 쌓일 때마다 살아 있는 프로젝트 기억으로 자동 갱신되어야 하기 때문입니다.",
+        "oneLine": "구현 워커가 코드 수정 전 2KB 아틀라스 슬라이스로 Hard Gate를 먼저 확인하고 CH010으로 보안·드리프트를 상시 감사하도록 연결합니다.",
+        "why": "지도가 한 번 만든 박제 문서로 남지 않고 새 PR과 주간 점검마다 살아 있는 프로젝트 기억으로 자동 갱신·검증되어야 하기 때문입니다.",
         "impact": "워커가 긴 문서를 통째로 읽지 않아도 핵심 제약을 놓치지 않고 소유자는 매 PR의 전후 변화를 지도에서 바로 확인합니다."
       },
-      "nextStep": "소유자 PR-A 승인 병합 후 표준 워크플로 및 주간 드리프트 점검에 project-atlas query·audit 연결"
+      "nextStep": "전체 테스트·브라우저 검증 완료 후 Draft PR 생성 및 이종 교차 감사 진행"
     },
     {
       "id": "rm-gon-stock03-domain-atlas",

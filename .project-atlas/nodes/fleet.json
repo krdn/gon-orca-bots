@@ -45,7 +45,7 @@
         ]
       },
       "basis": {
-        "rev": "a4af26e",
+        "rev": "7ac118b",
         "checkedAt": "2026-12-14"
       },
       "verification": "observed",
@@ -87,7 +87,8 @@
       "updatedIn": [
         "m3-context-hygiene-q4",
         "m5-token-audit-option-a",
-        "m6-claude-off-3tier-diet"
+        "m6-claude-off-3tier-diet",
+        "m7-project-atlas-pr-a"
       ],
       "deprecatedIn": null,
       "easy": {
@@ -111,7 +112,7 @@
         ]
       },
       "basis": {
-        "rev": "a4af26e",
+        "rev": "7ac118b",
         "checkedAt": "2026-12-14"
       },
       "verification": "observed",
@@ -152,7 +153,8 @@
       "updatedIn": [
         "m3-context-hygiene-q4",
         "m5-token-audit-option-a",
-        "m6-claude-off-3tier-diet"
+        "m6-claude-off-3tier-diet",
+        "m7-project-atlas-pr-a"
       ],
       "deprecatedIn": null,
       "easy": {
@@ -176,7 +178,7 @@
         ]
       },
       "basis": {
-        "rev": "a4af26e",
+        "rev": "7ac118b",
         "checkedAt": "2026-12-14"
       },
       "verification": "observed",
@@ -231,7 +233,7 @@
         ]
       },
       "basis": {
-        "rev": "a4af26e",
+        "rev": "7ac118b",
         "checkedAt": "2026-12-14"
       },
       "verification": "observed",
@@ -284,7 +286,7 @@
         ]
       },
       "basis": {
-        "rev": "a4af26e",
+        "rev": "7ac118b",
         "checkedAt": "2026-12-14"
       },
       "verification": "observed",

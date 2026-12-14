@@ -1,11 +1,11 @@
 {
-  "id": "evt-pending-project-atlas-pr-a",
-  "pr": "pending",
-  "commitSha": null,
+  "id": "evt-31-project-atlas-pr-a",
+  "pr": 31,
+  "commitSha": "a4af26ef40e396cbbc30a47733ca4abdfefb1dbb",
   "date": "2026-12-14",
   "milestoneId": "m7-project-atlas-pr-a",
   "type": "feature",
-  "status": "in_progress",
+  "status": "done",
   "affectedNodes": [
     "bootstrap-installer",
     "project-atlas-cli",
@@ -17,7 +17,7 @@
     "dec-atlas-split-v2-schema"
   ],
   "easy": {
-    "oneLine": "프로젝트 구조·진화·의사결정을 시각화하고 AI에게 2KB 핵심 기억만 제공하는 project-atlas PR-A를 도입합니다.",
+    "oneLine": "프로젝트 구조·진화·의사결정을 시각화하고 AI에게 2KB 핵심 기억만 제공하는 project-atlas PR-A를 도입했습니다.",
     "why": "비개발자 소유자의 직관적 현황 파악과 AI 워커의 저토큰 맥락·Hard Gate 조회를 동시에 해결하기 위해서입니다.",
     "impact": "4뷰 인터랙티브 한국어 지도 열람, P0 공개 보안 차단, 코드-지도 4규칙 드리프트 감사가 즉시 가능해집니다."
   },

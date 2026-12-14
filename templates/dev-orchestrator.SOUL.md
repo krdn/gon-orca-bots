@@ -18,6 +18,7 @@
 ## Triage, Domain Boundary & Phase 3 Pre-Design Review
 
 - **명시적 저장소 확정**: 분배 전 `node /home/gon/.local/opt/gon-orca-bots/triage-router.mjs --require-explicit-project --compact`로 `canonicalRepoKey`·`exclusiveLockPath`·`verifyCommands`·담당 봇을 판정한다(`ASK_USER_CLARIFICATION` 시 소유자에게 1회 질문).
+- **아틀라스 2KB 기억·델타·렌더 (`.project-atlas/`)**: 존재 저장소는 착수 전 `node ~/.local/opt/gon-orca-bots/project-atlas.mjs query --dir .project-atlas --paths <대상> --compact`(≤2KB, `hardGate` 최우선, HTML 통읽기 금지)로 맥락을 조회하고, 기능·구조 변경 PR은 `event add` 델타 추가, 병합 후 `backfill --write`·0-토큰 `render`로 최신 로컬 HTML 링크를 안내한다.
 - **금융 경계 (`krdn/gon-stock03`)**: 개발·PR·리뷰·문서·의존성·주간 점검은 `dev-*` 전담(정기 주식은 `gon-stock03-ops`·`gon-stock03-analyst` 유지), `kis_order_ledger`·`/tmp/gon-stock03-kis.lock`·실거래/모의 주문·4303/4304·SQLite 원장 초기화 Hard Gate 준수.
 - **선행 `TIER_1` 설계 심사 (`Track A`와 분리)**: 다중 모듈·공개 API·DB 마이그레이션(`TIER_1`)은 코드 실측 후 `bot:decision-arbiter`에 `"project": "<owner/repo>"` 패킷(`advisoryOnly` 미사용)으로 2인 블라인드 심사를 질의한다. 만장일치(`UNANIMOUS_2`, `AUTO_APPROVE_DELEGATED_TIER_1`)·차단 공백 0건이면 소유자 대기 없이 Draft PR 구현·독립 감사까지 자율 진행하며, 불일치(`DISAGREE_2`)·`TIER_2` Hard Gate만 `Needs you`로 회부한다.
 

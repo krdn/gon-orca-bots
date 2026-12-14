@@ -18,7 +18,8 @@
       "introducedIn": "m3-context-hygiene-q4",
       "updatedIn": [
         "m5-token-audit-option-a",
-        "m6-claude-off-3tier-diet"
+        "m6-claude-off-3tier-diet",
+        "m7-project-atlas-pr-a"
       ],
       "deprecatedIn": null,
       "easy": {
@@ -27,7 +28,7 @@
         "impact": "모순이 발견되면 원본을 마음대로 고치지 않고 안전한 수정 제안서(REVIEW.md)와 백업을 만들어 검토를 돕습니다."
       },
       "detail": {
-        "summary": "CH001~CH009·CM001~CM003 결정론 규칙과 G1~G7 오탐 방지 가드, 시크릿 무노출 레닥션, 교체안 propose/apply 및 일일 critical gate를 제공합니다.",
+        "summary": "CH001~CH010·CM001~CM003 결정론 규칙과 G1~G7 오탐 방지 가드, .project-atlas 보안·드리프트 CH010 원문 비반향 감사, 시크릿 무노출 레닥션, 교체안 propose 및 일일 critical gate를 제공합니다.",
         "evidence": [
           {
             "type": "file",
@@ -42,7 +43,7 @@
         ]
       },
       "basis": {
-        "rev": "a4af26e",
+        "rev": "7ac118b",
         "checkedAt": "2026-12-14"
       },
       "verification": "observed",
@@ -94,7 +95,7 @@
         ]
       },
       "basis": {
-        "rev": "a4af26e",
+        "rev": "7ac118b",
         "checkedAt": "2026-12-14"
       },
       "verification": "observed",

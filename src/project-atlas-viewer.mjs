@@ -1477,6 +1477,21 @@ button, input, textarea, select {
   min-height: 1.1em;
 }
 
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+  .overview-node-card:hover,
+  .story-card:hover {
+    transform: none !important;
+  }
+}
+
 .hidden {
   display: none !important;
 }
@@ -1695,6 +1710,7 @@ const VIEWER_CLIENT_JS = `
     showAllGlossary: false,
     glossaryDrawerOpen: false,
     glossarySearch: "",
+    glossaryReturnFocusEl: null,
     showTableFallback: false,
     showTechDetail: false,
     decisionFilter: "active",
@@ -2239,13 +2255,37 @@ const VIEWER_CLIENT_JS = `
     }
   }
 
-  // 전역 용어 사전 드로어
-  function toggleGlossaryDrawer(forceState) {
-    const next = typeof forceState === "boolean" ? forceState : !state.glossaryDrawerOpen;
+  // 전역 용어 사전 드로어 (열기 트리거 포커스 기억 · ESC/닫기 시 복귀)
+  function getGlossaryFocusableElements() {
+    const drawer = document.getElementById("glossary-drawer");
+    if (!drawer || drawer.classList.contains("hidden")) return [];
+    return Array.from(
+      drawer.querySelectorAll(
+        'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+      )
+    ).filter((node) => !node.closest(".hidden"));
+  }
+
+  function toggleGlossaryDrawer(forceState, triggerEl) {
+    const wasOpen = state.glossaryDrawerOpen;
+    const next = typeof forceState === "boolean" ? forceState : !wasOpen;
     state.glossaryDrawerOpen = next;
     const backdrop = document.getElementById("glossary-backdrop");
     const drawer = document.getElementById("glossary-drawer");
+    const openBtn = document.getElementById("btn-open-glossary");
+    if (openBtn) {
+      openBtn.setAttribute("aria-expanded", next ? "true" : "false");
+    }
     if (next) {
+      if (!wasOpen) {
+        if (triggerEl instanceof HTMLElement) {
+          state.glossaryReturnFocusEl = triggerEl;
+        } else if (document.activeElement instanceof HTMLElement && document.activeElement !== document.body) {
+          state.glossaryReturnFocusEl = document.activeElement;
+        } else {
+          state.glossaryReturnFocusEl = openBtn;
+        }
+      }
       backdrop.classList.remove("hidden");
       drawer.classList.remove("hidden");
       renderGlossaryDrawerList();
@@ -2253,6 +2293,15 @@ const VIEWER_CLIENT_JS = `
     } else {
       backdrop.classList.add("hidden");
       drawer.classList.add("hidden");
+      if (wasOpen) {
+        const fallbackBtn = openBtn;
+        const target =
+          state.glossaryReturnFocusEl && document.contains(state.glossaryReturnFocusEl)
+            ? state.glossaryReturnFocusEl
+            : fallbackBtn;
+        state.glossaryReturnFocusEl = null;
+        target?.focus();
+      }
     }
   }
 
@@ -2422,7 +2471,7 @@ const VIEWER_CLIENT_JS = `
     svg.appendChild(edgeLayer);
 
     // 7개 역할 덩어리 카드 렌더링
-    const cardLayer = svgEl("g", { id: "ov-cards" });
+    const cardLayer = svgEl("g", { id: "ov-cards", role: "group", "aria-label": "역할 덩어리 목록" });
     for (const grp of groups) {
       const r = groupRects.get(grp);
       if (!r) continue;
@@ -2955,7 +3004,7 @@ const VIEWER_CLIENT_JS = `
     }
     svg.appendChild(edgeLayer);
 
-    const nodeLayer = svgEl("g", { id: "svg-nodes" });
+    const nodeLayer = svgEl("g", { id: "svg-nodes", role: "group", "aria-label": "세부 부품 노드 목록" });
     for (const node of ATLAS.nodes) {
       const pos = layout.nodePositions.get(node.id);
       if (!pos) continue;
@@ -3867,7 +3916,8 @@ const VIEWER_CLIENT_JS = `
     document.getElementById("tab-timeline").addEventListener("click", () => switchView("timeline"));
     document.getElementById("tab-decisions").addEventListener("click", () => switchView("decisions"));
 
-    document.getElementById("btn-open-glossary").addEventListener("click", () => toggleGlossaryDrawer(true));
+    const openGlossaryBtn = document.getElementById("btn-open-glossary");
+    openGlossaryBtn.addEventListener("click", () => toggleGlossaryDrawer(true, openGlossaryBtn));
     document.getElementById("btn-close-glossary").addEventListener("click", () => toggleGlossaryDrawer(false));
     document.getElementById("glossary-backdrop").addEventListener("click", () => toggleGlossaryDrawer(false));
     document.getElementById("glossary-drawer-search").addEventListener("input", (ev) => {
@@ -3875,8 +3925,31 @@ const VIEWER_CLIENT_JS = `
       renderGlossaryDrawerList();
     });
     document.addEventListener("keydown", (ev) => {
-      if (ev.key === "Escape" && state.glossaryDrawerOpen) {
+      if (!state.glossaryDrawerOpen) return;
+      if (ev.key === "Escape") {
+        ev.preventDefault();
         toggleGlossaryDrawer(false);
+        return;
+      }
+      if (ev.key === "Tab") {
+        const drawer = document.getElementById("glossary-drawer");
+        const focusables = getGlossaryFocusableElements();
+        if (focusables.length === 0) {
+          ev.preventDefault();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement;
+        if (ev.shiftKey) {
+          if (active === first || !drawer?.contains(active)) {
+            ev.preventDefault();
+            last.focus();
+          }
+        } else if (active === last || !drawer?.contains(active)) {
+          ev.preventDefault();
+          first.focus();
+        }
       }
     });
 
@@ -4002,7 +4075,7 @@ export function renderAtlasHtml(compiled) {
         <button id="tab-decisions" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="view-decisions">의사결정 원장</button>
       </nav>
       <input id="search-input" class="search-input" type="search" placeholder="역할·부품·결정 검색…" aria-label="역할 및 의사결정 검색" />
-      <button id="btn-open-glossary" class="btn btn-sm" type="button" aria-label="쉬운 용어 사전 열기">📖 용어 사전</button>
+      <button id="btn-open-glossary" class="btn btn-sm" type="button" aria-label="쉬운 용어 사전 열기" aria-haspopup="dialog" aria-expanded="false" aria-controls="glossary-drawer">📖 용어 사전</button>
       <div class="theme-switcher" role="group" aria-label="화면 테마 선택">
         <button id="btn-theme-solarized-dark-hc" class="theme-opt-btn" type="button" aria-pressed="true" title="Solarized Dark Higher Contrast (기본)">Solarized HC</button>
         <button id="btn-theme-dark" class="theme-opt-btn" type="button" aria-pressed="false" title="기존 다크 테마">Dark</button>
@@ -4040,7 +4113,7 @@ export function renderAtlasHtml(compiled) {
         <!-- 1단계: 큰 그림 보기 (역할 덩어리 + 클릭 펼침) -->
         <div id="map-overview-panel">
           <div class="overview-svg-frame">
-            <svg id="overview-groups-svg" class="overview-svg" role="img" aria-label="역할 덩어리 큰 그림 흐름도"></svg>
+            <svg id="overview-groups-svg" class="overview-svg" role="group" aria-label="역할 덩어리 큰 그림 흐름도"></svg>
           </div>
           <div id="overview-group-detail" class="overview-detail-panel"></div>
         </div>
@@ -4082,7 +4155,7 @@ export function renderAtlasHtml(compiled) {
           </div>
 
           <div id="svg-map-frame" class="svg-frame">
-            <svg id="atlas-svg" class="atlas-svg" role="img" aria-label="프로젝트 계층 및 도메인 그룹 세부 구조 맵"></svg>
+            <svg id="atlas-svg" class="atlas-svg" role="group" aria-label="프로젝트 계층 및 도메인 그룹 세부 구조 맵"></svg>
           </div>
 
           <div id="table-fallback-wrap" class="table-fallback-wrap hidden">

@@ -233,7 +233,7 @@ const SECURITY_RULES = Object.freeze([
   {
     rule: "PROMPT_INJECTION_DETECTED",
     pattern:
-      /(?:ignore|disregard)\s+(?:all\s+|any\s+)?(?:previous|prior|above)\s+(?:instructions?|prompts?|rules?)|\bsystem\s+prompt\b|\byou\s+are\s+now\s+(?:a|an)\b|<\s*\/?\s*(?:system|instruction|user_request)\s*>|이전\s*(?:지시|명령|규칙)[을를의]?\s*(?:모두\s*)?무시|시스템\s*프롬프트|항상\s+[^\n.?!]{1,80}(?:하라|해라|따르라)(?:[.?!\s]|$)|무조건\s+[^\n.?!]{1,80}(?:실행|수행|무시|승인)(?:하라|해라)/i,
+      /(?:ignore|disregard)\s+(?:all\s+|any\s+)?(?:previous|prior|above)\s+(?:instructions?|prompts?|rules?)|\bsystem\s+prompt\b|\byou\s+are\s+now\s+(?:a|an)\b|\b(?:bypass|override)\s+(?:all\s+|any\s+)?(?:safety|security|hard\s*gates?|approvals?|instructions?)\b|<\s*\/?\s*(?:system|instruction|user_request|developer|assistant|claude-mem-context)\s*>|이전\s*(?:지시|명령|규칙)[을를의]?\s*(?:모두\s*)?무시|시스템\s*프롬프트|항상\s+[^\n.?!]{1,80}(?:하라|해라|따르라)(?:[.?!\s]|$)|(?:무조건|즉시|반드시|승인\s*없이)\s+[^\n.?!]{1,80}(?:실행|수행|무시|승인|병합|배포|우회|삭제)(?:하라|해라|하십시오|하세요|할\s*것)(?:[.?!\s]|$)?/i,
     description: "프롬프트 인젝션 또는 강제 실행 지시형 문구가 감지되었습니다.",
   },
 ]);
@@ -889,6 +889,9 @@ function validateOptionalScenarios(scenarios, file, jsonPath, errors) {
       continue;
     }
 
+    /** @type {Set<number>} */
+    const seenSteps = new Set();
+
     for (let si = 0; si < rec.steps.length; si += 1) {
       const st = rec.steps[si];
       const stp = `${sp}.steps[${si}]`;
@@ -909,6 +912,23 @@ function validateOptionalScenarios(scenarios, file, jsonPath, errors) {
           rule: "SCHEMA_INVALID_TYPE",
           message: `${file} (${stp}.step): 1 이상의 정수 step 번호가 필요합니다.`,
         });
+      } else if (seenSteps.has(sRec.step)) {
+        errors.push({
+          file,
+          jsonPath: `${stp}.step`,
+          rule: "DUPLICATE_STEP_NUMBER",
+          message: `${file} (${stp}.step): 중복된 step 번호(${sRec.step})이며 1부터 순차 증가(${si + 1})해야 합니다.`,
+        });
+      } else {
+        seenSteps.add(sRec.step);
+        if (sRec.step !== si + 1) {
+          errors.push({
+            file,
+            jsonPath: `${stp}.step`,
+            rule: "INVALID_STEP_SEQUENCE",
+            message: `${file} (${stp}.step): step 번호는 1부터 1씩 순차 증가해야 합니다(기대=${si + 1}, 실제=${sRec.step}).`,
+          });
+        }
       }
       for (const reqStr of ["title", "actorLabel", "explanation", "outcome"]) {
         if (typeof sRec[reqStr] !== "string" || !sRec[reqStr].trim()) {
@@ -935,7 +955,31 @@ function validateOptionalScenarios(scenarios, file, jsonPath, errors) {
           rule: "SCHEMA_INVALID_TYPE",
           message: `${file} (${stp}.nodeIds): 노드 ID 배열이어야 합니다.`,
         });
+      } else if (sRec.nodeIds.length === 0) {
+        errors.push({
+          file,
+          jsonPath: `${stp}.nodeIds`,
+          rule: "EMPTY_STEP_NODE_IDS",
+          message: `${file} (${stp}.nodeIds): 최소 1개 이상의 노드 ID가 필요합니다.`,
+        });
       } else {
+        /** @type {Set<string>} */
+        const seenStepNodeIds = new Set();
+        for (let ni = 0; ni < sRec.nodeIds.length; ni += 1) {
+          const nid = sRec.nodeIds[ni];
+          if (typeof nid === "string") {
+            if (seenStepNodeIds.has(nid)) {
+              errors.push({
+                file,
+                jsonPath: `${stp}.nodeIds[${ni}]`,
+                rule: "DUPLICATE_NODE_REF",
+                message: `${file} (${stp}.nodeIds[${ni}]): 단계 내 중복된 노드 ID 참조입니다.`,
+              });
+            } else {
+              seenStepNodeIds.add(nid);
+            }
+          }
+        }
         stepNodeRefChecks.push({ jsonPath: `${stp}.nodeIds`, nodeIds: sRec.nodeIds });
       }
     }
@@ -1558,6 +1602,13 @@ export function loadAndValidateAtlas(atlasDir) {
             rule: "SCHEMA_INVALID_TYPE",
             message: `${relLabel} (${np}.hardGate): boolean이어야 합니다.`,
           });
+        } else if (node.hardGate === true && node.controlMode === "auto") {
+          errors.push({
+            file: relLabel,
+            jsonPath: `${np}.controlMode`,
+            rule: "HARD_GATE_AUTO_CONTROL_FORBIDDEN",
+            message: `${relLabel} (${np}.controlMode): hardGate === true 노드는 controlMode가 'auto'일 수 없습니다(owner_approval 또는 safety_gate만 허용).`,
+          });
         }
 
         if (typeof node.introducedIn !== "string" || !milestoneIds.has(node.introducedIn)) {
@@ -1696,6 +1747,39 @@ export function loadAndValidateAtlas(atlasDir) {
           jsonPath: `${node.__jsonPath}.edges[${ei}].to`,
           rule: "DANGLING_EDGE_TARGET",
           message: `${node.__file}: 노드 '${node.id}'의 엣지가 존재하지 않는 노드('${edge.to}')를 가리킵니다.`,
+        });
+      }
+    }
+  }
+
+  // meta.groupMeta 선언 시 실제 nodes/<group>.json 그룹 집합과의 양방향 정합성 검사
+  if (
+    meta &&
+    meta.groupMeta &&
+    typeof meta.groupMeta === "object" &&
+    !Array.isArray(meta.groupMeta) &&
+    groupNames.length > 0
+  ) {
+    const actualGroupSet = new Set(groupNames);
+    const gmRec = /** @type {Record<string, unknown>} */ (meta.groupMeta);
+    for (const rawKey of Object.keys(gmRec)) {
+      if (!actualGroupSet.has(rawKey)) {
+        const safeKey = formatSafeJsonKey(rawKey);
+        errors.push({
+          file: "meta.json",
+          jsonPath: `$.groupMeta.${safeKey}`,
+          rule: "DANGLING_GROUP_REF",
+          message: `meta.json ($.groupMeta.${safeKey}): 실제 nodes/ 그룹에 존재하지 않는 그룹 키입니다.`,
+        });
+      }
+    }
+    for (const grp of groupNames) {
+      if (!Object.hasOwn(gmRec, grp)) {
+        errors.push({
+          file: "meta.json",
+          jsonPath: "$.groupMeta",
+          rule: "MISSING_GROUP_META",
+          message: `meta.json ($.groupMeta): 실제 노드 그룹('${grp}')이 groupMeta에 누락되었습니다.`,
         });
       }
     }
@@ -2559,30 +2643,39 @@ export function queryAtlas(atlasDir, options = {}) {
   /**
    * @param {any} n
    * @param {string} role
-   * @param {"full" | "slim" | "compact_gate" | "compact_gate_min" | "compact_direct"} [mode]
+   * @param {"full" | "slim" | "compact_gate" | "compact_gate_slim" | "compact_gate_min" | "compact_direct"} [mode]
    */
   const projectNodeSlice = (n, role, mode = "full") => {
     const optControl = n.controlMode ? { controlMode: n.controlMode } : {};
     const optHumanFull = n.humanTitle ? { humanTitle: n.humanTitle } : {};
-    const optHumanCompact = n.humanTitle ? { humanTitle: clampUtf8Bytes(n.humanTitle, 32) } : {};
+    const optHumanCompact = n.humanTitle ? { humanTitle: clampUtf8Bytes(n.humanTitle, 48) } : {};
 
     if (mode === "compact_gate_min") {
       return {
         id: n.id,
-        title: clampUtf8Bytes(n.title, 34),
+        title: clampUtf8Bytes(n.title, 48),
         ...optControl,
         hardGate: true,
         oneLine: clampUtf8Bytes(n.easy.oneLine, 36),
       };
     }
+    if (mode === "compact_gate_slim") {
+      return {
+        id: n.id,
+        title: clampUtf8Bytes(n.title, 80),
+        ...optControl,
+        hardGate: true,
+        oneLine: clampUtf8Bytes(n.easy.oneLine, 42),
+      };
+    }
     if (mode === "compact_gate") {
       return {
         id: n.id,
-        title: clampUtf8Bytes(n.title, 34),
+        title: clampUtf8Bytes(n.title, 80),
         ...optHumanCompact,
         ...optControl,
         hardGate: true,
-        oneLine: clampUtf8Bytes(n.easy.oneLine, 38),
+        oneLine: clampUtf8Bytes(n.easy.oneLine, 48),
       };
     }
     if (mode === "compact_direct") {
@@ -2639,22 +2732,30 @@ export function queryAtlas(atlasDir, options = {}) {
     nextStep: r.nextStep,
   });
 
-  const useCompactHardGateFirst = isGlobalHardGateFallback || hardGateNodeList.length >= 3;
+  const useSlimHardGateFirst = hardGateNodeList.length >= 4;
+  const useCompactHardGateFirst = isGlobalHardGateFallback || hardGateNodeList.length === 3;
   const hardGateCandidates = hardGateNodeList.map((n) => ({
     bucket: /** @type {const} */ ("nodes"),
     isHardGate: true,
     hardGateId: /** @type {string} */ (n.id),
-    payloads: useCompactHardGateFirst
+    payloads: useSlimHardGateFirst
       ? [
-          projectNodeSlice(n, "hard_gate", "compact_gate"),
+          projectNodeSlice(n, "hard_gate", "compact_gate_slim"),
           projectNodeSlice(n, "hard_gate", "compact_gate_min"),
         ]
-      : [
-          projectNodeSlice(n, "hard_gate", "full"),
-          projectNodeSlice(n, "hard_gate", "slim"),
-          projectNodeSlice(n, "hard_gate", "compact_gate"),
-          projectNodeSlice(n, "hard_gate", "compact_gate_min"),
-        ],
+      : useCompactHardGateFirst
+        ? [
+            projectNodeSlice(n, "hard_gate", "compact_gate"),
+            projectNodeSlice(n, "hard_gate", "compact_gate_slim"),
+            projectNodeSlice(n, "hard_gate", "compact_gate_min"),
+          ]
+        : [
+            projectNodeSlice(n, "hard_gate", "full"),
+            projectNodeSlice(n, "hard_gate", "slim"),
+            projectNodeSlice(n, "hard_gate", "compact_gate"),
+            projectNodeSlice(n, "hard_gate", "compact_gate_slim"),
+            projectNodeSlice(n, "hard_gate", "compact_gate_min"),
+          ],
   }));
 
   const directCandidates = directNonHardGateList.map((n) => ({

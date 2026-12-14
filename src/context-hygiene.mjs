@@ -4,8 +4,9 @@
  *
  * 설계 불변식 (Item #313 · 1단계 PR-A):
  * 1. 읽기 전용·무적용 원칙: `apply`·`delete`·`forget`·DB 쓰기·네트워크·자식 프로세스를 일절 구현하지 않는다.
- * 2. 의존성 경계: Node.js 내장 모듈(`>=20.0.0`)과 `./rsi-guard.mjs`(`readRegularFileNoFollow`, `sha256Hex`)만
- *    import한다. `scripts/install.mjs`는 import하지 않으며 봇 이름은 각 봇 디렉터리의 `bot.json`에서 직접 읽는다.
+ * 2. 의존성 경계: Node.js 내장 모듈(`>=20.0.0`), `./rsi-guard.mjs`(`readRegularFileNoFollow`, `sha256Hex`),
+ *    `./project-atlas-core.mjs`(`validateAtlas`, `auditAtlas`, `scanSecurityViolations`)만 import한다.
+ *    `scripts/install.mjs`는 import하지 않으며 봇 이름은 각 봇 디렉터리의 `bot.json`에서 직접 읽는다.
  *    `node:sqlite`는 `scanClaudeMem` 내부에서만 동적 import하여 Node 20 호환을 유지한다.
  * 3. 프라이버시·경로 감옥: `scan`의 stdout·JSON·MD·stderr에는 원문·시크릿·토큰·계좌번호·URL query를 절대
  *    출력하지 않고 해시·줄 번호·`ruleId`·`messageKey`·`proposalKey`·홈 상대 경로만 기록한다.
@@ -36,6 +37,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
+import { auditAtlas, scanSecurityViolations, validateAtlas } from "./project-atlas-core.mjs";
 import { readRegularFileNoFollow, sha256Hex } from "./rsi-guard.mjs";
 
 /** 보고서 스키마 식별자 */
@@ -3267,6 +3269,158 @@ function listMarkdownFilesSafe(dirPath, boundaryRoot, opts = {}) {
  *   budget?: { totalBytes: number, maxTotalBytes: number, startedAt: number, maxDurationMs: number } | null,
  * }} [options]
  */
+/** CH010에서 critical로 승격할 P0 공개 보안·인젝션·심볼릭 링크 위반 코드 */
+const CH010_CRITICAL_RULES = new Set([
+  "SECRET_TOKEN_DETECTED",
+  "ACCOUNT_NUMBER_DETECTED",
+  "HOME_PATH_DETECTED",
+  "URL_QUERY_FORBIDDEN",
+  "UNSAFE_URI_SCHEME",
+  "INTERNAL_AUTOMATION_ID_DETECTED",
+  "PROMPT_INJECTION_DETECTED",
+  "UNSAFE_FILE_TYPE",
+  "UNSAFE_DIR_TYPE",
+]);
+
+/**
+ * 아틀라스 디렉터리를 원문·절대 홈 경로 무노출 표시 경로로 변환한다.
+ * @param {string} absAtlasDir
+ * @param {string} homeDir
+ * @param {string} repoRoot
+ * @returns {string}
+ */
+function toAtlasDisplayDir(absAtlasDir, homeDir, repoRoot) {
+  const base = toDisplayPath(absAtlasDir, homeDir, repoRoot);
+  if (!base.startsWith("<external>/")) return base;
+  const resolvedAbs = path.resolve(absAtlasDir);
+  const baseName = path.basename(resolvedAbs);
+  const parentName = path.basename(path.dirname(resolvedAbs));
+  const safeBase =
+    /^[A-Za-z0-9._-]{1,64}$/.test(baseName) && scanSecurityViolations(baseName, "").length === 0
+      ? baseName
+      : "<atlas>";
+  if (
+    parentName &&
+    parentName !== "/" &&
+    parentName !== "." &&
+    /^[A-Za-z0-9._-]{1,64}$/.test(parentName) &&
+    scanSecurityViolations(parentName, "").length === 0
+  ) {
+    return `<external>/${parentName}/${safeBase}`;
+  }
+  return `<external>/${safeBase}`;
+}
+
+/**
+ * 아틀라스 검증·감사 오류 코드를 안전한 대문자 식별자로 정규화한다.
+ * @param {unknown} rawRule
+ * @returns {string}
+ */
+function sanitizeAtlasErrorCode(rawRule) {
+  const str = typeof rawRule === "string" ? rawRule.trim() : "";
+  return /^[A-Z0-9_]{1,64}$/.test(str) ? str : "ATLAS_UNKNOWN_ERROR";
+}
+
+/**
+ * 아틀라스 내부 상대 파일 경로에서 비표준·민감 문자열이 섞인 파일명을 마스킹해 원문 0바이트 비반향을 보장한다.
+ * @param {unknown} rawFile
+ * @returns {string}
+ */
+function sanitizeAtlasRelFile(rawFile) {
+  if (typeof rawFile !== "string" || !rawFile.trim() || rawFile.trim() === ".") {
+    return ".";
+  }
+  const parts = rawFile.trim().replace(/\\/g, "/").split("/").filter(Boolean);
+  if (parts.length === 0) return ".";
+  const root = parts[0];
+  if (root === "meta.json" || root === "roadmap.json") {
+    return parts.length === 1 ? root : "<redacted-file>";
+  }
+  if (root === "nodes" || root === "decisions") {
+    if (parts.length === 1) return root;
+    if (parts.length === 2) {
+      const seg = parts[1];
+      return /^[a-z0-9-]{1,80}\.json$/.test(seg) && scanSecurityViolations(seg, "").length === 0
+        ? `${root}/${seg}`
+        : `${root}/<redacted-entry>.json`;
+    }
+    return `${root}/<redacted-entry>.json`;
+  }
+  if (root === "events") {
+    if (parts.length === 1) return "events";
+    const monthSeg = /^\d{4}-(?:0[1-9]|1[0-2])$/.test(parts[1]) ? parts[1] : "<redacted-month>";
+    if (parts.length === 2) return `events/${monthSeg}`;
+    if (parts.length === 3) {
+      const evSeg = parts[2];
+      return /^(?:pending|[1-9]\d*)-[a-z0-9][a-z0-9-]{0,60}\.json$/.test(evSeg) &&
+        scanSecurityViolations(evSeg, "").length === 0
+        ? `events/${monthSeg}/${evSeg}`
+        : `events/${monthSeg}/<redacted-event>.json`;
+    }
+    return `events/${monthSeg}/<redacted-event>.json`;
+  }
+  return "<redacted-file>";
+}
+
+/**
+ * JSON 필드 경로에서 안전하지 않은 문자열을 차단해 원문 0바이트 비반향을 보장한다.
+ * @param {unknown} rawJsonPath
+ * @returns {string}
+ */
+function sanitizeAtlasFieldPath(rawJsonPath) {
+  if (typeof rawJsonPath !== "string" || !rawJsonPath.trim()) return "$";
+  const trimmed = rawJsonPath.trim();
+  if (!/^[$.[\]A-Za-z0-9_<>:-]{1,160}$/.test(trimmed)) return "$";
+  if (scanSecurityViolations(trimmed, "").length > 0) return "$";
+  return trimmed;
+}
+
+/**
+ * `.project-atlas` 디렉터리(`dist` 제외)의 결정론적 트리 SHA-256 다이제스트를 계산한다(심볼릭 링크 미추적).
+ * @param {string} absAtlasDir
+ * @param {{ maxFileBytes?: number, budget?: { totalBytes: number, maxTotalBytes: number, startedAt: number, maxDurationMs: number } }} [readOpts]
+ * @returns {string}
+ */
+function computeAtlasTreeSha256(absAtlasDir, readOpts = {}) {
+  let rootSt;
+  try {
+    rootSt = lstatSync(absAtlasDir);
+  } catch {
+    return sha256Hex("atlas:missing");
+  }
+  if (rootSt.isSymbolicLink() || !rootSt.isDirectory()) {
+    return sha256Hex("atlas:non-directory");
+  }
+  /** @type {string[]} */
+  const parts = [];
+  const walk = (dirAbs, relPrefix, depth) => {
+    if (depth > 3) return;
+    let entries;
+    try {
+      entries = readdirSync(dirAbs, { withFileTypes: true }).sort((a, b) => cmpStr(a.name, b.name));
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (depth === 0 && ent.name === "dist") continue;
+      const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
+      const full = path.join(dirAbs, ent.name);
+      if (ent.isSymbolicLink()) {
+        parts.push(`symlink:${sanitizeAtlasRelFile(rel)}`);
+        continue;
+      }
+      if (ent.isDirectory()) {
+        walk(full, rel, depth + 1);
+      } else if (ent.isFile() && ent.name.endsWith(".json")) {
+        const rd = safeReadFileInBoundary(full, absAtlasDir, readOpts);
+        parts.push(`file:${sanitizeAtlasRelFile(rel)}:${rd.ok ? rd.sha256 : rd.reason}`);
+      }
+    }
+  };
+  walk(absAtlasDir, "", 0);
+  return sha256Hex(parts.join("\n"));
+}
+
 export function collectSources(options = {}) {
   const homeDir = path.resolve(options.homeDir || os.homedir());
   const repoRoot = path.resolve(options.repoRoot || path.join(homeDir, "orca/projects/gon-orca-bots"));
@@ -3693,6 +3847,66 @@ export function collectSources(options = {}) {
     }
   } else {
     sources.push({ id: "docs", required: false, status: "skipped", reason: "LAYER_DISABLED" });
+  }
+
+  // 선택/자동: .project-atlas 위생 검사 대상 수집 (CH010)
+  // 1) docs 레이어 활성 시 기본 repoRoot/.project-atlas가 디스크에 존재(심볼릭 링크 포함)하면 자동 편입
+  // 2) --atlas-dir(options.atlasDirs)로 명시 전달된 경로는 레이어와 무관하게 중복 제거 후 편입
+  {
+    /** @type {Map<string, { absPath: string, targetRepoRoot: string, explicit: boolean }>} */
+    const atlasTargetMap = new Map();
+    if (layers.has("docs")) {
+      const defaultAtlasAbs = path.join(repoRoot, ".project-atlas");
+      let hasDefaultAtlas = false;
+      try {
+        lstatSync(defaultAtlasAbs);
+        hasDefaultAtlas = true;
+      } catch {
+        hasDefaultAtlas = false;
+      }
+      if (hasDefaultAtlas) {
+        atlasTargetMap.set(defaultAtlasAbs, {
+          absPath: defaultAtlasAbs,
+          targetRepoRoot: repoRoot,
+          explicit: false,
+        });
+      }
+    }
+    if (Array.isArray(options.atlasDirs)) {
+      for (const rawDir of options.atlasDirs) {
+        if (typeof rawDir !== "string" || !rawDir.trim()) continue;
+        const absAtlas = path.resolve(rawDir.trim());
+        const relToRepo = path.relative(repoRoot, absAtlas);
+        const insideRepo = Boolean(relToRepo) && !relToRepo.startsWith("..") && !path.isAbsolute(relToRepo);
+        const inferredRepoRoot = insideRepo ? repoRoot : path.dirname(absAtlas);
+        const prev = atlasTargetMap.get(absAtlas);
+        atlasTargetMap.set(absAtlas, {
+          absPath: absAtlas,
+          targetRepoRoot: prev ? prev.targetRepoRoot : inferredRepoRoot,
+          explicit: true,
+        });
+      }
+    }
+
+    const sortedAtlasTargets = [...atlasTargetMap.values()].sort((a, b) => cmpStr(a.absPath, b.absPath));
+    for (const target of sortedAtlasTargets) {
+      const displayDir = toAtlasDisplayDir(target.absPath, homeDir, repoRoot);
+      const sourceId = `atlas:${displayDir}`;
+      const treeSha = computeAtlasTreeSha256(target.absPath, readOpts);
+      fileHashes.push({ path: displayDir, sha256: treeSha });
+      documents.push({
+        id: sourceId,
+        layer: "atlas",
+        absPath: target.absPath,
+        path: displayDir,
+        targetRepoRoot: target.targetRepoRoot,
+        explicit: target.explicit,
+        rawBuffer: Buffer.alloc(0),
+        rawText: "",
+        fileSha256: treeSha,
+      });
+      sources.push({ id: sourceId, required: false, status: "ok", reason: null });
+    }
   }
 
   // === 2. native 계층: 전역 지침 + 네이티브 메모리 (CH001·CH008만 info_advisory, raw_memories.md/세션 로그 제외) ===
@@ -7994,6 +8208,278 @@ export function scanDocuments(input) {
     }
   }
 
+  // 4단계: project-atlas 위생·보안·드리프트 검사 (CH010 — 원문 0바이트 비반향 원칙 엄수)
+  for (const doc of docs) {
+    if (budget && Date.now() - budget.startedAt > budget.maxDurationMs) {
+      limitExceeded = true;
+      break;
+    }
+    if (doc.layer !== "atlas") continue;
+
+    const valRes = validateAtlas(doc.absPath);
+    if (!valRes.ok) {
+      for (const err of valRes.errors || []) {
+        const safeRule = sanitizeAtlasErrorCode(err?.rule);
+        const safeFile = sanitizeAtlasRelFile(err?.file);
+        const safeFieldPath = sanitizeAtlasFieldPath(err?.jsonPath);
+        const isSecurity = CH010_CRITICAL_RULES.has(safeRule);
+        const severity = isSecurity ? "critical" : "high";
+        const messageKey = isSecurity ? `ATLAS_SECURITY_${safeRule}` : `ATLAS_VALIDATE_${safeRule}`;
+        const sourcePath = safeFile !== "." ? `${doc.path}/${safeFile}` : doc.path;
+        const normKey = `CH010:validate:${safeRule}:${safeFile}:${safeFieldPath}`;
+        const lineSha = sha256Hex(normKey);
+
+        findings.push({
+          fingerprint: nextFingerprint(findingFpCounter, "CH010", sourcePath, normKey),
+          ruleId: "CH010",
+          severity,
+          classification: "confirmed_conflict",
+          layer: "atlas",
+          source: {
+            path: sourcePath,
+            line: 1,
+            endLine: 1,
+            lineSha256: lineSha,
+            fileSha256: doc.fileSha256,
+          },
+          evidence: [
+            {
+              path: sourcePath,
+              line: 1,
+              sha256: doc.fileSha256,
+              errorCode: safeRule,
+              fieldPath: safeFieldPath,
+            },
+          ],
+          guards: [],
+          messageKey,
+          proposalKey: null,
+          detail: {
+            atlasDir: doc.path,
+            file: safeFile,
+            errorCode: safeRule,
+            fieldPath: safeFieldPath,
+          },
+        });
+      }
+      continue;
+    }
+
+    // gate(예산 강제 파일 전용 모드)에서는 git 자식 프로세스를 띄우지 않고 validateAtlas만 수행
+    if (budget) continue;
+
+    let auditRes;
+    try {
+      auditRes = auditAtlas(doc.absPath, { repoRoot: doc.targetRepoRoot });
+    } catch {
+      const normKey = "CH010:audit:AUDIT_EXECUTION_ERROR:.:$";
+      findings.push({
+        fingerprint: nextFingerprint(findingFpCounter, "CH010", doc.path, normKey),
+        ruleId: "CH010",
+        severity: "high",
+        classification: "confirmed_conflict",
+        layer: "atlas",
+        source: {
+          path: doc.path,
+          line: 1,
+          endLine: 1,
+          lineSha256: sha256Hex(normKey),
+          fileSha256: doc.fileSha256,
+        },
+        evidence: [
+          {
+            path: doc.path,
+            line: 1,
+            sha256: doc.fileSha256,
+            errorCode: "AUDIT_EXECUTION_ERROR",
+            fieldPath: "$",
+          },
+        ],
+        guards: [],
+        messageKey: "ATLAS_AUDIT_EXECUTION_ERROR",
+        proposalKey: null,
+        detail: {
+          atlasDir: doc.path,
+          file: ".",
+          errorCode: "AUDIT_EXECUTION_ERROR",
+          fieldPath: "$",
+        },
+      });
+      continue;
+    }
+
+    // 4-A) 빈 경로 노드 (EMPTY_NODE_PATHS)
+    const sortedEmptyNodes = [...(auditRes.emptyPathNodes || [])].sort((a, b) =>
+      cmpStr(a?.nodeId, b?.nodeId)
+    );
+    for (const item of sortedEmptyNodes) {
+      const safeNodeId =
+        typeof item?.nodeId === "string" && /^[a-z0-9-]{1,80}$/.test(item.nodeId)
+          ? item.nodeId
+          : "unknown";
+      const safeFieldPath = safeNodeId !== "unknown" ? `nodes.${safeNodeId}.paths` : "$.nodes";
+      const normKey = `CH010:audit:EMPTY_NODE_PATHS:${safeFieldPath}`;
+      findings.push({
+        fingerprint: nextFingerprint(findingFpCounter, "CH010", doc.path, normKey),
+        ruleId: "CH010",
+        severity: "warning",
+        classification: "owner_decision_needed",
+        layer: "atlas",
+        source: {
+          path: doc.path,
+          line: 1,
+          endLine: 1,
+          lineSha256: sha256Hex(normKey),
+          fileSha256: doc.fileSha256,
+        },
+        evidence: [
+          {
+            path: doc.path,
+            line: 1,
+            sha256: doc.fileSha256,
+            errorCode: "EMPTY_NODE_PATHS",
+            fieldPath: safeFieldPath,
+          },
+        ],
+        guards: [],
+        messageKey: "ATLAS_AUDIT_EMPTY_NODE_PATHS",
+        proposalKey: null,
+        detail: {
+          atlasDir: doc.path,
+          file: ".",
+          errorCode: "EMPTY_NODE_PATHS",
+          fieldPath: safeFieldPath,
+        },
+      });
+    }
+
+    // 4-B) trackedRoots 고아 파일 (ORPHAN_TRACKED_FILES — 비추적 파일명 원문 비반향, 건수만 기록)
+    if (Array.isArray(auditRes.orphanFiles) && auditRes.orphanFiles.length > 0) {
+      const sourcePath = `${doc.path}/meta.json`;
+      const normKey = `CH010:audit:ORPHAN_TRACKED_FILES:${auditRes.orphanFiles.length}`;
+      findings.push({
+        fingerprint: nextFingerprint(findingFpCounter, "CH010", sourcePath, normKey),
+        ruleId: "CH010",
+        severity: "warning",
+        classification: "owner_decision_needed",
+        layer: "atlas",
+        source: {
+          path: sourcePath,
+          line: 1,
+          endLine: 1,
+          lineSha256: sha256Hex(normKey),
+          fileSha256: doc.fileSha256,
+        },
+        evidence: [
+          {
+            path: sourcePath,
+            line: 1,
+            sha256: doc.fileSha256,
+            errorCode: "ORPHAN_TRACKED_FILES",
+            fieldPath: "$.trackedRoots",
+          },
+        ],
+        guards: [],
+        messageKey: "ATLAS_AUDIT_ORPHAN_TRACKED_FILES",
+        proposalKey: null,
+        detail: {
+          atlasDir: doc.path,
+          file: "meta.json",
+          errorCode: "ORPHAN_TRACKED_FILES",
+          fieldPath: "$.trackedRoots",
+          orphanCount: auditRes.orphanFiles.length,
+        },
+      });
+    }
+
+    // 4-C) 기타 audit.errors (META_BASIS_INVALID_REV / META_BASIS_NOT_ANCESTOR 등)
+    for (const aErr of auditRes.errors || []) {
+      const safeRule = sanitizeAtlasErrorCode(aErr?.rule);
+      if (safeRule === "EMPTY_NODE_PATHS" || safeRule === "ORPHAN_TRACKED_FILES") continue;
+      const sourcePath = `${doc.path}/meta.json`;
+      const normKey = `CH010:audit:${safeRule}:$.basis.rev`;
+      findings.push({
+        fingerprint: nextFingerprint(findingFpCounter, "CH010", sourcePath, normKey),
+        ruleId: "CH010",
+        severity: "warning",
+        classification: "owner_decision_needed",
+        layer: "atlas",
+        source: {
+          path: sourcePath,
+          line: 1,
+          endLine: 1,
+          lineSha256: sha256Hex(normKey),
+          fileSha256: doc.fileSha256,
+        },
+        evidence: [
+          {
+            path: sourcePath,
+            line: 1,
+            sha256: doc.fileSha256,
+            errorCode: safeRule,
+            fieldPath: "$.basis.rev",
+          },
+        ],
+        guards: [],
+        messageKey: `ATLAS_AUDIT_${safeRule}`,
+        proposalKey: null,
+        detail: {
+          atlasDir: doc.path,
+          file: "meta.json",
+          errorCode: safeRule,
+          fieldPath: "$.basis.rev",
+        },
+      });
+    }
+
+    // 4-D) 미동반 드리프트 경고 (NODE_COMMITS_SINCE_BASIS 등)
+    const sortedAuditWarnings = [...(auditRes.warnings || [])].sort((a, b) =>
+      cmpStr(String(a?.detail?.nodeId ?? ""), String(b?.detail?.nodeId ?? "")) ||
+      cmpStr(String(a?.rule ?? ""), String(b?.rule ?? ""))
+    );
+    for (const w of sortedAuditWarnings) {
+      const safeRule = sanitizeAtlasErrorCode(w?.rule);
+      const rawNodeId = w?.detail?.nodeId;
+      const safeNodeId =
+        typeof rawNodeId === "string" && /^[a-z0-9-]{1,80}$/.test(rawNodeId) ? rawNodeId : "unknown";
+      const safeFieldPath = safeNodeId !== "unknown" ? `nodes.${safeNodeId}.basis.rev` : "$.basis.rev";
+      const normKey = `CH010:audit:${safeRule}:${safeFieldPath}`;
+      findings.push({
+        fingerprint: nextFingerprint(findingFpCounter, "CH010", doc.path, normKey),
+        ruleId: "CH010",
+        severity: "warning",
+        classification: "owner_decision_needed",
+        layer: "atlas",
+        source: {
+          path: doc.path,
+          line: 1,
+          endLine: 1,
+          lineSha256: sha256Hex(normKey),
+          fileSha256: doc.fileSha256,
+        },
+        evidence: [
+          {
+            path: doc.path,
+            line: 1,
+            sha256: doc.fileSha256,
+            errorCode: safeRule,
+            fieldPath: safeFieldPath,
+          },
+        ],
+        guards: [],
+        messageKey: `ATLAS_AUDIT_${safeRule}`,
+        proposalKey: null,
+        detail: {
+          atlasDir: doc.path,
+          file: ".",
+          errorCode: safeRule,
+          fieldPath: safeFieldPath,
+          unrecordedCommits: Number(w?.detail?.unrecordedCommits ?? 0),
+        },
+      });
+    }
+  }
+
   findings.sort(compareFindings);
   units.sort(compareUnits);
   analyzerStatuses.sort((a, b) => cmpStr(a.id, b.id));
@@ -9159,7 +9645,7 @@ export function buildProposals(options) {
   let skippedHashMismatchCount = 0;
 
   const targetFindings = [...(report.findings || [])]
-    .filter((f) => f.severity !== "info" || f.classification !== "info_advisory")
+    .filter((f) => f.layer !== "atlas" && (f.severity !== "info" || f.classification !== "info_advisory"))
     .sort(compareFindings);
 
   for (const f of targetFindings) {
@@ -10801,6 +11287,7 @@ export function evaluateGate(options) {
       homeDir,
       repoRoot,
       layers: ["docs"],
+      atlasDirs: options.atlasDirs,
       policy: effectivePolicy,
       budget,
     });
@@ -11090,7 +11577,7 @@ function getUsageText() {
     "서브커맨드 (읽기 전용 · 무적용):",
     "  scan                   --as-of <ISO8601+TZ> [--home <dir>] [--repo-root <dir>] [--policy <json>]",
     "                         [--layers docs,native,claude-mem] [--claude-mem-db <file>] [--items-json <file>]",
-    "                         [--since-days 14] [--format json|md] [--out <file>] [--compact]",
+    "                         [--atlas-dir <dir>...] [--since-days 14] [--format json|md] [--out <file>] [--compact]",
     "  propose                --report <report.json> --out-dir <dir> [--policy <json>] [--home <dir>] [--repo-root <dir>] [--compact]",
     "  export-labeling-queue  --report <report.json> --out <jsonl> [--home <dir>] [--repo-root <dir>] [--max 200] [--compact]",
     "  gate                   --as-of <ISO8601+TZ> [--home <dir>] [--repo-root <dir>] [--policy <json>] [--notified <notified.json>] [--compact]",
@@ -11137,6 +11624,8 @@ export async function main(argv = process.argv.slice(2), io = {}) {
       let layersArg = "docs,native,claude-mem";
       let claudeMemDb;
       let itemsJsonPath = null;
+      /** @type {string[]} */
+      const atlasDirs = [];
       let sinceDays;
       let format = "json";
       let outPath = null;
@@ -11164,6 +11653,9 @@ export async function main(argv = process.argv.slice(2), io = {}) {
           i += 1;
         } else if (a === "--items-json") {
           itemsJsonPath = requireFlagValue(rest, i, a);
+          i += 1;
+        } else if (a === "--atlas-dir") {
+          atlasDirs.push(requireFlagValue(rest, i, a));
           i += 1;
         } else if (a === "--since-days") {
           sinceDays = parseStrictPositiveDecInt(
@@ -11214,6 +11706,7 @@ export async function main(argv = process.argv.slice(2), io = {}) {
         repoRoot: resolvedRepo,
         layers: parsedLayers,
         itemsJsonPath,
+        atlasDirs,
         policy,
       });
 
@@ -11369,6 +11862,8 @@ export async function main(argv = process.argv.slice(2), io = {}) {
       let repoRoot;
       let policyPath;
       let notifiedPath;
+      /** @type {string[]} */
+      const atlasDirs = [];
       let compact = false;
 
       for (let i = 0; i < rest.length; i += 1) {
@@ -11387,6 +11882,9 @@ export async function main(argv = process.argv.slice(2), io = {}) {
           i += 1;
         } else if (a === "--notified") {
           notifiedPath = requireFlagValue(rest, i, a);
+          i += 1;
+        } else if (a === "--atlas-dir") {
+          atlasDirs.push(requireFlagValue(rest, i, a));
           i += 1;
         } else if (a === "--compact") {
           compact = true;
@@ -11409,7 +11907,7 @@ export async function main(argv = process.argv.slice(2), io = {}) {
         }
       }
 
-      const gateRes = evaluateGate({ asOf, homeDir, repoRoot, policyPath, notifiedPath });
+      const gateRes = evaluateGate({ asOf, homeDir, repoRoot, policyPath, notifiedPath, atlasDirs });
       writeOut(`${JSON.stringify(gateRes, null, compact ? 0 : 2)}\n`);
       return gateRes.exitCode;
     }

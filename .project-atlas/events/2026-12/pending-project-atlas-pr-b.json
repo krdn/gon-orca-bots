@@ -1,0 +1,27 @@
+{
+  "id": "evt-pending-project-atlas-pr-b",
+  "pr": "pending",
+  "commitSha": null,
+  "date": "2026-12-14",
+  "milestoneId": "m7-project-atlas-pr-a",
+  "type": "feature",
+  "status": "in_progress",
+  "affectedNodes": [
+    "bot-dev-orchestrator",
+    "bot-dev-workers",
+    "bot-orca-optimizer",
+    "context-hygiene-linter",
+    "project-atlas-core",
+    "project-atlas-viewer"
+  ],
+  "decisionRefs": [
+    "dec-atlas-split-v2-schema"
+  ],
+  "easy": {
+    "oneLine": "개발·최적화 봇의 2KB 아틀라스 조회·주간 드리프트 점검 루프와 CH010 원문 비반향 위생 감사를 연동합니다.",
+    "why": "아틀라스가 정적 문서에 머물지 않고 매 PR 구현·주간 위생 점검마다 살아 있는 기억과 안전망으로 자동 작동해야 하기 때문입니다.",
+    "impact": "워커가 HTML 통읽기 없이 2KB 슬라이스로 Hard Gate를 확인하고, CH010이 보안 위반·드리프트를 0토큰·원문 무노출로 감시합니다."
+  },
+  "before": "project-atlas 엔진과 뷰어는 구축됐으나 봇 작업 루프(SOUL·SKILL)와 context-hygiene 자동 감사 규칙에는 아직 연결되지 않았습니다.",
+  "after": "dev-* 구현 전 2KB query 조회·PR event add, orca-optimizer 주간 audit·backfill·CH010 통합 감사, 스키마 무결성 및 용어 사전 모달 접근성이 완비됩니다."
+}
