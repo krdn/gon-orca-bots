@@ -23,5 +23,5 @@
     "impact": "워커가 HTML 통읽기 없이 2KB 슬라이스로 Hard Gate를 확인하고, CH010이 보안 위반·드리프트를 0토큰·원문 무노출로 감시합니다."
   },
   "before": "project-atlas 엔진과 뷰어는 구축됐으나 봇 작업 루프(SOUL·SKILL)와 context-hygiene 자동 감사 규칙에는 아직 연결되지 않았습니다.",
-  "after": "dev-* 구현 전 2KB query 조회·PR event add, orca-optimizer 주간 audit·backfill·CH010 통합 감사(gate fail-closed·비-git 외부 가드·인젝션 오탐 보정 포함), 스키마 무결성 및 용어 사전 모달 접근성이 완비됩니다."
+  "after": "dev-* 구현 전 2KB query 조회·PR event add, orca-optimizer 주간 audit·backfill·CH010 통합 감사(gate fail-closed·비-git 외부 가드·인젝션 오탐 보정·우회 3유형 차단 포함), 스키마 무결성 및 용어 사전 모달 접근성이 완비됩니다."
 }
