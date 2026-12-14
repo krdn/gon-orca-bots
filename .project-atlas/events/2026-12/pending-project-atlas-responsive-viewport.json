@@ -1,0 +1,22 @@
+{
+  "id": "evt-pending-project-atlas-responsive-viewport",
+  "pr": "pending",
+  "commitSha": null,
+  "date": "2026-12-14",
+  "milestoneId": "m7-project-atlas-pr-a",
+  "type": "feature",
+  "status": "in_progress",
+  "affectedNodes": [
+    "project-atlas-viewer"
+  ],
+  "decisionRefs": [
+    "dec-atlas-split-v2-schema"
+  ],
+  "easy": {
+    "oneLine": "project-atlas 워크플로우 맵(큰 그림·세부 부품)이 브라우저 창 크기에 맞춰 자동 확장되고 패널 접기(넓게 보기)를 지원합니다.",
+    "why": "1920px·2560px 등 넓은 브라우저 창에서 고정 폭·높이 제한으로 캔버스가 커지지 않던 답답함을 해소하기 위해서입니다.",
+    "impact": "창 크기 변경·패널 접기 시 ResizeObserver가 SVG를 실시간 재맞춤해 지도가 화면 전체로 선명하게 확장됩니다."
+  },
+  "before": "스토리 셸 고정 max-width(1260px)와 세부 맵 780px 높이 상한 때문에 넓은 모니터에서 브라우저를 키워도 워크플로우 SVG 캔버스가 함께 확장되지 않았습니다.",
+  "after": "전체 셸 max-width 해제, 100vh 동적 캔버스 높이, ResizeObserver 실시간 fitViewBox, 패널 접기(넓게 보기) 토글과 노드 클릭 시 패널 자동 펼침이 완비됩니다."
+}
