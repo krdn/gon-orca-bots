@@ -2,7 +2,7 @@
 
 Orca 다중 에이전트 환경을 위한 **멀티프로젝트 자율 오케스트레이션 · 이종 모델 가문 교차검증 · 다중 언어(TS/Rust/Docker) 스칼라 정량 평가 · 3계층 재귀적 자가 개선(RSI) 코어 프레임워크**입니다.
 
-- **핵심 스펙**: 외부 npm 의존성 **`0개`** · 순수 Node.js(`>=20.0.0`) 실행 모듈 **`19종`** (`package.json` CLI `bin` `17개`) · 단위/통합/적대적 보안/E2E 테스트 **`19개` 스위트** · 상시 유휴 토큰 **`0`**
+- **핵심 스펙**: 외부 npm 의존성 **`0개`** · 순수 Node.js(`>=20.0.0`) 실행 모듈 **`22종`** (`package.json` CLI `bin` `18개`) · 단위/통합/적대적 보안/E2E 테스트 **`20개` 스위트** · 상시 유휴 토큰 **`0`**
 - **이종 가문 교차 감사 · 단독 `Gemini 4` 구현 · 3P 상한 보호 · 원클릭 배포**: 코디네이터 본체·격리 구현 워커·시황 분석·감사 모두 캐시 친화적 **단독 `Gemini 4`** 모델(일반 `gemini-4-neon-high`, 비금융·비보안 대형설계 `gemini-4-neon-xhigh`, 고위험·`kis_order_ledger`·`security_infra_db`·DB 마이그레이션·`build.rs` `gemini-4-carbon-high`, `docs_chore` `gemini-4-hydrogen-medium`)을 사용하며, 독립 PR 감사는 **3단계 리뷰 우선순위**(① **1순위 로컬 OAuth Claude Code CLI** `--agent claude` 일반 `Sonnet 5.5` / 고위험·외부 `Opus 5.5`, `--timeout-ms 600000` → ② **2순위 정상 한도 소진 시 Antigravity 3P 상한 `claude-sonnet-5-5-high`** `secondaryReviewWorker`, `3p-weekly > 0.10`·`3p-5h` 확인, 3P `Opus` 자동 폴백 및 결제·인증 오류 시 3P 우회 금지 → ③ **3순위 Gemini 4 서브모델 반전 동일 가문 폴백** `fallbackReviewWorker`, Track A·소유자 확인 가드 유지, 1R `PASS`·R2 증분 델타)로 Self-Review를 차단합니다. 다중 계정(`$HOME`) 멱등 부트스트랩 설치·진단기([`scripts/install.mjs`](./scripts/install.mjs))로 어느 Linux·macOS 장비에서도 즉시 배포할 수 있습니다.
 
 ### 6대 핵심 기둥
@@ -132,7 +132,7 @@ flowchart LR
 | ⚡ **[RSI 실전 빠른 사용 가이드 (`docs/RSI_QUICK_USAGE.md`)](./docs/RSI_QUICK_USAGE.md)** | Orca 채팅 복붙 프롬프트 3종, 신규 프로젝트 3가지 준비물, `rsi-runner`/`rsi-reflect` 표준 CLI 복붙 레시피, 주간 반성·타깃 기준 |
 | 🔄 **[실전 RSI 종합 가이드 · 보안 위협 모델 · 운영 플레이북 (`docs/RSI_GUIDE_AND_PLAYBOOK.md`)](./docs/RSI_GUIDE_AND_PLAYBOOK.md)** | 글로벌 5대 패턴, 적대적 감사 4대 위협 원장, `rsi-program/1` 전체 스키마, `rsi-runner`/`rsi-reflect` CLI 및 복구 매뉴얼 |
 | 🧪 **[복사 즉시 실행 RSI 스타터 예제 세트 (`examples/rsi/README.md`)](./examples/rsi/README.md)** | `program.example.md` · `propose-weights-patch.mjs` · 2단계 `run-subject.mjs`/`score-subject.mjs` 5분 로컬 Quickstart |
-| 🛠️ **[CLI 및 프로그래밍 API 상세 레퍼런스 (`docs/CLI_AND_API_REFERENCE.md`)](./docs/CLI_AND_API_REFERENCE.md)** | 19종 실행 모듈의 전체 CLI 서브커맨드·플래그, 입출력 JSON 스키마, 종료 코드 및 Node.js ESM Export 명세 |
+| 🛠️ **[CLI 및 프로그래밍 API 상세 레퍼런스 (`docs/CLI_AND_API_REFERENCE.md`)](./docs/CLI_AND_API_REFERENCE.md)** | 22종 실행 모듈의 전체 CLI 서브커맨드·플래그, 입출력 JSON 스키마, 종료 코드 및 Node.js ESM Export 명세 |
 | 🧹 **[컨텍스트 정화 의도 선언문 & 1단계 상세 스펙 (`docs/intent/context-hygiene.md` · `docs/plans/context-hygiene-spec.md`)](./docs/plans/context-hygiene-spec.md)** | [의도 선언문](./docs/intent/context-hygiene.md) · Q4 기준선 · `CH001`~`CH009`/`CM001`~`CM003` 규칙 · `G1`~`G7` 가드 · `claude-mem` 재주입 차단 · 2단계 조건부 RSI 계약 |
 | 🧭 **[OAuth 모델 어드바이저 의도 선언문 & 상세 스펙 (`docs/intent/model-advisor.md` · `docs/plans/model-advisor-spec.md`)](./docs/plans/model-advisor-spec.md)** | [의도 선언문](./docs/intent/model-advisor.md) · OAuth 전용 필터링 · Artificial Analysis 평가 · `triage-router` Fail-Safe 오버레이(`applyModelAdvisorReviewOverlay`) · `STANDARD_CORE_BOTS` 등록 |
 | 🚀 **[신규 프로젝트 온보딩 및 실전 운영 플레이북 (`docs/ONBOARDING_AND_PLAYBOOK.md`)](./docs/ONBOARDING_AND_PLAYBOOK.md)** | 범용 `dev-*` 10초 즉시 온보딩, 3/5/6봇 프로파일 커스터마이징, 기능 개발·Track A·Taste·RSI 4대 운영 시나리오 및 쿼터 폴백 |
@@ -141,12 +141,13 @@ flowchart LR
 
 ---
 
-## 4. 디렉터리 및 19종 실행 모듈 · 11종 템플릿 · 19개 테스트 스위트 구조
+## 4. 디렉터리 및 22종 실행 모듈 · 11종 템플릿 · 20개 테스트 스위트 구조
 
 ```text
 gon-orca-bots/
 ├── README.md                              # 프로젝트 개요 · 아키텍처 · 3계층 RSI · 문서 네비게이션 · 빠른 시작
-├── package.json                           # ESM 패키지 · 17개 CLI(bin) · install/doctor/test 스크립트 (외부 의존성 0개)
+├── package.json                           # ESM 패키지 · 18개 CLI(bin) · install/doctor/test 스크립트 (외부 의존성 0개)
+├── .project-atlas/                        # 프로젝트 구조·진화·의사결정 분할 원본(v2; dist/ 산출물은 .gitignore 제외)
 ├── scripts/
 │   └── install.mjs                        # 다중 계정($HOME) 멱등 부트스트랩 설치 · SOUL/스킬 주입 · doctor 진단기 (8개 핵심 봇)
 ├── docs/                                  # 종합 설계·설치·RSI 빠른/종합·CLI/API·온보딩·금융·모델·컨텍스트 정화·어드바이저 가이드
@@ -154,7 +155,7 @@ gon-orca-bots/
 │   ├── ARCHITECTURE.md                    # 4대 철학 · 결정론 진리표 · 평가 수식 · 컨텍스트 위생 설계 명세
 │   ├── RSI_QUICK_USAGE.md                 # RSI 실전 빠른 사용 가이드 (복붙 프롬프트 · 3가지 준비물 · 표준 CLI 레시피)
 │   ├── RSI_GUIDE_AND_PLAYBOOK.md          # 실전 RSI 종합 가이드 · 적대적 위협 모델 · 운영 플레이북
-│   ├── CLI_AND_API_REFERENCE.md           # 19종 실행 모듈 CLI 옵션 및 ESM API 상세 레퍼런스
+│   ├── CLI_AND_API_REFERENCE.md           # 22종 실행 모듈 CLI 옵션 및 ESM API 상세 레퍼런스
 │   ├── ONBOARDING_AND_PLAYBOOK.md         # 신규 프로젝트 온보딩 및 4대 실전 운영 시나리오
 │   ├── GON_STOCK03_GUIDE.md               # gon-stock03 금융 도메인 실전 적용 매뉴얼
 │   ├── MODEL_SELECTION_GUIDE.md           # Antigravity 현역 19종 모델 분석 · 2원 쿼터 · 역할별 선택 기준
@@ -176,7 +177,7 @@ gon-orca-bots/
 │   ├── minimal-3bot.json                  # CLI · 라이브러리 · 소형 백엔드 3봇 경량 프로파일
 │   ├── gon-stock03.json                   # gon-stock03 금융 도메인 트리아지 프로파일 (KIS·원장 경계)
 │   └── gon-stock03-rsi.json               # gon-stock03 RSI 전용 Scope/Budget 가드레일 프로파일
-├── src/                                   # 외부 의존성 0개 순수 Node.js 실행 모듈 (19종 · os.homedir & realpathSync 호환)
+├── src/                                   # 외부 의존성 0개 순수 Node.js 실행 모듈 (22종 · os.homedir & realpathSync 호환)
 │   ├── project-registry.mjs               # Zero-Exec 다중 언어 스택 스캐너 · SQLX_OFFLINE 격리 · 군단 매핑
 │   ├── triage-router.mjs                  # 프로파일 기반 동적 트리아지 라우터 (model-advisor Fail-Safe 오버레이 · Author-Agent 가문 판별)
 │   ├── model-advisor.mjs                  # 로컬 OAuth 모델·할당량·Artificial Analysis 평가 수집 및 최적 모델 추천 CLI
@@ -195,7 +196,10 @@ gon-orca-bots/
 │   ├── gon-stock03-eval.mjs               # gon-stock03 장전 브리핑 & morning-replay 스칼라 평가 어댑터
 │   ├── token-audit.mjs                    # 실시간 0-토큰 실효 비용 · MEMORY.md 3KB · 결정 원장 중복 위생 감사기
 │   ├── context-hygiene.mjs                # 0-토큰 컨텍스트 모순 탐지 · 로컬 교체안 · 라벨링 큐 · 일일 gate CLI
-│   └── post-close-sync.mjs                # gon-stock03 장후 시세·마스터 동기화 및 조건부 장후 마감 기록 헬퍼
+│   ├── post-close-sync.mjs                # gon-stock03 장후 시세·마스터 동기화 및 조건부 장후 마감 기록 헬퍼
+│   ├── project-atlas.mjs                  # 프로젝트 구조·진화·의사결정 아틀라스 통합 CLI (validate/render/query/audit/backfill)
+│   ├── project-atlas-core.mjs             # 분할 스키마 v2 · P0 공개 보안 검증기 · 2KB AI 기억 슬라이스 · 4규칙 드리프트 엔진
+│   └── project-atlas-viewer.mjs           # 외부 의존성 0개 4뷰 인터랙티브 한국어 SVG·타임라인·의사결정 HTML 뷰어
 ├── templates/                             # 표준 봇 SOUL(7종) 및 운영·감사 SKILL(4종) 템플릿 (총 11종)
 │   ├── dev-orchestrator.SOUL.md           # 범용 총괄 봇 표준 지침
 │   ├── dev-core.SOUL.md                   # 범용 백엔드·Rust·Docker·문서 구현 봇 표준 지침
@@ -204,11 +208,11 @@ gon-orca-bots/
 │   ├── orca-optimizer.SOUL.md             # 교차 프로젝트 스칼라 채점 · RSI 등반 · 주간 실패 반성·위생 전담 봇 지침
 │   ├── decision-arbiter.SOUL.md           # 네임스페이스 의사결정 위원회 봇 지침
 │   ├── model-advisor.SOUL.md              # 로컬 OAuth·할당량·Artificial Analysis 어드바이저 경량 봇 지침
-│   ├── gon-orca-bots.SKILL.md             # 19종 모듈 통합 운영 전역 스킬 (RRSI 압축 예산 준수)
+│   ├── gon-orca-bots.SKILL.md             # 22종 모듈 통합 운영 전역 스킬 (RRSI 압축 예산 준수)
 │   ├── multi-bot-factory.SKILL.md         # 다중 봇 팩토리 토폴로지 설계·온보딩 스킬
 │   ├── pr-review-checklist.SKILL.md       # 범용 TS/Rust/SQL/Docker PR 감사 체크리스트 스킬
 │   └── bug-reproduction.SKILL.md          # 최소 재현 테스트 선행 디버깅 스킬
-└── tests/                                 # 단위 · 통합 · 적대적 보안 · E2E 테스트 스위트 (19파일)
+└── tests/                                 # 단위 · 통합 · 적대적 보안 · E2E 테스트 스위트 (20파일)
     ├── install-bootstrap.test.mjs         # 임시 HOME 2회 멱등 설치 · --with-tts 격리 env · model-advisor 등록 · ARBITER 폐포 검증 (14종)
     ├── v2-multi-project.test.mjs          # 4종 표기 · 슬러그 보안 · 복합 스택 · Q4 군단 매핑 · Compose 15종 검증 (9종)
     ├── triage-router.test.mjs             # 단독 Gemini 4 · Author-Agent 가문 판별 · 3단계 리뷰 분기 · ReDoS/SSOT Fail-Closed (30종)
@@ -227,7 +231,8 @@ gon-orca-bots/
     ├── token-audit.test.mjs               # 세션 파서 및 MEMORY · 원장 위생 감사 (3종)
     ├── context-hygiene.test.mjs           # CH001~CH009·CM001~CM003·G1~G7·3단계 CH002-SOUL·PR-B 통합 해소 검증 (49종)
     ├── pipeline-6bottlenecks.test.mjs     # 6대 병목 최적화 · 기상 handoff · Orchestrator/CH002 SOUL 정합성 검증 (4종)
-    └── ci-workflow.test.mjs               # GitHub Actions Node 20/22 CI 워크플로 정적 검증 (4종)
+    ├── ci-workflow.test.mjs               # GitHub Actions Node 20/22 CI 워크플로 정적 검증 (4종)
+    └── project-atlas.test.mjs             # P0 공개 보안 차단 · 결정론 compile/render · 2KB query · 드리프트 4규칙 · gon-stock03 확장 (10종)
 ```
 
 ---
@@ -246,7 +251,7 @@ npm --prefix ~/orca/projects/gon-orca-bots run install:system
 npm --prefix ~/orca/projects/gon-orca-bots run install:with-tts
 # 또는 직접 CLI 실행: node ./scripts/install.mjs --with-tts [--tts-repo <URL|경로>] [--tts-dir <경로>] [--tts-skip-venv]
 
-# 읽기 전용 설치 정합성·심볼릭 링크·19종 모듈 해시·봇 상태 진단 (헤드리스 서버 호환)
+# 읽기 전용 설치 정합성·심볼릭 링크·22종 모듈 해시·봇 상태 진단 (헤드리스 서버 호환)
 npm --prefix ~/orca/projects/gon-orca-bots run doctor
 
 # [Linux 전용] orca-chat-tts 훅·GEMINI 마커·botVoices·ffplay까지 포함해 실패 여부 판정 진단

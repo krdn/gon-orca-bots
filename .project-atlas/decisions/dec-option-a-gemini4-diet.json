@@ -1,0 +1,45 @@
+{
+  "id": "dec-option-a-gemini4-diet",
+  "title": "안 A 단독 Gemini 4 전면 복귀 및 고위험 전용 Carbon 모델 다이어트",
+  "date": "2026-12-14",
+  "milestoneId": "m6-claude-off-3tier-diet",
+  "status": "accepted",
+  "supersededBy": null,
+  "affectedNodes": [
+    "triage-router",
+    "bot-dev-orchestrator",
+    "bot-dev-workers",
+    "bot-orca-optimizer"
+  ],
+  "easy": {
+    "oneLine": "모든 구현 워커를 캐시 효율이 높은 단독 Gemini 4로 통일하고 최상위 Carbon 모델은 금융·보안 고위험 작업에만 아껴 씁니다.",
+    "why": "일상 개발과 대형 비금융 설계는 Neon(High/XHigh)과 Hydrogen만으로도 충분히 빠르고 정확하며 쿼터를 크게 절약할 수 있기 때문입니다.",
+    "impact": "프롬프트 캐시 적중률이 극대화되고 정작 중요한 금융 원장·DB·보안 경계 작업에 최고 추론 모델을 안정적으로 투입합니다."
+  },
+  "alternatives": [
+    "복합 Orchestrator 모델 유지: 실측 토큰 소모 과다로 기각",
+    "모든 대형 작업에 무조건 Carbon 배정: 비금융 일반 설계까지 고비용 쿼터를 소모하므로 Neon XHigh 분기로 대체"
+  ],
+  "tradeoffs": [
+    "고위험 도메인 분류 정규식과 프로파일(kis_order_ledger, security_infra_db, DB 마이그레이션, build.rs)을 정확히 유지해야 함"
+  ],
+  "gate": "TRACK_A_BLIND_2",
+  "ledgerRef": "PR #26, PR #29, PR #30",
+  "evidence": [
+    {
+      "type": "pr",
+      "ref": "#26",
+      "note": "Option A 단독 Gemini 4 복귀"
+    },
+    {
+      "type": "pr",
+      "ref": "#29",
+      "note": "비금융 대형 구현 Neon XHigh 분기 정립"
+    },
+    {
+      "type": "pr",
+      "ref": "#30",
+      "note": "전 봇 일상 Hydrogen/Neon 및 고위험 전용 Carbon 다이어트 완료"
+    }
+  ]
+}

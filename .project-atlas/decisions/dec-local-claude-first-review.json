@@ -1,0 +1,32 @@
+{
+  "id": "dec-local-claude-first-review",
+  "title": "로컬 OAuth Claude Code CLI 1순위 PR 교차 감사 체계",
+  "date": "2026-12-02",
+  "milestoneId": "m3-context-hygiene-q4",
+  "status": "superseded",
+  "supersededBy": "dec-3p-sonnet-codex-sol-ladder",
+  "affectedNodes": [
+    "triage-router",
+    "bot-dev-reviewer"
+  ],
+  "easy": {
+    "oneLine": "초기에는 컴퓨터에 설치된 로컬 Claude Code CLI를 모든 PR 감사의 1순위로 호출하도록 정했습니다.",
+    "why": "구현을 맡는 Gemini 4와 다른 회사 모델로 교차 감사를 수행하기 위해 로컬 CLI를 우선 연결했기 때문입니다.",
+    "impact": "이후 로컬 Claude 미가입 환경에서 불필요한 폴백 대기가 발생해 PR #30의 3단계 리뷰 사다리 결정으로 대체되었습니다."
+  },
+  "alternatives": [
+    "동일 Gemini 모델 단독 감사: 자기 코드를 스스로 칭찬하는 Self-Review 위험 때문에 기각"
+  ],
+  "tradeoffs": [
+    "로컬 Claude 구독이 없는 장비에서는 매번 1순위 호출 실패 후 2순위로 넘어가는 대기 비용이 발생함"
+  ],
+  "gate": "TIER_1_POLICY",
+  "ledgerRef": "PR #10",
+  "evidence": [
+    {
+      "type": "pr",
+      "ref": "#10",
+      "note": "초기 로컬 Claude CLI 우선 및 Gemini 폴백 정합화"
+    }
+  ]
+}

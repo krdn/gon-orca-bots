@@ -1,0 +1,284 @@
+{
+  "group": "fleet",
+  "nodes": [
+    {
+      "id": "bot-dev-orchestrator",
+      "title": "총괄 조율 봇 (dev-orchestrator)",
+      "kind": "bot-role",
+      "group": "fleet",
+      "layer": "entry",
+      "paths": [
+        "templates/dev-orchestrator.SOUL.md",
+        "templates/gon-orca-bots.SKILL.md"
+      ],
+      "status": "active",
+      "riskClass": "high",
+      "hardGate": false,
+      "introducedIn": "m1-multi-bot-bootstrap",
+      "updatedIn": [
+        "m3-context-hygiene-q4",
+        "m4-pipeline-6bottlenecks",
+        "m6-claude-off-3tier-diet",
+        "m7-project-atlas-pr-a"
+      ],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "사용자의 요청을 받아 격리된 작업 공간의 구현 워커에게 일을 맡기고 결과를 종합해 보고하는 총괄 반장 봇입니다.",
+        "why": "한 대화창에서 모든 코드를 직접 고치면 맥락이 비대해지고 실수가 잦아지므로 조율과 실제 구현을 분리해야 합니다.",
+        "impact": "여러 프로젝트의 이슈와 PR이 섞이지 않고 깔끔하게 격리 처리되며 핵심 3줄 요약만 빠르게 보고받습니다."
+      },
+      "detail": {
+        "summary": "전 프로젝트 명시적 트리아지, Direct Fast-Path(--setup skip) 자식 워크트리 파견, 80턴/15만 토큰 세션 회전, 기상 handoff 규약을 집행합니다.",
+        "evidence": [
+          {
+            "type": "file",
+            "ref": "templates/dev-orchestrator.SOUL.md",
+            "note": "범용 총괄 오케스트레이터 표준 지침"
+          },
+          {
+            "type": "pr",
+            "ref": "#17",
+            "note": "Direct Fast-Path 및 기상 handoff 파이프라인 병목 해소"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "8e9f3b2",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": [
+        {
+          "to": "bot-dev-workers",
+          "type": "triggers",
+          "label": "격리 자식 워크트리 구현 파견"
+        },
+        {
+          "to": "decision-committee",
+          "type": "calls",
+          "label": "고위험·설계 쟁점 심사 요청"
+        },
+        {
+          "to": "soul-merge-hard-gate",
+          "type": "gated_by",
+          "label": "Draft PR 제안 및 병합 승인 대기"
+        }
+      ]
+    },
+    {
+      "id": "bot-dev-workers",
+      "title": "구현 전담 워커 (dev-core · dev-ui)",
+      "kind": "bot-role",
+      "group": "fleet",
+      "layer": "core",
+      "paths": [
+        "templates/dev-core.SOUL.md",
+        "templates/dev-ui.SOUL.md",
+        "templates/bug-reproduction.SKILL.md"
+      ],
+      "status": "active",
+      "riskClass": "medium",
+      "hardGate": false,
+      "introducedIn": "m1-multi-bot-bootstrap",
+      "updatedIn": [
+        "m3-context-hygiene-q4",
+        "m5-token-audit-option-a",
+        "m6-claude-off-3tier-diet"
+      ],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "백엔드·인프라(dev-core)와 웹 화면·접근성(dev-ui)을 독립된 작업 폴더에서 실제로 구현하고 검증하는 실무 봇입니다.",
+        "why": "백엔드와 화면 검증 도구가 다르므로 전문 역할을 나누고 재현 테스트부터 먼저 작성하게 해야 품질이 유지됩니다.",
+        "impact": "원본 브랜치를 건드리지 않고 안전하게 기능을 만든 뒤 실제 브라우저 확인과 테스트를 마친 Draft PR을 올립니다."
+      },
+      "detail": {
+        "summary": "단독 Gemini 4(일반 Neon High, 대형 Neon XHigh, 고위험 Carbon High) 기반으로 최소 재현 테스트 선행 디버깅과 4중 격리 브라우저 검증을 수행합니다.",
+        "evidence": [
+          {
+            "type": "file",
+            "ref": "templates/dev-core.SOUL.md",
+            "note": "백엔드·Rust·Docker·문서 구현 워커 지침"
+          },
+          {
+            "type": "file",
+            "ref": "templates/dev-ui.SOUL.md",
+            "note": "프론트엔드·접근성·내장 브라우저 실측 지침"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "8e9f3b2",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": [
+        {
+          "to": "universal-scalar-eval",
+          "type": "calls",
+          "label": "테스트·Compose 정적 검증"
+        },
+        {
+          "to": "offline-verify-gate",
+          "type": "gated_by",
+          "label": "오프라인 격리 테스트 준수"
+        },
+        {
+          "to": "soul-merge-hard-gate",
+          "type": "gated_by",
+          "label": "master 직접 병합·강제 푸시 금지"
+        }
+      ]
+    },
+    {
+      "id": "bot-dev-reviewer",
+      "title": "이종 가문 교차 감사 봇 (dev-reviewer)",
+      "kind": "bot-role",
+      "group": "fleet",
+      "layer": "core",
+      "paths": [
+        "templates/dev-reviewer.SOUL.md",
+        "templates/pr-review-checklist.SKILL.md"
+      ],
+      "status": "active",
+      "riskClass": "high",
+      "hardGate": false,
+      "introducedIn": "m1-multi-bot-bootstrap",
+      "updatedIn": [
+        "m3-context-hygiene-q4",
+        "m5-token-audit-option-a",
+        "m6-claude-off-3tier-diet"
+      ],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "코드를 작성한 AI와 다른 계열의 AI 모델로 PR의 버그·보안 허점을 깐깐하게 교차 검수하는 감사 전담 봇입니다.",
+        "why": "같은 AI가 자기 코드를 스스로 검사하면 똑같은 착각을 반복해 치명적인 버그를 놓치기 쉽기 때문입니다.",
+        "impact": "1차 감사에서 중대 결함이 0건이면 즉시 통과시켜 속도를 높이고 결함이 있으면 수정분만 빠르게 재검수합니다."
+      },
+      "detail": {
+        "summary": "3P Claude Sonnet 5.5 상한(1순위) → 비상 Codex GPT-6.2-Sol(2순위) → Gemini 4 서브모델 반전+Track A(3순위) 사다리로 읽기 전용 PR 감사를 수행합니다.",
+        "evidence": [
+          {
+            "type": "file",
+            "ref": "templates/dev-reviewer.SOUL.md",
+            "note": "비신뢰 브랜치 무실행 읽기 전용 이종 교차 감사 지침"
+          },
+          {
+            "type": "pr",
+            "ref": "#30",
+            "note": "로컬 Claude 미가입 기준 3단계 리뷰 사다리 정렬"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "8e9f3b2",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": [
+        {
+          "to": "decision-committee",
+          "type": "calls",
+          "label": "동일 가문 폴백 시 Track A 심사"
+        }
+      ]
+    },
+    {
+      "id": "bootstrap-installer",
+      "title": "부트스트랩 설치·진단기 & 생성봇",
+      "kind": "automation",
+      "group": "fleet",
+      "layer": "external",
+      "paths": [
+        "scripts/install.mjs",
+        "templates/multi-bot-factory.SKILL.md"
+      ],
+      "status": "active",
+      "riskClass": "high",
+      "hardGate": false,
+      "introducedIn": "m1-multi-bot-bootstrap",
+      "updatedIn": [
+        "m4-pipeline-6bottlenecks",
+        "m6-claude-off-3tier-diet",
+        "m7-project-atlas-pr-a"
+      ],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "런타임 모듈 배포, 스킬 연결, 설치 무결성 건강검진(doctor), 신규 봇 온보딩 설계를 한곳에서 처리합니다.",
+        "why": "컴퓨터 계정 이름이 바뀌거나 모듈이 추가될 때마다 수작업으로 파일을 복사하면 구버전 실행 사고가 나기 때문입니다.",
+        "impact": "해시 대조 진단으로 배포 누락을 즉시 잡아내고 리눅스 음성 브리핑까지 원클릭으로 연결할 수 있습니다."
+      },
+      "detail": {
+        "summary": "동적 홈 경로 치환, 로컬 opt 심볼릭 링크 구성, 실행 모듈 전체 SHA-256 해시 일치 점검(--check), --with-tts 격리 설치 및 8개 핵심 봇 카드 발행을 수행합니다.",
+        "evidence": [
+          {
+            "type": "file",
+            "ref": "scripts/install.mjs",
+            "note": "다중 계정 멱등 부트스트랩 및 doctor 진단기"
+          },
+          {
+            "type": "pr",
+            "ref": "#20",
+            "note": "orca-chat-tts 원클릭 연동(--with-tts) 추가"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "8e9f3b2",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": [
+        {
+          "to": "soul-merge-hard-gate",
+          "type": "gated_by",
+          "label": "런타임·SOUL 재배포 소유자 승인 필수"
+        }
+      ]
+    },
+    {
+      "id": "soul-merge-hard-gate",
+      "title": "브랜치 병합 · 런타임/SOUL 배포 소유자 승인 Hard Gate",
+      "kind": "constraint",
+      "group": "fleet",
+      "layer": "constraint",
+      "paths": [
+        "scripts/install.mjs",
+        "templates/dev-orchestrator.SOUL.md"
+      ],
+      "status": "active",
+      "riskClass": "critical",
+      "hardGate": true,
+      "introducedIn": "m1-multi-bot-bootstrap",
+      "updatedIn": [
+        "m2-bwrap-rsi-sandbox"
+      ],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "기본 브랜치(master) 병합, 강제 푸시, 로컬 런타임 재설치 및 봇 헌법(SOUL.md) 덮어쓰기는 반드시 소유자 승인을 거칩니다.",
+        "why": "AI가 스스로 자신의 핵심 행동 헌법이나 운영 중인 본체 코드를 바꿔 버리면 통제권을 잃을 수 있기 때문입니다.",
+        "impact": "모든 AI 변경안은 항상 안전한 Draft PR 형태로만 올라오며 최종 반영 결정권은 언제나 사람에게 있습니다."
+      },
+      "detail": {
+        "summary": "main/master 자동 병합 영구 금지, install:system·install:souls 별도 승인 분리, RSI 및 압축 게이트에서 SOUL.md 영구 제외(SOUL_MD_HARD_GATE)를 강제합니다.",
+        "evidence": [
+          {
+            "type": "doc",
+            "ref": "README.md",
+            "note": "소유자 사전 승인 필수 Hard Gate 5대 원칙 명세"
+          },
+          {
+            "type": "test",
+            "ref": "tests/rsi-reflect.test.mjs",
+            "note": "SOUL.md 수정 시도 영구 차단 검증"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "8e9f3b2",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": []
+    }
+  ]
+}

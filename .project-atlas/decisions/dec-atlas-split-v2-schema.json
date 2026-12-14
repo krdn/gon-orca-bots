@@ -1,0 +1,40 @@
+{
+  "id": "dec-atlas-split-v2-schema",
+  "title": "프로젝트 아틀라스 분할 스키마 v2 · 산출물 미커밋 · 2KB AI 기억 슬라이스 채택",
+  "date": "2026-12-14",
+  "milestoneId": "m7-project-atlas-pr-a",
+  "status": "accepted",
+  "supersededBy": null,
+  "affectedNodes": [
+    "project-atlas-cli",
+    "project-atlas-core",
+    "project-atlas-viewer",
+    "public-repo-security-gate"
+  ],
+  "easy": {
+    "oneLine": "지도 원본을 도메인·결정·이벤트별 작은 JSON으로 나눠 저장하고 완성된 HTML은 커밋하지 않고 필요할 때 즉시 생성합니다.",
+    "why": "여러 PR이 동시에 큰 HTML이나 단일 JSON을 고치면 매번 충돌이 나고 공개 저장소에 개인 경로나 시크릿이 새어 나갈 위험이 있기 때문입니다.",
+    "impact": "PR당 작은 이벤트 파일 1개만 추가해 충돌이 사라지고 AI는 전체 문서 대신 2KB 이내의 핵심 제약과 맥락만 즉시 조회합니다."
+  },
+  "alternatives": [
+    "단일 project.json + 렌더링된 index.html 직접 커밋: 병렬 PR 병합 충돌 및 대용량 diff 오염으로 기각",
+    "외부 웹 프레임워크(React/D3 CDN) 의존 뷰어: 외부 의존성 0개 원칙 및 오프라인 로컬 열람 보안 원칙 위반으로 기각"
+  ],
+  "tradeoffs": [
+    "뷰어 열람 전 project-atlas render 명령 1회 실행이 필요하나 0.1초 이내에 로컬에서 즉시 생성됨"
+  ],
+  "gate": "TRACK_A_BLIND_2",
+  "ledgerRef": "PR-A project-atlas",
+  "evidence": [
+    {
+      "type": "file",
+      "ref": "src/project-atlas-core.mjs",
+      "note": "분할 원본 v2 결정론 컴파일러 및 2048B 슬라이스 쿼리"
+    },
+    {
+      "type": "file",
+      "ref": "src/project-atlas-viewer.mjs",
+      "note": "단일 .mjs 내장 4뷰 인터랙티브 SVG 뷰어"
+    }
+  ]
+}

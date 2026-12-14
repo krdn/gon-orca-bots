@@ -1,0 +1,100 @@
+{
+  "group": "hygiene",
+  "nodes": [
+    {
+      "id": "context-hygiene-linter",
+      "title": "0-토큰 컨텍스트 모순 탐지 · 정화기",
+      "kind": "component",
+      "group": "hygiene",
+      "layer": "core",
+      "paths": [
+        "src/context-hygiene.mjs"
+      ],
+      "status": "active",
+      "riskClass": "medium",
+      "hardGate": false,
+      "introducedIn": "m3-context-hygiene-q4",
+      "updatedIn": [
+        "m5-token-audit-option-a",
+        "m6-claude-off-3tier-diet"
+      ],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "여러 봇의 지침서와 메모리에 서로 충돌하는 규칙이나 옛날 설정이 남아 있는지 AI 비용 없이 정밀 스캔합니다.",
+        "why": "한 문서에서는 금지하고 다른 문서에서는 허용하면 봇이 혼란에 빠져 오작동하거나 보안 규칙을 어길 수 있기 때문입니다.",
+        "impact": "모순이 발견되면 원본을 마음대로 고치지 않고 안전한 수정 제안서(REVIEW.md)와 백업을 만들어 검토를 돕습니다."
+      },
+      "detail": {
+        "summary": "CH001~CH009·CM001~CM003 결정론 규칙과 G1~G7 오탐 방지 가드, 시크릿 무노출 레닥션, 교체안 propose/apply 및 일일 critical gate를 제공합니다.",
+        "evidence": [
+          {
+            "type": "file",
+            "ref": "src/context-hygiene.mjs",
+            "note": "0-토큰 컨텍스트 정화 스캐너·제안기·일일 게이트 CLI"
+          },
+          {
+            "type": "pr",
+            "ref": "#9",
+            "note": "context-hygiene 1단계 린터 및 경로 감옥·시크릿 무노출 보안 검증"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "8e9f3b2",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": [
+        {
+          "to": "soul-merge-hard-gate",
+          "type": "gated_by",
+          "label": "원본 SOUL 무변경·승인 후 반영 원칙"
+        }
+      ]
+    },
+    {
+      "id": "token-hygiene-audit",
+      "title": "실시간 토큰 실효 비용 · 원장 위생 감사기",
+      "kind": "data-store",
+      "group": "hygiene",
+      "layer": "data",
+      "paths": [
+        "src/token-audit.mjs"
+      ],
+      "status": "active",
+      "riskClass": "low",
+      "hardGate": false,
+      "introducedIn": "m1-multi-bot-bootstrap",
+      "updatedIn": [
+        "m5-token-audit-option-a"
+      ],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "최근 며칠간 어떤 봇과 어떤 모델이 토큰을 얼마나 썼는지, 메모리 파일이 비대해지지 않았는지 한눈에 집계합니다.",
+        "why": "체감 추측이 아니라 실제 로그 숫자로 비효율 구간과 캐시 재사용률, 구독 한도 오류를 확인해야 비용을 아낄 수 있기 때문입니다.",
+        "impact": "Antigravity·Claude·Codex 세션 통계를 0토큰으로 요약하고 3KB를 넘긴 메모리 파일을 즉시 알려줍니다."
+      },
+      "detail": {
+        "summary": "다중 에이전트 세션 로그 파싱, 모델 전환·콜드스타트·구독 오류 집계, MEMORY.md 3KB 예산 및 의사결정 원장 중복 감사를 수행합니다.",
+        "evidence": [
+          {
+            "type": "file",
+            "ref": "src/token-audit.mjs",
+            "note": "0-토큰 비용 집계 및 메모리·원장 위생 감사기"
+          },
+          {
+            "type": "pr",
+            "ref": "#26",
+            "note": "Claude·Orca 세션 감사 확장 및 구독 오류 탐지"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "8e9f3b2",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": []
+    }
+  ]
+}

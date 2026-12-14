@@ -3,7 +3,7 @@
  * `gon-orca-bots` 신규 시스템 멱등 부트스트랩 설치 및 상태 진단기 (`scripts/install.mjs`).
  *
  * 주요 기능:
- * 1. 로컬 런타임 배포: `src/*.mjs`(19종) 및 `profiles/*.json`을 `~/.local/opt/gon-stock03-bot`에 배치하고
+ * 1. 로컬 런타임 배포: `src/*.mjs`(22종) 및 `profiles/*.json`을 `~/.local/opt/gon-stock03-bot`에 배치하고
  *    중립 심볼릭 링크 `~/.local/opt/gon-orca-bots` 및 `~/.local/opt/decision-arbiter`를 동기화한다.
  * 2. 동적 홈 치환 설치: 현재 장비의 `$HOME`에 맞춰 전역 스킬(`~/.agents/skills/gon-orca-bots/SKILL.md`),
  *    봇별 전용 스킬(`multi-bot-factory`, `bug-reproduction`, `pr-review-checklist`),
@@ -934,7 +934,7 @@ export function installSystem(options = {}) {
   mkdirSync(arbiterOptDir, { recursive: true });
   mkdirSync(globalSkillDir, { recursive: true });
 
-  // 1. 19종 실행 모듈 및 4종 프로파일 배포
+  // 1. 22종 실행 모듈 및 4종 프로파일 배포
   const srcModules = readdirSync(srcDir)
     .filter((f) => f.endsWith(".mjs"))
     .sort();
@@ -1239,7 +1239,7 @@ export function runDoctor(options = {}) {
     issues.push(`중립 심볼릭 링크 미구성 또는 불일치: ${neutralLink} -> ${runtimeDir}`);
   }
 
-  // 2. 배포 모듈 19종 해시 일치 점검
+  // 2. 배포 모듈 22종 해시 일치 점검
   const srcModules = readdirSync(srcDir)
     .filter((f) => f.endsWith(".mjs"))
     .sort();

@@ -1,0 +1,26 @@
+{
+  "id": "evt-pending-project-atlas-pr-a",
+  "pr": "pending",
+  "commitSha": null,
+  "date": "2026-12-14",
+  "milestoneId": "m7-project-atlas-pr-a",
+  "type": "feature",
+  "status": "in_progress",
+  "affectedNodes": [
+    "bootstrap-installer",
+    "project-atlas-cli",
+    "project-atlas-core",
+    "project-atlas-viewer",
+    "public-repo-security-gate"
+  ],
+  "decisionRefs": [
+    "dec-atlas-split-v2-schema"
+  ],
+  "easy": {
+    "oneLine": "프로젝트 구조·진화·의사결정을 시각화하고 AI에게 2KB 핵심 기억만 제공하는 project-atlas PR-A를 도입합니다.",
+    "why": "비개발자 소유자의 직관적 현황 파악과 AI 워커의 저토큰 맥락·Hard Gate 조회를 동시에 해결하기 위해서입니다.",
+    "impact": "4뷰 인터랙티브 한국어 지도 열람, P0 공개 보안 차단, 코드-지도 4규칙 드리프트 감사가 즉시 가능해집니다."
+  },
+  "before": "긴 마크다운 문서 여러 개를 직접 읽어야 전체 모듈 관계와 과거 의사결정 변천사를 파악할 수 있었습니다.",
+  "after": "마일스톤 슬라이더가 달린 4뷰 인터랙티브 지도, 직접 시드·slim Hard Gate·omittedHardGates를 보장하는 2KB AI 기억 슬라이스(project-atlas query), 원문 무노출 P0 보안 검증과 선형 글롭 매처로 즉시 탐색·감사합니다."
+}

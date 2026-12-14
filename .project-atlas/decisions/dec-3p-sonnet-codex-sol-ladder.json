@@ -1,0 +1,39 @@
+{
+  "id": "dec-3p-sonnet-codex-sol-ladder",
+  "title": "로컬 Claude 미가입 정렬 3단계 리뷰 사다리 (3P Sonnet → Codex Sol → Gemini 4 반전)",
+  "date": "2026-12-14",
+  "milestoneId": "m6-claude-off-3tier-diet",
+  "status": "accepted",
+  "supersededBy": null,
+  "affectedNodes": [
+    "triage-router",
+    "model-advisor",
+    "bot-dev-reviewer"
+  ],
+  "easy": {
+    "oneLine": "PR 교차 감사를 1순위 내장 3P Sonnet 5.5, 2순위 비상 Codex Sol, 3순위 Gemini 4 서브모델 반전 순서로 확정했습니다.",
+    "why": "로컬 Claude 미가입 환경에서도 실패 대기 없이 즉시 다른 가문 모델로 감사를 시작하고 고비용 Opus·Astra 소진을 막기 위해서입니다.",
+    "impact": "추가 구독 없이도 이종 모델 교차 감사가 즉시 작동하며 추후 로컬 Claude 재가입 시 설정 한 줄로 복원됩니다."
+  },
+  "alternatives": [
+    "3P Claude Opus 5.5 자동 허용: 주간 3P 할당량을 급격히 소진하므로 상한을 Sonnet 5.5로 제한하고 기각",
+    "Codex GPT-6.3-Astra 상시 허용: 고비용 쿼터 보호를 위해 비상 시에도 GPT-6.2-Sol medium으로 상한 고정"
+  ],
+  "tradeoffs": [
+    "1·2순위가 모두 소진돼 3순위 Gemini 4 동일 가문 반전으로 내려갈 때는 반드시 Track A 심사 또는 소유자 확인 가드를 동반함"
+  ],
+  "gate": "TRACK_A_BLIND_2",
+  "ledgerRef": "PR #30",
+  "evidence": [
+    {
+      "type": "pr",
+      "ref": "#28",
+      "note": "model-advisor PR-B 라우터 오버레이 연결"
+    },
+    {
+      "type": "pr",
+      "ref": "#30",
+      "note": "로컬 Claude disabled 기본값 및 3P Sonnet → Codex Sol 사다리 확정"
+    }
+  ]
+}

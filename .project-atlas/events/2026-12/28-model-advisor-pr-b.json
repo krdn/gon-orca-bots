@@ -1,0 +1,24 @@
+{
+  "id": "evt-28-model-advisor-pr-b",
+  "pr": 28,
+  "commitSha": "f2e6aa882afe16c2256fea36ec0e6f5177d5fe3a",
+  "date": "2026-12-13",
+  "milestoneId": "m6-claude-off-3tier-diet",
+  "type": "feature",
+  "status": "done",
+  "affectedNodes": [
+    "bootstrap-installer",
+    "model-advisor",
+    "triage-router"
+  ],
+  "decisionRefs": [
+    "dec-3p-sonnet-codex-sol-ladder"
+  ],
+  "easy": {
+    "oneLine": "OAuth 모델·할당량 어드바이저를 트리아지 라우터와 부트스트랩 설치기에 정식 연동했습니다.",
+    "why": "실시간 구독 가능 여부와 쿼터 쿨다운 상태를 라우터가 자동 반영해 끊김 없이 리뷰어를 배정하기 위해서입니다.",
+    "impact": "특정 제공자가 한도 초과나 미가입 상태일 때 시크릿 노출 없이 안전한 다음 순위 리뷰 모델로 자동 전환됩니다."
+  },
+  "before": "모델 한도 소진 시 정적 기본값에 의존해 수동 우회나 재시도가 필요했습니다.",
+  "after": "model-advisor 스냅샷을 라우터가 Fail-Safe 오버레이로 읽어 실시간 가용 최적 모델을 0토큰으로 배정합니다."
+}

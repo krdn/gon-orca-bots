@@ -1,0 +1,38 @@
+{
+  "id": "dec-bwrap-two-stage-rsi",
+  "title": "bwrap 커널 샌드박스 및 subject·scorer 2단계 물리 분리 RSI 평가 강제",
+  "date": "2026-12-01",
+  "milestoneId": "m2-bwrap-rsi-sandbox",
+  "status": "accepted",
+  "supersededBy": null,
+  "affectedNodes": [
+    "rsi-sandbox-runner",
+    "rsi-bwrap-isolation",
+    "rsi-cas-holdout-gate"
+  ],
+  "easy": {
+    "oneLine": "자가 개선 실험에서 후보 코드 실행(subject)과 점수 채점(scorer)을 두 단계로 완전히 격리해 치팅 가능성을 원천 봉쇄했습니다.",
+    "why": "한 명령 안에서 실행과 채점을 같이 하면 실험 코드가 비공개 정답 파일을 읽거나 가짜 만점 JSON을 출력할 수 있기 때문입니다.",
+    "impact": "subject에는 정답지가 아예 보이지 않고 scorer에는 수정된 코드 폴더가 보이지 않아 정직한 개선만 커밋됩니다."
+  },
+  "alternatives": [
+    "단일 평가 스크립트 실행: stdout 점수 위조 및 Holdout 유출 취약점 때문에 SINGLE_COMMAND_EVAL_FORBIDDEN으로 영구 차단"
+  ],
+  "tradeoffs": [
+    "새 프로젝트에 RSI를 붙일 때 실행기(run-subject)와 채점기(score-subject) 2개 스크립트를 작성해야 함(스타터 예제로 보완)"
+  ],
+  "gate": "TIER_2_HARD_GATE",
+  "ledgerRef": "PR #3",
+  "evidence": [
+    {
+      "type": "pr",
+      "ref": "#3",
+      "note": "bwrap 2단계 분리 평가 및 fd 3 nonce 봉투 도입"
+    },
+    {
+      "type": "test",
+      "ref": "tests/rsi-runner.test.mjs",
+      "note": "변형 치팅 시나리오 전수 KEEP 0건 검증"
+    }
+  ]
+}

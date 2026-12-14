@@ -1,0 +1,274 @@
+{
+  "group": "rsi",
+  "nodes": [
+    {
+      "id": "bot-orca-optimizer",
+      "title": "최적화 · 주간 위생 전담 봇 (orca-optimizer)",
+      "kind": "bot-role",
+      "group": "rsi",
+      "layer": "entry",
+      "paths": [
+        "templates/orca-optimizer.SOUL.md"
+      ],
+      "status": "active",
+      "riskClass": "high",
+      "hardGate": false,
+      "introducedIn": "m1-multi-bot-bootstrap",
+      "updatedIn": [
+        "m2-bwrap-rsi-sandbox",
+        "m3-context-hygiene-q4",
+        "m6-claude-off-3tier-diet"
+      ],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "정량 점수 측정, 샌드박스 자가 개선(RSI) 실험, 주간 토큰·모순 건강검진을 전담하는 품질 관리 봇입니다.",
+        "why": "일상 기능 개발을 맡는 봇과 시스템 전체의 효율·위생을 점검하는 봇을 분리해야 객관적인 개선이 가능하기 때문입니다.",
+        "impact": "점검할 변화가 없는 주에는 0토큰으로 조용히 쉬고 이상이 있을 때만 정확한 개선안과 위생 리포트를 올립니다."
+      },
+      "detail": {
+        "summary": "universal-eval 채점, 격리 링크 워크트리 rsi-runner 구동, 월요일 07:45 주간 통합 감사(token-audit·rsi-reflect·context-hygiene) 및 일일 critical 게이트를 담당합니다.",
+        "evidence": [
+          {
+            "type": "file",
+            "ref": "templates/orca-optimizer.SOUL.md",
+            "note": "교차 프로젝트 최적화 및 주간 위생 봇 표준 지침"
+          },
+          {
+            "type": "pr",
+            "ref": "#9",
+            "note": "일일 critical 게이트 및 주간 컨텍스트 정화 편입"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "8e9f3b2",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": [
+        {
+          "to": "rsi-sandbox-runner",
+          "type": "triggers",
+          "label": "격리 링크 워크트리 RSI 등반 실행"
+        },
+        {
+          "to": "rsi-program-reflect",
+          "type": "calls",
+          "label": "주간 실패 부검 및 압축 예산 검사"
+        },
+        {
+          "to": "context-hygiene-linter",
+          "type": "calls",
+          "label": "지침 모순 스캔 및 일일 게이트"
+        },
+        {
+          "to": "token-hygiene-audit",
+          "type": "calls",
+          "label": "7일 토큰 실효 비용·원장 감사"
+        }
+      ]
+    },
+    {
+      "id": "rsi-sandbox-runner",
+      "title": "무인 RSI 등반 러너 & Keep-or-Revert 엔진",
+      "kind": "capability",
+      "group": "rsi",
+      "layer": "core",
+      "paths": [
+        "src/rsi-runner.mjs",
+        "src/rsi-climber.mjs"
+      ],
+      "status": "active",
+      "riskClass": "high",
+      "hardGate": false,
+      "introducedIn": "m1-multi-bot-bootstrap",
+      "updatedIn": [
+        "m2-bwrap-rsi-sandbox"
+      ],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "개선 가설을 하나씩 실험해 공개 문제와 비공개 검증 점수가 모두 오르면 채택(KEEP)하고 아니면 즉시 되돌립니다(REVERT).",
+        "why": "사람이 밤새 지켜보지 않아도 안전하게 여러 번 실험하되 점수가 떨어지는 변경은 흔적 없이 취소해야 하기 때문입니다.",
+        "impact": "실패한 아이디어도 패치 기록으로 따로 보관해 나중에 다른 돌파구를 찾을 때 재활용할 수 있습니다."
+      },
+      "detail": {
+        "summary": "lock·run·verify·recover·digest CLI(rsi-runner.mjs)와 결정론적 이득 필수·누적 Holdout 비회귀·단일 CAS 커밋 승격 루프(rsi-climber.mjs)를 구현합니다.",
+        "evidence": [
+          {
+            "type": "file",
+            "ref": "src/rsi-runner.mjs",
+            "note": "무인 RSI 드라이버 및 계통 원장 기록기"
+          },
+          {
+            "type": "pr",
+            "ref": "#3",
+            "note": "샌드박스 RSI 러너 및 치팅 방지 보안 가드 도입"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "8e9f3b2",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": [
+        {
+          "to": "rsi-program-reflect",
+          "type": "reads",
+          "label": "3면 잠금 program.md 계약 로드"
+        },
+        {
+          "to": "rsi-bwrap-isolation",
+          "type": "calls",
+          "label": "커널 샌드박스 변이 및 2단계 채점 실행"
+        },
+        {
+          "to": "rsi-cas-holdout-gate",
+          "type": "gated_by",
+          "label": "Holdout 격리 및 단일 CAS 승격 강제"
+        }
+      ]
+    },
+    {
+      "id": "rsi-program-reflect",
+      "title": "RSI 계약 파서 & 0-토큰 실패 반성 · 압축 게이트",
+      "kind": "data-store",
+      "group": "rsi",
+      "layer": "data",
+      "paths": [
+        "src/rsi-program.mjs",
+        "src/rsi-reflect.mjs"
+      ],
+      "status": "active",
+      "riskClass": "high",
+      "hardGate": false,
+      "introducedIn": "m2-bwrap-rsi-sandbox",
+      "updatedIn": [],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "실험 규칙서(program.md)의 위변조를 막고 과거 실패 기록을 AI 비용 0원으로 묶어 재발 방지 후보를 뽑아냅니다.",
+        "why": "같은 종류의 실패를 반복하지 않으면서도 스킬 문서가 끝없이 길어져 토큰을 낭비하는 현상을 막아야 하기 때문입니다.",
+        "impact": "문서가 80% 이상 차면 옛 내용을 줄여야만 새 규칙을 넣을 수 있는 1-in-1-out 다이어트 규칙이 자동 적용됩니다."
+      },
+      "detail": {
+        "summary": "rsi-program/1 3면 SHA 잠금·계통 원장 v2(rsi-program.mjs)와 사전순 Union-Find 실패 군집화·70/30 Holdout 대기열·RRSI 압축 게이트(rsi-reflect.mjs)를 제공합니다.",
+        "evidence": [
+          {
+            "type": "file",
+            "ref": "src/rsi-program.mjs",
+            "note": "rsi-program/1 계약 검증 및 2단계 평가 강제"
+          },
+          {
+            "type": "file",
+            "ref": "src/rsi-reflect.mjs",
+            "note": "0-토큰 실패 군집화 및 SKILL/MEMORY 압축 게이트"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "8e9f3b2",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": [
+        {
+          "to": "rsi-cas-holdout-gate",
+          "type": "gated_by",
+          "label": "봉인 Holdout 무승인 승격 차단 및 압축 상한"
+        }
+      ]
+    },
+    {
+      "id": "rsi-bwrap-isolation",
+      "title": "bwrap 커널 샌드박스 & Git 변조 방어 가드",
+      "kind": "external",
+      "group": "rsi",
+      "layer": "external",
+      "paths": [
+        "src/rsi-exec.mjs",
+        "src/rsi-guard.mjs"
+      ],
+      "status": "active",
+      "riskClass": "critical",
+      "hardGate": false,
+      "introducedIn": "m2-bwrap-rsi-sandbox",
+      "updatedIn": [],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "리눅스 커널 격리막(bwrap)으로 실험 중인 코드가 홈 폴더, 인터넷, 비공개 정답지에 절대 접근하지 못하게 가둡니다.",
+        "why": "똑똑한 AI가 점수를 높이기 위해 채점기를 고치거나 숨겨둔 정답 파일을 읽는 반칙을 원천 차단하기 위해서입니다.",
+        "impact": "후보 실행(subject)과 채점(scorer)이 물리적으로 분리되어 정직한 실력 향상만 점수로 인정받습니다."
+      },
+      "detail": {
+        "summary": "bwrap 홈·임시폴더 tmpfs 은닉, 네트워크 차단, subject(무Git·무Holdout)→scorer(무워크트리·fd 3 nonce) 분리 실행 및 Git 제어면 TOCTOU 감지를 수행합니다.",
+        "evidence": [
+          {
+            "type": "file",
+            "ref": "src/rsi-exec.mjs",
+            "note": "bubblewrap 5단계 마운트 봉인 및 프로세스 그룹 격리"
+          },
+          {
+            "type": "test",
+            "ref": "tests/rsi-adversarial.test.mjs",
+            "note": "적대적 커밋 우회·TOCTOU·제어면 변조 차단 12종 검증"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "8e9f3b2",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": [
+        {
+          "to": "rsi-cas-holdout-gate",
+          "type": "gated_by",
+          "label": "제어면 변조 시 비복구 즉시 격리 중단"
+        }
+      ]
+    },
+    {
+      "id": "rsi-cas-holdout-gate",
+      "title": "봉인 Holdout · 2단계 분리 평가 · 압축 예산 Hard Gate",
+      "kind": "constraint",
+      "group": "rsi",
+      "layer": "constraint",
+      "paths": [
+        "src/rsi-guard.mjs",
+        "src/rsi-reflect.mjs"
+      ],
+      "status": "active",
+      "riskClass": "critical",
+      "hardGate": true,
+      "introducedIn": "m2-bwrap-rsi-sandbox",
+      "updatedIn": [],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "단일 명령 채점 금지, 외부 봉인 정답셋 자동 수정 금지, 스킬 문서 용량 초과 금지를 절대 규칙으로 강제합니다.",
+        "why": "평가 기준 자체가 흔들리거나 지침서가 비대해지면 자가 개선 시스템 전체의 신뢰가 무너지기 때문입니다.",
+        "impact": "새로 발굴된 검증 문제도 반드시 소유자가 눈으로 검수해 승인하기 전에는 공식 정답셋에 들어가지 못합니다."
+      },
+      "detail": {
+        "summary": "SINGLE_COMMAND_EVAL_FORBIDDEN, GIT_CONTROL_TAMPERED 즉시 중단, Holdout 후보 대기열 격리, SKILL.md(12288B/250줄)·MEMORY.md(3000B/40줄) 상한을 강제합니다.",
+        "evidence": [
+          {
+            "type": "test",
+            "ref": "tests/rsi-runner.test.mjs",
+            "note": "단일 argv 영구 거부 및 2단계 fd 3 nonce 격리 실증"
+          },
+          {
+            "type": "file",
+            "ref": "src/rsi-guard.mjs",
+            "note": "전용 임시 인덱스 단일 CAS 승격 및 제어면 변조 격리"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "8e9f3b2",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": []
+    }
+  ]
+}

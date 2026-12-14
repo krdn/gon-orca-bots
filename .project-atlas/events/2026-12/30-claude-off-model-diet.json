@@ -1,0 +1,28 @@
+{
+  "id": "evt-30-claude-off-model-diet",
+  "pr": 30,
+  "commitSha": "8e9f3b25fb7b424ee9e50124352439d9e9d9e6ff",
+  "date": "2026-12-14",
+  "milestoneId": "m6-claude-off-3tier-diet",
+  "type": "optimization",
+  "status": "done",
+  "affectedNodes": [
+    "bot-dev-orchestrator",
+    "bot-dev-reviewer",
+    "bot-dev-workers",
+    "bot-orca-optimizer",
+    "model-advisor",
+    "triage-router"
+  ],
+  "decisionRefs": [
+    "dec-3p-sonnet-codex-sol-ladder",
+    "dec-option-a-gemini4-diet"
+  ],
+  "easy": {
+    "oneLine": "로컬 Claude 미가입 환경에 맞춰 3P Sonnet → Codex Sol 3단계 사다리와 전 봇 고사양 모델 다이어트를 완료했습니다.",
+    "why": "미가입 로컬 CLI 대기 시간을 없애고 최고가 Carbon 모델을 진짜 위험한 금융·보안 경계에만 집중 투입하기 위해서입니다.",
+    "impact": "일상 조율·위생은 경량 Hydrogen/Neon으로 빠르게 처리하고 이종 교차 감사는 멈춤 없이 즉시 수행됩니다."
+  },
+  "before": "로컬 Claude CLI를 기본 1순위로 가정하고 비금융 일반 작업 일부에도 고비용 모델이 배정됐습니다.",
+  "after": "1순위 3P Sonnet 5.5 → 2순위 비상 Codex Sol → 3순위 Gemini 4 반전 사다리와 Carbon 고위험 전용 다이어트가 확립됐습니다."
+}

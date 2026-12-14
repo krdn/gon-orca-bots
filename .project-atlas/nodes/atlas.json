@@ -1,0 +1,201 @@
+{
+  "group": "atlas",
+  "nodes": [
+    {
+      "id": "project-atlas-cli",
+      "title": "프로젝트 아틀라스 통합 CLI",
+      "kind": "surface",
+      "group": "atlas",
+      "layer": "entry",
+      "paths": [
+        "src/project-atlas.mjs"
+      ],
+      "status": "active",
+      "riskClass": "medium",
+      "hardGate": false,
+      "introducedIn": "m7-project-atlas-pr-a",
+      "updatedIn": [],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "아틀라스 데이터 검사, HTML 지도 생성, AI용 2KB 핵심 기억 조회, 드리프트 점검을 명령 한 줄로 실행하는 창구입니다.",
+        "why": "사람용 시각 지도 렌더링과 AI용 초경량 기억 조회를 하나의 표준 도구로 묶어 언제든 최신 상태를 확인하기 위해서입니다.",
+        "impact": "외부 패키지 설치 없이 validate·render·query·audit·event add·backfill·import-v1 9가지 작업을 즉시 수행합니다."
+      },
+      "detail": {
+        "summary": "package.json bin(project-atlas)에 연결된 단일 CLI 및 ESM 재수출 진입점으로 9개 하위 명령과 종료 코드 규약을 제공합니다.",
+        "evidence": [
+          {
+            "type": "file",
+            "ref": "src/project-atlas.mjs",
+            "note": "9개 하위 명령 통합 CLI 및 ESM API 진입점"
+          },
+          {
+            "type": "test",
+            "ref": "tests/project-atlas.test.mjs",
+            "note": "CLI 하위 명령·종료 코드·실제 아틀라스 통합 검증"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "8e9f3b2",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": [
+        {
+          "to": "project-atlas-core",
+          "type": "calls",
+          "label": "검증·컴파일·쿼리·드리프트 엔진 호출"
+        },
+        {
+          "to": "project-atlas-viewer",
+          "type": "calls",
+          "label": "독립형 4뷰 HTML 렌더링 호출"
+        }
+      ]
+    },
+    {
+      "id": "project-atlas-viewer",
+      "title": "4뷰 인터랙티브 한국어 HTML 뷰어",
+      "kind": "surface",
+      "group": "atlas",
+      "layer": "core",
+      "paths": [
+        "src/project-atlas-viewer.mjs"
+      ],
+      "status": "active",
+      "riskClass": "medium",
+      "hardGate": false,
+      "introducedIn": "m7-project-atlas-pr-a",
+      "updatedIn": [],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "복잡한 코드 구조를 스윔레인 지도, 시점 슬라이더, 할 일 보드, 의사결정 원장, 쉬운 설명 패널로 보여주는 화면 생성기입니다.",
+        "why": "코드를 직접 읽지 않아도 과거에 무엇이 어떻게 진화했고 어떤 안전장치가 걸려 있는지 직관적으로 파악할 수 있어야 하기 때문입니다.",
+        "impact": "마일스톤 슬라이더로 시간 여행하듯 구조 변화를 보고 클릭 한 번으로 안전한 수정 요청 초안을 복사할 수 있습니다."
+      },
+      "detail": {
+        "summary": "layer×group 결정론적 SVG 스윔레인, viewBox 줌·팬, 마일스톤 스크러버, 접근성 표 토글, XSS 방지 유니코드 이스케이프 및 textContent 전용 렌더링을 구현합니다.",
+        "evidence": [
+          {
+            "type": "file",
+            "ref": "src/project-atlas-viewer.mjs",
+            "note": "외부 CDN 0개 단일 .mjs 내장 4뷰 한국어 뷰어 템플릿"
+          },
+          {
+            "type": "test",
+            "ref": "tests/project-atlas.test.mjs",
+            "note": "</script> 탈출 차단 및 DOM 안전 렌더링 검증"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "8e9f3b2",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": [
+        {
+          "to": "project-atlas-core",
+          "type": "depends_on",
+          "label": "v2 컴파일 아틀라스 스키마 소비"
+        },
+        {
+          "to": "public-repo-security-gate",
+          "type": "gated_by",
+          "label": "스크립트 이스케이프 및 비신뢰 데이터 경계 고지"
+        }
+      ]
+    },
+    {
+      "id": "project-atlas-core",
+      "title": "분할 스키마 v2 · 2KB 기억 조회 · 드리프트 엔진",
+      "kind": "data-store",
+      "group": "atlas",
+      "layer": "data",
+      "paths": [
+        "src/project-atlas-core.mjs"
+      ],
+      "status": "active",
+      "riskClass": "high",
+      "hardGate": false,
+      "introducedIn": "m7-project-atlas-pr-a",
+      "updatedIn": [],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "여러 PR이 동시에 작업해도 충돌하지 않도록 지도 원본을 쪼개 관리하고 코드와 지도가 어긋났는지 자동 검사합니다.",
+        "why": "거대한 단일 JSON이나 HTML을 커밋하면 병합 충돌이 잦고 코드가 바뀐 뒤 지도가 낡아 거짓 정보를 줄 수 있기 때문입니다.",
+        "impact": "AI에게는 관련 경로와 Hard Gate만 2KB 이내로 콕 집어 전달해 토큰을 아끼고 고아 파일을 즉시 찾아냅니다."
+      },
+      "detail": {
+        "summary": "meta/nodes/decisions/events/roadmap 분할 로드, 사전순 결정론 compile, 2048B 상한 hardGate 최우선 query, 4규칙 드리프트 audit, backfill, import-v1을 제공합니다.",
+        "evidence": [
+          {
+            "type": "file",
+            "ref": "src/project-atlas-core.mjs",
+            "note": "분할 스키마 v2 코어 엔진 및 P0 보안 검증기"
+          },
+          {
+            "type": "test",
+            "ref": "tests/project-atlas.test.mjs",
+            "note": "2KB 상한·드리프트 4규칙·gon-stock03 확장 픽스처 검증"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "8e9f3b2",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": [
+        {
+          "to": "public-repo-security-gate",
+          "type": "gated_by",
+          "label": "모든 문자열 재귀 P0 보안 스캔 통과 필수"
+        }
+      ]
+    },
+    {
+      "id": "public-repo-security-gate",
+      "title": "공개 저장소 시크릿 · 개인 경로 · 인젝션 차단 Hard Gate",
+      "kind": "constraint",
+      "group": "atlas",
+      "layer": "constraint",
+      "paths": [
+        "src/project-atlas-core.mjs"
+      ],
+      "status": "active",
+      "riskClass": "critical",
+      "hardGate": true,
+      "introducedIn": "m7-project-atlas-pr-a",
+      "updatedIn": [],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "API 키, 증권 계좌번호, 컴퓨터 개인 홈 경로, 쿼리 주소, AI 조종 문구가 한 글자라도 섞이면 저장과 빌드를 즉시 거부합니다.",
+        "why": "공개(PUBLIC) 저장소에 민감 정보나 프롬프트 인젝션 문구가 한 번이라도 올라가면 보안 사고로 이어지기 때문입니다.",
+        "impact": "실수로 민감한 값이 적힌 데이터는 검증 단계에서 원천 차단되고 산출물 HTML은 Git 추적 대상에서 분리됩니다."
+      },
+      "detail": {
+        "summary": "시크릿 토큰, 8-2 계좌번호, OS 홈 디렉터리, 쿼리 포함 URL, 비허용 프로토콜 스킴, 프롬프트 인젝션을 재귀 차단하고 원문 출력까지 억제합니다.",
+        "evidence": [
+          {
+            "type": "file",
+            "ref": "src/project-atlas-core.mjs",
+            "note": "scanSecurityViolations 재귀 보안 거부 검증기"
+          },
+          {
+            "type": "test",
+            "ref": "tests/project-atlas.test.mjs",
+            "note": "적대적 시크릿·계좌번호·홈경로·인젝션 차단 검증"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "8e9f3b2",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": []
+    }
+  ]
+}

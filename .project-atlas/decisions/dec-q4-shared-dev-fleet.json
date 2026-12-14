@@ -1,0 +1,41 @@
+{
+  "id": "dec-q4-shared-dev-fleet",
+  "title": "Q4 역할 분담 — 전 프로젝트 공용 개발 4봇 통합 및 금융 정기 운영 2봇 분리",
+  "date": "2026-12-02",
+  "milestoneId": "m3-context-hygiene-q4",
+  "status": "accepted",
+  "supersededBy": null,
+  "affectedNodes": [
+    "triage-router",
+    "bot-dev-orchestrator",
+    "bot-dev-workers",
+    "gon-stock03-ops-sync",
+    "kis-ledger-hard-gate"
+  ],
+  "easy": {
+    "oneLine": "금융 프로젝트를 포함한 모든 코드 개발·리뷰는 공용 dev-* 4봇이 맡고 평일 장전·장후 주식 운영만 전용 2봇이 전담합니다.",
+    "why": "프로젝트마다 개발 봇을 따로 두면 지침 동기화가 깨지고, 반대로 정기 주식 스케줄까지 합치면 장중 시간 엄수가 흔들리기 때문입니다.",
+    "impact": "봇 개수를 콤팩트하게 줄이면서도 금융 실거래 잠금(Hard Gate)과 평일 정시 브리핑 안정성을 동시에 확보했습니다."
+  },
+  "alternatives": [
+    "gon-stock03 전용 개발 6봇 별도 유지: 지침 중복과 컨텍스트 모순(CH003~CH005) 유발로 기각",
+    "정기 주식 스케줄까지 dev-core에 완전 흡수: 평일 08:15/15:40 정시성 보호를 위해 전용 2봇 유지"
+  ],
+  "tradeoffs": [
+    "공용 dev-* 봇이 gon-stock03 작업 시 단일 KIS 잠금과 금융 Hard Gate 프로파일을 반드시 자동 로드해야 함"
+  ],
+  "gate": "TIER_1_POLICY",
+  "ledgerRef": "PR #10",
+  "evidence": [
+    {
+      "type": "pr",
+      "ref": "#10",
+      "note": "Q4 공용 개발 라우팅 및 SOUL 템플릿 정합화"
+    },
+    {
+      "type": "test",
+      "ref": "tests/v2-multi-project.test.mjs",
+      "note": "Q4 역할 분담 및 KIS 잠금 불변 회귀 테스트"
+    }
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "id": "evt-3-bwrap-rsi-runner",
+  "pr": 3,
+  "commitSha": "36d4a989838adc865e83800885694dad0e34eca3",
+  "date": "2026-12-01",
+  "milestoneId": "m2-bwrap-rsi-sandbox",
+  "type": "security",
+  "status": "done",
+  "affectedNodes": [
+    "rsi-bwrap-isolation",
+    "rsi-cas-holdout-gate",
+    "rsi-program-reflect",
+    "rsi-sandbox-runner"
+  ],
+  "decisionRefs": [
+    "dec-bwrap-two-stage-rsi"
+  ],
+  "easy": {
+    "oneLine": "bwrap 커널 샌드박스 기반 무인 RSI 러너와 0-토큰 실패 부검 반성 엔진을 도입했습니다.",
+    "why": "AI 자가 개선 중 정답지 유출이나 Git 기록 조작을 커널 수준에서 원천 봉쇄하기 위해서입니다.",
+    "impact": "사람이 지켜보지 않아도 격리된 워크트리 안에서 정직하게 점수가 오른 변경만 안전하게 채택됩니다."
+  },
+  "before": "자가 개선 실험 시 후보 실행과 점수 채점이 같은 환경에서 돌아 정답지 접근이나 점수 위조 위험이 존재했습니다.",
+  "after": "bwrap 커널 격리로 홈 폴더·네트워크를 차단하고 subject(무정답지)와 scorer(무워크트리·nonce 봉투) 2단계 분리 평가를 강제합니다."
+}
