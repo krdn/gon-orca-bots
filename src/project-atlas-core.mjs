@@ -65,6 +65,7 @@ export const EVIDENCE_TYPES = Object.freeze(["pr", "commit", "file", "test", "do
 export const DECISION_STATUSES = Object.freeze(["proposed", "accepted", "superseded"]);
 export const EVENT_STATUSES = Object.freeze(["done", "in_progress", "planned"]);
 export const ROADMAP_STATUSES = Object.freeze(["in_progress", "planned"]);
+export const CONTROL_MODES = Object.freeze(["auto", "owner_approval", "safety_gate"]);
 
 const ID_RE = /^[a-z0-9-]{1,80}$/;
 const DOMAIN_KIND_RE = /^[a-z0-9][a-z0-9/-]{0,79}$/;
@@ -743,6 +744,316 @@ function validateBasisBlock(basis, file, jsonPath, errors) {
 }
 
 /**
+ * 비어 있지 않은 문자열 배열인지 검증한다.
+ * @param {unknown} arr
+ * @param {string} file
+ * @param {string} jsonPath
+ * @param {Array<{ file: string, jsonPath: string, rule: string, message: string }>} errors
+ */
+function validateNonEmptyStringArray(arr, file, jsonPath, errors) {
+  if (!Array.isArray(arr)) {
+    errors.push({
+      file,
+      jsonPath,
+      rule: "SCHEMA_INVALID_TYPE",
+      message: `${file} (${jsonPath}): 문자열 배열이어야 합니다.`,
+    });
+    return;
+  }
+  for (let i = 0; i < arr.length; i += 1) {
+    if (typeof arr[i] !== "string" || !arr[i].trim()) {
+      errors.push({
+        file,
+        jsonPath: `${jsonPath}[${i}]`,
+        rule: "SCHEMA_REQUIRED_FIELD",
+        message: `${file} (${jsonPath}[${i}]): 비어 있지 않은 문자열이 필요합니다.`,
+      });
+    }
+  }
+}
+
+/**
+ * 선택 필드 `meta.story` 블록을 검증한다.
+ * @param {unknown} story
+ * @param {string} file
+ * @param {string} jsonPath
+ * @param {Array<{ file: string, jsonPath: string, rule: string, message: string }>} errors
+ */
+function validateOptionalStory(story, file, jsonPath, errors) {
+  if (story === undefined) return;
+  if (!story || typeof story !== "object" || Array.isArray(story)) {
+    errors.push({
+      file,
+      jsonPath,
+      rule: "SCHEMA_INVALID_TYPE",
+      message: `${file} (${jsonPath}): story는 객체여야 합니다.`,
+    });
+    return;
+  }
+  const rec = /** @type {Record<string, unknown>} */ (story);
+  if (typeof rec.analogy !== "string" || !rec.analogy.trim()) {
+    errors.push({
+      file,
+      jsonPath: `${jsonPath}.analogy`,
+      rule: "SCHEMA_REQUIRED_FIELD",
+      message: `${file} (${jsonPath}.analogy): 비어 있지 않은 비유 문장이 필요합니다.`,
+    });
+  }
+  if (rec.audienceNote !== undefined && typeof rec.audienceNote !== "string") {
+    errors.push({
+      file,
+      jsonPath: `${jsonPath}.audienceNote`,
+      rule: "SCHEMA_INVALID_TYPE",
+      message: `${file} (${jsonPath}.audienceNote): 문자열이어야 합니다.`,
+    });
+  }
+  validateNonEmptyStringArray(rec.canDoNow, file, `${jsonPath}.canDoNow`, errors);
+  validateNonEmptyStringArray(rec.ownerApprovalOnly, file, `${jsonPath}.ownerApprovalOnly`, errors);
+  validateNonEmptyStringArray(rec.recentWins, file, `${jsonPath}.recentWins`, errors);
+}
+
+/**
+ * 선택 필드 `meta.scenarios` 배열을 검증하고 후속 노드 참조 확인용 목록을 반환한다.
+ * @param {unknown} scenarios
+ * @param {string} file
+ * @param {string} jsonPath
+ * @param {Array<{ file: string, jsonPath: string, rule: string, message: string }>} errors
+ * @returns {Array<{ jsonPath: string, nodeIds: unknown[] }>}
+ */
+function validateOptionalScenarios(scenarios, file, jsonPath, errors) {
+  /** @type {Array<{ jsonPath: string, nodeIds: unknown[] }>} */
+  const stepNodeRefChecks = [];
+  if (scenarios === undefined) return stepNodeRefChecks;
+  if (!Array.isArray(scenarios)) {
+    errors.push({
+      file,
+      jsonPath,
+      rule: "SCHEMA_INVALID_TYPE",
+      message: `${file} (${jsonPath}): scenarios는 배열이어야 합니다.`,
+    });
+    return stepNodeRefChecks;
+  }
+  const validControlModes = new Set(CONTROL_MODES);
+  /** @type {Set<string>} */
+  const scenarioIds = new Set();
+
+  for (let i = 0; i < scenarios.length; i += 1) {
+    const sc = scenarios[i];
+    const sp = `${jsonPath}[${i}]`;
+    if (!sc || typeof sc !== "object" || Array.isArray(sc)) {
+      errors.push({
+        file,
+        jsonPath: sp,
+        rule: "SCHEMA_INVALID_TYPE",
+        message: `${file} (${sp}): 시나리오 객체가 필요합니다.`,
+      });
+      continue;
+    }
+    const rec = /** @type {Record<string, unknown>} */ (sc);
+    if (typeof rec.id !== "string" || !ID_RE.test(rec.id)) {
+      errors.push({
+        file,
+        jsonPath: `${sp}.id`,
+        rule: "SCHEMA_INVALID_ID",
+        message: `${file} (${sp}.id): 시나리오 ID는 [a-z0-9-]{1,80} 형식이어야 합니다.`,
+      });
+    } else if (scenarioIds.has(rec.id)) {
+      errors.push({
+        file,
+        jsonPath: `${sp}.id`,
+        rule: "DUPLICATE_ID",
+        message: `${file} (${sp}.id): 중복된 시나리오 ID입니다.`,
+      });
+    } else {
+      scenarioIds.add(rec.id);
+    }
+
+    for (const reqStr of ["title", "subtitle", "triggerExample"]) {
+      if (typeof rec[reqStr] !== "string" || !rec[reqStr].trim()) {
+        errors.push({
+          file,
+          jsonPath: `${sp}.${reqStr}`,
+          rule: "SCHEMA_REQUIRED_FIELD",
+          message: `${file} (${sp}.${reqStr}): 비어 있지 않은 문자열이 필요합니다.`,
+        });
+      }
+    }
+
+    if (!Array.isArray(rec.steps) || rec.steps.length === 0) {
+      errors.push({
+        file,
+        jsonPath: `${sp}.steps`,
+        rule: "SCHEMA_REQUIRED_FIELD",
+        message: `${file} (${sp}.steps): 최소 1개 이상의 단계 배열이 필요합니다.`,
+      });
+      continue;
+    }
+
+    for (let si = 0; si < rec.steps.length; si += 1) {
+      const st = rec.steps[si];
+      const stp = `${sp}.steps[${si}]`;
+      if (!st || typeof st !== "object" || Array.isArray(st)) {
+        errors.push({
+          file,
+          jsonPath: stp,
+          rule: "SCHEMA_INVALID_TYPE",
+          message: `${file} (${stp}): 시나리오 단계 객체가 필요합니다.`,
+        });
+        continue;
+      }
+      const sRec = /** @type {Record<string, unknown>} */ (st);
+      if (typeof sRec.step !== "number" || !Number.isInteger(sRec.step) || sRec.step < 1) {
+        errors.push({
+          file,
+          jsonPath: `${stp}.step`,
+          rule: "SCHEMA_INVALID_TYPE",
+          message: `${file} (${stp}.step): 1 이상의 정수 step 번호가 필요합니다.`,
+        });
+      }
+      for (const reqStr of ["title", "actorLabel", "explanation", "outcome"]) {
+        if (typeof sRec[reqStr] !== "string" || !sRec[reqStr].trim()) {
+          errors.push({
+            file,
+            jsonPath: `${stp}.${reqStr}`,
+            rule: "SCHEMA_REQUIRED_FIELD",
+            message: `${file} (${stp}.${reqStr}): 비어 있지 않은 문자열이 필요합니다.`,
+          });
+        }
+      }
+      if (typeof sRec.controlMode !== "string" || !validControlModes.has(sRec.controlMode)) {
+        errors.push({
+          file,
+          jsonPath: `${stp}.controlMode`,
+          rule: "SCHEMA_INVALID_ENUM",
+          message: `${file} (${stp}.controlMode): 허용값(${CONTROL_MODES.join("|")})이 아닙니다.`,
+        });
+      }
+      if (!Array.isArray(sRec.nodeIds)) {
+        errors.push({
+          file,
+          jsonPath: `${stp}.nodeIds`,
+          rule: "SCHEMA_INVALID_TYPE",
+          message: `${file} (${stp}.nodeIds): 노드 ID 배열이어야 합니다.`,
+        });
+      } else {
+        stepNodeRefChecks.push({ jsonPath: `${stp}.nodeIds`, nodeIds: sRec.nodeIds });
+      }
+    }
+  }
+  return stepNodeRefChecks;
+}
+
+/**
+ * 선택 필드 `meta.glossary` 용어 사전 배열을 검증한다.
+ * @param {unknown} glossary
+ * @param {string} file
+ * @param {string} jsonPath
+ * @param {Array<{ file: string, jsonPath: string, rule: string, message: string }>} errors
+ */
+function validateOptionalGlossary(glossary, file, jsonPath, errors) {
+  if (glossary === undefined) return;
+  if (!Array.isArray(glossary)) {
+    errors.push({
+      file,
+      jsonPath,
+      rule: "SCHEMA_INVALID_TYPE",
+      message: `${file} (${jsonPath}): glossary는 배열이어야 합니다.`,
+    });
+    return;
+  }
+  for (let i = 0; i < glossary.length; i += 1) {
+    const item = glossary[i];
+    const gp = `${jsonPath}[${i}]`;
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      errors.push({
+        file,
+        jsonPath: gp,
+        rule: "SCHEMA_INVALID_TYPE",
+        message: `${file} (${gp}): 용어 객체가 필요합니다.`,
+      });
+      continue;
+    }
+    const rec = /** @type {Record<string, unknown>} */ (item);
+    for (const reqStr of ["term", "plainName", "oneLine"]) {
+      if (typeof rec[reqStr] !== "string" || !rec[reqStr].trim()) {
+        errors.push({
+          file,
+          jsonPath: `${gp}.${reqStr}`,
+          rule: "SCHEMA_REQUIRED_FIELD",
+          message: `${file} (${gp}.${reqStr}): 비어 있지 않은 문자열이 필요합니다.`,
+        });
+      }
+    }
+  }
+}
+
+/**
+ * 선택 필드 `meta.groupMeta` 역할 덩어리 메타 맵을 검증한다.
+ * @param {unknown} groupMeta
+ * @param {string} file
+ * @param {string} jsonPath
+ * @param {Array<{ file: string, jsonPath: string, rule: string, message: string }>} errors
+ */
+function validateOptionalGroupMeta(groupMeta, file, jsonPath, errors) {
+  if (groupMeta === undefined) return;
+  if (!groupMeta || typeof groupMeta !== "object" || Array.isArray(groupMeta)) {
+    errors.push({
+      file,
+      jsonPath,
+      rule: "SCHEMA_INVALID_TYPE",
+      message: `${file} (${jsonPath}): groupMeta는 객체여야 합니다.`,
+    });
+    return;
+  }
+  for (const [rawKey, val] of Object.entries(/** @type {Record<string, unknown>} */ (groupMeta))) {
+    const safeKey = formatSafeJsonKey(rawKey);
+    const kp = `${jsonPath}.${safeKey}`;
+    if (!val || typeof val !== "object" || Array.isArray(val)) {
+      errors.push({
+        file,
+        jsonPath: kp,
+        rule: "SCHEMA_INVALID_TYPE",
+        message: `${file} (${kp}): 그룹 메타 객체가 필요합니다.`,
+      });
+      continue;
+    }
+    const rec = /** @type {Record<string, unknown>} */ (val);
+    if (typeof rec.humanTitle !== "string" || !rec.humanTitle.trim()) {
+      errors.push({
+        file,
+        jsonPath: `${kp}.humanTitle`,
+        rule: "SCHEMA_REQUIRED_FIELD",
+        message: `${file} (${kp}.humanTitle): 비어 있지 않은 일상어 그룹 제목이 필요합니다.`,
+      });
+    }
+    if (typeof rec.oneLine !== "string" || !rec.oneLine.trim()) {
+      errors.push({
+        file,
+        jsonPath: `${kp}.oneLine`,
+        rule: "SCHEMA_REQUIRED_FIELD",
+        message: `${file} (${kp}.oneLine): 비어 있지 않은 한 줄 설명이 필요합니다.`,
+      });
+    }
+    if (rec.roleTag !== undefined && typeof rec.roleTag !== "string") {
+      errors.push({
+        file,
+        jsonPath: `${kp}.roleTag`,
+        rule: "SCHEMA_INVALID_TYPE",
+        message: `${file} (${kp}.roleTag): 문자열이어야 합니다.`,
+      });
+    }
+    if (rec.order !== undefined && (typeof rec.order !== "number" || !Number.isFinite(rec.order))) {
+      errors.push({
+        file,
+        jsonPath: `${kp}.order`,
+        rule: "SCHEMA_INVALID_TYPE",
+        message: `${file} (${kp}.order): 유한 숫자여야 합니다.`,
+      });
+    }
+  }
+}
+
+/**
  * 심볼릭 링크를 거부하며 JSON 파일을 안전하게 읽고 파싱한다.
  * @param {string} absPath
  * @param {string} relLabel
@@ -837,6 +1148,8 @@ export function loadAndValidateAtlas(atlasDir) {
   const allowedNodeKinds = new Set(CORE_NODE_KINDS);
   /** @type {any} */
   let meta = null;
+  /** @type {Array<{ jsonPath: string, nodeIds: unknown[] }>} */
+  let scenarioNodeRefChecks = [];
 
   if (metaRaw && typeof metaRaw === "object" && !Array.isArray(metaRaw)) {
     meta = metaRaw;
@@ -1003,6 +1316,15 @@ export function loadAndValidateAtlas(atlasDir) {
     }
 
     validateBasisBlock(meta.basis, "meta.json", "$.basis", errors);
+    validateOptionalStory(meta.story, "meta.json", "$.story", errors);
+    scenarioNodeRefChecks = validateOptionalScenarios(
+      meta.scenarios,
+      "meta.json",
+      "$.scenarios",
+      errors
+    );
+    validateOptionalGlossary(meta.glossary, "meta.json", "$.glossary", errors);
+    validateOptionalGroupMeta(meta.groupMeta, "meta.json", "$.groupMeta", errors);
   } else if (metaRaw !== null) {
     errors.push({
       file: "meta.json",
@@ -1046,6 +1368,7 @@ export function loadAndValidateAtlas(atlasDir) {
     const validStatuses = new Set(NODE_STATUSES);
     const validVerifications = new Set(VERIFICATION_STATES);
     const validEdgeTypes = new Set(EDGE_TYPES);
+    const validControlModes = new Set(CONTROL_MODES);
 
     for (const file of groupFiles) {
       const groupStem = file.slice(0, -".json".length);
@@ -1138,6 +1461,28 @@ export function loadAndValidateAtlas(atlasDir) {
             rule: "SCHEMA_REQUIRED_FIELD",
             message: `${relLabel} (${np}.title): title이 필요합니다.`,
           });
+        }
+
+        if (node.humanTitle !== undefined) {
+          if (typeof node.humanTitle !== "string" || !node.humanTitle.trim()) {
+            errors.push({
+              file: relLabel,
+              jsonPath: `${np}.humanTitle`,
+              rule: "SCHEMA_REQUIRED_FIELD",
+              message: `${relLabel} (${np}.humanTitle): 지정된 경우 비어 있지 않은 문자열이어야 합니다.`,
+            });
+          }
+        }
+
+        if (node.controlMode !== undefined) {
+          if (typeof node.controlMode !== "string" || !validControlModes.has(node.controlMode)) {
+            errors.push({
+              file: relLabel,
+              jsonPath: `${np}.controlMode`,
+              rule: "SCHEMA_INVALID_ENUM",
+              message: `${relLabel} (${np}.controlMode): 허용값(${CONTROL_MODES.join("|")})이 아닙니다.`,
+            });
+          }
         }
 
         if (typeof node.kind !== "string" || !allowedNodeKinds.has(node.kind)) {
@@ -1356,6 +1701,21 @@ export function loadAndValidateAtlas(atlasDir) {
     }
   }
 
+  // meta.scenarios 단계별 nodeIds 참조 무결성 검사
+  for (const check of scenarioNodeRefChecks) {
+    for (let ni = 0; ni < check.nodeIds.length; ni += 1) {
+      const targetId = check.nodeIds[ni];
+      if (typeof targetId !== "string" || !nodeIds.has(targetId)) {
+        errors.push({
+          file: "meta.json",
+          jsonPath: `${check.jsonPath}[${ni}]`,
+          rule: "DANGLING_NODE_REF",
+          message: `meta.json (${check.jsonPath}[${ni}]): 존재하지 않는 노드(${describeSafeValue(targetId)})를 참조합니다.`,
+        });
+      }
+    }
+  }
+
   // 3. decisions/<id>.json 로드 및 검증
   const decisionsDir = path.join(resolvedDir, "decisions");
   /** @type {any[]} */
@@ -1524,7 +1884,7 @@ export function loadAndValidateAtlas(atlasDir) {
           file: dec.__file,
           jsonPath: "$.supersededBy",
           rule: "DANGLING_SUPERSEDED_BY",
-          message: `${dec.__file}: supersededBy('${dec.supersededBy}')가 유효한 다른 의사결정을 가리키지 않습니다.`,
+          message: `${dec.__file} ($.supersededBy): supersededBy가 유효한 다른 의사결정을 가리키지 않습니다.`,
         });
       }
     }
@@ -2076,6 +2436,8 @@ export function queryAtlas(atlasDir, options = {}) {
       const hay = [
         n.id,
         n.title,
+        n.humanTitle || "",
+        n.controlMode || "",
         n.group,
         n.kind,
         n.paths.join(" "),
@@ -2197,30 +2559,49 @@ export function queryAtlas(atlasDir, options = {}) {
   /**
    * @param {any} n
    * @param {string} role
-   * @param {"full" | "slim" | "compact_gate" | "compact_direct"} [mode]
+   * @param {"full" | "slim" | "compact_gate" | "compact_gate_min" | "compact_direct"} [mode]
    */
   const projectNodeSlice = (n, role, mode = "full") => {
+    const optControl = n.controlMode ? { controlMode: n.controlMode } : {};
+    const optHumanFull = n.humanTitle ? { humanTitle: n.humanTitle } : {};
+    const optHumanCompact = n.humanTitle ? { humanTitle: clampUtf8Bytes(n.humanTitle, 32) } : {};
+
+    if (mode === "compact_gate_min") {
+      return {
+        id: n.id,
+        title: clampUtf8Bytes(n.title, 34),
+        ...optControl,
+        hardGate: true,
+        oneLine: clampUtf8Bytes(n.easy.oneLine, 36),
+      };
+    }
     if (mode === "compact_gate") {
       return {
         id: n.id,
-        title: clampUtf8Bytes(n.title, 72),
+        title: clampUtf8Bytes(n.title, 34),
+        ...optHumanCompact,
+        ...optControl,
         hardGate: true,
-        oneLine: clampUtf8Bytes(n.easy.oneLine, 96),
+        oneLine: clampUtf8Bytes(n.easy.oneLine, 38),
       };
     }
     if (mode === "compact_direct") {
       return {
         id: n.id,
-        title: clampUtf8Bytes(n.title, 72),
+        title: clampUtf8Bytes(n.title, 64),
+        ...optHumanCompact,
+        ...optControl,
         hardGate: n.hardGate,
         role,
-        oneLine: clampUtf8Bytes(n.easy.oneLine, 96),
+        oneLine: clampUtf8Bytes(n.easy.oneLine, 84),
       };
     }
     if (mode === "slim") {
       return {
         id: n.id,
         title: n.title,
+        ...optHumanFull,
+        ...optControl,
         hardGate: n.hardGate,
         role,
         oneLine: n.easy.oneLine,
@@ -2229,6 +2610,8 @@ export function queryAtlas(atlasDir, options = {}) {
     return {
       id: n.id,
       title: n.title,
+      ...optHumanFull,
+      ...optControl,
       kind: n.kind,
       layer: n.layer,
       hardGate: n.hardGate,
@@ -2262,11 +2645,15 @@ export function queryAtlas(atlasDir, options = {}) {
     isHardGate: true,
     hardGateId: /** @type {string} */ (n.id),
     payloads: useCompactHardGateFirst
-      ? [projectNodeSlice(n, "hard_gate", "compact_gate")]
+      ? [
+          projectNodeSlice(n, "hard_gate", "compact_gate"),
+          projectNodeSlice(n, "hard_gate", "compact_gate_min"),
+        ]
       : [
           projectNodeSlice(n, "hard_gate", "full"),
           projectNodeSlice(n, "hard_gate", "slim"),
           projectNodeSlice(n, "hard_gate", "compact_gate"),
+          projectNodeSlice(n, "hard_gate", "compact_gate_min"),
         ],
   }));
 

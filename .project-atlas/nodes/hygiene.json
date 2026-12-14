@@ -4,6 +4,8 @@
     {
       "id": "context-hygiene-linter",
       "title": "0-토큰 컨텍스트 모순 탐지 · 정화기",
+      "humanTitle": "규칙 모순 탐지 린터",
+      "controlMode": "auto",
       "kind": "component",
       "group": "hygiene",
       "layer": "core",
@@ -40,7 +42,7 @@
         ]
       },
       "basis": {
-        "rev": "8e9f3b2",
+        "rev": "a4af26e",
         "checkedAt": "2026-12-14"
       },
       "verification": "observed",
@@ -55,6 +57,8 @@
     {
       "id": "token-hygiene-audit",
       "title": "실시간 토큰 실효 비용 · 원장 위생 감사기",
+      "humanTitle": "토큰 비용·메모리 가계부",
+      "controlMode": "auto",
       "kind": "data-store",
       "group": "hygiene",
       "layer": "data",
@@ -90,7 +94,7 @@
         ]
       },
       "basis": {
-        "rev": "8e9f3b2",
+        "rev": "a4af26e",
         "checkedAt": "2026-12-14"
       },
       "verification": "observed",

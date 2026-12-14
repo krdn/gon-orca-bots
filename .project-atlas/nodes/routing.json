@@ -4,6 +4,8 @@
     {
       "id": "triage-router",
       "title": "트리아지 라우터 & 사전 검사기",
+      "humanTitle": "업무 배정 반장",
+      "controlMode": "auto",
       "kind": "component",
       "group": "routing",
       "layer": "entry",
@@ -48,7 +50,7 @@
         ]
       },
       "basis": {
-        "rev": "8e9f3b2",
+        "rev": "a4af26e",
         "checkedAt": "2026-12-14"
       },
       "verification": "observed",
@@ -83,6 +85,8 @@
     {
       "id": "project-registry",
       "title": "무실행 스택 레지스트리 & 표준 프로파일",
+      "humanTitle": "프로젝트 설명서 판독기",
+      "controlMode": "auto",
       "kind": "data-store",
       "group": "routing",
       "layer": "data",
@@ -121,7 +125,7 @@
         ]
       },
       "basis": {
-        "rev": "8e9f3b2",
+        "rev": "a4af26e",
         "checkedAt": "2026-12-14"
       },
       "verification": "observed",
@@ -136,6 +140,8 @@
     {
       "id": "model-advisor",
       "title": "OAuth 모델 · 할당량 어드바이저",
+      "humanTitle": "구독·한도 체크 매니저",
+      "controlMode": "auto",
       "kind": "external",
       "group": "routing",
       "layer": "external",
@@ -170,7 +176,7 @@
         ]
       },
       "basis": {
-        "rev": "8e9f3b2",
+        "rev": "a4af26e",
         "checkedAt": "2026-12-14"
       },
       "verification": "observed",
@@ -185,6 +191,8 @@
     {
       "id": "offline-verify-gate",
       "title": "오프라인 검증 · 운영 서버 접촉 차단 Hard Gate",
+      "humanTitle": "운영 서버 접근 차단막",
+      "controlMode": "safety_gate",
       "kind": "constraint",
       "group": "routing",
       "layer": "constraint",
@@ -220,7 +228,7 @@
         ]
       },
       "basis": {
-        "rev": "8e9f3b2",
+        "rev": "a4af26e",
         "checkedAt": "2026-12-14"
       },
       "verification": "observed",
