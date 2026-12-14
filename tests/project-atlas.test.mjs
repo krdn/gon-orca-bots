@@ -2172,3 +2172,48 @@ test("atlas-23. M-R2-1 회귀: 한국어 후행 구두점·따옴표·물결표 
     await rm(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("atlas-24. 워크플로우 맵 반응형 뷰포트 확장·ResizeObserver 실시간 맞춤·패널 접기(넓게 보기) 토글·보안/접근성 불변식을 검증한다", () => {
+  const realAtlasDir = path.join(REPO_ROOT, ".project-atlas");
+  const valRes = validateAtlas(realAtlasDir);
+  assert.equal(valRes.ok, true, `실제 아틀라스 validate 실패: ${JSON.stringify(valRes.errors)}`);
+
+  const compiled = compileAtlas(realAtlasDir);
+  const html = renderAtlasHtml(compiled);
+
+  // 1) 전체 셸 가로 폭 확장 해제 및 반응형 그리드·동적 뷰포트 높이 CSS
+  assert.equal(html.includes("max-width: none;"), true, "전체 셸 max-width: none 해제 필수");
+  assert.equal(html.includes("clamp(12px, 1.4vw, 24px)"), true, "반응형 좌우 여백 clamp 필수");
+  assert.equal(html.includes("clamp(320px, 23vw, 440px)"), true, "우측 드릴다운 반응형 폭 clamp 필수");
+  assert.equal(html.includes("calc(100vh - 290px)"), true, "일반 모드 100vh 동적 높이 필수");
+  assert.equal(html.includes("calc(100vh - 180px)"), true, "넓게 보기 모드 100vh 동적 높이 필수");
+  assert.equal(html.includes("is-panel-collapsed"), true, "패널 접기 CSS 상태 클래스 필수");
+
+  // 2) SVG preserveAspectRatio · ResizeObserver · isUserTransformed · fitViewBox
+  assert.match(html, /<svg id="overview-groups-svg"[^>]*preserveAspectRatio="xMidYMid meet"/);
+  assert.match(html, /<svg id="atlas-svg"[^>]*preserveAspectRatio="xMidYMid meet"/);
+  assert.equal(html.includes("ResizeObserver"), true, "ResizeObserver 실시간 맞춤 필수");
+  assert.equal(html.includes("fitViewBox"), true, "fitViewBox 자동 재맞춤 함수 필수");
+  assert.equal(html.includes("fitOverviewViewBox"), true, "큰 그림 fitOverviewViewBox 함수 필수");
+  assert.equal(html.includes("isUserTransformed"), true, "사용자 수동 줌/팬 보호 플래그 필수");
+
+  // 3) 패널 접기(넓게 보기) 토글 버튼 · 접근성 속성 · localStorage 안전 저장
+  assert.equal(html.includes('id="btn-overview-toggle-panel"'), true, "큰 그림 패널 접기 토글 필수");
+  assert.equal(html.includes('id="btn-detail-toggle-panel"'), true, "세부 맵 패널 접기 토글 필수");
+  assert.equal(html.includes('id="drilldown-aside"'), true, "aria-controls 대상 drilldown-aside ID 필수");
+  assert.equal(html.includes('aria-controls="drilldown-aside"'), true, "토글 버튼 aria-controls 연결 필수");
+  assert.equal(html.includes("패널 접기 (넓게 보기)"), true, "패널 접기 라벨 필수");
+  assert.equal(html.includes("상세 패널 열기"), true, "상세 패널 열기 라벨 필수");
+  assert.equal(html.includes("project-atlas:panel-collapsed:v1"), true, "패널 접기 localStorage 키 필수");
+
+  // 4) 보안·접근성 불변식 유지 및 신규 pending 이벤트 정합 확인
+  assert.equal(html.includes(".innerHTML"), false, "innerHTML 데이터 주입 금지 유지");
+  assert.equal(html.includes("@media (prefers-reduced-motion: reduce)"), true);
+  assert.equal(html.includes("glossaryReturnFocusEl"), true);
+
+  const evResp = compiled.events.find((e) => e.id === "evt-pending-project-atlas-responsive-viewport");
+  assert.ok(evResp, "pending-project-atlas-responsive-viewport 이벤트 필수");
+  assert.equal(evResp.pr, "pending");
+  assert.equal(evResp.commitSha, null);
+  assert.deepEqual(evResp.affectedNodes, ["project-atlas-viewer"]);
+});

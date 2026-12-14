@@ -223,11 +223,14 @@ const VIEWER_CSS = `
 html, body {
   margin: 0;
   padding: 0;
+  width: 100%;
+  max-width: none;
   background: var(--bg-app);
   color: var(--text-primary);
   font-family: "Pretendard", "Noto Sans KR", "Apple SD Gothic Neo", system-ui, -apple-system, sans-serif;
   line-height: 1.55;
   min-height: 100vh;
+  overflow-x: clip;
 }
 
 button, input, textarea, select {
@@ -236,12 +239,14 @@ button, input, textarea, select {
 }
 
 .app-header {
+  width: 100%;
+  max-width: none;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px 16px;
-  padding: 12px 20px;
+  padding: 12px clamp(12px, 1.4vw, 24px);
   background: var(--bg-panel);
   border-bottom: 1px solid var(--border-subtle);
   position: sticky;
@@ -459,34 +464,48 @@ button, input, textarea, select {
   font-size: 0.76rem;
 }
 
+.btn-wide-toggle[aria-pressed="true"] {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--btn-primary-fg);
+}
+
 .workspace-grid {
+  width: 100%;
+  max-width: none;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 390px;
+  grid-template-columns: minmax(0, 1fr) clamp(320px, 23vw, 440px);
   min-height: calc(100vh - 76px);
 }
 
-.workspace-grid.is-story-view {
-  grid-template-columns: 1fr;
+.workspace-grid.is-story-view,
+.workspace-grid.is-panel-collapsed {
+  grid-template-columns: minmax(0, 1fr);
 }
 
-.workspace-grid.is-story-view .drilldown-aside {
+.workspace-grid.is-story-view .drilldown-aside,
+.workspace-grid.is-panel-collapsed .drilldown-aside {
   display: none;
 }
 
-@media (max-width: 1120px) {
+@media (max-width: 1080px) {
   .workspace-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
 .main-stage {
-  padding: 18px 22px 38px;
+  width: 100%;
+  max-width: none;
+  min-width: 0;
+  padding: 16px clamp(12px, 1.4vw, 24px) 32px;
   overflow-x: hidden;
 }
 
 .story-shell {
-  max-width: 1260px;
-  margin: 0 auto;
+  width: 100%;
+  max-width: none;
+  margin: 0;
   display: flex;
   flex-direction: column;
   gap: 20px;
@@ -529,6 +548,7 @@ button, input, textarea, select {
   margin: 0;
   font-size: 0.9rem;
   color: var(--text-secondary);
+  max-width: 92ch;
 }
 
 .story-hero-footer {
@@ -768,6 +788,7 @@ button, input, textarea, select {
   font-size: 0.93rem;
   color: var(--text-primary);
   line-height: 1.62;
+  max-width: 92ch;
 }
 
 .scenario-outcome-box {
@@ -925,6 +946,9 @@ button, input, textarea, select {
 }
 
 .overview-svg-frame {
+  width: 100%;
+  height: clamp(420px, calc(100vh - 310px), 1300px);
+  height: clamp(420px, calc(100vh - var(--overview-chrome-offset, 310px)), 1300px);
   background: var(--bg-canvas);
   border: 1px solid var(--border-subtle);
   border-radius: 12px;
@@ -932,11 +956,16 @@ button, input, textarea, select {
   padding: 8px;
   box-shadow: var(--shadow);
   margin-bottom: 14px;
+  position: relative;
+}
+
+.workspace-grid.is-panel-collapsed .overview-svg-frame {
+  height: clamp(500px, calc(100vh - 200px), 1600px);
 }
 
 .overview-svg {
   width: 100%;
-  height: auto;
+  height: 100%;
   display: block;
 }
 
@@ -1001,6 +1030,7 @@ button, input, textarea, select {
 
 /* === 우측 드릴다운 & 기존 공통 스타일 === */
 .drilldown-aside {
+  min-width: 0;
   background: var(--bg-panel);
   border-left: 1px solid var(--border-subtle);
   padding: 18px;
@@ -1013,7 +1043,7 @@ button, input, textarea, select {
   overflow-y: auto;
 }
 
-@media (max-width: 1120px) {
+@media (max-width: 1080px) {
   .drilldown-aside {
     position: static;
     max-height: none;
@@ -1116,14 +1146,20 @@ button, input, textarea, select {
 }
 
 .svg-frame {
+  width: 100%;
   background: var(--bg-canvas);
   border: 1px solid var(--border-subtle);
   border-radius: 12px;
   overflow: hidden;
-  height: clamp(500px, 68vh, 780px);
+  height: clamp(500px, calc(100vh - 290px), 1500px);
+  height: clamp(500px, calc(100vh - var(--detail-chrome-offset, 290px)), 1500px);
   position: relative;
   user-select: none;
   box-shadow: var(--shadow);
+}
+
+.workspace-grid.is-panel-collapsed .svg-frame {
+  height: clamp(560px, calc(100vh - 180px), 1800px);
 }
 
 .atlas-svg {
@@ -1713,10 +1749,13 @@ const VIEWER_CLIENT_JS = `
     glossaryReturnFocusEl: null,
     showTableFallback: false,
     showTechDetail: false,
+    isPanelCollapsed: false,
+    isUserTransformed: false,
     decisionFilter: "active",
     searchQuery: "",
     viewBox: { x: 0, y: 0, w: 1200, h: 720 },
     naturalBox: { x: 0, y: 0, w: 1200, h: 720 },
+    overviewNaturalBox: { x: 0, y: 0, w: 1040, h: 404 },
     lastDraftNodeId: null,
     lastDraftText: ""
   };
@@ -1885,6 +1924,174 @@ const VIEWER_CLIENT_JS = `
     applyTheme();
   }
 
+  // 넓게 보기(상세 패널 접기/펼치기) 상태 영속화 및 반응형 뷰포트 맞춤
+  const PANEL_COLLAPSE_STORAGE_KEY = "project-atlas:panel-collapsed:v1";
+  if (safeStorageGet(PANEL_COLLAPSE_STORAGE_KEY) === "true") {
+    state.isPanelCollapsed = true;
+  }
+
+  let refitRafId = 0;
+  let lastDetailChromeOffset = null;
+  let lastOverviewChromeOffset = null;
+
+  function computeFittedViewBox(contentBox, containerEl, pad = 12) {
+    const cw = contentBox.w + pad * 2;
+    const ch = contentBox.h + pad * 2;
+    const baseX = contentBox.x - pad;
+    const baseY = contentBox.y - pad;
+    const rect = containerEl ? containerEl.getBoundingClientRect() : null;
+    if (!rect || rect.width <= 0 || rect.height <= 0) {
+      return { x: baseX, y: baseY, w: cw, h: ch };
+    }
+    const containerRatio = rect.width / rect.height;
+    const contentRatio = cw / ch;
+    if (containerRatio > contentRatio) {
+      const vbH = ch;
+      const vbW = ch * containerRatio;
+      return {
+        x: baseX - (vbW - cw) / 2,
+        y: baseY,
+        w: vbW,
+        h: vbH
+      };
+    }
+    const vbW = cw;
+    const vbH = cw / containerRatio;
+    return {
+      x: baseX,
+      y: baseY - (vbH - ch) / 2,
+      w: vbW,
+      h: vbH
+    };
+  }
+
+  function fitViewBox() {
+    const svg = document.getElementById("atlas-svg");
+    const frame = document.getElementById("svg-map-frame");
+    if (!svg || !frame) return;
+    const targetEl = svg.getBoundingClientRect().width > 0 ? svg : frame;
+    state.viewBox = computeFittedViewBox(state.naturalBox, targetEl, 12);
+    syncSvgViewBox();
+  }
+
+  function fitOverviewViewBox() {
+    const svg = document.getElementById("overview-groups-svg");
+    const frame = document.getElementById("overview-svg-frame");
+    if (!svg || !frame) return;
+    const targetEl = svg.getBoundingClientRect().width > 0 ? svg : frame;
+    const vb = computeFittedViewBox(state.overviewNaturalBox, targetEl, 10);
+    svg.setAttribute(
+      "viewBox",
+      vb.x.toFixed(1) + " " + vb.y.toFixed(1) + " " + vb.w.toFixed(1) + " " + vb.h.toFixed(1)
+    );
+  }
+
+  function updateResponsiveCanvasHeights() {
+    if (state.activeView !== "map") return;
+
+    const detailFrame = document.getElementById("svg-map-frame");
+    if (detailFrame && state.mapMode === "detail" && !state.showTableFallback) {
+      const rect = detailFrame.getBoundingClientRect();
+      if (rect.width > 0) {
+        const docTop = Math.round(rect.top + window.scrollY);
+        const measuredOffset = Math.min(420, Math.max(290, docTop + 20));
+        if (lastDetailChromeOffset === null || Math.abs(measuredOffset - lastDetailChromeOffset) >= 2) {
+          lastDetailChromeOffset = measuredOffset;
+          detailFrame.style.setProperty("--detail-chrome-offset", measuredOffset + "px");
+        }
+      }
+    }
+
+    const overviewFrame = document.getElementById("overview-svg-frame");
+    if (overviewFrame && state.mapMode === "overview") {
+      const rect = overviewFrame.getBoundingClientRect();
+      if (rect.width > 0) {
+        const docTop = Math.round(rect.top + window.scrollY);
+        const measuredOffset = Math.min(360, Math.max(280, docTop + 140));
+        if (lastOverviewChromeOffset === null || Math.abs(measuredOffset - lastOverviewChromeOffset) >= 2) {
+          lastOverviewChromeOffset = measuredOffset;
+          overviewFrame.style.setProperty("--overview-chrome-offset", measuredOffset + "px");
+        }
+      }
+    }
+  }
+
+  function runViewportRefit() {
+    updateResponsiveCanvasHeights();
+    if (state.activeView === "map") {
+      if (state.mapMode === "detail" && !state.showTableFallback && !state.isUserTransformed) {
+        fitViewBox();
+      } else if (state.mapMode === "overview") {
+        fitOverviewViewBox();
+      }
+    }
+  }
+
+  function scheduleViewportRefit() {
+    runViewportRefit();
+    if (refitRafId) return;
+    refitRafId = window.requestAnimationFrame(() => {
+      refitRafId = 0;
+      runViewportRefit();
+    });
+  }
+
+  function applyPanelCollapseState() {
+    const workspace = document.getElementById("workspace-grid");
+    const effectiveCollapsed = state.activeView === "map" && state.isPanelCollapsed;
+    if (workspace) {
+      workspace.classList.toggle("is-panel-collapsed", effectiveCollapsed);
+    }
+    const toggleButtons = document.querySelectorAll('[data-panel-toggle="true"]');
+    for (const btn of toggleButtons) {
+      btn.setAttribute("aria-pressed", state.isPanelCollapsed ? "true" : "false");
+      btn.textContent = state.isPanelCollapsed ? "◧ 상세 패널 열기" : "⛶ 패널 접기 (넓게 보기)";
+    }
+    scheduleViewportRefit();
+  }
+
+  function setPanelCollapsed(nextCollapsed) {
+    state.isPanelCollapsed = Boolean(nextCollapsed);
+    safeStorageSet(PANEL_COLLAPSE_STORAGE_KEY, state.isPanelCollapsed ? "true" : "false");
+    applyPanelCollapseState();
+  }
+
+  function bindResponsiveObservers() {
+    const detailFrame = document.getElementById("svg-map-frame");
+    const overviewFrame = document.getElementById("overview-svg-frame");
+
+    if (typeof window.ResizeObserver === "function") {
+      const observer = new window.ResizeObserver((entries) => {
+        for (const entry of entries) {
+          const cr = entry.contentRect;
+          if (!cr || cr.width <= 0 || cr.height <= 0) continue;
+          if (
+            entry.target === detailFrame &&
+            state.activeView === "map" &&
+            state.mapMode === "detail" &&
+            !state.showTableFallback
+          ) {
+            if (!state.isUserTransformed) {
+              fitViewBox();
+            }
+          } else if (
+            entry.target === overviewFrame &&
+            state.activeView === "map" &&
+            state.mapMode === "overview"
+          ) {
+            fitOverviewViewBox();
+          }
+        }
+      });
+      if (detailFrame) observer.observe(detailFrame);
+      if (overviewFrame) observer.observe(overviewFrame);
+    }
+
+    window.addEventListener("resize", () => {
+      scheduleViewportRefit();
+    });
+  }
+
   // 헤더 메타 렌더링
   function initHeader() {
     document.getElementById("hdr-title").textContent = ATLAS.meta.project.title;
@@ -1942,6 +2149,9 @@ const VIEWER_CLIENT_JS = `
     }
     if (preferDetail) {
       state.mapMode = "detail";
+    }
+    if (state.isPanelCollapsed) {
+      setPanelCollapsed(false);
     }
     switchView("map");
     renderDrilldown();
@@ -2347,7 +2557,9 @@ const VIEWER_CLIENT_JS = `
     const BOT_Y = TOP_Y + CARD_H + CHANNEL_H;
     const TOTAL_H = botCount > 0 ? BOT_Y + CARD_H + 24 : TOP_Y + CARD_H + 24;
 
-    svg.setAttribute("viewBox", "0 0 " + TOTAL_W + " " + TOTAL_H);
+    state.overviewNaturalBox = { x: 0, y: 0, w: TOTAL_W, h: TOTAL_H };
+    svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
+    fitOverviewViewBox();
 
     // 화살표 마커
     const defs = svgEl("defs");
@@ -2657,6 +2869,9 @@ const VIEWER_CLIENT_JS = `
 
       card.addEventListener("click", () => {
         state.selectedNodeId = node.id;
+        if (state.isPanelCollapsed) {
+          setPanelCollapsed(false);
+        }
         renderOverviewGroupDetail();
         renderDrilldown();
       });
@@ -3138,6 +3353,9 @@ const VIEWER_CLIENT_JS = `
       const selectThisNode = () => {
         state.selectedNodeId = node.id;
         state.selectedOverviewGroup = node.group;
+        if (state.isPanelCollapsed) {
+          setPanelCollapsed(false);
+        }
         renderDetailMapAndScrubber();
         renderDrilldown();
       };
@@ -3156,7 +3374,12 @@ const VIEWER_CLIENT_JS = `
       nodeLayer.appendChild(g);
     }
     svg.appendChild(nodeLayer);
-    syncSvgViewBox();
+    svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
+    if (!state.isUserTransformed) {
+      fitViewBox();
+    } else {
+      syncSvgViewBox();
+    }
   }
 
   function renderAccessibleTable() {
@@ -3197,6 +3420,9 @@ const VIEWER_CLIENT_JS = `
       openBtn.addEventListener("click", () => {
         state.selectedNodeId = node.id;
         state.selectedOverviewGroup = node.group;
+        if (state.isPanelCollapsed) {
+          setPanelCollapsed(false);
+        }
         renderAccessibleTable();
         renderSvgMap();
         renderDrilldown();
@@ -3248,6 +3474,7 @@ const VIEWER_CLIENT_JS = `
       btnDt.setAttribute("aria-pressed", "true");
       renderDetailMapAndScrubber();
     }
+    scheduleViewportRefit();
   }
 
   // === 뷰 2: 진화 타임라인 · 할 일 보드 · Before -> After 변화 카드 ===
@@ -3816,6 +4043,7 @@ const VIEWER_CLIENT_JS = `
     if (viewName === "map") renderMapView();
     if (viewName === "timeline") renderTimelineView();
     if (viewName === "decisions") renderDecisionsView();
+    applyPanelCollapseState();
     window.scrollTo(0, 0);
   }
 
@@ -3841,6 +4069,7 @@ const VIEWER_CLIENT_JS = `
         }
       }
 
+      state.isUserTransformed = true;
       state.viewBox = {
         x: vb.x + (vb.w - nextW) * anchorRatioX,
         y: vb.y + (vb.h - nextH) * anchorRatioY,
@@ -3853,8 +4082,8 @@ const VIEWER_CLIENT_JS = `
     document.getElementById("btn-zoom-in").addEventListener("click", () => zoomBy(0.8));
     document.getElementById("btn-zoom-out").addEventListener("click", () => zoomBy(1.25));
     document.getElementById("btn-zoom-fit").addEventListener("click", () => {
-      state.viewBox = { ...state.naturalBox };
-      syncSvgViewBox();
+      state.isUserTransformed = false;
+      fitViewBox();
     });
 
     svg.addEventListener("wheel", (ev) => {
@@ -3889,6 +4118,9 @@ const VIEWER_CLIENT_JS = `
       const dyPx = ev.clientY - startY;
       const rect = svg.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return;
+      if (Math.abs(dxPx) > 1 || Math.abs(dyPx) > 1) {
+        state.isUserTransformed = true;
+      }
       state.viewBox.x = startVbX - (dxPx / rect.width) * state.viewBox.w;
       state.viewBox.y = startVbY - (dyPx / rect.height) * state.viewBox.h;
       syncSvgViewBox();
@@ -3996,7 +4228,14 @@ const VIEWER_CLIENT_JS = `
     document.getElementById("btn-toggle-table").addEventListener("click", () => {
       state.showTableFallback = !state.showTableFallback;
       renderDetailMapAndScrubber();
+      scheduleViewportRefit();
     });
+
+    for (const toggleBtn of document.querySelectorAll('[data-panel-toggle="true"]')) {
+      toggleBtn.addEventListener("click", () => {
+        setPanelCollapsed(!state.isPanelCollapsed);
+      });
+    }
 
     document.getElementById("btn-clear-selection").addEventListener("click", () => {
       state.selectedNodeId = null;
@@ -4022,11 +4261,13 @@ const VIEWER_CLIENT_JS = `
   initHeader();
   bindGlobalControls();
   bindZoomAndPan();
+  bindResponsiveObservers();
   renderStoryView();
   renderMapView();
   renderTimelineView();
   renderDecisionsView();
   renderDrilldown();
+  applyPanelCollapseState();
 })();
 `;
 
@@ -4112,8 +4353,14 @@ export function renderAtlasHtml(compiled) {
 
         <!-- 1단계: 큰 그림 보기 (역할 덩어리 + 클릭 펼침) -->
         <div id="map-overview-panel">
-          <div class="overview-svg-frame">
-            <svg id="overview-groups-svg" class="overview-svg" role="group" aria-label="역할 덩어리 큰 그림 흐름도"></svg>
+          <div class="map-toolbar">
+            <span class="sub-muted">역할 덩어리를 클릭하면 아래에 세부 부품이 펼쳐집니다. 브라우저 창 크기에 맞춰 지도가 자동 확장됩니다.</span>
+            <div class="header-controls">
+              <button id="btn-overview-toggle-panel" class="btn btn-sm btn-wide-toggle" type="button" aria-pressed="false" aria-controls="drilldown-aside" data-panel-toggle="true">⛶ 패널 접기 (넓게 보기)</button>
+            </div>
+          </div>
+          <div id="overview-svg-frame" class="overview-svg-frame">
+            <svg id="overview-groups-svg" class="overview-svg" preserveAspectRatio="xMidYMid meet" role="group" aria-label="역할 덩어리 큰 그림 흐름도"></svg>
           </div>
           <div id="overview-group-detail" class="overview-detail-panel"></div>
         </div>
@@ -4149,13 +4396,14 @@ export function renderAtlasHtml(compiled) {
               <button id="btn-zoom-in" class="btn btn-sm" type="button" aria-label="맵 확대">+ 확대</button>
               <button id="btn-zoom-out" class="btn btn-sm" type="button" aria-label="맵 축소">- 축소</button>
               <button id="btn-zoom-fit" class="btn btn-sm" type="button">화면 맞춤</button>
+              <button id="btn-detail-toggle-panel" class="btn btn-sm btn-wide-toggle" type="button" aria-pressed="false" aria-controls="drilldown-aside" data-panel-toggle="true">⛶ 패널 접기 (넓게 보기)</button>
               <button id="btn-clear-selection" class="btn btn-sm" type="button">강조 해제</button>
               <button id="btn-toggle-table" class="btn btn-sm" type="button" aria-pressed="false">목록·표 대체 뷰</button>
             </div>
           </div>
 
           <div id="svg-map-frame" class="svg-frame">
-            <svg id="atlas-svg" class="atlas-svg" role="group" aria-label="프로젝트 계층 및 도메인 그룹 세부 구조 맵"></svg>
+            <svg id="atlas-svg" class="atlas-svg" preserveAspectRatio="xMidYMid meet" role="group" aria-label="프로젝트 계층 및 도메인 그룹 세부 구조 맵"></svg>
           </div>
 
           <div id="table-fallback-wrap" class="table-fallback-wrap hidden">
@@ -4222,7 +4470,7 @@ export function renderAtlasHtml(compiled) {
     </main>
 
     <!-- 뷰 4: 2단 눈높이 드릴다운 + 원클릭 초안 복사 사이드바 -->
-    <aside class="drilldown-aside" aria-label="선택 부품 상세 설명 및 요청 초안">
+    <aside id="drilldown-aside" class="drilldown-aside" aria-label="선택 부품 상세 설명 및 요청 초안">
       <div id="drilldown-body" class="decisions-list"></div>
     </aside>
   </div>
