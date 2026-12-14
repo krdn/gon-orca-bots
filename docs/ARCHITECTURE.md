@@ -31,7 +31,7 @@ flowchart TB
 
     subgraph Global["🌐 계층 1: 전 프로젝트 공용 인프라 (3봇 · 100% 공유)"]
         Factory["bot:생성봇\n(다중 봇 토폴로지 설계 · 저장소 온보딩)"]
-        Arbiter["bot:decision-arbiter\n(Hydrogen 본체 · Gemini 4 Carbon/Neon × Claude Opus/Sonnet 5.5 블라인드 심사)"]
+        Arbiter["bot:decision-arbiter\n(Hydrogen 본체 · Gemini 4 Neon/Carbon × 3P Claude Sonnet 5.5 / 비상 Codex GPT-6.2-Sol 블라인드 심사)"]
         Optimizer["bot:orca-optimizer\n(universal-eval 채점 · 격리 RSI · 주간/일일 위생·컨텍스트 정화)"]
         TasteDB[("taste-ledger.jsonl\n(global → project 2단계 계층 루브릭)")]
     end
@@ -40,7 +40,7 @@ flowchart TB
         Orch["dev-orchestrator\n(Gemini 4 Neon XHigh 주력 / 초대형 Carbon High · 전 프로젝트 개발 총괄)"]
         Core["dev-core (문서·주간 구조 점검 겸임)\n(Gemini 4 Neon High/XHigh · 고위험 Carbon High · 백엔드/KIS/Rust/CI)"]
         UI["dev-ui\n(Gemini 4 Neon High · 화면/접근성/4중 격리 브라우저)"]
-        Rev["dev-reviewer\n(1순위 로컬 Claude CLI → 2순위 Antigravity 3P → 3순위 Gemini 폴백)"]
+        Rev["dev-reviewer\n(1순위 Antigravity 3P Sonnet 5.5 → 2순위 비상 Codex gpt-6.2-sol → 3순위 서브모델 반전 Gemini 4)"]
         StockOnly["gon-stock03-ops & analyst\n(금융 도메인 전용 평일 장전·장후 점검·브리핑·리플레이 유지)"]
     end
 
@@ -82,16 +82,16 @@ flowchart TB
 
 ### 3.1 트리아지 라우터 (`triage-router.mjs`) 진리표
 
-| 우선순위 | 조건 | 반환 `action` | 실행 워커 (`primaryWorker`) | 1순위 감사 워커 (`reviewWorker`) | 2순위 3P 감사 워커 (`secondaryReviewWorker`) | 3순위 폴백 감사 워커 (`fallbackReviewWorker`) · 비고 |
+| 우선순위 | 조건 | 반환 `action` | 실행 워커 (`primaryWorker`) | 1순위 감사 워커 (`reviewWorker`) | 2순위 비상 이종 워커 (`secondaryReviewWorker`) | 3순위 폴백 감사 워커 (`fallbackReviewWorker`) · 비고 |
 | :---: | --- | --- | --- | --- | --- | --- |
-| **0** | `pr_opened` / `pr_pushed` + `files` 존재 | *(경로 결정론 단락)* | 파일 경로 정규식(`pathRules`)으로 도메인 즉시 확정 | 반대 가문 자동 배정 | `3p-weekly > 0.10` 확인 후 3P 상한 `claude-sonnet-5-5-high` | **Jev 호출 생략 (0ms, 토큰 0)** |
+| **0** | `pr_opened` / `pr_pushed` + `files` 존재 | *(경로 결정론 단락)* | 파일 경로 정규식(`pathRules`)으로 도메인 즉시 확정 | 반대 가문 자동 배정 (1순위 3P 상한 `claude-sonnet-5-5-high`) | 3P 소진 시 비상 `codex / gpt-6.2-sol` (`medium`) | **Jev 호출 생략 (0ms, 토큰 0)** |
 | **1** | `touches_hard_gate >= 0.70` | `BLOCK_REQUIRE_USER_APPROVAL` | `null` (기동 차단) | `null` | `null` | `null` · 소유자 사전 승인 필수 |
 | **2** | `0.30 < touches_hard_gate < 0.70` | `ASK_USER_CLARIFICATION` | `null` (기동 보류) | `null` | `null` | `null` · 경계 구간 안전 확인 |
 | **3** | `bug_ci_debug` & `ci_is_infra >= 0.70` & 비핵심 도메인 | `INSPECT_AND_RERUN_CI` | `antigravity / gemini-4-hydrogen-medium` | `null` | `null` | `null` · 코드 수정 워커 생성 방지 (`triage-router.mjs` 규칙 2) |
-| **4** | 핵심 고위험 도메인 (`kis_order_ledger`·`security_infra_db`·DB 마이그레이션·`build.rs`) | `DISPATCH_ISOLATED_WORKER` | `antigravity / gemini-4-carbon-high` (`effort: "high"`) | `claude / claude-opus-5-5` (`high`, `timeoutMs: 600000`) | `antigravity / claude-sonnet-5-5-high` (`high`, `sameFamilyFallback: false`, `quotaBucket: "3p-weekly"`, `blockOnSubscriptionError: true`) | `antigravity / gemini-4-neon-xhigh` (`sameFamilyFallback: true`, `requiresTrackAOnFallback: true`, `requiresOwnerConfirmationOnFallback: true`) · 서브모델 반전 · 독점 리소스 잠금 (`triage-router.mjs` 규칙 3) |
-| **5** | `ui_ux_frontend` 도메인 (`argonDesignAudit = false` / `true`) | `DISPATCH_ISOLATED_WORKER` | 일반: `antigravity / gemini-4-neon-high` (`high`) · 비금융 대형 설계: `gemini-4-neon-xhigh` (`xhigh`) | 일반: `claude / claude-sonnet-5-5` (`high`) · 대형 설계: `claude-opus-5-5` (`high`) | `antigravity / claude-sonnet-5-5-high` (`3p-weekly`, 3P 상한 고정) | `antigravity / gemini-4-carbon-high` (`sameFamilyFallback: true`, `requiresTrackAOnFallback: true`, `requiresOwnerConfirmationOnFallback: true`) · 서브모델 반전 · `useOrcaBrowser: true` (`triage-router.mjs` 규칙 4) |
-| **6a** | `backend_general` 일반 백엔드·테스트 (`argonDesignAudit = false`) | `DISPATCH_ISOLATED_WORKER` | `antigravity / gemini-4-neon-high` (`effort: "high"`) | `claude / claude-sonnet-5-5` (`high`, `timeoutMs: 600000`) | `antigravity / claude-sonnet-5-5-high` (`high`, `sameFamilyFallback: false`, `quotaBucket: "3p-weekly"`, `blockOnSubscriptionError: true`) | `antigravity / gemini-4-carbon-high` (`sameFamilyFallback: true`, `requiresTrackAOnFallback: true`, `requiresOwnerConfirmationOnFallback: true`) · 일반 백엔드 고속 감사 (`triage-router.mjs` 규칙 5) |
-| **6b** | 비금융·비보안 대형 설계 감사 포함 (`argonDesignAudit = true`) | `DISPATCH_ISOLATED_WORKER` | `antigravity / gemini-4-neon-xhigh` (`effort: "xhigh"`) | `claude / claude-opus-5-5` (`high`, `timeoutMs: 600000`) | `antigravity / claude-sonnet-5-5-high` (`high`, `sameFamilyFallback: false`, `quotaBucket: "3p-weekly"`, `blockOnSubscriptionError: true`) | `antigravity / gemini-4-carbon-high` (`sameFamilyFallback: true`, `requiresTrackAOnFallback: true`, `requiresOwnerConfirmationOnFallback: true`) · 서브모델 반전 · 적대적 심층 감사 승격 (`triage-router.mjs` 규칙 5) |
+| **4** | 핵심 고위험 도메인 (`kis_order_ledger`·`security_infra_db`·DB 마이그레이션·`build.rs`) | `DISPATCH_ISOLATED_WORKER` | `antigravity / gemini-4-carbon-high` (`effort: "high"`) | `antigravity / claude-sonnet-5-5-high` (`high`, `quotaBucket: "3p-weekly"`, `max3pModel: "claude-sonnet-5-5-high"`, `blockOnSubscriptionError: true`) | `codex / gpt-6.2-sol` (`medium`, `sameFamilyFallback: false`, `emergencyOnly: true`, `maxCodexModel: "gpt-6.2-sol"`) | `antigravity / gemini-4-neon-xhigh` (`sameFamilyFallback: true`, `requiresTrackAOnFallback: true`, `requiresOwnerConfirmationOnFallback: true`) · 서브모델 반전 · 독점 리소스 잠금 (`triage-router.mjs` 규칙 3) |
+| **5** | `ui_ux_frontend` 도메인 (`argonDesignAudit = false` / `true`) | `DISPATCH_ISOLATED_WORKER` | 일반: `antigravity / gemini-4-neon-high` (`high`) · 비금융 대형 설계: `gemini-4-neon-xhigh` (`xhigh`) | `antigravity / claude-sonnet-5-5-high` (`high`, `3p-weekly`, 3P 상한 고정) | `codex / gpt-6.2-sol` (`medium`, `emergencyOnly: true`, `maxCodexModel: "gpt-6.2-sol"`) | 일반: `gemini-4-hydrogen-high` · 대형 설계: `gemini-4-carbon-high` (`sameFamilyFallback: true`, `requiresTrackAOnFallback: true`, `requiresOwnerConfirmationOnFallback: true`) · 서브모델 반전 · `useOrcaBrowser: true` (`triage-router.mjs` 규칙 4) |
+| **6a** | `backend_general` 일반 백엔드·테스트 (`argonDesignAudit = false`) | `DISPATCH_ISOLATED_WORKER` | `antigravity / gemini-4-neon-high` (`effort: "high"`) | `antigravity / claude-sonnet-5-5-high` (`high`, `quotaBucket: "3p-weekly"`, `max3pModel: "claude-sonnet-5-5-high"`, `blockOnSubscriptionError: true`) | `codex / gpt-6.2-sol` (`medium`, `sameFamilyFallback: false`, `emergencyOnly: true`, `maxCodexModel: "gpt-6.2-sol"`) | `antigravity / gemini-4-hydrogen-high` (`sameFamilyFallback: true`, `requiresTrackAOnFallback: true`, `requiresOwnerConfirmationOnFallback: true`) · 일반 백엔드 고속 감사 (`triage-router.mjs` 규칙 5) |
+| **6b** | 비금융·비보안 대형 설계 감사 포함 (`argonDesignAudit = true`) | `DISPATCH_ISOLATED_WORKER` | `antigravity / gemini-4-neon-xhigh` (`effort: "xhigh"`) | `antigravity / claude-sonnet-5-5-high` (`high`, `quotaBucket: "3p-weekly"`, `max3pModel: "claude-sonnet-5-5-high"`, `blockOnSubscriptionError: true`) | `codex / gpt-6.2-sol` (`medium`, `sameFamilyFallback: false`, `emergencyOnly: true`, `maxCodexModel: "gpt-6.2-sol"`) | `antigravity / gemini-4-carbon-high` (`sameFamilyFallback: true`, `requiresTrackAOnFallback: true`, `requiresOwnerConfirmationOnFallback: true`) · 서브모델 반전 · 심층 감사 승격 (`triage-router.mjs` 규칙 5) |
 | **7** | 순수 문서·일상 유지보수 (`docs_chore`, 설계 감사 없음) | `DISPATCH_LIGHTWEIGHT` | `antigravity / gemini-4-hydrogen-medium` | `null` | `null` | `null` · 경량 처리 (`ops` 개발 라우팅 → `dev-core`, `triage-router.mjs` 규칙 6) |
 | **예외** | Jev 타임아웃(35s)·파싱 오류·잘못된 프로파일 | `ERROR_FALLBACK_MANUAL` | `null` (Fail-Closed) | `null` | `null` | `null` · 수동 판단 전환 |
 
@@ -101,7 +101,7 @@ flowchart TB
 
 ## 4. `Gemini 4 ↔ Claude 5.5` 이종 가문 교차검증(3단계 리뷰 우선순위) 및 의사결정 위원회 (`decision-arbiter`)
 
-단일 모델 가문이 코드를 짜고 같은 가문 모델이 리뷰하면 동일한 맹점(Blind Spot)을 공유하는 **자기 검증 오류(Self-Review Bias)**가 발생합니다. 이를 막기 위해 총괄·구현·운영·분석은 `Antigravity` **Google `Gemini 4` 가문**, 독립 PR 교차 감사(`dev-reviewer`)는 **① 1순위 로컬 OAuth Claude Code CLI (`--agent claude`, `--timeout-ms 600000`) → ② 2순위 정상 쿼터 소진 시 `Antigravity` 3P 상한 `claude-sonnet-5-5-high`(`secondaryReviewWorker`, `3p-weekly > 0.10` 및 `3p-5h` 잔여 확인, `"Antigravity 3P 경유"` 표기, 3P Opus·결제/인증 오류 우회 금지) → ③ 3순위 둘 다 0% 시 Gemini 4 서브모델 반전 동일 가문 폴백(`fallbackReviewWorker`, 판정문 `"동일 가문 폴백 감사"` 표기 및 `Track A`/소유자 확인 가드 유지)** 3단계 리뷰 체인으로 동작하며, 의사결정 위원회(`decision-arbiter`) 역시 **Google `Gemini 4` × 로컬 OAuth `Claude 5.5` (정상 소진 시 3P 상한 `claude-sonnet-5-5-high`, `allow3pOpus: false`) 2인 블라인드 패널**(`src/decision-gate.mjs`)을 운용합니다.
+단일 모델 가문이 코드를 짜고 같은 가문 모델이 리뷰하면 동일한 맹점(Blind Spot)을 공유하는 **자기 검증 오류(Self-Review Bias)**가 발생합니다. 이를 막기 위해 총괄·구현·운영·분석은 `Antigravity` **Google `Gemini 4` 가문**, 독립 PR 교차 감사(`dev-reviewer`)는 **① 1순위 `Antigravity` 3P 상한 `claude-sonnet-5-5-high`(`reviewWorker`, `3p-weekly > 0.10` 및 `3p-5h` 잔여 확인, `"Antigravity 3P 경유"` 표기, 고위험 포함 3P Opus·결제/인증 오류 우회 금지) → ② 2순위 3P 정상 쿼터 소진 시 비상 이종 가문 `codex` `gpt-6.2-sol`(`secondaryReviewWorker`, `effort: "medium"`, `emergencyOnly: true`, `maxCodexModel: "gpt-6.2-sol"`, 고비용 `gpt-6.3-astra` 금지) → ③ 3순위 3P·Codex 모두 소진 시 Gemini 4 서브모델 반전 동일 가문 폴백(`fallbackReviewWorker`, 판정문 `"동일 가문 폴백 감사"` 표기 및 `Track A`/소유자 확인 가드 유지)** 3단계 리뷰 체인으로 동작하며(로컬 `claude` 미가입 `disabled` 기본, 향후 재가입 `claude: enabled` 시만 `model-advisor` 경유 복귀), 의사결정 위원회(`decision-arbiter`) 역시 **Google `Gemini 4` × 1순위 Antigravity 3P `claude-sonnet-5-5-high` / 2순위 비상 `codex` `gpt-6.2-sol` / 3순위 반전 `Gemini 4` (`allow3pOpus: false`) 2인 블라인드 패널**(`src/decision-gate.mjs`)을 운용합니다.
 
 ### 4.1 3단계 의사결정 파이프라인 (`Phase 3 — Delegated TIER_1`)
 
@@ -114,8 +114,8 @@ flowchart TB
      - 가역적(`>= 0.70`) & 저위험(`low_risk_chore`) & 정책 선호 아님(`< 0.30`) & 패널 불필요(`< 0.30`) → `FAST_PATH_SINGLE` (`TIER_0`)
      - 그 외 → `RUN_BLIND_PANEL` (`TIER_0` 또는 `TIER_1`)
 2. **Stage 2 (블라인드 2인 독립 패널, 본체 `Gemini 4 Hydrogen High` 조율)**:
-   - **Panelist A (`Google Gemini 4` 가문 · Gemini 공유 버킷)**: 고위험·`Track A` `antigravity / gemini-4-carbon-high`, 일반 `TIER_1` 표준 설계 `antigravity / gemini-4-neon-xhigh` (`아키텍처·정책 일관성·시스템 리스크` 렌즈)
-   - **Panelist B (`Anthropic Claude 5.5` 가문 · 로컬 OAuth 1순위 + 3P `Sonnet` 상한)**: 1순위 로컬 OAuth `claude` CLI 고위험·`Track A` `claude-opus-5-5` / 일반 표준 `claude-sonnet-5-5`, 2순위 정상 쿼터 소진 확인 시에만 Antigravity 3P 상한 `claude-sonnet-5-5-high`(`allow3pOpus: false`, 결제·인증·원인 미상 시 차단; `구현 타당성·보안 경계·엣지 케이스·반대 논거` 렌즈)
+   - **Panelist A (`Google Gemini 4` 가문 · Gemini 공유 버킷)**: 고위험·`Track A` `antigravity / gemini-4-carbon-high` (`effort: "high"`), 일반 `TIER_1` 표준 설계 `antigravity / gemini-4-neon-high` (`effort: "high"`, `아키텍처·정책 일관성·시스템 리스크` 렌즈)
+   - **Panelist B (이종 3단계 사다리 · `claude: disabled`, `codex: emergency_only`, `allow3pOpus: false`)**: 1순위 Antigravity 3P 상한 `claude-sonnet-5-5-high` (`effort: "high"`, `quotaBucket: "3p-weekly"`, `max3pModel: "claude-sonnet-5-5-high"`), 2순위 3P 정상 소진 시 비상 `codex / gpt-6.2-sol` (`effort: "medium"`, `emergencyOnly: true`, `maxCodexModel: "gpt-6.2-sol"`), 3순위 모두 소진 시 동일 가문 서브모델 반전 `Gemini 4` (`sameFamilyFallback: true`, `requiresOwnerConfirmationOnFallback: true`; `구현 타당성·보안 경계·엣지 케이스·반대 논거` 렌즈)
    - 두 워커는 서로의 의견을 볼 수 없으며 동일한 고정 선택지 키(`opt1`, `opt2`)에 대해 근거·필수 조건(`must_have_conditions`)·가장 강한 반대 논거(`strongest_counterargument`)·근거 공백(`evidence_gaps`)을 제출합니다.
 3. **Stage 3 (`arbiter-eval.mjs`)**:
    - `--append-log <결정원장디렉터리>` 및 `--compact` 플래그로 합의 판정과 정규화 PR 메타데이터(`prs[]`, `patchId`, `headSha`)를 월별 원장(`YYYY-MM.jsonl`)에 단일 호출로 자동 기록합니다.

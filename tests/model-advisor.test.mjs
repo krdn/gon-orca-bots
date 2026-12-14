@@ -416,33 +416,38 @@ test("ma-3. codex·opencode 기본 disabled, policy 즉시 해금 및 재수집 
     const home = setupMockHome(tmp, { withCodexFiles: false });
     const { runner } = createMockRunner();
 
-    // 1차 수집: codex/opencode 기본 disabled, codex·antigravity·opencode 요금제 미확인
+    // 1차 수집: 기본 정책(claude: disabled, codex: emergency_only, opencode: disabled) 및 가드레일(allowCodexAstra: false, maxCodexModel: gpt-6.2-sol) 검증
     const first = await collectOAuthProfile({ home, asOf: AS_OF, skipBenchmarks: true, runner });
     assert.deepEqual(first.profile.policies, {
       antigravity: "enabled",
-      claude: "enabled",
-      codex: "disabled",
+      claude: "disabled",
+      codex: "emergency_only",
       opencode: "disabled",
     });
+    assert.equal(first.profile.guardrails.allowCodexAstra, false);
+    assert.equal(first.profile.guardrails.maxCodexModel, "gpt-6.2-sol");
     assert.ok(first.profile.missingPlanTiers.includes("codex"));
     assert.ok(first.profile.missingPlanTiers.includes("antigravity"));
     assert.ok(first.profile.missingPlanTiers.includes("opencode"));
     assert.equal(first.profile.missingPlanTiers.includes("claude"), false);
 
-    // policy 명령으로 codex 해금 + 요금제 수동 보정 + 가드레일 수정
+    // policy 명령으로 codex 전환 + 요금제 수동 보정 + 가드레일 수정
     const pol = updateProviderPolicy({
       home,
       asOf: AS_OF,
       provider: "codex",
-      mode: "emergency_only",
+      mode: "enabled",
       plan: "plus",
       allow3pOpus: true,
       min3pWeekly: 0.25,
+      allowCodexAstra: true,
     });
-    assert.equal(pol.policies.codex, "emergency_only");
+    assert.equal(pol.policies.codex, "enabled");
     assert.equal(pol.manualPlanOverrides.codex, "plus");
     assert.equal(pol.guardrails.allow3pOpus, true);
     assert.equal(pol.guardrails.min3pWeeklyFraction, 0.25);
+    assert.equal(pol.guardrails.allowCodexAstra, true);
+    assert.equal(pol.guardrails.maxCodexModel, "gpt-6.3-astra");
     assert.equal(pol.missingPlanTiers.includes("codex"), false);
 
     // 2차 재수집: 기존 정책·수동 요금제·가드레일 보존 + --plan-override 추가 병합
@@ -453,11 +458,12 @@ test("ma-3. codex·opencode 기본 disabled, policy 즉시 해금 및 재수집 
       skipBenchmarks: true,
       runner,
     });
-    assert.equal(second.profile.policies.codex, "emergency_only");
+    assert.equal(second.profile.policies.codex, "enabled");
     assert.equal(second.profile.manualPlanOverrides.codex, "plus");
     assert.equal(second.profile.manualPlanOverrides.antigravity, "ultra");
     assert.equal(second.profile.guardrails.allow3pOpus, true);
     assert.equal(second.profile.guardrails.min3pWeeklyFraction, 0.25);
+    assert.equal(second.profile.guardrails.allowCodexAstra, true);
     assert.equal(second.profile.missingPlanTiers.includes("codex"), false);
     assert.equal(second.profile.missingPlanTiers.includes("antigravity"), false);
   } finally {
@@ -565,7 +571,7 @@ test("ma-5. pr_review·decision_panel·design_consult 작업별 추천 체인 �
     const { runner } = createMockRunner();
     await collectOAuthProfile({ home, asOf: AS_OF, skipBenchmarks: true, runner });
 
-    // 1) pr_review: Gemini 작성 standard -> 로컬 Claude Sonnet 5.5
+    // 1) pr_review: 기본 정책(claude: disabled, codex: emergency_only)에서 Gemini 작성 standard -> 1순위 3P Sonnet 5.5, 2순위 Codex gpt-6.2-sol
     const revGemStd = recommendModels({
       home,
       asOf: AS_OF,
@@ -577,21 +583,24 @@ test("ma-5. pr_review·decision_panel·design_consult 작업별 추천 체인 �
     assert.equal(revGemStd.schema, RECOMMENDATION_SCHEMA);
     assert.equal(revGemStd.authorFamily, "google");
     assert.equal(revGemStd.effectiveRisk, "standard");
-    assert.equal(revGemStd.selected.agent, "claude");
-    assert.equal(revGemStd.selected.model, "claude-sonnet-5-5");
-    assert.equal(revGemStd.selected.timeoutMs, 600000);
+    assert.equal(revGemStd.selected.agent, "antigravity");
+    assert.equal(revGemStd.selected.model, "claude-sonnet-5-5-high");
+    assert.equal(revGemStd.selected.quotaBucket, "3p-weekly");
+    assert.equal(revGemStd.selected.max3pModel, "claude-sonnet-5-5-high");
+    assert.equal(revGemStd.selected.sameFamilyFallback, false);
     assert.deepEqual(revGemStd.selected.cliArgs, [
       "--agent",
-      "claude",
+      "antigravity",
       "--model",
-      "claude-sonnet-5-5",
+      "claude-sonnet-5-5-high",
       "--effort",
       "high",
-      "--timeout-ms",
-      "600000",
     ]);
+    assert.equal(revGemStd.secondary.agent, "codex");
+    assert.equal(revGemStd.secondary.model, "gpt-6.2-sol");
+    assert.equal(revGemStd.secondary.effort, "medium");
 
-    // 2) pr_review: unknown 작성 standard 요청 -> high 승격 -> Claude Opus 5.5
+    // 2) pr_review: unknown 작성 standard 요청 -> high 승격 -> 3P Sonnet 상한 (allow3pOpus: false)
     const revUnknown = recommendModels({
       home,
       asOf: AS_OF,
@@ -602,7 +611,8 @@ test("ma-5. pr_review·decision_panel·design_consult 작업별 추천 체인 �
     });
     assert.equal(revUnknown.authorFamily, "unknown");
     assert.equal(revUnknown.effectiveRisk, "high");
-    assert.equal(revUnknown.selected.model, "claude-opus-5-5");
+    assert.equal(revUnknown.selected.agent, "antigravity");
+    assert.equal(revUnknown.selected.model, "claude-sonnet-5-5-high");
 
     // 3) pr_review: Claude 작성 high -> Antigravity Gemini Carbon High
     const revClaudeHigh = recommendModels({
@@ -618,7 +628,7 @@ test("ma-5. pr_review·decision_panel·design_consult 작업별 추천 체인 �
     assert.equal(revClaudeHigh.selected.model, "gemini-4-carbon-high");
     assert.equal(revClaudeHigh.secondary, null);
 
-    // 4) decision_panel: 정상 이종 2인 패널
+    // 4) decision_panel: 정상 이종 2인 패널 (기본 정책: Carbon High × 3P Sonnet 5.5)
     const panelOk = recommendModels({
       home,
       asOf: AS_OF,
@@ -627,11 +637,11 @@ test("ma-5. pr_review·decision_panel·design_consult 작업별 추천 체인 �
       runner,
     });
     assert.equal(panelOk.panelistA.model, "gemini-4-carbon-high");
-    assert.equal(panelOk.panelistB.agent, "claude");
-    assert.equal(panelOk.panelistB.model, "claude-opus-5-5");
+    assert.equal(panelOk.panelistB.agent, "antigravity");
+    assert.equal(panelOk.panelistB.model, "claude-sonnet-5-5-high");
     assert.equal(panelOk.crossFamilyDegraded, false);
 
-    // 5) design_consult: primary + counterpart + reasons
+    // 5) design_consult: primary + counterpart(3P Sonnet) + reasons
     const consult = recommendModels({
       home,
       asOf: AS_OF,
@@ -641,9 +651,33 @@ test("ma-5. pr_review·decision_panel·design_consult 작업별 추천 체인 �
     });
     assert.equal(consult.primary.agent, "antigravity");
     assert.equal(consult.primary.model, "gemini-4-carbon-high");
-    assert.equal(consult.counterpart.agent, "claude");
-    assert.equal(consult.counterpart.model, "claude-opus-5-5");
+    assert.equal(consult.counterpart.agent, "antigravity");
+    assert.equal(consult.counterpart.model, "claude-sonnet-5-5-high");
     assert.ok(Array.isArray(consult.reasons) && consult.reasons.length >= 2);
+
+    // 6) 로컬 claude: enabled 재가입 시 기존 로컬 Claude CLI 1순위·timeoutMs=600000 하위 호환 검증
+    updateProviderPolicy({ home, asOf: AS_OF, provider: "claude", mode: "enabled" });
+    const revLocalClaude = recommendModels({
+      home,
+      asOf: AS_OF,
+      task: "pr_review",
+      risk: "standard",
+      authorAgent: "antigravity|gemini-4-neon-high",
+      runner,
+    });
+    assert.equal(revLocalClaude.selected.agent, "claude");
+    assert.equal(revLocalClaude.selected.model, "claude-sonnet-5-5");
+    assert.equal(revLocalClaude.selected.timeoutMs, 600000);
+    assert.deepEqual(revLocalClaude.selected.cliArgs, [
+      "--agent",
+      "claude",
+      "--model",
+      "claude-sonnet-5-5",
+      "--effort",
+      "high",
+      "--timeout-ms",
+      "600000",
+    ]);
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }
@@ -655,6 +689,9 @@ test("ma-6. PR #26 Option A 호환 가드(3P Sonnet 상한, 0.10 임계, 결제�
     const home = setupMockHome(tmp);
     const { runner } = createMockRunner();
     await collectOAuthProfile({ home, asOf: AS_OF, skipBenchmarks: true, runner });
+    // 로컬 Claude 재가입(enabled) + codex disabled 상태에서 기존 Option A 가드 하위 호환 검증
+    updateProviderPolicy({ home, asOf: AS_OF, provider: "claude", mode: "enabled" });
+    updateProviderPolicy({ home, asOf: AS_OF, provider: "codex", mode: "disabled" });
 
     // A) 로컬 claude usage_limit 시 2순위 Antigravity 3P 전환 (high여도 allow3pOpus: false -> claude-sonnet-5-5-high 상한)
     updateCooldown({
@@ -727,7 +764,7 @@ test("ma-6. PR #26 Option A 호환 가드(3P Sonnet 상한, 0.10 임계, 결제�
     assert.equal(carbonAuthorFallback.requiresTrackAOnFallback, true);
     assert.equal(carbonAuthorFallback.requiresOwnerConfirmationOnFallback, true);
 
-    // Neon 작성자 standard -> Carbon High 교차 반전
+    // Neon 작성자 standard -> Hydrogen High 교차 반전 (불필요한 Carbon 소비 차단)
     const neonAuthorFallback = recommendModels({
       home,
       asOf: AS_OF,
@@ -736,7 +773,7 @@ test("ma-6. PR #26 Option A 호환 가드(3P Sonnet 상한, 0.10 임계, 결제�
       authorAgent: "antigravity|gemini-4-neon-high",
       runner: boundaryMock.runner,
     });
-    assert.equal(neonAuthorFallback.selected.model, "gemini-4-carbon-high");
+    assert.equal(neonAuthorFallback.selected.model, "gemini-4-hydrogen-high");
     assert.equal(neonAuthorFallback.sameFamilyFallback, true);
 
     // decision_panel에서도 이종 가문 모두 소진 시 crossFamilyDegraded: true
@@ -774,7 +811,7 @@ test("ma-6. PR #26 Option A 호환 가드(3P Sonnet 상한, 0.10 임계, 결제�
       assert.equal(blockedRec.sameFamilyFallback, true);
     }
 
-    // D) codex를 emergency_only로 해금하면 3P 차단 상황에서 codex를 이종 가문 대체로 선택
+    // D) codex를 emergency_only로 해금하면 3P 차단 상황에서 codex를 이종 가문 대체로 선택 (기본 allowCodexAstra: false -> gpt-6.2-sol 상한)
     updateProviderPolicy({ home, asOf: AS_OF, provider: "codex", mode: "emergency_only" });
     const withCodex = recommendModels({
       home,
@@ -785,7 +822,8 @@ test("ma-6. PR #26 Option A 호환 가드(3P Sonnet 상한, 0.10 임계, 결제�
       runner,
     });
     assert.equal(withCodex.selected.provider, "codex");
-    assert.equal(withCodex.selected.model, "gpt-6.3-astra");
+    assert.equal(withCodex.selected.model, "gpt-6.2-sol");
+    assert.equal(withCodex.selected.effort, "medium");
     assert.equal(withCodex.sameFamilyFallback, false);
 
     // E) allow3pOpus: true 설정 + usage_limit 시 고위험 3P Opus 허용
@@ -834,8 +872,8 @@ test("ma-7. 프로파일 누락, 손상 JSON, 스키마 불일치 시 Fail-Safe 
     });
     assert.equal(recMissing.ok, true);
     assert.equal(recMissing.fallbackToStaticDefaults, true);
-    assert.equal(recMissing.selected.agent, "claude");
-    assert.equal(recMissing.selected.model, "claude-opus-5-5");
+    assert.equal(recMissing.selected.agent, "antigravity");
+    assert.equal(recMissing.selected.model, "claude-sonnet-5-5-high");
 
     // 2) 손상 JSON
     const stateDir = resolveStateDir({ home: emptyHome });
@@ -850,7 +888,7 @@ test("ma-7. 프로파일 누락, 손상 JSON, 스키마 불일치 시 Fail-Safe 
     });
     assert.equal(recCorrupt.ok, true);
     assert.equal(recCorrupt.fallbackToStaticDefaults, true);
-    assert.equal(recCorrupt.panelistA.model, "gemini-4-neon-xhigh");
+    assert.equal(recCorrupt.panelistA.model, "gemini-4-neon-high");
 
     // 3) 잘못된 schema
     writeFileSync(
@@ -1456,6 +1494,7 @@ test("ma-12. 작업별 AA 점수화, high/standard 순위 전환, policyBlockedT
     }
 
     // Claude 작성 PR: high -> gemini-4-neon-xhigh (최고 품질), standard -> gemini-4-hydrogen-high (3:1 단가 효율 최고)
+    // 정책상 disabled인 로컬 claude 후보는 policyBlockedTopCandidates에만, codex는 emergency_only이므로 자동 primary 미편입
     const revHigh = recommendModels({
       home,
       asOf: AS_OF,
@@ -1470,7 +1509,7 @@ test("ma-12. 작업별 AA 점수화, high/standard 순위 전환, policyBlockedT
     assert.equal(revHigh.selected.model, "gemini-4-neon-xhigh");
     assert.ok(typeof revHigh.selected.aaScore === "number");
     assert.equal(revHigh.selected.sourceUrl, "https://artificialanalysis.ai/models/gemini-4-neon");
-    assert.ok(revHigh.policyBlockedTopCandidates.some((c) => c.provider === "codex" && c.policyMode === "disabled"));
+    assert.ok(revHigh.policyBlockedTopCandidates.some((c) => c.provider === "claude" && c.policyMode === "disabled"));
     assert.notEqual(revHigh.selected.provider, "codex");
 
     const revStd = recommendModels({
@@ -1485,7 +1524,7 @@ test("ma-12. 작업별 AA 점수화, high/standard 순위 전환, policyBlockedT
     assert.equal(revStd.evaluationBasis.riskMode, "efficiency_adjusted");
     assert.equal(revStd.selected.model, "gemini-4-hydrogen-high");
 
-    // design_consult: disabled인 codex(gpt-6.3-astra)는 policyBlockedTopCandidates에만, primary/counterpart 미편입
+    // design_consult: disabled인 claude는 policyBlockedTopCandidates에만, emergency_only인 codex는 primary/counterpart 미편입
     const consultDisabled = recommendModels({
       home,
       asOf: AS_OF,
@@ -1498,8 +1537,22 @@ test("ma-12. 작업별 AA 점수화, high/standard 순위 전환, policyBlockedT
     assert.notEqual(consultDisabled.counterpart?.provider, "codex");
     assert.ok(consultDisabled.policyBlockedTopCandidates.length > 0);
 
-    // codex 해금(enabled) 후: high에서는 gpt-6.3-astra, standard에서는 gpt-6.2-sol(효율 1위) 편입
+    // codex 해금(enabled) 시에도 기본 allowCodexAstra: false이면 high에서도 gpt-6.2-sol 상한 유지; allowCodexAstra: true 명시 시만 Astra 허용
     updateProviderPolicy({ home, asOf: AS_OF, provider: "codex", mode: "enabled" });
+    const panelHighCodexCapped = recommendModels({
+      home,
+      asOf: AS_OF,
+      task: "decision_panel",
+      risk: "high",
+      offline: true,
+      runner,
+    });
+    assert.equal(panelHighCodexCapped.panelistA.model, "gemini-4-neon-xhigh");
+    assert.equal(panelHighCodexCapped.panelistB.provider, "codex");
+    assert.equal(panelHighCodexCapped.panelistB.model, "gpt-6.2-sol");
+    assert.equal(panelHighCodexCapped.panelistB.effort, "medium");
+
+    updateProviderPolicy({ home, asOf: AS_OF, provider: "codex", allowCodexAstra: true });
     const panelHighCodex = recommendModels({
       home,
       asOf: AS_OF,
@@ -1523,8 +1576,9 @@ test("ma-12. 작업별 AA 점수화, high/standard 순위 전환, policyBlockedT
     assert.equal(panelStdCodex.panelistB.provider, "codex");
     assert.equal(panelStdCodex.panelistB.model, "gpt-6.2-sol");
 
-    // Option A 최우선 가드 검증: codex 재차단 + claude usage_limit 시 3P는 allow3pOpus:false 상한(claude-sonnet-5-5-high) 유지
-    updateProviderPolicy({ home, asOf: AS_OF, provider: "codex", mode: "disabled", allow3pOpus: false });
+    // Option A 최우선 가드 검증: claude enabled + codex 차단 + claude usage_limit 시 3P는 allow3pOpus:false 상한 유지
+    updateProviderPolicy({ home, asOf: AS_OF, provider: "claude", mode: "enabled" });
+    updateProviderPolicy({ home, asOf: AS_OF, provider: "codex", mode: "disabled", allow3pOpus: false, allowCodexAstra: false });
     updateCooldown({
       home,
       asOf: AS_OF,
@@ -1804,16 +1858,7 @@ test("ma-15. [Minor-1] resetTime <= asOfMs 경과 시 Codex 및 Antigravity 과�
     await collectOAuthProfile({ home, asOf: AS_OF, skipBenchmarks: true, runner });
     updateProviderPolicy({ home, asOf: AS_OF, provider: "codex", mode: "enabled" });
 
-    // Claude 쿨다운 시 3p-weekly/3p-5h 모두 resetTime 경과했으므로 --offline에서 3P 가용 복원 + 경고 병기
-    updateCooldown({
-      home,
-      asOf: AS_OF,
-      provider: "claude",
-      action: "set",
-      reason: "usage_limit",
-      until: "2026-12-12T18:00:00+09:00",
-    });
-
+    // 3p-weekly/3p-5h 모두 resetTime 경과했으므로 --offline에서 3P 가용 복원 + Codex(2순위) 가용 복원 + 경고 병기
     const recOffline = recommendModels({
       home,
       asOf: AS_OF,
@@ -1824,8 +1869,8 @@ test("ma-15. [Minor-1] resetTime <= asOfMs 경과 시 Codex 및 Antigravity 과�
     });
     assert.equal(recOffline.selected.model, "claude-sonnet-5-5-high");
     assert.equal(recOffline.selected.availableNow, true);
-    assert.equal(recOffline.fallback.provider, "codex");
-    assert.equal(recOffline.fallback.availableNow, true);
+    assert.equal(recOffline.secondary.provider, "codex");
+    assert.equal(recOffline.secondary.availableNow, true);
     assert.ok(recOffline.warnings.some((w) => w.includes("3p-weekly") && w.includes("경과")));
     assert.ok(recOffline.warnings.some((w) => w.includes("3p-5h") && w.includes("경과")));
     assert.ok(recOffline.warnings.some((w) => w.includes("Codex") && w.includes("경과")));
@@ -1858,7 +1903,7 @@ test("ma-15. [Minor-1] resetTime <= asOfMs 경과 시 Codex 및 Antigravity 과�
       authorAgent: "antigravity|gemini-4-carbon-high",
       offline: true,
     });
-    assert.notEqual(recFutureCodex.fallback.provider, "codex");
+    assert.equal(recFutureCodex.secondary, null);
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }
@@ -1882,6 +1927,7 @@ test("ma-16. [Minor-2] opencode 집계형 공급자는 '/' 뒤 모델 슬러그�
       ].join("\n"),
     });
     await collectOAuthProfile({ home, asOf: AS_OF, skipBenchmarks: true, runner: mockOnlyGoogle.runner });
+    updateProviderPolicy({ home, asOf: AS_OF, provider: "codex", mode: "disabled" });
     updateProviderPolicy({ home, asOf: AS_OF, provider: "opencode", mode: "enabled" });
     updateCooldown({
       home,
@@ -1956,7 +2002,7 @@ test("ma-17. [Minor-3] pr_review·decision_panel 최상위 플래그 계약 통�
     const { runner } = createMockRunner();
     await collectOAuthProfile({ home, asOf: AS_OF, skipBenchmarks: true, runner });
 
-    // 1) pr_review 정상 이종 선택 -> 최상위 false, fallback 슬롯 자체는 true 보존
+    // 1) pr_review 정상 이종 선택(기본 3P Sonnet) -> 최상위 false, fallback 슬롯 자체는 true 보존
     const prHealthy = recommendModels({
       home,
       asOf: AS_OF,
@@ -1965,7 +2011,8 @@ test("ma-17. [Minor-3] pr_review·decision_panel 최상위 플래그 계약 통�
       authorAgent: "antigravity|gemini-4-carbon-high",
       offline: true,
     });
-    assert.equal(prHealthy.selected.agent, "claude");
+    assert.equal(prHealthy.selected.agent, "antigravity");
+    assert.equal(prHealthy.selected.model, "claude-sonnet-5-5-high");
     assert.equal(prHealthy.sameFamilyFallback, false);
     assert.equal(prHealthy.requiresTrackAOnFallback, false);
     assert.equal(prHealthy.requiresOwnerConfirmationOnFallback, false);
@@ -2127,6 +2174,7 @@ test("ma-19. [M-1] pr_review 고위험 로컬 Claude 풀은 AA 미매칭·점수
             { status: 200, headers: { "content-type": "application/json" } }
           ),
       });
+      updateProviderPolicy({ home, asOf: AS_OF, provider: "claude", mode: "enabled" });
 
       const recHigh = recommendModels({
         home,
@@ -2188,6 +2236,7 @@ test("ma-19. [M-1] pr_review 고위험 로컬 Claude 풀은 AA 미매칭·점수
             { status: 200, headers: { "content-type": "application/json" } }
           ),
       });
+      updateProviderPolicy({ home, asOf: AS_OF, provider: "claude", mode: "enabled" });
 
       const recHigh = recommendModels({
         home,
@@ -2337,14 +2386,7 @@ test("ma-21. [m-5] sanitizeIsoOrNull 및 resetTime 경과 판정은 비엄격 �
       },
     });
     await collectOAuthProfile({ home, asOf: AS_OF, skipBenchmarks: true, runner });
-    updateCooldown({
-      home,
-      asOf: AS_OF,
-      provider: "claude",
-      action: "set",
-      reason: "usage_limit",
-      until: "2026-12-12T20:00:00+09:00",
-    });
+    updateProviderPolicy({ home, asOf: AS_OF, provider: "codex", mode: "disabled" });
 
     // 수집 단계에서 이미 null 정규화됐는지 + profile.json에 비엄격 값이 직접 주입돼도 차단 유지되는지 이중 검증
     const profilePath = path.join(resolveStateDir({ home }), "profile.json");
@@ -2364,8 +2406,8 @@ test("ma-21. [m-5] sanitizeIsoOrNull 및 resetTime 경과 판정은 비엄격 �
       authorAgent: "antigravity|gemini-4-carbon-high",
       offline: true,
     });
-    // 3P는 여전히 비가용 -> fallback(Gemini)으로 이동
-    assert.equal(rec.secondary.availableNow, false);
+    // 3P(primary)는 여전히 비가용 -> codex disabled이므로 fallback(Gemini)으로 이동
+    assert.equal(rec.primary.availableNow, false);
     assert.equal(rec.selected.model, rec.fallback.model);
   } finally {
     await rm(tmp, { recursive: true, force: true });
@@ -2395,4 +2437,298 @@ test("ma-22. [m-6] redactDeep은 순환 참조 객체/배열에서 RangeError �
     second: { note: "[REDACTED_EMAIL]" },
   });
   assert.equal(redactText("aa_abcdefghijkl"), "[REDACTED_API_KEY]");
+});
+
+test("ma-23. [신규 회귀] 기본 정책(claude: disabled, codex: emergency_only)에서 1순위 3P Sonnet → 2순위 Codex gpt-6.2-sol(Astra 차단) → 3순위 반전 Gemini 사다리를 검증한다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "ma-t23-"));
+  try {
+    const home = setupMockHome(tmp);
+    const { runner } = createMockRunner();
+    await collectOAuthProfile({ home, asOf: AS_OF, skipBenchmarks: true, runner });
+
+    // 1) 정상 상태: 고위험·일반 모두 1순위 3P claude-sonnet-5-5-high, 2순위 codex/gpt-6.2-sol (effort: medium, Astra 차단)
+    for (const risk of ["high", "standard"]) {
+      const rec = recommendModels({
+        home,
+        asOf: AS_OF,
+        task: "pr_review",
+        risk,
+        authorAgent: "antigravity|gemini-4-carbon-high",
+        runner,
+      });
+      assert.equal(rec.selected.agent, "antigravity");
+      assert.equal(rec.selected.model, "claude-sonnet-5-5-high");
+      assert.equal(rec.selected.quotaBucket, "3p-weekly");
+      assert.equal(rec.selected.max3pModel, "claude-sonnet-5-5-high");
+      assert.equal(rec.selected.sameFamilyFallback, false);
+      assert.equal(rec.secondary.agent, "codex");
+      assert.equal(rec.secondary.model, "gpt-6.2-sol");
+      assert.equal(rec.secondary.effort, "medium");
+      assert.equal(rec.secondary.sameFamilyFallback, false);
+      assert.equal(rec.fallback.sameFamilyFallback, true);
+      assert.equal(rec.fallback.requiresTrackAOnFallback, true);
+      assert.equal(rec.fallback.requiresOwnerConfirmationOnFallback, true);
+    }
+
+    // 2) 3P 소진 시: 고위험에서도 $16 gpt-6.3-astra 대신 codex/gpt-6.2-sol (effort: medium) 승격
+    const exhausted3pMock = createMockRunner({
+      agyUsageJson: {
+        command: {
+          data: {
+            groups: [
+              {
+                name: "Gemini",
+                buckets: [
+                  { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.7 },
+                  { id: "gemini-5h", window: "5h", remaining_fraction: 0.7 },
+                ],
+              },
+              {
+                name: "3P",
+                buckets: [
+                  { id: "3p-weekly", window: "weekly", remaining_fraction: 0.05 },
+                  { id: "3p-5h", window: "5h", remaining_fraction: 0, disabled: false },
+                ],
+              },
+            ],
+          },
+        },
+      },
+    });
+    const rec3pExhausted = recommendModels({
+      home,
+      asOf: AS_OF,
+      task: "pr_review",
+      risk: "high",
+      authorAgent: "antigravity|gemini-4-carbon-high",
+      runner: exhausted3pMock.runner,
+    });
+    assert.equal(rec3pExhausted.primary.availableNow, false);
+    assert.equal(rec3pExhausted.selected.agent, "codex");
+    assert.equal(rec3pExhausted.selected.model, "gpt-6.2-sol");
+    assert.equal(rec3pExhausted.selected.effort, "medium");
+    assert.equal(rec3pExhausted.sameFamilyFallback, false);
+
+    // 3) 3P + Codex 모두 소진 시: 3순위 Gemini 4 서브모델 반전 (고위험 Carbon→Neon XHigh, 일반 Neon→Hydrogen High)
+    updateCooldown({
+      home,
+      asOf: AS_OF,
+      provider: "codex",
+      action: "set",
+      reason: "usage_limit",
+      until: "2026-12-12T22:00:00+09:00",
+    });
+    const recBothExhaustedHigh = recommendModels({
+      home,
+      asOf: AS_OF,
+      task: "pr_review",
+      risk: "high",
+      authorAgent: "antigravity|gemini-4-carbon-high",
+      runner: exhausted3pMock.runner,
+    });
+    assert.equal(recBothExhaustedHigh.selected.agent, "antigravity");
+    assert.equal(recBothExhaustedHigh.selected.model, "gemini-4-neon-xhigh");
+    assert.equal(recBothExhaustedHigh.sameFamilyFallback, true);
+    assert.equal(recBothExhaustedHigh.requiresTrackAOnFallback, true);
+    assert.equal(recBothExhaustedHigh.requiresOwnerConfirmationOnFallback, true);
+
+    const recBothExhaustedStd = recommendModels({
+      home,
+      asOf: AS_OF,
+      task: "pr_review",
+      risk: "standard",
+      authorAgent: "antigravity|gemini-4-neon-high",
+      runner: exhausted3pMock.runner,
+    });
+    assert.equal(recBothExhaustedStd.selected.agent, "antigravity");
+    assert.equal(recBothExhaustedStd.selected.model, "gemini-4-hydrogen-high");
+    assert.equal(recBothExhaustedStd.sameFamilyFallback, true);
+    assert.equal(recBothExhaustedStd.requiresTrackAOnFallback, true);
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ma-24. [신규 회귀] decision_panel 일반/비금융 안건은 panelistA에 Carbon 대신 Neon을, panelistB에 3P Sonnet → Codex gpt-6.2-sol을 선택한다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "ma-t24-"));
+  try {
+    const home = setupMockHome(tmp);
+    const { runner } = createMockRunner();
+    await collectOAuthProfile({ home, asOf: AS_OF, skipBenchmarks: true, runner });
+
+    // 1) 일반/비금융 decision_panel: panelistA는 Neon 계열 (Carbon 제외), panelistB는 3P Sonnet
+    const panelStd = recommendModels({
+      home,
+      asOf: AS_OF,
+      task: "decision_panel",
+      risk: "standard",
+      runner,
+    });
+    assert.ok(panelStd.panelistA.model.includes("neon"), `일반 panelistA는 Neon 우선: ${panelStd.panelistA.model}`);
+    assert.equal(panelStd.panelistA.model.includes("carbon"), false);
+    assert.equal(panelStd.panelistB.agent, "antigravity");
+    assert.equal(panelStd.panelistB.model, "claude-sonnet-5-5-high");
+
+    // 2) 3P 소진 시 decision_panel panelistB는 비상 Codex gpt-6.2-sol (effort: medium, Astra 차단)
+    const exhausted3pMock = createMockRunner({
+      agyUsageJson: {
+        command: {
+          data: {
+            groups: [
+              {
+                name: "Gemini",
+                buckets: [
+                  { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.7 },
+                  { id: "gemini-5h", window: "5h", remaining_fraction: 0.7 },
+                ],
+              },
+              {
+                name: "3P",
+                buckets: [
+                  { id: "3p-weekly", window: "weekly", remaining_fraction: 0.05 },
+                  { id: "3p-5h", window: "5h", remaining_fraction: 0, disabled: false },
+                ],
+              },
+            ],
+          },
+        },
+      },
+    });
+    const panelStdCodexFallback = recommendModels({
+      home,
+      asOf: AS_OF,
+      task: "decision_panel",
+      risk: "standard",
+      runner: exhausted3pMock.runner,
+    });
+    assert.ok(panelStdCodexFallback.panelistA.model.includes("neon"));
+    assert.equal(panelStdCodexFallback.panelistB.agent, "codex");
+    assert.equal(panelStdCodexFallback.panelistB.model, "gpt-6.2-sol");
+    assert.equal(panelStdCodexFallback.panelistB.effort, "medium");
+
+    const panelHighCodexFallback = recommendModels({
+      home,
+      asOf: AS_OF,
+      task: "decision_panel",
+      risk: "high",
+      runner: exhausted3pMock.runner,
+    });
+    assert.equal(panelHighCodexFallback.panelistA.model, "gemini-4-carbon-high");
+    assert.equal(panelHighCodexFallback.panelistB.agent, "codex");
+    assert.equal(panelHighCodexFallback.panelistB.model, "gpt-6.2-sol");
+    assert.equal(panelHighCodexFallback.panelistB.effort, "medium");
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ma-25. [PR #30 R1 m1 & N2 회귀] allowCodexAstra: false는 비-Astra 미승인 상위 모델(gpt-7.0-terra)을 화이트리스트로 차단하고 표준 위험 Claude/Codex 반전 폴백에서 neon-xhigh 과소비를 제거한다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "ma-t25-"));
+  try {
+    const home = setupMockHome(tmp, {
+      codexConfigToml: 'model = "gpt-7.0-terra"\nmodel_reasoning_effort = "high"\n',
+    });
+    const { runner } = createMockRunner();
+    const rawModels = [
+      ...buildMockAaRawModels(),
+      {
+        id: "aa-gpt-7-0-terra",
+        name: "GPT-7.0 Terra",
+        slug: "gpt-7-0-terra",
+        model_creator: { name: "OpenAI", slug: "openai" },
+        evaluations: {
+          artificial_analysis_intelligence_index: 95,
+          frontier_code_2: 96,
+          terminal_bench_4_1: 95,
+          non_hallucination: 98,
+        },
+        pricing: {
+          price_1m_blended_3_to_1: 1.5,
+          price_1m_input_tokens: 1.0,
+          price_1m_output_tokens: 3.0,
+        },
+      },
+    ];
+    const html = buildMockLeaderboardHtml(rawModels);
+    await collectOAuthProfile({
+      home,
+      asOf: AS_OF,
+      runner,
+      fetchFn: async () => new Response(html, { status: 200 }),
+    });
+
+    // 1) m1: ~/.codex/config.toml에 고득점 비-Astra 상위 모델 gpt-7.0-terra가 존재해도 allowCodexAstra: false에서 gpt-6.2-sol 상한을 초과하지 않는다.
+    const recHigh = recommendModels({
+      home,
+      asOf: AS_OF,
+      task: "pr_review",
+      risk: "high",
+      authorAgent: "antigravity|gemini-4-carbon-high",
+      offline: true,
+      runner,
+    });
+    assert.equal(recHigh.secondary.provider, "codex");
+    assert.equal(recHigh.secondary.model, "gpt-6.2-sol");
+    assert.notEqual(recHigh.secondary.model, "gpt-7.0-terra");
+    assert.equal(recHigh.secondary.effort, "medium");
+
+    // 3P 소진 + codex enabled 상태에서도 gpt-7.0-terra 선택 금지
+    updateProviderPolicy({ home, asOf: AS_OF, provider: "codex", mode: "enabled" });
+    updateCooldown({
+      home,
+      asOf: AS_OF,
+      provider: "antigravity",
+      bucket: "3p",
+      action: "set",
+      reason: "usage_limit",
+      until: "2026-12-12T22:00:00+09:00",
+    });
+    const recCodexPromoted = recommendModels({
+      home,
+      asOf: AS_OF,
+      task: "pr_review",
+      risk: "high",
+      authorAgent: "antigravity|gemini-4-carbon-high",
+      offline: true,
+      runner,
+    });
+    assert.equal(recCodexPromoted.selected.provider, "codex");
+    assert.equal(recCodexPromoted.selected.model, "gpt-6.2-sol");
+    assert.notEqual(recCodexPromoted.selected.model, "gpt-7.0-terra");
+
+    // 2) N2: 표준 위험 Claude/Codex 작성 PR Google 반전 폴백에서 neon-xhigh 과소비 제거(정적/어드바이저 일관 정렬)
+    const homeStd = setupMockHome(tmp + "-std");
+    await collectOAuthProfile({ home: homeStd, asOf: AS_OF, skipBenchmarks: true, runner });
+    const stdCodexAuthor = recommendModels({
+      home: homeStd,
+      asOf: AS_OF,
+      task: "pr_review",
+      risk: "standard",
+      authorAgent: "codex|gpt-6.2-sol",
+      offline: true,
+      runner,
+    });
+    assert.equal(stdCodexAuthor.selected.model, "gemini-4-neon-high");
+    assert.equal(stdCodexAuthor.fallback.model, "gemini-4-hydrogen-high");
+    assert.notEqual(stdCodexAuthor.selected.model, "gemini-4-neon-xhigh");
+    assert.notEqual(stdCodexAuthor.fallback.model, "gemini-4-neon-xhigh");
+
+    // Codex 비가용(disabled) 상태에서 Claude 작성 표준 위험 PR도 neon-xhigh를 폴백으로 과소비하지 않음
+    updateProviderPolicy({ home: homeStd, asOf: AS_OF, provider: "codex", mode: "disabled" });
+    const stdClaudeAuthor = recommendModels({
+      home: homeStd,
+      asOf: AS_OF,
+      task: "pr_review",
+      risk: "standard",
+      authorAgent: "claude|claude-sonnet-5-5",
+      offline: true,
+      runner,
+    });
+    assert.equal(stdClaudeAuthor.selected.model, "gemini-4-neon-high");
+    assert.equal(stdClaudeAuthor.fallback.model, "gemini-4-hydrogen-high");
+    assert.notEqual(stdClaudeAuthor.fallback.model, "gemini-4-neon-xhigh");
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+    await rm(tmp + "-std", { recursive: true, force: true });
+  }
 });

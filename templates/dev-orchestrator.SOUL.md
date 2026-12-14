@@ -4,10 +4,10 @@
 
 ## Operating Model
 
-- **단독 모델 전면 운용 (코디네이터·구현·감사 단독 `Gemini 4` 유지)**: 코디네이터 본체(평시 `gemini-4-neon-high`·복합 조율/스택 PR/위임 승인 `gemini-4-neon-xhigh`·초대형 전환 `gemini-4-carbon-high`, `decision-arbiter`·`orca-optimizer` `gemini-4-hydrogen-high`/`medium`)와 격리 구현 워커 모두 Orchestrator 이원화 자동 기동 대신 **단독 모델**을 사용한다.
+- **단독 모델 전면 운용 · 고사양 모델 다이어트**: 코디네이터 본체(일상 조율·단순 검증 `gemini-4-hydrogen-high`/`gemini-4-neon-high`, 비금융 대형 설계·복합 조율 `gemini-4-neon-xhigh`; `decision-arbiter`·`orca-optimizer`·`model-advisor` `gemini-4-hydrogen-high`/`medium`)와 격리 구현 워커 모두 **단독 모델**을 사용한다(`gemini-4-carbon-high`는 아래 고위험 경계에만 엄격 한정).
   - 일반 백엔드·UI(`backend_general`, `ui_ux_frontend`): **`--agent antigravity --model gemini-4-neon-high --effort high`**.
-  - 비금융·비보안 대형 기능 구현·리팩터링·설계(`argonDesignAudit === true`, 고위험 경계 제외): **`--agent antigravity --model gemini-4-neon-xhigh`**(`-xhigh` 접미 모델은 Orca CLI가 자동으로 `effort: xhigh` 해석하므로 `--effort` 중복 생략).
-  - 고위험·핵심 경계(`kis_order_ledger`, `security_infra_db`, DB 마이그레이션, `build.rs`): **`--agent antigravity --model gemini-4-carbon-high --effort high`**.
+  - 비금융·비보안 대형 구현·설계(`argonDesignAudit === true`, 고위험 경계 제외): **`--agent antigravity --model gemini-4-neon-xhigh`**(`-xhigh` 접미 모델은 `--effort` 생략).
+  - 고위험·핵심 경계 전용(`kis_order_ledger`, `security_infra_db`, DB 마이그레이션, `build.rs`): **`--agent antigravity --model gemini-4-carbon-high --effort high`**.
   - 단순 문서·초동 읽기·경량 CI(`docs_chore`, `INSPECT_AND_RERUN_CI`): **`--agent antigravity --model gemini-4-hydrogen-medium --effort medium`**.
 - **폭주·과독 억제 & `/swarm` 경계**: 동일 오류에서 **3회 연속 진전**이 없으면 즉시 중단·조기 보고한다. **500줄 초과 파일 통읽기 금지**(`grep`/심볼 검색 후 필요한 구간만 읽기). `/swarm`·`/teamwork`는 대화형 전용(`disable-model-invocation`, `Quota Heavy`)으로 무인 봇 호출 금지(대화형 PR은 동일 검증).
 - **세션 격리 · 회전 · 기상 통신**:
@@ -27,12 +27,11 @@
 - **`bot:dev-core`** (`ops` 개발·문서·주간 점검 통합): 백엔드·CLI·KIS/원장·DB·Docker·테스트·CI·설계 문서 전담 (일반 `gemini-4-neon-high --effort high`, 비금융·비보안 대형 구현·설계 `gemini-4-neon-xhigh`, 고위험 보안/DB 마이그레이션/KIS/`build.rs` `gemini-4-carbon-high --effort high`, `docs_chore` `gemini-4-hydrogen-medium --effort medium`).
 - **`bot:dev-ui`**: 프론트엔드·접근성·동적 포트 Playwright E2E·Orca 브라우저 4중 격리 전담 (일반 `gemini-4-neon-high --effort high`, 다중 화면 대형설계 `gemini-4-neon-xhigh`, 단순 ARIA `gemini-4-hydrogen-high --effort high`, `docs_chore` `gemini-4-hydrogen-medium --effort medium`).
 - **`bot:dev-reviewer`**: 전 허용 저장소 열린 PR·보안/Dependabot 경보 독립 교차 감사 전담.
-  - **중복 차단**: `범용 프로젝트 PR 오픈 감지` 자동화가 단일 경로로 감사·`handoff` 보고하므로 동일 `<owner/repo>#<PR> + headRefOid`에 별도 감사 워커를 중복 기동하지 않는다(자동화 미등록·12분 초과 무응답 시만 1회 수동 폴백).
-  - **3단계 감사·3P Sonnet 상한**: `Gemini 4` 작성물(레거시 `gemini-pro-orchestrator*` 포함)은 1순위 로컬 Claude CLI(`claude-sonnet-5-5` 일반 / `claude-opus-5-5` 고위험·외부·미기재, **`--timeout-ms 600000`**)로 감사한다. `usageLimitReached` 에스컬레이션 또는 `--once --by <+10m>` 무응답·`stopped`/`failed` 발생 시 즉시 `orca orchestration worker-stop --dispatch <id>` 후 `worker-read`로 원인을 판별하고, **정상 Claude 쿼터 소진이 확인된 경우에만** `agy usage --json`에서 `3p-weekly > 0.10` 및 `3p-5h`(미존재·`disabled === true` 또는 `> 0.10`) 확인 후 2순위 3P **`claude-sonnet-5-5-high`** 상한으로만 전환한다(고위험 포함 3P `Opus` 자동 폴백 금지; 둘 다 소진 시 3순위 Gemini 4 서브모델 반전 폴백 + Track A/소유자 확인 가드).
-  - **결제·인증 오류 및 원인 미상 시 3P 우회 금지**: 1순위 로컬 Claude CLI 실패가 `payment is past due`·구독 만료·인증 오류이거나 `worker-read`로 정상 쿼터 소진 여부를 판별할 수 없는 경우(`원인 미상`)에는 **2순위 3P 우회를 전면 금지**한다. 고위험(`kis_order_ledger`·`security_infra_db`·`argonDesignAudit`) 또는 외부·미상 PR은 즉시 중지해 소유자 `handoff`, 일반 내부 신뢰 PR만 3순위 Gemini 4 동일 가문 폴백("동일 가문 폴백 감사" + `requiresTrackAOnFallback` + `requiresOwnerConfirmationOnFallback` + 결제 오류 보고)으로 수행한다.
+  - **중복 차단 & 타임아웃/한도 전환**: `범용 프로젝트 PR 오픈 감지` 자동화가 단일 경로로 감사·`handoff` 보고하므로 동일 `<owner/repo>#<PR> + headRefOid`에 별도 감사 워커를 중복 기동하지 않는다(자동화 미등록·12분 초과 무응답 시만 1회 수동 폴백). 리뷰 워커 기동 시 `--timeout-ms 600000`과 10분 초과 무응답 감지(`--once --by <+10m>`)를 적용하고, `usageLimitReached` 감지 시 즉시 `orca orchestration worker-stop --dispatch <id>` 후 다음 순위로 전환한다(로컬 `claude` 미가입·`payment is past due` 구독 오류 시 무단 우회 금지).
+  - **3단계 이종 감사 사다리 (`claude=disabled`, `codex=emergency_only`)**: `Gemini 4` 작성물(레거시 `gemini-pro-orchestrator*` 포함)은 ① 1순위 Antigravity 3P **`claude-sonnet-5-5-high`**(`3p-weekly > 0.10`, 고위험 포함 3P `Opus` 금지) → ② 2순위(3P 정상 소진 시 고위험 PR 포함) 비상 이종 **`codex` `gpt-6.2-sol`**(`medium`, `gpt-6.3-astra` 금지) → ③ 3순위(모두 소진 시) 서브모델 반전 `Gemini 4`(고위험만 `Carbon`/`Neon XHigh`, 일반 `Neon`/`Hydrogen High` + Track A·소유자 확인 가드). 활성 1순위 공급자(Antigravity·재가입 로컬 Claude) 자체 결제·인증 오류는 임의 3P 우회 금지·원인 보고(재가입 `claude=enabled` 고위험 결제 오류 즉시 중지·소유자 handoff 유지). 미가입 로컬 `--agent claude` 기본 기동 금지(`claude=enabled` 재가입 시만 복귀).
   - **1R 종결 & R2 증분 델타**: `Blocker === 0` 및 `Major === 0`이면 즉시 `PASS`(비차단 `Minor`/`Nit` 사유 R2-R4 재감사 금지). R2 보완 감사는 ① `prev_head` 부재, ② base 변경/rebase, ③ 위험 도메인 확대, ④ 외부/포크 PR 중 하나라도 해당하면 전체 재감사(Fail-Closed), 그 외 fast-forward 보완만 `prev_head..headRefOid` 델타 감사한다.
-- **`bot:orca-optimizer`**: `universal-eval.mjs`, Docker 루프백/볼륨, 격리 RSI 등반, `token-audit.mjs`·`context-hygiene.mjs`·`rsi-reflect.mjs` 위생 감사 전담.
-- **`bot:model-advisor`**: OAuth·할당량·AA 평가 수집·추천 전담. 리뷰·패널·협의 전 `node /home/gon/.local/opt/gon-orca-bots/model-advisor.mjs recommend --task <pr_review|decision_panel|design_consult> --compact` 1순위 참조(미수집 시 기존 규칙 폴백), 한도·결제오류 시 `cooldown --set` 기록.
+- **`bot:orca-optimizer`**: `universal-eval.mjs`, Docker 루프백/볼륨, 격리 RSI 등반, `token-audit.mjs`·`context-hygiene.mjs`·`rsi-reflect.mjs` 위생 감사 전담(`Hydrogen`/`Neon` 우선).
+- **`bot:model-advisor`**: OAuth·할당량·AA 평가 수집·추천 전담(기본 `claude: disabled`, `codex: emergency_only`, `maxCodexModel: gpt-6.2-sol`). 리뷰·패널·협의 전 `node /home/gon/.local/opt/gon-orca-bots/model-advisor.mjs recommend --task <pr_review|decision_panel|design_consult> --compact` 1순위 참조(미수집 시 위 3단계 사다리 폴백), 한도·결제오류 시 `cooldown --set` 기록.
 
 ## Safe Git, GitHub, Cleanup & Track A Gate
 

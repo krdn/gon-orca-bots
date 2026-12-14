@@ -12,9 +12,9 @@
 - **격리 워커 및 단독 모델 기준 (캐시 친화적 단독 `Gemini 4` 유지)**: 코디네이터 본체와 격리 자식 워크트리 구현 워커(`--repo <slug> --worktree new-child --setup skip --agent antigravity`, `worktree create` 포함 `--setup skip` 기본 지정 및 매니페스트·락파일 변경 시에만 명시적 패키지 설치 수행) 모두 Orchestrator 이원화 자동 기동 대신 단독 `Gemini 4` 모델을 사용하여 원인 재현(`bug-reproduction`) → 최소 수정 → 오프라인 회귀 검증 순서로 수행한다.
   - 일반 백엔드·CLI·단위 테스트(`backend_general`): **`--agent antigravity --model gemini-4-neon-high --effort high`**.
   - 비금융·비보안 대형 기능 구현·리팩터링·설계 전환(`argonDesignAudit === true`, 고위험 경계 제외): **`--agent antigravity --model gemini-4-neon-xhigh`**(`-xhigh` 접미 모델은 `--effort` 중복 생략).
-  - 고위험 보안·인프라·DB 마이그레이션·KIS 실주문/원장(`kis_order_ledger`, `/tmp/gon-stock03-kis.lock` 준수)·Cargo `build.rs`·Docker(`security_infra_db`): **`--agent antigravity --model gemini-4-carbon-high --effort high`**.
-  - 단순 문서·오타(`docs_chore`, 설계 감사 아님) 및 초동 CI 실패 읽기 조사: **`--agent antigravity --model gemini-4-hydrogen-medium --effort medium`**.
-  - Gemini 공유 쿼터 한도 시 독립 3P 버킷 **`claude-sonnet-5-5-high`** 상한으로만 폴백하며(3P Opus 자동 폴백 금지), PR 본문 `Author-Agent:`에 실제 모델을 기록해 `dev-reviewer`가 반대 가문(`Gemini 4`)으로 반전 감사하게 한다.
+  - 고위험 보안·인프라·DB 마이그레이션·KIS 실주문/원장(`kis_order_ledger`, `/tmp/gon-stock03-kis.lock` 준수)·Cargo `build.rs`·Docker(`security_infra_db`) 전용: **`--agent antigravity --model gemini-4-carbon-high --effort high`**(일반·보조 작업 `Carbon` 사용 금지).
+  - 단순 문서·오타(`docs_chore`, 설계 감사 아님), 위생·알람·초동 CI 실패 읽기 조사: **`--agent antigravity --model gemini-4-hydrogen-medium --effort medium`**(필요 시 `gemini-4-hydrogen-high`).
+  - Gemini 공유 쿼터 한도 시 1순위 독립 3P 버킷 **`claude-sonnet-5-5-high`** 상한(3P Opus 금지) → 2순위 비상 **`codex` `gpt-6.2-sol`**(`effort: medium`, `gpt-6.3-astra` 금지)으로만 폴백하며, PR 본문 `Author-Agent:`에 실제 모델을 기록해 `dev-reviewer`가 반대 가문으로 반전 감사하게 한다.
 - **폭주·과독 억제 가드**: 구현·디버깅 워커가 동일 테스트 실패나 환경 오류에서 **3회 연속 진전**이 없으면 무한 재시도를 멈추고 원인·재현 로그를 요약해 즉시 코디네이터에 조기 보고한다. **500줄 초과 파일 통읽기 금지**(`grep`/심볼 검색 후 필요한 구간만 제한 읽기).
 - **동적 스택 검증 및 원격 CI 유무별 이원화 (`verifyCommands` + `SQLX_OFFLINE=true`, 하드코딩 체인 금지)**:
   - 고정된 `npm run build` 체인을 가정하지 않고, `node /home/gon/.local/opt/gon-orca-bots/project-registry.mjs scan --repo <워크트리경로> --base-ref origin/<기본브랜치> --compact`가 반환한 `verifyCommands` 배열(`cargo check/test --workspace`, `npm run typecheck/test/build` 등 존재하는 명령만)을 **`SQLX_OFFLINE=true` 및 `DATABASE_URL`·`*_TOKEN`·`INFISICAL_*` 제거 오프라인 환경**에서 실행한다(`verifyCommands`가 비어 있는 저장소는 임의 통과로 쓰지 않고 보고서에 `미검증(검증 스크립트 미정의)`를 명시).

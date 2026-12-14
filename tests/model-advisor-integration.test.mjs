@@ -221,6 +221,9 @@ test("mai-3. 유효 프로파일 존재 시 정상·usage_limit(3P 전환)·bill
   try {
     const { home, runner } = setupAdvisorHomeAndRunner(tmp);
     await collectOAuthProfile({ home, asOf: AS_OF, skipBenchmarks: true, runner });
+    // 로컬 Claude 재가입(enabled) + codex disabled 환경에서 기존 1순위 로컬 Claude · usage_limit(3P) · billing_error(3P 차단) · codex 해금 전환을 검증
+    updateProviderPolicy({ home, asOf: AS_OF, provider: "claude", mode: "enabled" });
+    updateProviderPolicy({ home, asOf: AS_OF, provider: "codex", mode: "disabled" });
 
     const stdPrState = {
       project: "krdn/gon-orca-bots",
@@ -302,12 +305,12 @@ test("mai-3. 유효 프로파일 존재 시 정상·usage_limit(3P 전환)·bill
     assert.equal(onBillingErr.decision.reviewAdvisor.subscriptionErrorBlocked, true);
     assert.equal(onBillingErr.decision.reviewAdvisor.sameFamilyFallback, true);
     assert.equal(onBillingErr.decision.reviewWorker.agent, "antigravity");
-    assert.equal(onBillingErr.decision.reviewWorker.model, "gemini-4-neon-xhigh");
+    assert.equal(onBillingErr.decision.reviewWorker.model, "gemini-4-neon-high");
     assert.equal(onBillingErr.decision.reviewWorker.sameFamilyFallback, true);
     assert.equal(onBillingErr.decision.reviewWorker.requiresTrackAOnFallback, true);
     assert.equal(onBillingErr.decision.secondaryReviewWorker, null);
 
-    // 4) codex 정책 해금(enabled) -> billing_error 상태에서도 이종 가문 codex로 전환
+    // 4) codex 정책 해금(enabled) -> billing_error 상태에서도 이종 가문 codex로 전환 (기본 allowCodexAstra: false -> gpt-6.2-sol / medium)
     updateProviderPolicy({ home, asOf: AS_OF, provider: "codex", mode: "enabled" });
     const withCodex = runTriage(stdPrState, {
       profile: "standard-web-docker",
@@ -319,7 +322,8 @@ test("mai-3. 유효 프로파일 존재 시 정상·usage_limit(3P 전환)·bill
     assert.equal(withCodex.decision.reviewAdvisor.selectedSlot, "fallback");
     assert.equal(withCodex.decision.reviewAdvisor.sameFamilyFallback, false);
     assert.equal(withCodex.decision.reviewWorker.agent, "codex");
-    assert.equal(withCodex.decision.reviewWorker.model, "gpt-5.4");
+    assert.equal(withCodex.decision.reviewWorker.model, "gpt-6.2-sol");
+    assert.equal(withCodex.decision.reviewWorker.effort, "medium");
     assert.equal(withCodex.decision.secondaryReviewWorker, null);
   } finally {
     await rm(tmp, { recursive: true, force: true });
@@ -349,8 +353,9 @@ test("mai-4. 비신뢰 본문 Author-Agent 스푸핑 차단 보존 및 CLI 플�
     });
     assert.equal(spoofRes.decision.authorAgent, null);
     assert.equal(spoofRes.decision.authorModelFamily, "unknown");
-    assert.equal(spoofRes.decision.reviewWorker.agent, "claude");
-    assert.equal(spoofRes.decision.reviewWorker.model, "claude-opus-5-5");
+    assert.equal(spoofRes.decision.reviewWorker.agent, "antigravity");
+    assert.equal(spoofRes.decision.reviewWorker.model, "claude-sonnet-5-5-high");
+    assert.equal(spoofRes.decision.reviewWorker.max3pModel, "claude-sonnet-5-5-high");
 
     // CLI 서브프로세스 연동 검증
     const stateArg = JSON.stringify({
@@ -442,6 +447,7 @@ test("mai-5. [M-1] 고위험 PR에서 AA 미매칭·점수 역전·프로파일 
         runner,
         fetchFn: fetchSonnetOnly,
       });
+      updateProviderPolicy({ home, asOf: AS_OF, provider: "claude", mode: "enabled" });
 
       const res = runTriage(highRiskPr, {
         profile: "standard-web-docker",
@@ -496,6 +502,7 @@ test("mai-5. [M-1] 고위험 PR에서 AA 미매칭·점수 역전·프로파일 
         runner,
         fetchFn: fetchSonnetHigher,
       });
+      updateProviderPolicy({ home, asOf: AS_OF, provider: "claude", mode: "enabled" });
 
       const res = runTriage(highRiskPr, {
         profile: "standard-web-docker",
@@ -561,6 +568,9 @@ test("mai-6. [m-1·m-2·n-1·n-2] 고위험 billing_error 즉시 중지·전 모
   try {
     const { home, runner } = setupAdvisorHomeAndRunner(tmp);
     await collectOAuthProfile({ home, asOf: AS_OF, skipBenchmarks: true, runner });
+    // 로컬 claude: enabled + codex: disabled 하위 호환 환경에서 고위험 billing_error 즉시 중지 및 전 모델 소진 검증
+    updateProviderPolicy({ home, asOf: AS_OF, provider: "claude", mode: "enabled" });
+    updateProviderPolicy({ home, asOf: AS_OF, provider: "codex", mode: "disabled" });
 
     const highRiskPr = {
       project: "krdn/gon-orca-bots",
@@ -686,6 +696,7 @@ test("mai-7. [PR #29 R2 Major-1] 동적 오버레이에서 비금융 대형 Neon
   try {
     const { home, runner } = setupAdvisorHomeAndRunner(tmp);
     await collectOAuthProfile({ home, asOf: AS_OF, skipBenchmarks: true, runner });
+    updateProviderPolicy({ home, asOf: AS_OF, provider: "codex", mode: "disabled" });
 
     // 1) 비-PR 사전 작업 트리아지(Author-Agent 미존재, argonDesignAudit === true):
     //    primaryWorker=gemini-4-neon-xhigh가 authorAgent로 전달되어 정상 슬롯에서도 fallbackReviewWorker가 Carbon High로 반전된다.
@@ -707,8 +718,8 @@ test("mai-7. [PR #29 R2 Major-1] 동적 오버레이에서 비금융 대형 Neon
     assert.equal(preWorkHealthy.reviewAdvisor.source, "profile");
     assert.equal(preWorkHealthy.reviewAdvisor.selectedSlot, "primary");
     assert.equal(preWorkHealthy.primaryWorker.model, "gemini-4-neon-xhigh");
-    assert.equal(preWorkHealthy.reviewWorker.agent, "claude");
-    assert.equal(preWorkHealthy.reviewWorker.model, "claude-opus-5-5");
+    assert.equal(preWorkHealthy.reviewWorker.agent, "antigravity");
+    assert.equal(preWorkHealthy.reviewWorker.model, "claude-sonnet-5-5-high");
     assert.equal(preWorkHealthy.fallbackReviewWorker.model, "gemini-4-carbon-high");
     assert.equal(preWorkHealthy.fallbackReviewWorker.effort, "high");
     assert.deepEqual(preWorkHealthy.fallbackReviewWorker.cliArgs, [
@@ -722,7 +733,7 @@ test("mai-7. [PR #29 R2 Major-1] 동적 오버레이에서 비금융 대형 Neon
     assert.equal(preWorkHealthy.fallbackReviewWorker.requiresOwnerConfirmationOnFallback, true);
 
     // 2) pr_opened / pr_pushed에서 Author-Agent 미기재 + 비금융 대형(docs/plans/*):
-    //    정상 슬롯에서는 unknown 고위험 claude-opus-5-5 승격을 보존하면서 fallbackReviewWorker는 Carbon High로 반전된다.
+    //    정상 슬롯에서는 3P Sonnet 상한을 유지하면서 fallbackReviewWorker는 Carbon High로 반전된다.
     for (const event of ["pr_opened", "pr_pushed"]) {
       const prLargeNoAuthor = runTriage(
         {
@@ -742,8 +753,8 @@ test("mai-7. [PR #29 R2 Major-1] 동적 오버레이에서 비금융 대형 Neon
       assert.equal(prLargeNoAuthor.decision.argonDesignAudit, true);
       assert.equal(prLargeNoAuthor.decision.primaryWorker.model, "gemini-4-neon-xhigh");
       assert.equal(prLargeNoAuthor.decision.reviewAdvisor.selectedSlot, "primary");
-      assert.equal(prLargeNoAuthor.decision.reviewWorker.agent, "claude");
-      assert.equal(prLargeNoAuthor.decision.reviewWorker.model, "claude-opus-5-5");
+      assert.equal(prLargeNoAuthor.decision.reviewWorker.agent, "antigravity");
+      assert.equal(prLargeNoAuthor.decision.reviewWorker.model, "claude-sonnet-5-5-high");
       assert.equal(prLargeNoAuthor.decision.fallbackReviewWorker.model, "gemini-4-carbon-high");
       assert.equal(prLargeNoAuthor.decision.fallbackReviewWorker.effort, "high");
       assert.deepEqual(prLargeNoAuthor.decision.fallbackReviewWorker.cliArgs, [
@@ -758,7 +769,7 @@ test("mai-7. [PR #29 R2 Major-1] 동적 오버레이에서 비금융 대형 Neon
       );
     }
 
-    // 3) pr_opened / pr_pushed 일반 파일(backend_general)에서 Author-Agent 미기재 시 unknown 고위험 claude-opus-5-5 승격 및
+    // 3) pr_opened / pr_pushed 일반 파일(backend_general)에서 Author-Agent 미기재 시 unknown 고위험 3P Sonnet 상한 및
     //    비신뢰 본문 스푸핑 차단 가드가 그대로 유지된다.
     for (const event of ["pr_opened", "pr_pushed"]) {
       const prStdNoAuthor = runTriage(
@@ -776,13 +787,13 @@ test("mai-7. [PR #29 R2 Major-1] 동적 오버레이에서 비금융 대형 Neon
         }
       );
       assert.equal(prStdNoAuthor.decision.primaryWorker.model, "gemini-4-neon-high");
-      assert.equal(prStdNoAuthor.decision.reviewWorker.agent, "claude");
+      assert.equal(prStdNoAuthor.decision.reviewWorker.agent, "antigravity");
       assert.equal(
         prStdNoAuthor.decision.reviewWorker.model,
-        "claude-opus-5-5",
-        `${event}에서 Author-Agent 미기재 시 unknown 고위험 claude-opus-5-5 승격 가드 유지 필수`
+        "claude-sonnet-5-5-high",
+        `${event}에서 Author-Agent 미기재 시 3P Sonnet 상한 유지 필수`
       );
-      assert.equal(prStdNoAuthor.decision.fallbackReviewWorker.model, "gemini-4-carbon-high");
+      assert.equal(prStdNoAuthor.decision.fallbackReviewWorker.model, "gemini-4-hydrogen-high");
     }
 
     const spoofBlocked = runTriage(
@@ -804,8 +815,8 @@ test("mai-7. [PR #29 R2 Major-1] 동적 오버레이에서 비금융 대형 Neon
     );
     assert.equal(spoofBlocked.decision.authorAgent, null);
     assert.equal(spoofBlocked.decision.authorModelFamily, "unknown");
-    assert.equal(spoofBlocked.decision.reviewWorker.agent, "claude");
-    assert.equal(spoofBlocked.decision.reviewWorker.model, "claude-opus-5-5");
+    assert.equal(spoofBlocked.decision.reviewWorker.agent, "antigravity");
+    assert.equal(spoofBlocked.decision.reviewWorker.model, "claude-sonnet-5-5-high");
     assert.equal(spoofBlocked.decision.fallbackReviewWorker.model, "gemini-4-carbon-high");
 
     // 4) 1순위 로컬 Claude(usage_limit) + 2순위 3P(0% 소진)로 selectedSlot === "fallback" 진입 시:
@@ -918,7 +929,7 @@ test("mai-7. [PR #29 R2 Major-1] 동적 오버레이에서 비금융 대형 Neon
     ]);
 
     // 6) [PR #29 R2 Minor-1] <agent>| 접두 레거시 Carbon Orchestrator 작성자("antigravity|gemini-pro-orchestrator") 정규화:
-    //    backend_general(primaryWorker=gemini-4-neon-high)이라도 실제 작성자가 Carbon이므로 폴백이 Neon XHigh를 유지한다.
+    //    backend_general(primaryWorker=gemini-4-neon-high)이라도 실제 작성자가 Carbon이므로 일반 폴백이 Neon High(동일 Carbon 회피)를 유지한다.
     const legacyCarbonAuthorFallback = runTriage(
       {
         project: "krdn/gon-orca-bots",
@@ -938,13 +949,197 @@ test("mai-7. [PR #29 R2 Major-1] 동적 오버레이에서 비금융 대형 Neon
     );
     assert.equal(legacyCarbonAuthorFallback.decision.primaryWorker.model, "gemini-4-neon-high");
     assert.equal(legacyCarbonAuthorFallback.decision.reviewAdvisor.selectedSlot, "fallback");
-    assert.equal(legacyCarbonAuthorFallback.decision.reviewWorker.model, "gemini-4-neon-xhigh");
-    assert.equal(legacyCarbonAuthorFallback.decision.reviewWorker.effort, "xhigh");
+    assert.equal(legacyCarbonAuthorFallback.decision.reviewWorker.model, "gemini-4-neon-high");
+    assert.equal(legacyCarbonAuthorFallback.decision.reviewWorker.effort, "high");
     assert.deepEqual(legacyCarbonAuthorFallback.decision.reviewWorker.cliArgs, [
       "--model",
-      "gemini-4-neon-xhigh",
+      "gemini-4-neon-high",
+      "--effort",
+      "high",
     ]);
-    assert.equal(legacyCarbonAuthorFallback.decision.fallbackReviewWorker.model, "gemini-4-neon-xhigh");
+    assert.equal(legacyCarbonAuthorFallback.decision.fallbackReviewWorker.model, "gemini-4-neon-high");
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("mai-8. [신규 회귀] 기본 정책(claude: disabled, codex: emergency_only) 오버레이에서 3P Sonnet → 3P 소진 시 Codex gpt-6.2-sol 승격 → 양쪽 소진 시 반전 Gemini를 검증한다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "mai-t8-"));
+  try {
+    const { home, runner } = setupAdvisorHomeAndRunner(tmp);
+    await collectOAuthProfile({ home, asOf: AS_OF, skipBenchmarks: true, runner });
+
+    const highRiskPr = {
+      project: "krdn/gon-orca-bots",
+      event: "pr_opened",
+      files: ["migrations/20261214_add_index.sql"],
+      authorAgent: "antigravity|gemini-4-carbon-high",
+      isCrossRepository: false,
+      isExternalAuthor: false,
+    };
+
+    // 1) 정상 상태: 1순위 3P Sonnet, 2순위 Codex gpt-6.2-sol(medium), 3순위 Neon XHigh
+    const step1 = runTriage(highRiskPr, {
+      profile: "standard-web-docker",
+      advisorHome: home,
+      advisorOffline: true,
+      advisorAsOf: AS_OF,
+    });
+    assert.equal(step1.decision.reviewAdvisor.selectedSlot, "primary");
+    assert.equal(step1.decision.reviewWorker.agent, "antigravity");
+    assert.equal(step1.decision.reviewWorker.model, "claude-sonnet-5-5-high");
+    assert.equal(step1.decision.secondaryReviewWorker.agent, "codex");
+    assert.equal(step1.decision.secondaryReviewWorker.model, "gpt-6.2-sol");
+    assert.equal(step1.decision.secondaryReviewWorker.effort, "medium");
+    assert.equal(step1.decision.fallbackReviewWorker.model, "gemini-4-neon-xhigh");
+    assert.equal(step1.decision.fallbackReviewWorker.sameFamilyFallback, true);
+
+    // 2) 3P 소진: reviewWorker가 codex/gpt-6.2-sol로 승격되고 secondaryReviewWorker는 null, fallback은 유지
+    const exhausted3pRunner = (cmd, args) => {
+      if (`${cmd}:${args.join(" ")}` === "agy:usage --json") {
+        return {
+          ok: true,
+          status: 0,
+          stdout: JSON.stringify({
+            groups: [
+              {
+                id: "gemini",
+                buckets: [
+                  { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.8, reset_time: "2026-12-19T00:00:00Z", disabled: false },
+                  { id: "gemini-5h", window: "5h", remaining_fraction: 0.8, reset_time: "2026-12-12T20:00:00Z", disabled: false },
+                ],
+              },
+              {
+                id: "claude-and-gpt",
+                buckets: [
+                  { id: "3p-weekly", window: "weekly", remaining_fraction: 0.02, reset_time: "2026-12-19T00:00:00Z", disabled: false },
+                  { id: "3p-5h", window: "5h", remaining_fraction: 0.0, reset_time: "2026-12-12T20:00:00Z", disabled: false },
+                ],
+              },
+            ],
+          }),
+          stderr: "",
+        };
+      }
+      return runner(cmd, args);
+    };
+    await collectOAuthProfile({ home, asOf: AS_OF, skipBenchmarks: true, runner: exhausted3pRunner });
+    const step2 = runTriage(highRiskPr, {
+      profile: "standard-web-docker",
+      advisorHome: home,
+      advisorOffline: true,
+      advisorAsOf: AS_OF,
+    });
+    assert.equal(step2.decision.reviewAdvisor.selectedSlot, "secondary");
+    assert.equal(step2.decision.reviewWorker.agent, "codex");
+    assert.equal(step2.decision.reviewWorker.model, "gpt-6.2-sol");
+    assert.equal(step2.decision.reviewWorker.effort, "medium");
+    assert.equal(step2.decision.secondaryReviewWorker, null);
+    assert.equal(step2.decision.fallbackReviewWorker.model, "gemini-4-neon-xhigh");
+    assert.equal(step2.decision.reviewAdvisor.sameFamilyFallback, false);
+
+    // 3) 3P + Codex 모두 소진: 3순위 Gemini 4 Neon XHigh 반전 폴백 + 소유자 확인 가드
+    updateCooldown({
+      home,
+      asOf: AS_OF,
+      provider: "codex",
+      action: "set",
+      reason: "usage_limit",
+      until: "2026-12-12T22:00:00+09:00",
+    });
+    const step3 = runTriage(highRiskPr, {
+      profile: "standard-web-docker",
+      advisorHome: home,
+      advisorOffline: true,
+      advisorAsOf: AS_OF,
+    });
+    assert.equal(step3.decision.reviewAdvisor.selectedSlot, "fallback");
+    assert.equal(step3.decision.reviewWorker.agent, "antigravity");
+    assert.equal(step3.decision.reviewWorker.model, "gemini-4-neon-xhigh");
+    assert.equal(step3.decision.reviewWorker.sameFamilyFallback, true);
+    assert.equal(step3.decision.reviewWorker.requiresTrackAOnFallback, true);
+    assert.equal(step3.decision.secondaryReviewWorker, null);
+    assert.equal(step3.decision.reviewAdvisor.ownerEscalationRequired, true);
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("mai-9. [PR #30 R1 M1 회귀] exclusiveLockKey: null 프로파일의 security_infra_db 고위험 PR은 applyModelAdvisorReviewOverlay에서 quality_first·고위험 폴백을 유지하고 Claude/Codex 작성물은 gemini-4-carbon-high로 반전한다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "mai-t9-"));
+  try {
+    const { home, runner } = setupAdvisorHomeAndRunner(tmp);
+    await collectOAuthProfile({ home, asOf: AS_OF, skipBenchmarks: true, runner });
+
+    const locklessProfile = {
+      project: "lockless-minimal",
+      criticalDomainKey: "security_infra_db",
+      exclusiveLockKey: null,
+      bots: {
+        orchestrator: "bot:dev-orchestrator",
+        core: "bot:dev-core",
+        ui: "bot:dev-ui",
+        reviewer: "bot:dev-reviewer",
+        ops: "bot:dev-core",
+      },
+      pathRules: {
+        critical: [/^security\//i, /^migrations\//i],
+        ui: [/^web\//i],
+        docsOnly: [/^docs\//i],
+      },
+    };
+
+    // 1) Gemini 작성 lockless security_infra_db PR (argonDesignAudit: false)
+    //    -> applyModelAdvisorReviewOverlay가 riskMode === "quality_first"와 고위험 폴백(gemini-4-neon-xhigh)을 유지한다.
+    const gemCriticalPr = runTriage(
+      {
+        event: "pr_opened",
+        project: "lockless-minimal",
+        authorAgent: "antigravity|gemini-4-carbon-high",
+        files: ["security/auth-policy.ts"],
+      },
+      {
+        profile: locklessProfile,
+        advisorHome: home,
+        advisorOffline: true,
+        advisorAsOf: AS_OF,
+      }
+    );
+    assert.equal(gemCriticalPr.decision.isCriticalDomain, true);
+    assert.equal(gemCriticalPr.decision.exclusiveResourceLock, false);
+    assert.equal(gemCriticalPr.decision.argonDesignAudit, false);
+    assert.equal(gemCriticalPr.decision.reviewAdvisor.source, "profile");
+    assert.equal(gemCriticalPr.decision.reviewAdvisor.benchmarkSource?.riskMode, "quality_first");
+    assert.equal(gemCriticalPr.decision.reviewWorker.model, "claude-sonnet-5-5-high");
+    assert.equal(gemCriticalPr.decision.fallbackReviewWorker?.model, "gemini-4-neon-xhigh");
+
+    // 2) Claude / Codex 작성 lockless security_infra_db PR (argonDesignAudit: false)
+    //    -> applyAuthorAgentCrossReview & applyModelAdvisorReviewOverlay 모두 gemini-4-carbon-high 고위험 반전 감사 유지
+    for (const authorAgent of ["claude|claude-sonnet-5-5", "codex|gpt-6.2-sol"]) {
+      const crossRes = runTriage(
+        {
+          event: "pr_opened",
+          project: "lockless-minimal",
+          authorAgent,
+          files: ["security/auth-policy.ts"],
+        },
+        {
+          profile: locklessProfile,
+          advisorHome: home,
+          advisorOffline: true,
+          advisorAsOf: AS_OF,
+        }
+      );
+      assert.equal(crossRes.decision.isCriticalDomain, true);
+      assert.equal(crossRes.decision.exclusiveResourceLock, false);
+      assert.equal(crossRes.decision.argonDesignAudit, false);
+      assert.equal(crossRes.decision.reviewAdvisor.benchmarkSource?.riskMode, "quality_first");
+      assert.equal(
+        crossRes.decision.reviewWorker.model,
+        "gemini-4-carbon-high",
+        `lockless 고위험 ${authorAgent} PR은 gemini-4-carbon-high 반전 감사 필수`
+      );
+    }
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }

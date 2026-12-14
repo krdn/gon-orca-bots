@@ -168,7 +168,7 @@ test("pilot-parity-2. train-cases.json 전수 케이스와 B1/M1/m1~m4 추가 �
     if (tc.expected !== "docs") {
       const triaged = runTriage(
         { event: "pr_opened", files: [tc.path] },
-        { profile: "standard-web-docker", jevBin: "/nonexistent/jev" }
+        { profile: "standard-web-docker", jevBin: "/nonexistent/jev", useModelAdvisor: false }
       );
       assert.equal(triaged.ok, true, `runTriage 실패: ${tc.path}`);
       assert.notEqual(
@@ -178,19 +178,24 @@ test("pilot-parity-2. train-cases.json 전수 케이스와 B1/M1/m1~m4 추가 �
       );
       assert.equal(
         triaged.decision.reviewWorker?.agent,
-        "claude",
-        `비-문서 경로 '${tc.path}'의 기본 reviewWorker.agent는 로컬 claude여야 함`
+        "antigravity",
+        `비-문서 경로 '${tc.path}'의 기본 reviewWorker.agent는 Antigravity 3P여야 함`
+      );
+      assert.equal(
+        triaged.decision.reviewWorker?.model,
+        "claude-sonnet-5-5-high",
+        `비-문서 경로 '${tc.path}'의 기본 reviewWorker.model은 3P claude-sonnet-5-5-high 상한이어야 함`
       );
       assert.deepEqual(
         triaged.decision.secondaryReviewWorker,
         {
-          agent: "antigravity",
-          model: "claude-sonnet-5-5-high",
-          effort: "high",
+          agent: "codex",
+          model: "gpt-6.2-sol",
+          effort: "medium",
           sameFamilyFallback: false,
-          quotaBucket: "3p-weekly",
-          max3pModel: "claude-sonnet-5-5-high",
-          blockOnSubscriptionError: true,
+          emergencyOnly: true,
+          maxCodexModel: "gpt-6.2-sol",
+          cliArgs: ["--model", "gpt-6.2-sol", "--effort", "medium"],
         },
         `비-문서 경로 '${tc.path}'의 secondaryReviewWorker 3단계 계약 정합 필수`
       );
@@ -233,19 +238,20 @@ test("pilot-parity-2. train-cases.json 전수 케이스와 B1/M1/m1~m4 추가 �
     if (expectedDomain !== "docs_chore") {
       const triaged = runTriage(
         { event: "pr_opened", files: [filePath] },
-        { profile: "standard-web-docker", jevBin: "/nonexistent/jev" }
+        { profile: "standard-web-docker", jevBin: "/nonexistent/jev", useModelAdvisor: false }
       );
       assert.equal(triaged.ok, true);
       assert.notEqual(triaged.decision.reviewBot, null, `reviewBot 누락: ${filePath}`);
-      assert.equal(triaged.decision.reviewWorker?.agent, "claude");
+      assert.equal(triaged.decision.reviewWorker?.agent, "antigravity");
+      assert.equal(triaged.decision.reviewWorker?.model, "claude-sonnet-5-5-high");
       assert.deepEqual(triaged.decision.secondaryReviewWorker, {
-        agent: "antigravity",
-        model: "claude-sonnet-5-5-high",
-        effort: "high",
+        agent: "codex",
+        model: "gpt-6.2-sol",
+        effort: "medium",
         sameFamilyFallback: false,
-        quotaBucket: "3p-weekly",
-        max3pModel: "claude-sonnet-5-5-high",
-        blockOnSubscriptionError: true,
+        emergencyOnly: true,
+        maxCodexModel: "gpt-6.2-sol",
+        cliArgs: ["--model", "gpt-6.2-sol", "--effort", "medium"],
       });
       assert.equal(triaged.decision.fallbackReviewWorker?.sameFamilyFallback, true);
     } else {

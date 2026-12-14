@@ -215,12 +215,12 @@ export const DEFAULT_AA_TASK_WEIGHTS = deepFreeze({
   },
 });
 
-/** 기본 정책 기준선 (Option A 호환 가드 포함) */
+/** 기본 정책 기준선 (로컬 Claude 미가입 · 3P Sonnet 1순위 · Codex Sol 비상 2순위 · Option A/Codex 상한 가드) */
 export const DEFAULT_ADVISOR_POLICY = deepFreeze({
   providers: {
     antigravity: "enabled",
-    claude: "enabled",
-    codex: "disabled",
+    claude: "disabled",
+    codex: "emergency_only",
     opencode: "disabled",
   },
   guardrails: {
@@ -228,6 +228,8 @@ export const DEFAULT_ADVISOR_POLICY = deepFreeze({
     max3pModel: "claude-sonnet-5-5-high",
     min3pWeeklyFraction: 0.1,
     blockOnSubscriptionError: true,
+    allowCodexAstra: false,
+    maxCodexModel: "gpt-6.2-sol",
   },
   staleProfileDays: 7,
 });
@@ -765,7 +767,7 @@ function runWhitelistedProbe(probeKey, customRunner) {
 /**
  * 기본 정책과 가드레일 객체를 안전하게 정규화·병합한다.
  * @param {any} existingProfile
- * @returns {{ policies: Record<string, string>, manualPlanOverrides: Record<string, string>, guardrails: { allow3pOpus: boolean, max3pModel: string, min3pWeeklyFraction: number, blockOnSubscriptionError: boolean } }}
+ * @returns {{ policies: Record<string, string>, manualPlanOverrides: Record<string, string>, guardrails: { allow3pOpus: boolean, max3pModel: string, min3pWeeklyFraction: number, blockOnSubscriptionError: boolean, allowCodexAstra: boolean, maxCodexModel: string } }}
  */
 function normalizePolicyConfig(existingProfile) {
   const policies = { ...DEFAULT_ADVISOR_POLICY.providers };
@@ -808,9 +810,20 @@ function normalizePolicyConfig(existingProfile) {
       typeof rawGuardrails?.blockOnSubscriptionError === "boolean"
         ? rawGuardrails.blockOnSubscriptionError
         : DEFAULT_ADVISOR_POLICY.guardrails.blockOnSubscriptionError,
+    allowCodexAstra:
+      typeof rawGuardrails?.allowCodexAstra === "boolean"
+        ? rawGuardrails.allowCodexAstra
+        : DEFAULT_ADVISOR_POLICY.guardrails.allowCodexAstra,
+    maxCodexModel:
+      typeof rawGuardrails?.maxCodexModel === "string" && rawGuardrails.maxCodexModel.trim()
+        ? rawGuardrails.maxCodexModel.trim()
+        : DEFAULT_ADVISOR_POLICY.guardrails.maxCodexModel,
   };
   if (!guardrails.allow3pOpus) {
     guardrails.max3pModel = DEFAULT_ADVISOR_POLICY.guardrails.max3pModel;
+  }
+  if (!guardrails.allowCodexAstra) {
+    guardrails.maxCodexModel = DEFAULT_ADVISOR_POLICY.guardrails.maxCodexModel;
   }
 
   return { policies, manualPlanOverrides, guardrails };
@@ -2948,7 +2961,7 @@ function formatCollectedProfileMarkdown(profile) {
   }
   lines.push(
     "",
-    `- **가드레일**: \`allow3pOpus=${String(profile.guardrails?.allow3pOpus)}\`, \`max3pModel=${profile.guardrails?.max3pModel}\`, \`min3pWeeklyFraction=${profile.guardrails?.min3pWeeklyFraction}\`, \`blockOnSubscriptionError=${String(profile.guardrails?.blockOnSubscriptionError)}\``
+    `- **가드레일**: \`allow3pOpus=${String(profile.guardrails?.allow3pOpus)}\`, \`max3pModel=${profile.guardrails?.max3pModel}\`, \`min3pWeeklyFraction=${profile.guardrails?.min3pWeeklyFraction}\`, \`blockOnSubscriptionError=${String(profile.guardrails?.blockOnSubscriptionError)}\`, \`allowCodexAstra=${String(profile.guardrails?.allowCodexAstra ?? false)}\`, \`maxCodexModel=${profile.guardrails?.maxCodexModel ?? DEFAULT_ADVISOR_POLICY.guardrails.maxCodexModel}\``
   );
   return `${redactText(lines.join("\n"))}\n`;
 }
@@ -3680,6 +3693,8 @@ function evaluateAvailability(profile, activeCooldowns, asOfMs = Date.now()) {
  *   quotaBucket?: string | null,
  *   max3pModel?: string | null,
  *   blockOnSubscriptionError?: boolean,
+ *   emergencyOnly?: boolean,
+ *   maxCodexModel?: string | null,
  * }} spec
  */
 function makeCandidate(spec) {
@@ -3705,6 +3720,12 @@ function makeCandidate(spec) {
   if (spec.max3pModel !== undefined) candidate.max3pModel = spec.max3pModel;
   if (spec.blockOnSubscriptionError !== undefined) {
     candidate.blockOnSubscriptionError = Boolean(spec.blockOnSubscriptionError);
+  }
+  if (spec.emergencyOnly !== undefined) {
+    candidate.emergencyOnly = Boolean(spec.emergencyOnly);
+  }
+  if (spec.maxCodexModel !== undefined) {
+    candidate.maxCodexModel = spec.maxCodexModel;
   }
   if (spec.requiresTrackAOnFallback !== undefined) {
     candidate.requiresTrackAOnFallback = Boolean(spec.requiresTrackAOnFallback);
@@ -3866,27 +3887,48 @@ function buildGoogleCandidatePool(profile, avail, task, effectiveRisk, opts = {}
     }
   }
   if (modelIds.length === 0) {
-    modelIds.push("gemini-4-carbon-high", "gemini-4-neon-xhigh", "gemini-4-neon-high");
+    modelIds.push(
+      "gemini-4-carbon-high",
+      "gemini-4-neon-xhigh",
+      "gemini-4-neon-high",
+      "gemini-4-hydrogen-high"
+    );
+  }
+
+  // 고사양 모델 다이어트: 비고위험(standard) 작업에서는 Carbon High 및 Neon XHigh 과소비를 차단하고 Neon/Hydrogen 풀을 우선한다.
+  let effectiveModelIds = modelIds;
+  if (effectiveRisk !== "high") {
+    const standardDietIds = modelIds.filter(
+      (id) => !/(?:^|-)carbon(?:$|-)/i.test(id) && !/-xhigh$/i.test(id)
+    );
+    if (standardDietIds.length > 0) {
+      effectiveModelIds = standardDietIds;
+    } else {
+      const nonCarbonIds = modelIds.filter((id) => !/(?:^|-)carbon(?:$|-)/i.test(id));
+      if (nonCarbonIds.length > 0) {
+        effectiveModelIds = nonCarbonIds;
+      }
+    }
   }
 
   /** @param {string} id */
   const getStaticRank = (id) => {
     const lower = id.toLowerCase();
-    if (task === "design_consult" && effectiveRisk === "standard") {
-      if (lower === "gemini-4-neon-high") return 0;
-      if (lower === "gemini-4-neon-xhigh") return 1;
-      if (lower === "gemini-4-carbon-high") return 2;
-      if (lower === "gemini-4-hydrogen-high") return 3;
-    } else if (effectiveRisk === "high") {
+    if (effectiveRisk === "high") {
       if (lower === "gemini-4-carbon-high") return 0;
       if (lower === "gemini-4-neon-xhigh") return 1;
       if (lower === "gemini-4-neon-high") return 2;
       if (lower === "gemini-4-carbon-medium") return 3;
+    } else if (task === "design_consult" || task === "decision_panel") {
+      if (lower === "gemini-4-neon-high") return 0;
+      if (lower === "gemini-4-hydrogen-high") return 1;
+      if (lower === "gemini-4-neon-xhigh") return 2;
+      if (lower === "gemini-4-carbon-high") return 5;
     } else {
-      if (lower === "gemini-4-neon-xhigh") return 0;
-      if (lower === "gemini-4-neon-high") return 1;
-      if (lower === "gemini-4-carbon-high") return 2;
-      if (lower === "gemini-4-hydrogen-high") return 3;
+      if (lower === "gemini-4-neon-high") return 0;
+      if (lower === "gemini-4-hydrogen-high") return 1;
+      if (lower === "gemini-4-neon-xhigh") return 2;
+      if (lower === "gemini-4-carbon-high") return 5;
     }
     const eff = extractLocalModelEffort(lower);
     if (eff === "xhigh" || eff === "high" || eff === "max") return 10;
@@ -3894,7 +3936,7 @@ function buildGoogleCandidatePool(profile, avail, task, effectiveRisk, opts = {}
     return 30;
   };
 
-  const items = modelIds.map((modelId) => ({
+  const items = effectiveModelIds.map((modelId) => ({
     candidate: makeCandidate({
       provider: "antigravity",
       agent: "antigravity",
@@ -4072,8 +4114,29 @@ function inferOpencodeModelFamily(modelId, fallbackPrefix = "") {
   return rawPrefix || "unknown";
 }
 
+/** `allowCodexAstra === false`일 때 `maxCodexModel`(`gpt-6.2-sol`) 이하로 허용할 Codex 모델 화이트리스트 */
+const CODEX_CAP_ALLOWED_MODELS = Object.freeze(
+  new Set(["gpt-6.2-sol", "gpt-6.1-terra", "gpt-5.4", "gpt-5.3-codex"])
+);
+
 /**
- * 작성자(또는 주 모델)와 반대 가문인 허용(`enabled`/`emergency_only`) `codex`·`opencode` 풀을 구성한다.
+ * `allowCodexAstra === false` 가드레일 하에서 Codex 모델이 상한(`maxCodexModel`) 이하 화이트리스트에 속하는지 판별한다.
+ * @param {string} modelId
+ * @param {string} maxCodexModel
+ * @returns {boolean}
+ */
+function isCodexModelWithinCap(modelId, maxCodexModel) {
+  const normalized = String(modelId ?? "").trim().toLowerCase();
+  if (!normalized) return false;
+  if (/\bastra\b/i.test(normalized.replace(/[._-]/g, " "))) return false;
+  const cap = String(maxCodexModel || DEFAULT_ADVISOR_POLICY.guardrails.maxCodexModel)
+    .trim()
+    .toLowerCase();
+  return normalized === cap || CODEX_CAP_ALLOWED_MODELS.has(normalized);
+}
+
+/**
+ * 작성자와 반대 가문인 허용된 `codex` / `opencode` 이종 후보 목록을 생성한다.
  * @param {any} profile
  * @param {any} avail
  * @param {string} excludeFamily
@@ -4084,25 +4147,41 @@ function buildAllowedCrossFamilyItems(profile, avail, excludeFamily, opts = {}) 
   const allowedModes = opts.allowedPolicyModes || VALID_POLICY_MODES;
   const baseRank = opts.baseStaticRank ?? 0;
   const policies = profile?.policies || DEFAULT_ADVISOR_POLICY.providers;
+  const guardrails = profile?.guardrails || DEFAULT_ADVISOR_POLICY.guardrails;
+  const allowCodexAstra = guardrails.allowCodexAstra === true;
+  const maxCodexModel = guardrails.maxCodexModel || DEFAULT_ADVISOR_POLICY.guardrails.maxCodexModel;
   /** @type {Array<{ candidate: any, aaMetrics: any | null, staticTierRank: number }>} */
   const items = [];
 
   if (excludeFamily !== "openai" && avail.codex.availableNow && allowedModes.has(policies.codex)) {
     const codexP = profile.providers.codex || {};
-    const effort = codexP.configuredReasoningEffort || "high";
     const configured = codexP.configuredModel || null;
     const rawList = Array.isArray(codexP.models) && codexP.models.length > 0
       ? codexP.models
-      : [configured || "gpt-5.4"];
+      : [configured || maxCodexModel];
     /** @type {string[]} */
     const codexModels = [];
     for (const m of rawList) {
-      if (typeof m === "string" && m.trim() && !isOrchestratorModel(m) && !codexModels.includes(m)) {
+      if (typeof m !== "string" || !m.trim() || isOrchestratorModel(m)) continue;
+      // Codex 상한 가드레일: allowCodexAstra === false일 때 maxCodexModel 및 하위 화이트리스트 모델만 엄격 허용한다.
+      if (!allowCodexAstra && !isCodexModelWithinCap(m, maxCodexModel)) continue;
+      if (!codexModels.includes(m)) {
         codexModels.push(m);
       }
     }
+    if (!allowCodexAstra && codexModels.length === 0) {
+      codexModels.push(maxCodexModel);
+    }
+    const effort = allowCodexAstra
+      ? codexP.configuredReasoningEffort || "high"
+      : "medium";
+    const emergencyOnly = policies.codex === "emergency_only";
+    const effectiveMaxCodex = allowCodexAstra ? "gpt-6.3-astra" : maxCodexModel;
     codexModels.forEach((modelId, idx) => {
-      const staticTierRank = baseRank + (configured && modelId === configured ? 0 : idx + 1);
+      const isCapModel = modelId.toLowerCase() === maxCodexModel.toLowerCase();
+      const staticTierRank = allowCodexAstra
+        ? baseRank + (configured && modelId === configured ? 0 : idx + 1)
+        : baseRank + (isCapModel ? 0 : idx + 1);
       items.push({
         candidate: makeCandidate({
           provider: "codex",
@@ -4112,6 +4191,8 @@ function buildAllowedCrossFamilyItems(profile, avail, excludeFamily, opts = {}) 
           family: "openai",
           availableNow: true,
           sameFamilyFallback: false,
+          emergencyOnly,
+          maxCodexModel: effectiveMaxCodex,
           requiresTrackAOnFallback: false,
           requiresOwnerConfirmationOnFallback: false,
         }),
@@ -4198,10 +4279,27 @@ function buildGeminiInvertedCandidate(
   const modelPart = (pipeIdx >= 0 ? s.slice(pipeIdx + 1) : s).trim();
   const isCarbon = modelPart === "gemini-pro-orchestrator" || s.includes("carbon");
   const isNeon = s.includes("neon");
-  const invertToNeon = isCarbon || (!isNeon && effectiveRisk === "high");
+  const isHydrogen = s.includes("hydrogen");
 
-  const model = invertToNeon ? "gemini-4-neon-xhigh" : "gemini-4-carbon-high";
-  const effort = invertToNeon ? "xhigh" : "high";
+  // 고사양 다이어트 반영 서브모델 반전:
+  // - Carbon 작성물 → 고위험 Neon XHigh, 일반 Neon High
+  // - Neon 작성물 → 고위험만 Carbon High, 일반은 Hydrogen High (불필요한 Carbon 소비 차단)
+  // - Hydrogen 작성물 → Neon High
+  let model;
+  let effort;
+  if (isCarbon) {
+    model = effectiveRisk === "high" ? "gemini-4-neon-xhigh" : "gemini-4-neon-high";
+    effort = effectiveRisk === "high" ? "xhigh" : "high";
+  } else if (isNeon) {
+    model = effectiveRisk === "high" ? "gemini-4-carbon-high" : "gemini-4-hydrogen-high";
+    effort = "high";
+  } else if (isHydrogen) {
+    model = "gemini-4-neon-high";
+    effort = "high";
+  } else {
+    model = effectiveRisk === "high" ? "gemini-4-neon-xhigh" : "gemini-4-neon-high";
+    effort = effectiveRisk === "high" ? "xhigh" : "high";
+  }
   const cand = makeCandidate({
     provider: "antigravity",
     agent: "antigravity",
@@ -4408,18 +4506,24 @@ export function recommendModels(options = {}) {
     let fallback = null;
     let opusFloorPreserved = false;
 
-    if (authorFamily === "anthropic") {
-      // Claude 작성물 → 반대 가문 Google Gemini 풀에서 AA 점수 순으로 선정
+    const policies = profile.policies || DEFAULT_ADVISOR_POLICY.providers;
+    if (authorFamily === "anthropic" || authorFamily === "openai") {
+      // Claude / Codex(OpenAI) 작성물 → 반대 가문 Google Gemini 풀에서 AA 점수 순으로 선정
       const googlePool = buildGoogleCandidatePool(profile, avail, task, effectiveRisk);
       primary = googlePool[0];
       secondary = null;
-      const extraCross = pickAllowedCrossFamilyExtra(profile, avail, "anthropic", task, effectiveRisk);
+      const extraCross = pickAllowedCrossFamilyExtra(profile, avail, authorFamily, task, effectiveRisk);
       if (extraCross) {
         fallback = extraCross;
       } else if (googlePool.length > 1) {
         fallback = googlePool[1];
       } else {
-        const fbModel = effectiveRisk === "high" ? "gemini-4-neon-xhigh" : "gemini-4-neon-high";
+        const fbModel =
+          effectiveRisk === "high"
+            ? "gemini-4-neon-xhigh"
+            : primary?.model === "gemini-4-neon-high"
+              ? "gemini-4-hydrogen-high"
+              : "gemini-4-neon-high";
         fallback = attachAaFields(
           makeCandidate({
             provider: "antigravity",
@@ -4436,9 +4540,13 @@ export function recommendModels(options = {}) {
           effectiveRisk
         );
       }
-      reasons.push("Anthropic(Claude) 작성 PR이므로 반대 가문 Antigravity Gemini 4 모델을 1순위로 배정했습니다.");
-    } else {
-      // Google Gemini / OpenAI / unknown 작성물 → 1순위 로컬 Claude, 2순위 3P(가드 통과 시), 3순위 허용 이종 또는 반전 Gemini
+      reasons.push(
+        authorFamily === "anthropic"
+          ? "Anthropic(Claude) 작성 PR이므로 반대 가문 Antigravity Gemini 4 모델을 1순위로 배정했습니다."
+          : "OpenAI(Codex) 작성 PR이므로 반대 가문 Antigravity Gemini 4 모델을 1순위로 배정했습니다."
+      );
+    } else if (policies.claude !== "disabled") {
+      // 로컬 Claude 활성화(재가입 등) 하위 호환 체인: 1순위 로컬 Claude, 2순위 3P(가드 통과 시), 3순위 허용 이종 또는 반전 Gemini
       const localClaudePool = buildLocalClaudePool(profile, avail, task, effectiveRisk);
       primary = localClaudePool[0];
       if (effectiveRisk === "high" && primary && String(primary.model || "").toLowerCase().includes("opus")) {
@@ -4454,10 +4562,7 @@ export function recommendModels(options = {}) {
         }
       }
 
-      secondary =
-        authorFamily === "anthropic"
-          ? null
-          : build3pClaudeCandidate(guardrails, effectiveRisk, avail, profile, task);
+      secondary = build3pClaudeCandidate(guardrails, effectiveRisk, avail, profile, task);
 
       const extraCross = pickAllowedCrossFamilyExtra(profile, avail, authorFamily, task, effectiveRisk);
       if (extraCross) {
@@ -4480,6 +4585,32 @@ export function recommendModels(options = {}) {
         reasons.push("Option A 가드에 따라 결제/인증 오류 시 3P 우회를 차단(secondary: null)했습니다.");
       } else if (!avail.antigravity3p.availableNow && avail.antigravity3p.blockedReason) {
         reasons.push(`Antigravity 3P 후보 비가용(${avail.antigravity3p.blockedReason}).`);
+      }
+    } else {
+      // 기본 정책(로컬 Claude 미가입: claude=disabled, codex=emergency_only):
+      // 1순위 Antigravity 3P Sonnet 5.5 상한 → 2순위 Codex gpt-6.2-sol(비상 이종) → 3순위 서브모델 반전 Gemini 4
+      primary = build3pClaudeCandidate(guardrails, effectiveRisk, avail, profile, task);
+      secondary = pickAllowedCrossFamilyExtra(profile, avail, authorFamily, task, effectiveRisk);
+      const isSameFamily = authorFamily === "google" || authorFamily === "unknown";
+      fallback = buildGeminiInvertedCandidate(
+        authorAgentRaw,
+        effectiveRisk,
+        avail,
+        isSameFamily,
+        profile,
+        task
+      );
+
+      if (avail.subscriptionErrorBlocked) {
+        warnings.push("로컬 Claude 결제/인증 오류 쿨다운으로 Antigravity 3P 우회가 차단되었습니다(blockOnSubscriptionError).");
+        reasons.push("Option A 가드에 따라 결제/인증 오류 시 3P 우회를 차단(primary: null)했습니다.");
+      } else if (!avail.antigravity3p.availableNow && avail.antigravity3p.blockedReason) {
+        reasons.push(`Antigravity 3P 후보 비가용(${avail.antigravity3p.blockedReason}).`);
+      }
+      if (secondary) {
+        reasons.push(
+          `3P 소진 시 2순위 비상 이종 가문으로 ${secondary.provider}/${secondary.model}(effort: ${secondary.effort ?? "medium"})을 배치했습니다.`
+        );
       }
     }
 
@@ -4758,6 +4889,7 @@ export function recommendModels(options = {}) {
  *   plan?: string,
  *   allow3pOpus?: boolean,
  *   min3pWeekly?: number,
+ *   allowCodexAstra?: boolean,
  *   home?: string,
  *   homeDir?: string,
  *   stateDir?: string,
@@ -4775,8 +4907,12 @@ export function updateProviderPolicy(options = {}) {
   const hasPlan = options.plan !== undefined && options.plan !== null;
   const hasOpus = options.allow3pOpus !== undefined && options.allow3pOpus !== null;
   const hasMinWeekly = options.min3pWeekly !== undefined && options.min3pWeekly !== null;
-  if (!hasMode && !hasPlan && !hasOpus && !hasMinWeekly) {
-    throw makeError("MISSING_POLICY_CHANGE", "--mode, --plan, --allow-3p-opus, --min-3p-weekly 중 하나 이상이 필요합니다.");
+  const hasCodexAstra = options.allowCodexAstra !== undefined && options.allowCodexAstra !== null;
+  if (!hasMode && !hasPlan && !hasOpus && !hasMinWeekly && !hasCodexAstra) {
+    throw makeError(
+      "MISSING_POLICY_CHANGE",
+      "--mode, --plan, --allow-3p-opus, --min-3p-weekly, --allow-codex-astra 중 하나 이상이 필요합니다."
+    );
   }
 
   if (hasMode && !VALID_POLICY_MODES.has(options.mode)) {
@@ -4787,6 +4923,9 @@ export function updateProviderPolicy(options = {}) {
   }
   if (hasOpus && typeof options.allow3pOpus !== "boolean") {
     throw makeError("INVALID_GUARDRAIL", "--allow-3p-opus 값은 true 또는 false여야 합니다.");
+  }
+  if (hasCodexAstra && typeof options.allowCodexAstra !== "boolean") {
+    throw makeError("INVALID_GUARDRAIL", "--allow-codex-astra 값은 true 또는 false여야 합니다.");
   }
   if (hasMinWeekly) {
     const num = Number(options.min3pWeekly);
@@ -4821,6 +4960,12 @@ export function updateProviderPolicy(options = {}) {
   }
   if (hasMinWeekly) {
     normalized.guardrails.min3pWeeklyFraction = Number(options.min3pWeekly);
+  }
+  if (hasCodexAstra) {
+    normalized.guardrails.allowCodexAstra = options.allowCodexAstra;
+    normalized.guardrails.maxCodexModel = options.allowCodexAstra
+      ? "gpt-6.3-astra"
+      : DEFAULT_ADVISOR_POLICY.guardrails.maxCodexModel;
   }
 
   profile.schema = PROFILE_SCHEMA;
@@ -5031,7 +5176,7 @@ export function formatStatusMarkdown(statusReport) {
   const g = statusReport.guardrails || DEFAULT_ADVISOR_POLICY.guardrails;
   lines.push(
     "",
-    `- **Option A 가드레일**: \`allow3pOpus=${String(g.allow3pOpus)}\`, \`max3pModel=${g.max3pModel}\`, \`min3pWeeklyFraction=${g.min3pWeeklyFraction}\`, \`blockOnSubscriptionError=${String(g.blockOnSubscriptionError)}\``
+    `- **Option A 가드레일**: \`allow3pOpus=${String(g.allow3pOpus)}\`, \`max3pModel=${g.max3pModel}\`, \`min3pWeeklyFraction=${g.min3pWeeklyFraction}\`, \`blockOnSubscriptionError=${String(g.blockOnSubscriptionError)}\`, \`allowCodexAstra=${String(g.allowCodexAstra ?? false)}\`, \`maxCodexModel=${g.maxCodexModel ?? DEFAULT_ADVISOR_POLICY.guardrails.maxCodexModel}\``
   );
 
   const combinedWarnings = [
@@ -5072,7 +5217,7 @@ function getUsageText() {
     "  collect    [--as-of <ISO>] [--home <dir>] [--plan-override <p=tier>...] [--write-summary] [--dry-run] [--skip-benchmarks] [--offline] [--compact]",
     "  recommend  --task <pr_review|decision_panel|design_consult> [--risk <standard|high>] [--author-agent <str>] [--as-of <ISO>] [--home <dir>] [--offline] [--compact]",
     "  status     [--home <dir>] [--as-of <ISO>] [--live] [--format json|md] [--compact]",
-    "  policy     --provider <antigravity|claude|codex|opencode> [--mode <enabled|emergency_only|disabled>] [--plan <tier>] [--allow-3p-opus <true|false>] [--min-3p-weekly <0..1>] [--home <dir>] [--as-of <ISO>] [--compact]",
+    "  policy     --provider <antigravity|claude|codex|opencode> [--mode <enabled|emergency_only|disabled>] [--plan <tier>] [--allow-3p-opus <true|false>] [--min-3p-weekly <0..1>] [--allow-codex-astra <true|false>] [--home <dir>] [--as-of <ISO>] [--compact]",
     "  cooldown   --provider <antigravity|claude|codex|opencode> (--set --reason <usage_limit|billing_error|auth_error|manual> --until <ISO> [--note <text>] | --clear) [--home <dir>] [--as-of <ISO>] [--compact]",
     "",
   ].join("\n");
@@ -5249,6 +5394,7 @@ export async function main(argv = process.argv.slice(2), options = {}) {
       let plan;
       let allow3pOpus;
       let min3pWeekly;
+      let allowCodexAstra;
       let home;
       let asOf;
 
@@ -5274,6 +5420,12 @@ export async function main(argv = process.argv.slice(2), options = {}) {
           const rawNum = takeArgValue(rest, i, "--min-3p-weekly");
           i += 1;
           min3pWeekly = Number(rawNum);
+        } else if (arg === "--allow-codex-astra") {
+          const rawBool = takeArgValue(rest, i, "--allow-codex-astra").trim().toLowerCase();
+          i += 1;
+          if (rawBool === "true") allowCodexAstra = true;
+          else if (rawBool === "false") allowCodexAstra = false;
+          else throw makeError("INVALID_GUARDRAIL", "--allow-codex-astra 값은 true 또는 false여야 합니다.");
         } else if (arg === "--home") {
           home = takeArgValue(rest, i, "--home");
           i += 1;
@@ -5291,6 +5443,7 @@ export async function main(argv = process.argv.slice(2), options = {}) {
         plan,
         allow3pOpus,
         min3pWeekly,
+        allowCodexAstra,
         home,
         asOf,
       });

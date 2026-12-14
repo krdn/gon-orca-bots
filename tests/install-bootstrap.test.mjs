@@ -204,13 +204,6 @@ test("install-3. 격리된 타 계정 HOME 환경변수 하위 프로세스에�
     assert.equal(stockJson.decision.singleKisSessionLock, true);
     assert.equal(stockJson.decision.exclusiveLockPath, "/tmp/gon-stock03-kis.lock");
     assert.deepEqual(stockJson.decision.reviewWorker, {
-      agent: "claude",
-      model: "claude-opus-5-5",
-      effort: "high",
-      timeoutMs: 600000,
-      cliArgs: ["--model", "claude-opus-5-5", "--effort", "high"],
-    });
-    assert.deepEqual(stockJson.decision.secondaryReviewWorker, {
       agent: "antigravity",
       model: "claude-sonnet-5-5-high",
       effort: "high",
@@ -218,6 +211,16 @@ test("install-3. 격리된 타 계정 HOME 환경변수 하위 프로세스에�
       quotaBucket: "3p-weekly",
       max3pModel: "claude-sonnet-5-5-high",
       blockOnSubscriptionError: true,
+      cliArgs: ["--model", "claude-sonnet-5-5-high", "--effort", "high"],
+    });
+    assert.deepEqual(stockJson.decision.secondaryReviewWorker, {
+      agent: "codex",
+      model: "gpt-6.2-sol",
+      effort: "medium",
+      sameFamilyFallback: false,
+      emergencyOnly: true,
+      maxCodexModel: "gpt-6.2-sol",
+      cliArgs: ["--model", "gpt-6.2-sol", "--effort", "medium"],
     });
     assert.deepEqual(stockJson.decision.fallbackReviewWorker, {
       agent: "antigravity",
@@ -259,13 +262,6 @@ test("install-3. 격리된 타 계정 HOME 환경변수 하위 프로세스에�
     assert.equal(devJson.decision.reviewBot, "bot:dev-reviewer");
     assert.equal(devJson.decision.singleKisSessionLock, false);
     assert.deepEqual(devJson.decision.reviewWorker, {
-      agent: "claude",
-      model: "claude-sonnet-5-5",
-      effort: "high",
-      timeoutMs: 600000,
-      cliArgs: ["--model", "claude-sonnet-5-5", "--effort", "high"],
-    });
-    assert.deepEqual(devJson.decision.secondaryReviewWorker, {
       agent: "antigravity",
       model: "claude-sonnet-5-5-high",
       effort: "high",
@@ -273,10 +269,20 @@ test("install-3. 격리된 타 계정 HOME 환경변수 하위 프로세스에�
       quotaBucket: "3p-weekly",
       max3pModel: "claude-sonnet-5-5-high",
       blockOnSubscriptionError: true,
+      cliArgs: ["--model", "claude-sonnet-5-5-high", "--effort", "high"],
+    });
+    assert.deepEqual(devJson.decision.secondaryReviewWorker, {
+      agent: "codex",
+      model: "gpt-6.2-sol",
+      effort: "medium",
+      sameFamilyFallback: false,
+      emergencyOnly: true,
+      maxCodexModel: "gpt-6.2-sol",
+      cliArgs: ["--model", "gpt-6.2-sol", "--effort", "medium"],
     });
     assert.deepEqual(devJson.decision.fallbackReviewWorker, {
       agent: "antigravity",
-      model: "gemini-4-carbon-high",
+      model: "gemini-4-hydrogen-high",
       effort: "high",
       sameFamilyFallback: true,
       requiresTrackAOnFallback: true,
@@ -287,11 +293,10 @@ test("install-3. 격리된 타 계정 HOME 환경변수 하위 프로세스에�
       devJson.decision.primaryWorker.model
     );
 
-    // 3) 배포된 dev-reviewer SOUL 템플릿이 3단계 리뷰 체인(① 로컬 Claude CLI → ② 정상 쿼터 소진 시 Antigravity 3P 상한 Sonnet 5.5, 3P Opus 금지 → ③ 0% 시 Carbon↔Neon 반전 Gemini 폴백)을 고정하는지 검증
+    // 3) 배포된 dev-reviewer SOUL 템플릿이 새 3단계 리뷰 체인(① Antigravity 3P Sonnet 5.5 상한, 3P Opus 금지 → ② 3P 소진 시 비상 Codex gpt-6.2-sol, Astra 금지 → ③ 반전 Gemini 폴백)을 고정하는지 검증
     const revSoulText = readFileSync(path.join(REPO_ROOT, "templates/dev-reviewer.SOUL.md"), "utf8");
-    assert.match(revSoulText, /--agent claude --model claude-sonnet-5-5 --effort high/);
-    assert.match(revSoulText, /--agent claude --model claude-opus-5-5 --effort high/);
     assert.match(revSoulText, /--agent antigravity --model claude-sonnet-5-5-high --effort high/);
+    assert.match(revSoulText, /--agent codex --model gpt-6\.2-sol --effort medium/);
     assert.doesNotMatch(
       revSoulText,
       /claude-opus-5-5-high/,
@@ -305,18 +310,13 @@ test("install-3. 격리된 타 계정 HOME 환경변수 하위 프로세스에�
     assert.doesNotMatch(revSoulText, /gemini-4-neon-xhigh\s+--effort\s+xhigh/);
     assert.match(revSoulText, /requiresTrackAOnFallback/);
     assert.match(revSoulText, /requiresOwnerConfirmationOnFallback/);
-    // Antigravity 3P Claude는 반드시 1순위 로컬 Claude CLI 뒤의 조건부 폴백 문맥에서만 허용
+    // 미가입 로컬 `--agent claude`는 금지 또는 재가입(`claude: enabled`) 조건부 문맥에서만 허용
     for (const line of revSoulText.split("\n")) {
-      if (/antigravity\s+--model\s+claude-/i.test(line)) {
+      if (/--agent\s+claude\b/i.test(line)) {
         assert.match(
           line,
-          /--agent claude --model claude-(?:opus|sonnet)-5-5/,
-          "dev-reviewer SOUL에서 antigravity --model claude-*는 1순위 로컬 Claude CLI 없이 단독 지정 불가"
-        );
-        assert.match(
-          line,
-          /쿼터 소진/,
-          "dev-reviewer SOUL에서 antigravity --model claude-*는 쿼터 소진 조건부 폴백 문맥 필수"
+          /금지|재가입|claude:\s*enabled/,
+          `dev-reviewer SOUL에서 미가입 로컬 --agent claude는 금지/재가입 조건부 문맥만 허용: ${line}`
         );
       }
     }
