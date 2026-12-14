@@ -1,0 +1,32 @@
+{
+  "id": "dec-orchestrator-worker-trial",
+  "title": "구현 워커 복합 Orchestrator 모델 시범 도입",
+  "date": "2026-12-10",
+  "milestoneId": "m4-pipeline-6bottlenecks",
+  "status": "superseded",
+  "supersededBy": "dec-option-a-gemini4-diet",
+  "affectedNodes": [
+    "triage-router",
+    "bot-dev-workers"
+  ],
+  "easy": {
+    "oneLine": "대형 구현 작업에 내부 하위 에이전트를 거느리는 복합 Orchestrator 모델을 시범 배정했던 과거 결정입니다.",
+    "why": "복잡한 다중 파일 수정을 한 워커 안에서 병렬 처리해 보려는 실험이었습니다.",
+    "impact": "실측 결과 토큰 소모가 급증하고 캐시 효율이 떨어져 PR #26에서 단독 Gemini 4 체계(안 A)로 복귀하며 폐기되었습니다."
+  },
+  "alternatives": [
+    "모든 작업에 단일 경량 모델만 배정: 고위험 설계 추론 깊이가 부족할 우려가 있었음"
+  ],
+  "tradeoffs": [
+    "복합 모델 내부 호출로 인해 세션당 토큰 비용 예측이 어려웠음"
+  ],
+  "gate": "TIER_1_POLICY",
+  "ledgerRef": "PR #19",
+  "evidence": [
+    {
+      "type": "pr",
+      "ref": "#19",
+      "note": "구현 워커 Orchestrator 선택 시범 도입"
+    }
+  ]
+}

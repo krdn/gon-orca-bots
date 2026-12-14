@@ -11,3 +11,4 @@ node_modules/
 logs/
 *.log
 .DS_Store
+.project-atlas/dist/

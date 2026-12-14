@@ -1,0 +1,148 @@
+{
+  "group": "governance",
+  "nodes": [
+    {
+      "id": "decision-committee",
+      "title": "네임스페이스 2인 블라인드 의사결정 위원회",
+      "kind": "capability",
+      "group": "governance",
+      "layer": "core",
+      "paths": [
+        "src/decision-gate.mjs",
+        "src/arbiter-eval.mjs",
+        "templates/decision-arbiter.SOUL.md"
+      ],
+      "status": "active",
+      "riskClass": "high",
+      "hardGate": false,
+      "introducedIn": "m1-multi-bot-bootstrap",
+      "updatedIn": [
+        "m4-pipeline-6bottlenecks",
+        "m6-claude-off-3tier-diet"
+      ],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "중요한 설계 선택이 필요할 때 서로 다른 두 AI 패널이 각자 독립 심사해 의견이 일치하는지 판정합니다.",
+        "why": "한 모델의 편향된 주장에 끌려가지 않고, 양쪽의 찬반 논거를 투명하게 남겨 소유자의 결정을 돕기 위해서입니다.",
+        "impact": "사소한 결정은 빠르게 자동 처리하고 의견이 갈리거나 위험한 사안만 양측 근거를 정리해 소유자에게 묻습니다."
+      },
+      "detail": {
+        "summary": "canonicalRepoKey 네임스페이스 멱등 캐시(decision-gate)와 case_id 결속 블라인드 2인 합의(arbiter-eval), 비금융 FAST_TRACK 단락을 수행합니다.",
+        "evidence": [
+          {
+            "type": "file",
+            "ref": "src/decision-gate.mjs",
+            "note": "Stage 1 위험 등급 분류 및 원장 캐시 격리"
+          },
+          {
+            "type": "file",
+            "ref": "src/arbiter-eval.mjs",
+            "note": "Stage 3 블라인드 합의 판정 및 월별 원장 기록"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "8e9f3b2",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": [
+        {
+          "to": "taste-ledger",
+          "type": "reads",
+          "label": "소유자 선호·품질 기준 참조"
+        },
+        {
+          "to": "tier2-owner-lock-gate",
+          "type": "gated_by",
+          "label": "TIER_2 만장일치여도 자동 확정 금지"
+        }
+      ]
+    },
+    {
+      "id": "taste-ledger",
+      "title": "2단계 계층형 안목(Taste) 원장",
+      "kind": "data-store",
+      "group": "governance",
+      "layer": "data",
+      "paths": [
+        "src/taste-ledger.mjs"
+      ],
+      "status": "active",
+      "riskClass": "medium",
+      "hardGate": false,
+      "introducedIn": "m1-multi-bot-bootstrap",
+      "updatedIn": [],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "소유자가 중요하게 여기는 코드 품질·운영 취향 기준을 전역 규칙과 프로젝트별 규칙 2단계로 누적 기억합니다.",
+        "why": "한 번 교정한 품질 기준을 다음 작업에서 또 설명하지 않도록 수치화된 채점 가중치로 보존해야 하기 때문입니다.",
+        "impact": "잠금(locked) 처리된 핵심 원칙은 AI가 임의로 낮출 수 없고 프로젝트마다 일관된 안목이 자동 적용됩니다."
+      },
+      "detail": {
+        "summary": "기록 순서와 무관하게 global → project 2단계 루브릭을 결정론 병합하며 locked 불변 보호, disabled 툼스톤, [0.1, 3.0] 가중치 클램프를 보장합니다.",
+        "evidence": [
+          {
+            "type": "file",
+            "ref": "src/taste-ledger.mjs",
+            "note": "계층형 Taste 원장 병합 및 Jev 내보내기"
+          },
+          {
+            "type": "test",
+            "ref": "tests/v2-multi-project.test.mjs",
+            "note": "순서 독립 병합 및 locked 보호 검증"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "8e9f3b2",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": []
+    },
+    {
+      "id": "tier2-owner-lock-gate",
+      "title": "TIER_2 고위험 결정 소유자 승인 잠금 Hard Gate",
+      "kind": "constraint",
+      "group": "governance",
+      "layer": "constraint",
+      "paths": [
+        "src/decision-gate.mjs",
+        "src/arbiter-eval.mjs"
+      ],
+      "status": "active",
+      "riskClass": "critical",
+      "hardGate": true,
+      "introducedIn": "m1-multi-bot-bootstrap",
+      "updatedIn": [],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "보안·금전·데이터 삭제처럼 되돌릴 수 없는 TIER_2 사안은 두 AI 패널이 만장일치로 찬성해도 절대 자동 승인하지 않습니다.",
+        "why": "고위험 경계에서는 AI 합의가 인간의 책임과 최종 승인을 대신할 수 없기 때문입니다.",
+        "impact": "위험한 변경은 항상 LOCK_OWNER_APPROVAL_ONLY 상태로 멈추어 소유자의 명시적 허락을 기다립니다."
+      },
+      "detail": {
+        "summary": "effectiveTier === TIER_2 판정 시 합의 여부나 위임 모드와 무관하게 autoApproved: false 및 requiresUserApproval: true로 영구 잠금합니다.",
+        "evidence": [
+          {
+            "type": "file",
+            "ref": "src/arbiter-eval.mjs",
+            "note": "TIER_2 LOCK_OWNER_APPROVAL_ONLY 최우선 규칙"
+          },
+          {
+            "type": "test",
+            "ref": "tests/decision-arbiter.test.mjs",
+            "note": "TIER_2 자동 승인 영구 차단 회귀 테스트"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "8e9f3b2",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": []
+    }
+  ]
+}

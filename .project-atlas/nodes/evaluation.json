@@ -1,0 +1,220 @@
+{
+  "group": "evaluation",
+  "nodes": [
+    {
+      "id": "gon-stock03-ops-sync",
+      "title": "금융 정기 운영 2봇 & 장후 시세 동기화",
+      "kind": "flow",
+      "group": "evaluation",
+      "layer": "entry",
+      "paths": [
+        "src/post-close-sync.mjs",
+        "profiles/gon-stock03.json"
+      ],
+      "status": "active",
+      "riskClass": "critical",
+      "hardGate": false,
+      "introducedIn": "m1-multi-bot-bootstrap",
+      "updatedIn": [
+        "m3-context-hygiene-q4",
+        "m4-pipeline-6bottlenecks",
+        "m5-token-audit-option-a"
+      ],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "평일 장 시작 전과 장 마감 후 정해진 시각에 시세·종목 동기화와 시황 점검만 전담하는 금융 운영 통로입니다.",
+        "why": "시간 엄수가 생명인 평일 주식 운영 스케줄이 일반 코드 개발 작업과 뒤섞여 지연되는 일을 막기 위해서입니다.",
+        "impact": "장후 15:40 시세 동기화와 15:45 성과 리포트가 타임아웃 안전장치 아래 흔들림 없이 실행됩니다."
+      },
+      "detail": {
+        "summary": "gon-stock03-ops·gon-stock03-analyst 정기 역할 경계(profiles/gon-stock03.json)와 기본 limit=35·maxWaitMs=180s 데드라인 보호 장후 동기화(post-close-sync.mjs)를 담당합니다.",
+        "evidence": [
+          {
+            "type": "file",
+            "ref": "src/post-close-sync.mjs",
+            "note": "장후 시세·마스터 결정론 동기화 및 타임아웃 가드"
+          },
+          {
+            "type": "pr",
+            "ref": "#16",
+            "note": "maxWaitMs=180s 데드라인 및 서버 비동기 분리 정렬"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "8e9f3b2",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": [
+        {
+          "to": "gon-stock03-eval",
+          "type": "triggers",
+          "label": "장전·장후 브리핑 정량 채점 연결"
+        },
+        {
+          "to": "kis-ledger-hard-gate",
+          "type": "gated_by",
+          "label": "단일 KIS 잠금 및 실거래 금지 경계"
+        }
+      ]
+    },
+    {
+      "id": "universal-scalar-eval",
+      "title": "범용 스칼라 평가기 & Compose 15종 검증기",
+      "kind": "component",
+      "group": "evaluation",
+      "layer": "core",
+      "paths": [
+        "src/universal-eval.mjs",
+        "src/eval-harness.mjs"
+      ],
+      "status": "active",
+      "riskClass": "high",
+      "hardGate": false,
+      "introducedIn": "m1-multi-bot-bootstrap",
+      "updatedIn": [
+        "m2-bwrap-rsi-sandbox"
+      ],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "코드 변경과 도커 배포 설정이 안전한지 검사해 0점부터 100점까지 객관적인 점수로 매깁니다.",
+        "why": "AI가 테스트를 몰래 지우거나 경고 무시 주석을 달아 통과한 척 속이는 행위를 즉시 0점 처리하기 위해서입니다.",
+        "impact": "외부에 포트가 잘못 열리거나 데이터 볼륨이 빠진 위험한 도커 설정을 배포 전에 100% 잡아냅니다."
+      },
+      "detail": {
+        "summary": "억제 주석(@ts-ignore, eslint-disable, #[allow], .skip) 추가 및 테스트 감소 즉시 0점 실격, Docker Compose 15종 루프백·볼륨 검증, SHA-256 잠금 채점을 수행합니다.",
+        "evidence": [
+          {
+            "type": "file",
+            "ref": "src/universal-eval.mjs",
+            "note": "범용 TS/Rust/Docker 스칼라 채점 및 Compose 정적 검증"
+          },
+          {
+            "type": "file",
+            "ref": "src/eval-harness.mjs",
+            "note": "Hard Gate × 결정론 지표 × Taste 가중치 합산 코어"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "8e9f3b2",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": [
+        {
+          "to": "taste-ledger",
+          "type": "reads",
+          "label": "Taste 가중치 루브릭 적용"
+        },
+        {
+          "to": "offline-verify-gate",
+          "type": "gated_by",
+          "label": "127.0.0.1 루프백 및 볼륨 바인드 강제"
+        }
+      ]
+    },
+    {
+      "id": "gon-stock03-eval",
+      "title": "금융 브리핑 · 리플레이 평가 어댑터",
+      "kind": "external",
+      "group": "evaluation",
+      "layer": "external",
+      "paths": [
+        "src/gon-stock03-eval.mjs",
+        "profiles/gon-stock03-rsi.json"
+      ],
+      "status": "active",
+      "riskClass": "high",
+      "hardGate": false,
+      "introducedIn": "m1-multi-bot-bootstrap",
+      "updatedIn": [
+        "m2-bwrap-rsi-sandbox"
+      ],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "주식 장전 브리핑과 과거 리플레이 분석이 필수 근거와 위험 경고를 빠짐없이 담았는지 점수로 평가합니다.",
+        "why": "금융 브리핑은 그럴듯한 말솜씨가 아니라 실제 데이터 근거와 리스크 고지가 정확한지로 평가해야 하기 때문입니다.",
+        "impact": "근거 없는 추측성 브리핑을 걸러내고 금융 RSI 개선 시에도 주문·원장 코드는 절대 건드리지 못하게 막습니다."
+      },
+      "detail": {
+        "summary": "gon-stock03 장전 브리핑 및 morning-replay 스칼라 채점 어댑터와 금융 전용 RSI 허용/금지 경로 가드레일(gon-stock03-rsi.json)을 제공합니다.",
+        "evidence": [
+          {
+            "type": "file",
+            "ref": "src/gon-stock03-eval.mjs",
+            "note": "브리핑·리플레이 스칼라 채점 어댑터"
+          },
+          {
+            "type": "file",
+            "ref": "profiles/gon-stock03-rsi.json",
+            "note": "금융 도메인 RSI 수정 범위 제한 프로파일"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "8e9f3b2",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": [
+        {
+          "to": "universal-scalar-eval",
+          "type": "calls",
+          "label": "공통 eval-harness 채점 수식 호출"
+        },
+        {
+          "to": "kis-ledger-hard-gate",
+          "type": "gated_by",
+          "label": "주문·원장 경로 변이 원천 차단"
+        }
+      ]
+    },
+    {
+      "id": "kis-ledger-hard-gate",
+      "title": "한국투자증권 실거래 · 단일 잠금 · 원장 보호 Hard Gate",
+      "kind": "constraint",
+      "group": "evaluation",
+      "layer": "constraint",
+      "paths": [
+        "profiles/gon-stock03.json",
+        "profiles/gon-stock03-rsi.json"
+      ],
+      "status": "active",
+      "riskClass": "critical",
+      "hardGate": true,
+      "introducedIn": "m1-multi-bot-bootstrap",
+      "updatedIn": [
+        "m3-context-hygiene-q4"
+      ],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "실제 주식 주문·정정·취소, 전략 기동, 거래 원장 초기화는 어떤 봇도 자율 실행할 수 없으며 단일 세션 잠금을 강제합니다.",
+        "why": "금전 손실로 직결되는 증권사 API 중복 접속이나 무인 주문 사고는 단 한 번도 허용될 수 없기 때문입니다.",
+        "impact": "공용 개발 봇이 금융 코드를 수정할 때도 항상 최고 위험 등급 감사와 소유자 사전 승인 잠금이 작동합니다."
+      },
+      "detail": {
+        "summary": "단일 KIS 세션 잠금 파일, kis_order_ledger 고위험 도메인 Carbon High 배정, 실거래·4303/4304·SQLite 원장 초기화 소유자 승인 필수 경계를 강제합니다.",
+        "evidence": [
+          {
+            "type": "file",
+            "ref": "profiles/gon-stock03.json",
+            "note": "kis_order_ledger 고위험 경로 및 잠금 상수 정의"
+          },
+          {
+            "type": "test",
+            "ref": "tests/triage-router.test.mjs",
+            "note": "kis_order_ledger 반전 우회 차단 및 최고 등급 감사 검증"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "8e9f3b2",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": []
+    }
+  ]
+}

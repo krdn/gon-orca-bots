@@ -1,0 +1,25 @@
+{
+  "id": "evt-26-option-a-token-audit",
+  "pr": 26,
+  "commitSha": "3a06a421cf7543ecc5ffd298b9f38ca87fcd4747",
+  "date": "2026-12-13",
+  "milestoneId": "m5-token-audit-option-a",
+  "type": "optimization",
+  "status": "done",
+  "affectedNodes": [
+    "bot-dev-reviewer",
+    "bot-dev-workers",
+    "token-hygiene-audit",
+    "triage-router"
+  ],
+  "decisionRefs": [
+    "dec-option-a-gemini4-diet"
+  ],
+  "easy": {
+    "oneLine": "구현 워커를 단독 Gemini 4로 복귀(안 A)시키고 3P 리뷰 상한 잠금 및 다중 도구 토큰 감사기를 확장했습니다.",
+    "why": "복합 모델의 과도한 토큰 소모와 3P Opus 호출로 인한 주간 할당량 고갈을 방지하기 위해서입니다.",
+    "impact": "캐시 재사용 효율이 회복되고 Antigravity·Claude·Orca 전체의 실제 토큰 소비와 한도 오류를 한눈에 추적합니다."
+  },
+  "before": "복합 Orchestrator 워커와 고비용 외부 리뷰 호출로 토큰 소비 편차가 크고 도구 통합 집계가 부족했습니다.",
+  "after": "단독 Gemini 4 구현 + 3P Claude Sonnet 5.5 상한 보호 + 다중 세션 통합 토큰 감사 체제로 안정화됐습니다."
+}

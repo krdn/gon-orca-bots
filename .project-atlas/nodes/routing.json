@@ -1,0 +1,230 @@
+{
+  "group": "routing",
+  "nodes": [
+    {
+      "id": "triage-router",
+      "title": "트리아지 라우터 & 사전 검사기",
+      "kind": "component",
+      "group": "routing",
+      "layer": "entry",
+      "paths": [
+        "src/triage-router.mjs",
+        "src/automation-precheck.mjs"
+      ],
+      "status": "active",
+      "riskClass": "high",
+      "hardGate": false,
+      "introducedIn": "m1-multi-bot-bootstrap",
+      "updatedIn": [
+        "m3-context-hygiene-q4",
+        "m4-pipeline-6bottlenecks",
+        "m5-token-audit-option-a",
+        "m6-claude-off-3tier-diet"
+      ],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "새 작업이나 PR이 들어오면 어떤 봇과 모델이 맡을지 0토큰으로 즉시 분류하고 중복 호출을 걸러냅니다.",
+        "why": "사람이 매번 담당 봇과 모델을 고르지 않아도 위험도에 맞는 구현자·감사자를 흔들림 없이 배정하기 위해서입니다.",
+        "impact": "이미 끝난 PR이나 휴장일 스케줄은 공짜로 건너뛰고 고위험 변경은 자동으로 엄격한 감사 경로로 보냅니다."
+      },
+      "detail": {
+        "summary": "프로파일 기반 파일 경로 단락 라우팅, Author-Agent 가문 반전 판별, model-advisor Fail-Safe 오버레이 및 ci-failed·pr-opened·KRX 휴장일 사전 검사를 수행합니다.",
+        "evidence": [
+          {
+            "type": "file",
+            "ref": "src/triage-router.mjs",
+            "note": "단독 Gemini 4 배정 및 3단계 이종 리뷰 사다리 결정론 라우터"
+          },
+          {
+            "type": "file",
+            "ref": "src/automation-precheck.mjs",
+            "note": "이벤트 자동화 0-토큰 사전 스킵 및 KRX 거래일 판정기"
+          },
+          {
+            "type": "pr",
+            "ref": "#30",
+            "note": "3P Sonnet → Codex Sol → Gemini 4 반전 사다리 및 모델 다이어트 반영"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "8e9f3b2",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": [
+        {
+          "to": "project-registry",
+          "type": "reads",
+          "label": "프로젝트 스택·프로파일 조회"
+        },
+        {
+          "to": "model-advisor",
+          "type": "reads",
+          "label": "할당량·가용 모델 오버레이"
+        },
+        {
+          "to": "bot-dev-orchestrator",
+          "type": "triggers",
+          "label": "구현·조율 경로 배정"
+        },
+        {
+          "to": "bot-dev-reviewer",
+          "type": "triggers",
+          "label": "3단계 교차 감사 배정"
+        },
+        {
+          "to": "offline-verify-gate",
+          "type": "gated_by",
+          "label": "오프라인 검증 및 운영 격리 준수"
+        }
+      ]
+    },
+    {
+      "id": "project-registry",
+      "title": "무실행 스택 레지스트리 & 표준 프로파일",
+      "kind": "data-store",
+      "group": "routing",
+      "layer": "data",
+      "paths": [
+        "src/project-registry.mjs",
+        "profiles/standard-web-docker.json",
+        "profiles/minimal-3bot.json"
+      ],
+      "status": "active",
+      "riskClass": "high",
+      "hardGate": false,
+      "introducedIn": "m1-multi-bot-bootstrap",
+      "updatedIn": [
+        "m2-bwrap-rsi-sandbox",
+        "m3-context-hygiene-q4"
+      ],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "대상 저장소의 코드를 실행하지 않고 설정 파일만 읽어 기술 스택과 검증 명령을 안전하게 파악합니다.",
+        "why": "낯선 브랜치의 코드를 섣불리 실행하면 보안 위험이 생기고 운영 데이터베이스에 실수로 접속할 수 있기 때문입니다.",
+        "impact": "새 웹·백엔드 프로젝트를 별도 복잡한 설정 없이 10초 만에 공용 개발 봇 군단에 연결할 수 있습니다."
+      },
+      "detail": {
+        "summary": "Cargo.toml·package.json·docker-compose.yml Zero-Exec 정적 분석, canonicalRepoKey 정규화, SQLX_OFFLINE=true 오프라인 검증 환경 생성을 담당합니다.",
+        "evidence": [
+          {
+            "type": "file",
+            "ref": "src/project-registry.mjs",
+            "note": "Zero-Exec 다중 언어 스캐너 및 buildSafeExecEnv 격리"
+          },
+          {
+            "type": "pr",
+            "ref": "#5",
+            "note": "standard-web-docker 라우팅 프로파일 실전 RSI 100점 최적화"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "8e9f3b2",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": [
+        {
+          "to": "offline-verify-gate",
+          "type": "gated_by",
+          "label": "운영 DB 차단·오프라인 환경 강제"
+        }
+      ]
+    },
+    {
+      "id": "model-advisor",
+      "title": "OAuth 모델 · 할당량 어드바이저",
+      "kind": "external",
+      "group": "routing",
+      "layer": "external",
+      "paths": [
+        "src/model-advisor.mjs",
+        "templates/model-advisor.SOUL.md"
+      ],
+      "status": "active",
+      "riskClass": "medium",
+      "hardGate": false,
+      "introducedIn": "m6-claude-off-3tier-diet",
+      "updatedIn": [],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "내 컴퓨터에 로그인된 AI 구독 상태와 남은 쿼터를 점검해 지금 당장 쓸 수 있는 최적 모델을 추천합니다.",
+        "why": "특정 모델의 주간 한도가 바닥났거나 미가입 상태일 때 작업이 멈추지 않고 안전한 차선책으로 넘어가야 하기 때문입니다.",
+        "impact": "추가 유료 과금 사고를 막으면서도 언제나 가능한 가장 똑똑한 이종 감사 모델을 자동 선택합니다."
+      },
+      "detail": {
+        "summary": "로컬 OAuth 자격증명 유무(시크릿 무저장), 쿼터 잔량, Artificial Analysis 지표를 결합해 pr_review·decision_panel·design_consult 최적 모델을 산출합니다.",
+        "evidence": [
+          {
+            "type": "pr",
+            "ref": "#27",
+            "note": "model-advisor 1단계 CLI 및 스펙 도입"
+          },
+          {
+            "type": "pr",
+            "ref": "#28",
+            "note": "triage-router Fail-Safe 오버레이 및 설치기 통합"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "8e9f3b2",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": [
+        {
+          "to": "triage-router",
+          "type": "writes",
+          "label": "가용 리뷰 모델 추천 스냅샷 제공"
+        }
+      ]
+    },
+    {
+      "id": "offline-verify-gate",
+      "title": "오프라인 검증 · 운영 서버 접촉 차단 Hard Gate",
+      "kind": "constraint",
+      "group": "routing",
+      "layer": "constraint",
+      "paths": [
+        "src/project-registry.mjs"
+      ],
+      "status": "active",
+      "riskClass": "critical",
+      "hardGate": true,
+      "introducedIn": "m1-multi-bot-bootstrap",
+      "updatedIn": [
+        "m2-bwrap-rsi-sandbox"
+      ],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "모든 자동 빌드·테스트에서 운영 서버 접속과 실제 DB 연결을 차단하고 소유자 승인 없는 원격 배포를 금지합니다.",
+        "why": "AI 워커가 테스트 도중 실제 운영 데이터를 건드리거나 외부에 포트를 여는 사고를 원천 봉쇄해야 하기 때문입니다.",
+        "impact": "테스트가 수백 번 돌아도 실제 운영 서버와 데이터베이스는 100% 안전하게 보호됩니다."
+      },
+      "detail": {
+        "summary": "SQLX_OFFLINE=true 강제, DATABASE_URL·API 토큰 환경변수 스트리핑, Docker Compose 127.0.0.1 루프백 바인딩 및 호스트 볼륨 검사를 강제합니다.",
+        "evidence": [
+          {
+            "type": "file",
+            "ref": "src/project-registry.mjs",
+            "note": "buildSafeExecEnv 민감 환경변수 제거 및 오프라인 강제"
+          },
+          {
+            "type": "test",
+            "ref": "tests/v2-multi-project.test.mjs",
+            "note": "오프라인 안전 환경 및 Compose 15종 보안 매트릭스 검증"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "8e9f3b2",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": []
+    }
+  ]
+}

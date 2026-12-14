@@ -247,7 +247,8 @@ test("docs-rsi-3. templates/gon-orca-bots.SKILL.md가 압축 게이트 예산(<=
     "--out-holdout-queue",
     "RSI_GUIDE_AND_PLAYBOOK.md",
     "model-advisor",
-    "19종",
+    "project-atlas",
+    "22종",
   ]) {
     assert.equal(
       skillText.includes(requiredToken),

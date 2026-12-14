@@ -1,0 +1,27 @@
+{
+  "id": "evt-10-context-hygiene-q4",
+  "pr": 10,
+  "commitSha": "bbccc1ac2b910c4dea041b7366b81be356ac1124",
+  "date": "2026-12-02",
+  "milestoneId": "m3-context-hygiene-q4",
+  "type": "architecture",
+  "status": "done",
+  "affectedNodes": [
+    "bot-dev-orchestrator",
+    "bot-dev-workers",
+    "context-hygiene-linter",
+    "gon-stock03-ops-sync",
+    "triage-router"
+  ],
+  "decisionRefs": [
+    "dec-local-claude-first-review",
+    "dec-q4-shared-dev-fleet"
+  ],
+  "easy": {
+    "oneLine": "컨텍스트 정화 린터를 완성하고 전 프로젝트 개발을 공용 dev-* 4봇으로 통합(Q4 기준선)했습니다.",
+    "why": "분산된 봇 지침의 모순을 없애고 금융 프로젝트의 개발과 평일 정기 운영을 명확히 나누기 위해서입니다.",
+    "impact": "일일·주간 0토큰 모순 감사가 자동화되고 모든 프로젝트 개발 파이프라인이 단일 표준으로 정렬됐습니다."
+  },
+  "before": "프로젝트별 개발 봇 지침이 따로 놀아 옛 규칙과 새 규칙이 충돌하고 유지보수 비용이 컸습니다.",
+  "after": "개발·PR·리뷰는 공용 dev-* 4봇이, 평일 장전·장후 정기 작업만 전용 금융 2봇이 맡으며 0토큰 모순 린터가 상시 감시합니다."
+}

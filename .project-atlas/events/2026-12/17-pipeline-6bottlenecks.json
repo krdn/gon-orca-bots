@@ -1,0 +1,22 @@
+{
+  "id": "evt-17-pipeline-6bottlenecks",
+  "pr": 17,
+  "commitSha": "eff4c63192066cafa99a8af9f98b359f194543cc",
+  "date": "2026-12-10",
+  "milestoneId": "m4-pipeline-6bottlenecks",
+  "type": "optimization",
+  "status": "done",
+  "affectedNodes": [
+    "bot-dev-orchestrator",
+    "bot-dev-reviewer",
+    "triage-router"
+  ],
+  "decisionRefs": [],
+  "easy": {
+    "oneLine": "다중 봇 파이프라인의 6대 속도 병목을 제거하고 불필요한 이벤트 기동을 차단했습니다.",
+    "why": "워커 준비 단계와 완료 보고 대기, 중복 PR 감사 기동에서 낭비되는 시간과 토큰을 줄이기 위해서입니다.",
+    "impact": "Direct Fast-Path(--setup skip)와 기상 handoff, 1차 무결점 즉시 PASS로 전체 작업 완료 시간이 대폭 단축됐습니다."
+  },
+  "before": "매 워커 기동마다 무거운 초기 셋업과 다단계 재검수가 반복되고 종료된 PR에도 이벤트가 발화했습니다.",
+  "after": "automation-precheck 0토큰 스킵, Direct Fast-Path 직통 파견, 1R Blocker/Major 0건 즉시 PASS 체제로 고속화됐습니다."
+}
