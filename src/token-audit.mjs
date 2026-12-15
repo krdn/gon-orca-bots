@@ -335,26 +335,69 @@ export function parseCodexSessionFile(filePath) {
 const ARBITER_PANELIST_ID_PATTERN =
   /\b(?:argon-4|carbon-4|opus-5[.-]5|sonnet-5[.-]5|neon-4|neon-xhigh)\b/i;
 
-/** 단독 스크립트 배포 및 프로파일 파일 누락 시 폴백용 내장 Antigravity 역할 분류 기준선 */
+/** 단독 스크립트 배포 및 프로파일 파일 누락 시 폴백용 내장 Antigravity 역할 분류 규칙 (profiles/token-audit-roles.json과 동기화) */
 const EMBEDDED_FALLBACK_ROLE_PROFILE = Object.freeze({
   schemaVersion: "token-audit-roles/1",
   target: "antigravity",
-  guardDispatchedWorkerBeforeCoordinator: false,
+  guardDispatchedWorkerBeforeCoordinator: true,
   cwdDirectPrefixes: [
+    { segment: "/orca/projects/", fallbackSlug: "gon-orca-bots" },
     { segment: "/llm-projects/", fallbackSlug: "gon-stock03" },
-    { segment: "/dev/", fallbackSlug: "dev" },
+    { segment: "/dev/", fallbackSlug: "dev", nestedGroups: ["apps", "docs", "agents"] },
   ],
-  workerRules: [{ role: "worker:gon-stock03-ag", anyPatterns: ["gon-stock03"] }],
-  workerFallbackRole: "other:antigravity",
+  workerRules: [
+    {
+      role: "worker:dev-reviewer",
+      anyPatterns: [
+        "PR diff 독립 교차 감사",
+        "PR 독립 교차 감사",
+        "PR diff 감사",
+        "이종 가문 독립 리뷰",
+        "R2 증분 델타 재감사",
+        "R2 델타 증분 재감사",
+        "dev-reviewer 규약",
+      ],
+    },
+    {
+      roleTemplate: "worker:{slug}-ag",
+      slugRegex:
+        "\\bkrdn/(?!alpha-|feat-|fix-|rsi-|chore-|hotfix-|pr-)([a-z0-9][a-z0-9_-]*)(?![a-zA-Z0-9_./-])(?:#\\d+)?",
+      slugFlags: "i",
+    },
+    { role: "worker:gon-stock03-ag", anyPatterns: ["gon-stock03"] },
+  ],
+  workerFallbackRole: "worker:antigravity",
   coordinatorRules: [
     { role: "coordinator:dev-orchestrator", anyPatterns: ["to bot:dev-orchestrator", "# dev-orchestrator"] },
     { role: "coordinator:dev-core", anyPatterns: ["to bot:dev-core", "# dev-core"] },
-    { role: "coordinator:dev-ui", anyPatterns: ["to bot:dev-ui", "# dev-ui"] },
-    { role: "coordinator:dev-reviewer", anyPatterns: ["to bot:dev-reviewer", "# dev-reviewer"] },
+    {
+      role: "coordinator:dev-ui",
+      anyPatterns: ["to bot:dev-ui", "# dev-ui"],
+      regexPatterns: ["프론트엔드\\s+[^\\n]{0,40}정적\\s*실측"],
+    },
+    {
+      role: "coordinator:dev-reviewer",
+      anyPatterns: [
+        "to bot:dev-reviewer",
+        "# dev-reviewer",
+        "원문 독립 교차 재감사",
+        "R2 증분 델타 재감사",
+        "R2 델타 증분 재감사",
+      ],
+    },
     { role: "coordinator:orca-optimizer", anyPatterns: ["to bot:orca-optimizer", "# orca-optimizer"] },
     { role: "coordinator:gon-stock03-reviewer", anyPatterns: ["krdn/gon-stock03에 새 PR이 열렸다", "gon-stock03-reviewer"] },
     { role: "coordinator:bot-2", anyPatterns: ['to "bot:생성봇"', "bot:생성봇"] },
-    { role: "coordinator:decision-arbiter", anyPatterns: ["to bot:decision-arbiter", "Track A"] },
+    {
+      role: "coordinator:decision-arbiter",
+      anyPatterns: [
+        "to bot:decision-arbiter",
+        "Track A",
+        "2인 블라인드 설계 심사",
+        "TIER_1 2인 블라인드",
+        "TIER_2 2인 블라인드",
+      ],
+    },
     { role: "coordinator:gon-stock03-orchestrator", anyPatterns: ["to bot:gon-stock03-orchestrator"] },
     {
       role: "coordinator:gon-stock03-analyst",
@@ -363,8 +406,23 @@ const EMBEDDED_FALLBACK_ROLE_PROFILE = Object.freeze({
         "국내 정규장 마감 후 당일 시장 요약",
       ],
     },
+    {
+      role: "coordinator:gon-stock03-ops",
+      anyPatterns: [
+        "to bot:gon-stock03-ops",
+        "# gon-stock03-ops",
+        "평일 장전 점검을 읽기 전용으로 수행",
+        "주간 구조 드리프트 및 분석 산출물 최신성 점검",
+      ],
+    },
+    { role: "coordinator:model-advisor", anyPatterns: ["to bot:model-advisor", "# model-advisor"] },
   ],
-  interactiveRules: [],
+  interactiveRules: [
+    {
+      role: "interactive:owner",
+      regexPatterns: ["(?:^|<USER_REQUEST>(?:\\s|\\\\[nr])*)\\s*/(?:grill-me|plan|boost|teamwork)(?:\\s|\\\\[nr]|$)"],
+    },
+  ],
 });
 
 /**
