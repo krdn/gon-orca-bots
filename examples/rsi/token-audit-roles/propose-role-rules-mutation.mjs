@@ -97,6 +97,9 @@ const STAGE3_INTERACTIVE_RULES = Object.freeze([
 const STAGE4_SLUG_REGEX =
   "\\bkrdn/(?!alpha-|feat-|fix-|rsi-|chore-|hotfix-|pr-)([a-z0-9][a-z0-9_-]*)(?![.][.])(?:#\\d+)?(?=$|[\\s.,:;)\"'`\\]}])";
 
+const STAGE5_SLUG_REGEX =
+  "\\bkrdn/(?!alpha-|feat-|fix-|rsi-|chore-|hotfix-|pr-)([a-z0-9][a-z0-9_-]*)(?![a-zA-Z0-9_./-])(?:#\\d+)?";
+
 const STAGE4_INTERACTIVE_REGEX =
   "(?:^|<USER_REQUEST>(?:\\s|\\\\[nr])*)\\s*/(?:grill-me|plan|boost|teamwork)(?:\\s|\\\\[nr]|$)";
 
@@ -202,14 +205,16 @@ export function proposeNextMutation(worktreeDir) {
     };
   }
 
-  // Stage 4 (Gen 2): 실전 447세션 피드백 반영 — 브랜치명(krdn/alpha-*·feat-*·fix-*·..) 오매칭 차단 + JSON 이스케이프(\n) 슬래시 커맨드 지원
+  // Stage 4 (Gen 2): 실전 447세션 피드백 반영 — JSON 이스케이프(\n) 슬래시 커맨드 + 브랜치명 오매칭 차단
   const slugRule = current.workerRules.find((r) => typeof r.slugRegex === "string");
   const interactiveRule = (current.interactiveRules || []).find((r) => r.role === "interactive:owner");
+  const hasEscapedSlash =
+    interactiveRule &&
+    Array.isArray(interactiveRule.regexPatterns) &&
+    interactiveRule.regexPatterns.includes(STAGE4_INTERACTIVE_REGEX);
   const needsStage4 =
-    (slugRule && slugRule.slugRegex !== STAGE4_SLUG_REGEX) ||
-    (interactiveRule &&
-      (!Array.isArray(interactiveRule.regexPatterns) ||
-        !interactiveRule.regexPatterns.includes(STAGE4_INTERACTIVE_REGEX)));
+    !hasEscapedSlash ||
+    (slugRule && slugRule.slugRegex !== STAGE4_SLUG_REGEX && slugRule.slugRegex !== STAGE5_SLUG_REGEX);
   if (needsStage4) {
     const next = {
       ...current,
@@ -227,6 +232,28 @@ export function proposeNextMutation(worktreeDir) {
       kind: "patch",
       hypothesis:
         "Stage 4: 실전 전사 로그의 JSON 이스케이프(\\n) 슬래시 커맨드와 git 브랜치명(krdn/alpha-*·feat-*·fix-*·..) 오매칭을 정밀 차단한다",
+      edits: [
+        {
+          path: TARGET_PROFILE_PATH,
+          beforeSha256,
+          utf8: `${JSON.stringify(next, null, 2)}\n`,
+        },
+      ],
+    };
+  }
+
+  // Stage 5 (Gen 3): 한국어 조사(krdn/<repo>의/을/를)가 바로 붙는 슬러그 경계 허용 + git range(..) 차단 유지
+  if (slugRule && slugRule.slugRegex !== STAGE5_SLUG_REGEX) {
+    const next = {
+      ...current,
+      workerRules: current.workerRules.map((r) =>
+        typeof r.slugRegex === "string" ? { ...r, slugRegex: STAGE5_SLUG_REGEX } : r
+      ),
+    };
+    return {
+      kind: "patch",
+      hypothesis:
+        "Stage 5: 한국어 조사(krdn/<repo>의 등) 직결 경계를 허용하면서 브랜치명·git range(..) 오매칭 차단을 유지한다",
       edits: [
         {
           path: TARGET_PROFILE_PATH,
