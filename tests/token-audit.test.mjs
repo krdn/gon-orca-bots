@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
   DEFAULT_CLAUDE_PROJECTS_DIR,
   DEFAULT_ORCA_AGY_SESSIONS_DIR,
+  EMBEDDED_FALLBACK_ROLE_PROFILE,
   auditBotPromptSizes,
   auditDecisionLedgers,
   classifyAntigravityRole,
@@ -973,6 +974,50 @@ test("11. [RSI token-audit-roles] SSOT 프로파일 로드와 심볼릭 링크·
     const symRes = loadBundledTokenAuditRoleProfile({ candidateDirs: [symDir] });
     assert.equal(symRes.ok, false);
     assert.equal(symRes.source, "embedded_fallback");
+
+    // 디스크 SSOT 프로파일과 내장 폴백 100% 구조 동등성 검증
+    const diskProfile = JSON.parse(await readFile(loaded.filePath, "utf8"));
+    assert.deepEqual(diskProfile, EMBEDDED_FALLBACK_ROLE_PROFILE);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("12. [PR #35 R2 하드닝] cwdDirectPrefixes 비정상 원소 Fail-Closed 폴백과 interactiveRules 선형 ReDoS 방어를 검증한다", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "token-audit-r2-hardening-"));
+  try {
+    const base = structuredClone(EMBEDDED_FALLBACK_ROLE_PROFILE);
+    const invalidCases = [
+      { ...base, cwdDirectPrefixes: [null] },
+      { ...base, cwdDirectPrefixes: [{ segment: "", fallbackSlug: "x" }] },
+      { ...base, cwdDirectPrefixes: [{ segment: "/", fallbackSlug: "x" }] },
+      { ...base, cwdDirectPrefixes: [{ segment: "/dev/", fallbackSlug: "" }] },
+      { ...base, cwdDirectPrefixes: [{ segment: "/dev/", fallbackSlug: "dev", nestedGroups: [123] }] },
+    ];
+    for (let i = 0; i < invalidCases.length; i += 1) {
+      const dir = path.join(tmpDir, `bad-prefix-${i}`);
+      await mkdir(dir, { recursive: true });
+      await writeFile(path.join(dir, "token-audit-roles.json"), JSON.stringify(invalidCases[i]), "utf8");
+      const res = loadBundledTokenAuditRoleProfile({ candidateDirs: [dir] });
+      assert.equal(res.ok, false, `비정상 cwdDirectPrefixes 케이스 ${i}는 거부되어야 함`);
+      assert.equal(res.source, "embedded_fallback");
+      // 직접 override 전달 시에도 TypeError 없이 내장 폴백으로 안전 분류
+      assert.equal(
+        classifyAntigravityRole(
+          "Command Working Directory: /home/gon/orca/projects/gon-orca-bots\n점검",
+          invalidCases[i]
+        ),
+        "direct:gon-orca-bots-repo"
+      );
+    }
+
+    // 공백 50,000자 반복 입력에서도 인접 수량자 역추적 없이 선형 시간(<100ms) 내 반환
+    const hostileInput = `<USER_REQUEST>${" ".repeat(50000)}/not-a-slash-command`;
+    const started = performance.now();
+    const role = classifyAntigravityRole(hostileInput);
+    const elapsedMs = performance.now() - started;
+    assert.equal(role, "other:antigravity");
+    assert.ok(elapsedMs < 100, `선형 정규식 응답 시간 초과: ${elapsedMs.toFixed(2)}ms`);
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }

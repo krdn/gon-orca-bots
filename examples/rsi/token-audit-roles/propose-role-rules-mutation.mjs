@@ -101,7 +101,7 @@ const STAGE5_SLUG_REGEX =
   "\\bkrdn/(?!alpha-|feat-|fix-|rsi-|chore-|hotfix-|pr-)([a-z0-9][a-z0-9_-]*)(?![a-zA-Z0-9_./-])(?:#\\d+)?";
 
 const STAGE4_INTERACTIVE_REGEX =
-  "(?:^|<USER_REQUEST>(?:\\s|\\\\[nr])*)\\s*/(?:grill-me|plan|boost|teamwork)(?:\\s|\\\\[nr]|$)";
+  "(?:^\\s*|<USER_REQUEST>(?:\\s|\\\\[nr])*)/(?:grill-me|plan|boost|teamwork)(?:\\s|\\\\[nr]|$)";
 
 function mergeCoordinatorRules(existing, additions) {
   const out = existing.map((r) => ({

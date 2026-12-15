@@ -9,7 +9,7 @@
  *   정규화된 규칙 객체를 `stdout` 단일 JSON으로 출력한다.
  */
 
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -75,11 +75,21 @@ function validateRuleEntry(rule, label) {
  * @param {string} [split]
  */
 export function loadAndValidateRoleProfile(worktreeDir, split = "train") {
-  const targetPath = path.join(path.resolve(worktreeDir), TARGET_PROFILE_REL);
+  const resolvedRoot = path.resolve(worktreeDir);
+  const targetPath = path.join(resolvedRoot, TARGET_PROFILE_REL);
   if (!existsSync(targetPath)) {
     throw new Error(`프로파일 파일을 찾을 수 없습니다: ${targetPath}`);
   }
-  const parsed = JSON.parse(readFileSync(targetPath, "utf8"));
+  const lst = lstatSync(targetPath);
+  if (lst.isSymbolicLink() || !lst.isFile()) {
+    throw new Error(`심볼릭 링크 또는 비일반 프로파일 파일은 거부됩니다: ${targetPath}`);
+  }
+  const realRoot = realpathSync(resolvedRoot);
+  const realTarget = realpathSync(targetPath);
+  if (!realTarget.startsWith(`${realRoot}${path.sep}`)) {
+    throw new Error(`워크트리 경계를 벗어난 프로파일 경로는 거부됩니다: ${realTarget}`);
+  }
+  const parsed = JSON.parse(readFileSync(realTarget, "utf8"));
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error("profiles/token-audit-roles.json은 JSON 객체여야 합니다.");
   }
@@ -97,14 +107,25 @@ export function loadAndValidateRoleProfile(worktreeDir, split = "train") {
   }
   for (let i = 0; i < parsed.cwdDirectPrefixes.length; i += 1) {
     const item = parsed.cwdDirectPrefixes[i];
-    if (!item || typeof item.segment !== "string" || !item.segment.startsWith("/")) {
+    if (
+      !item ||
+      typeof item !== "object" ||
+      Array.isArray(item) ||
+      typeof item.segment !== "string" ||
+      !item.segment.startsWith("/") ||
+      item.segment.length <= 1
+    ) {
       throw new Error(`cwdDirectPrefixes[${i}].segment가 유효하지 않습니다.`);
     }
     if (typeof item.fallbackSlug !== "string" || !item.fallbackSlug.trim()) {
       throw new Error(`cwdDirectPrefixes[${i}].fallbackSlug가 유효하지 않습니다.`);
     }
-    if (item.nestedGroups !== undefined && !Array.isArray(item.nestedGroups)) {
-      throw new Error(`cwdDirectPrefixes[${i}].nestedGroups는 배열이어야 합니다.`);
+    if (
+      item.nestedGroups !== undefined &&
+      (!Array.isArray(item.nestedGroups) ||
+        item.nestedGroups.some((g) => typeof g !== "string" || !g.trim()))
+    ) {
+      throw new Error(`cwdDirectPrefixes[${i}].nestedGroups는 비공백 문자열 배열이어야 합니다.`);
     }
   }
   if (!Array.isArray(parsed.workerRules) || parsed.workerRules.length === 0) {

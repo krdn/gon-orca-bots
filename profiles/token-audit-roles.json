@@ -147,7 +147,7 @@
     {
       "role": "interactive:owner",
       "regexPatterns": [
-        "(?:^|<USER_REQUEST>(?:\\s|\\\\[nr])*)\\s*/(?:grill-me|plan|boost|teamwork)(?:\\s|\\\\[nr]|$)"
+        "(?:^\\s*|<USER_REQUEST>(?:\\s|\\\\[nr])*)/(?:grill-me|plan|boost|teamwork)(?:\\s|\\\\[nr]|$)"
       ]
     }
   ]

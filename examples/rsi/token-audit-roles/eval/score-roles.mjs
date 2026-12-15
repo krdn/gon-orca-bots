@@ -227,6 +227,28 @@ function compileProfile(profile) {
   if (!Array.isArray(profile.cwdDirectPrefixes) || profile.cwdDirectPrefixes.length === 0) {
     return null;
   }
+  const validatedPrefixes = [];
+  for (const item of profile.cwdDirectPrefixes) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+    if (typeof item.segment !== "string" || !item.segment.startsWith("/") || item.segment.length <= 1) {
+      return null;
+    }
+    if (typeof item.fallbackSlug !== "string" || !item.fallbackSlug.trim()) {
+      return null;
+    }
+    if (
+      item.nestedGroups !== undefined &&
+      (!Array.isArray(item.nestedGroups) ||
+        item.nestedGroups.some((g) => typeof g !== "string" || !g.trim()))
+    ) {
+      return null;
+    }
+    validatedPrefixes.push({
+      segment: item.segment,
+      fallbackSlug: item.fallbackSlug,
+      nestedGroups: Array.isArray(item.nestedGroups) ? [...item.nestedGroups] : undefined,
+    });
+  }
   const workerRules = compileAndGuardRules(profile.workerRules);
   const coordinatorRules = compileAndGuardRules(profile.coordinatorRules);
   const interactiveRules = compileAndGuardRules(profile.interactiveRules);
@@ -236,7 +258,7 @@ function compileProfile(profile) {
   }
   return {
     guardDispatchedWorkerBeforeCoordinator: profile.guardDispatchedWorkerBeforeCoordinator,
-    cwdDirectPrefixes: profile.cwdDirectPrefixes,
+    cwdDirectPrefixes: validatedPrefixes,
     workerRules,
     workerFallbackRole: profile.workerFallbackRole,
     coordinatorRules,

@@ -336,7 +336,7 @@ const ARBITER_PANELIST_ID_PATTERN =
   /\b(?:argon-4|carbon-4|opus-5[.-]5|sonnet-5[.-]5|neon-4|neon-xhigh)\b/i;
 
 /** 단독 스크립트 배포 및 프로파일 파일 누락 시 폴백용 내장 Antigravity 역할 분류 규칙 (profiles/token-audit-roles.json과 동기화) */
-const EMBEDDED_FALLBACK_ROLE_PROFILE = Object.freeze({
+export const EMBEDDED_FALLBACK_ROLE_PROFILE = Object.freeze({
   schemaVersion: "token-audit-roles/1",
   target: "antigravity",
   guardDispatchedWorkerBeforeCoordinator: true,
@@ -420,7 +420,7 @@ const EMBEDDED_FALLBACK_ROLE_PROFILE = Object.freeze({
   interactiveRules: [
     {
       role: "interactive:owner",
-      regexPatterns: ["(?:^|<USER_REQUEST>(?:\\s|\\\\[nr])*)\\s*/(?:grill-me|plan|boost|teamwork)(?:\\s|\\\\[nr]|$)"],
+      regexPatterns: ["(?:^\\s*|<USER_REQUEST>(?:\\s|\\\\[nr])*)/(?:grill-me|plan|boost|teamwork)(?:\\s|\\\\[nr]|$)"],
     },
   ],
 });
@@ -485,6 +485,30 @@ function compileTokenAuditRoleProfile(profile) {
   if (!Array.isArray(profile.cwdDirectPrefixes) || profile.cwdDirectPrefixes.length === 0) {
     return null;
   }
+  const validatedPrefixes = [];
+  for (const item of profile.cwdDirectPrefixes) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+    if (typeof item.segment !== "string" || !item.segment.startsWith("/") || item.segment.length <= 1) {
+      return null;
+    }
+    if (typeof item.fallbackSlug !== "string" || !item.fallbackSlug.trim()) {
+      return null;
+    }
+    if (
+      item.nestedGroups !== undefined &&
+      (!Array.isArray(item.nestedGroups) ||
+        item.nestedGroups.some((g) => typeof g !== "string" || !g.trim()))
+    ) {
+      return null;
+    }
+    validatedPrefixes.push(
+      Object.freeze({
+        segment: item.segment,
+        fallbackSlug: item.fallbackSlug,
+        nestedGroups: Array.isArray(item.nestedGroups) ? Object.freeze([...item.nestedGroups]) : undefined,
+      })
+    );
+  }
   const workerRules = compileRoleRuleList(profile.workerRules);
   const coordinatorRules = compileRoleRuleList(profile.coordinatorRules);
   const interactiveRules = compileRoleRuleList(profile.interactiveRules || []);
@@ -494,7 +518,7 @@ function compileTokenAuditRoleProfile(profile) {
   }
   return Object.freeze({
     guardDispatchedWorkerBeforeCoordinator: profile.guardDispatchedWorkerBeforeCoordinator,
-    cwdDirectPrefixes: profile.cwdDirectPrefixes,
+    cwdDirectPrefixes: Object.freeze(validatedPrefixes),
     workerRules,
     workerFallbackRole: profile.workerFallbackRole,
     coordinatorRules,
