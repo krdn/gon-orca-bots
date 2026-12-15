@@ -1,15 +1,18 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
   DEFAULT_CLAUDE_PROJECTS_DIR,
   DEFAULT_ORCA_AGY_SESSIONS_DIR,
+  EMBEDDED_FALLBACK_ROLE_PROFILE,
   auditBotPromptSizes,
   auditDecisionLedgers,
+  classifyAntigravityRole,
   computeClaudeEffectiveTokens,
   computeEffectiveTokens,
+  loadBundledTokenAuditRoleProfile,
   parseAntigravitySessionDir,
   parseClaudeSessionFile,
   parseCodexSessionFile,
@@ -867,6 +870,154 @@ test("9. Antigravity 모델 전환 턴에서 음수 센티널·null·문자열·
     assert.equal(report.hygiene.modelSwitchZeroCacheWarnings[0].modelSwitchCount, 1);
     assert.equal(report.hygiene.modelSwitchZeroCacheWarnings[0].modelSwitchZeroCacheCount, 1);
     assert.equal(report.hygiene.modelSwitchZeroCacheWarnings[0].modelSwitchUncachedTokens, 15000);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("10. [RSI token-audit-roles] dispatched worker의 Track A 코디네이터 오분류 차단, 브랜치명 함정 방어, 누락 봇 및 JSON 이스케이프 인터랙티브 분리를 검증한다", () => {
+  // 1) Track A·코디네이터 문자열이 섞인 dispatched worker는 절대 coordinator:*로 오분류되지 않는다.
+  assert.equal(
+    classifyAntigravityRole(
+      "You are a dispatched worker. Your task ID is: task_1. Track A 통과 후 krdn/gon-orca-bots의 스키마를 보강하라."
+    ),
+    "worker:gon-orca-bots-ag"
+  );
+  assert.equal(
+    classifyAntigravityRole(
+      "You are a dispatched worker. Your task ID is: task_2. krdn/gon-stock03#451 R2 증분 델타 재감사 요청. Track A 포함."
+    ),
+    "worker:dev-reviewer"
+  );
+  assert.equal(
+    classifyAntigravityRole(
+      "You are a dispatched worker. Your task ID is: task_3. 브랜치 krdn/alpha-forward-paper-slice1..HEAD 기준으로 krdn/gon-stock03 원장을 검증하라."
+    ),
+    "worker:gon-stock03-ag"
+  );
+  assert.equal(
+    classifyAntigravityRole("You are a dispatched worker. Your task ID is: task_4. 일반 로그 요약."),
+    "worker:antigravity"
+  );
+
+  // 2) 누락 현행 봇 코디네이터 시그니처 분류
+  assert.equal(
+    classifyAntigravityRole(
+      "/home/gon/llm-projects/gon-stock03 저장소의 평일 장전 점검을 읽기 전용으로 수행한다."
+    ),
+    "coordinator:gon-stock03-ops"
+  );
+  assert.equal(
+    classifyAntigravityRole("orca orchestration send --to bot:model-advisor --chat new"),
+    "coordinator:model-advisor"
+  );
+  assert.equal(
+    classifyAntigravityRole(
+      "Subject: [gon-stock03] #460 선행 TIER_1 2인 블라인드 설계 심사 요청"
+    ),
+    "coordinator:decision-arbiter"
+  );
+  assert.equal(
+    classifyAntigravityRole(
+      "Subject: [gon-stock03] PR #391 원문 독립 교차 재감사 요청"
+    ),
+    "coordinator:dev-reviewer"
+  );
+  assert.equal(
+    classifyAntigravityRole(
+      "Subject: [gon-stock03] 프론트엔드 18개 라우트 정적 실측 요청"
+    ),
+    "coordinator:dev-ui"
+  );
+
+  // 3) 직접 리포(/orca/projects, 중첩 /dev/apps) 및 JSON 이스케이프 소유자 인터랙티브 분리
+  assert.equal(
+    classifyAntigravityRole("Command Working Directory: /home/gon/orca/projects/gon-orca-bots\n상태 확인"),
+    "direct:gon-orca-bots-repo"
+  );
+  assert.equal(
+    classifyAntigravityRole("Command Working Directory: /home/gon/dev/apps/ai-signalcraft\n의존성 점검"),
+    "direct:ai-signalcraft-repo"
+  );
+  assert.equal(
+    classifyAntigravityRole(
+      '{"type":"USER_INPUT","content":"<USER_REQUEST>\\n/grill-me 아키텍처 시각화 방향을 논의하자."}'
+    ),
+    "interactive:owner"
+  );
+  assert.equal(
+    classifyAntigravityRole("<USER_REQUEST> 오늘 점심 메뉴 추천해 줘."),
+    "other:antigravity"
+  );
+});
+
+test("11. [RSI token-audit-roles] SSOT 프로파일 로드와 심볼릭 링크·손상 JSON 시 내장 폴백 안전성을 검증한다", async () => {
+  const loaded = loadBundledTokenAuditRoleProfile();
+  assert.equal(loaded.ok, true);
+  assert.equal(loaded.source, "file");
+  assert.ok(loaded.filePath?.endsWith(path.join("profiles", "token-audit-roles.json")));
+
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "token-audit-role-profile-"));
+  try {
+    // 손상 JSON 폴백
+    const badDir = path.join(tmpDir, "bad");
+    await mkdir(badDir, { recursive: true });
+    await writeFile(path.join(badDir, "token-audit-roles.json"), "{broken json", "utf8");
+    const badRes = loadBundledTokenAuditRoleProfile({ candidateDirs: [badDir] });
+    assert.equal(badRes.ok, false);
+    assert.equal(badRes.source, "embedded_fallback");
+
+    // 심볼릭 링크 거부 및 폴백
+    const symDir = path.join(tmpDir, "sym");
+    await mkdir(symDir, { recursive: true });
+    await symlink(loaded.filePath, path.join(symDir, "token-audit-roles.json"));
+    const symRes = loadBundledTokenAuditRoleProfile({ candidateDirs: [symDir] });
+    assert.equal(symRes.ok, false);
+    assert.equal(symRes.source, "embedded_fallback");
+
+    // 디스크 SSOT 프로파일과 내장 폴백 100% 구조 동등성 검증
+    const diskProfile = JSON.parse(await readFile(loaded.filePath, "utf8"));
+    assert.deepEqual(diskProfile, EMBEDDED_FALLBACK_ROLE_PROFILE);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("12. [PR #35 R2 하드닝] cwdDirectPrefixes 비정상 원소 Fail-Closed 폴백과 interactiveRules 선형 ReDoS 방어를 검증한다", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "token-audit-r2-hardening-"));
+  try {
+    const base = structuredClone(EMBEDDED_FALLBACK_ROLE_PROFILE);
+    const invalidCases = [
+      { ...base, cwdDirectPrefixes: [null] },
+      { ...base, cwdDirectPrefixes: [{ segment: "", fallbackSlug: "x" }] },
+      { ...base, cwdDirectPrefixes: [{ segment: "/", fallbackSlug: "x" }] },
+      { ...base, cwdDirectPrefixes: [{ segment: "/dev/", fallbackSlug: "" }] },
+      { ...base, cwdDirectPrefixes: [{ segment: "/dev/", fallbackSlug: "dev", nestedGroups: [123] }] },
+    ];
+    for (let i = 0; i < invalidCases.length; i += 1) {
+      const dir = path.join(tmpDir, `bad-prefix-${i}`);
+      await mkdir(dir, { recursive: true });
+      await writeFile(path.join(dir, "token-audit-roles.json"), JSON.stringify(invalidCases[i]), "utf8");
+      const res = loadBundledTokenAuditRoleProfile({ candidateDirs: [dir] });
+      assert.equal(res.ok, false, `비정상 cwdDirectPrefixes 케이스 ${i}는 거부되어야 함`);
+      assert.equal(res.source, "embedded_fallback");
+      // 직접 override 전달 시에도 TypeError 없이 내장 폴백으로 안전 분류
+      assert.equal(
+        classifyAntigravityRole(
+          "Command Working Directory: /home/gon/orca/projects/gon-orca-bots\n점검",
+          invalidCases[i]
+        ),
+        "direct:gon-orca-bots-repo"
+      );
+    }
+
+    // 공백 50,000자 반복 입력에서도 인접 수량자 역추적 없이 선형 시간(<100ms) 내 반환
+    const hostileInput = `<USER_REQUEST>${" ".repeat(50000)}/not-a-slash-command`;
+    const started = performance.now();
+    const role = classifyAntigravityRole(hostileInput);
+    const elapsedMs = performance.now() - started;
+    assert.equal(role, "other:antigravity");
+    assert.ok(elapsedMs < 100, `선형 정규식 응답 시간 초과: ${elapsedMs.toFixed(2)}ms`);
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }

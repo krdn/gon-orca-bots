@@ -64,7 +64,8 @@
       "group": "hygiene",
       "layer": "data",
       "paths": [
-        "src/token-audit.mjs"
+        "src/token-audit.mjs",
+        "profiles/token-audit-roles.json"
       ],
       "status": "active",
       "riskClass": "low",
@@ -88,6 +89,11 @@
             "note": "0-토큰 비용 집계 및 메모리·원장 위생 감사기"
           },
           {
+            "type": "file",
+            "ref": "profiles/token-audit-roles.json",
+            "note": "Antigravity 역할 분류 SSOT 프로파일(bwrap RSI 등반)"
+          },
+          {
             "type": "pr",
             "ref": "#26",
             "note": "Claude·Orca 세션 감사 확장 및 구독 오류 탐지"
@@ -95,8 +101,8 @@
         ]
       },
       "basis": {
-        "rev": "7ac118b",
-        "checkedAt": "2026-12-14"
+        "rev": "a34eb2e",
+        "checkedAt": "2026-12-15"
       },
       "verification": "observed",
       "edges": []
