@@ -36,7 +36,7 @@
     },
     {
       "roleTemplate": "worker:{slug}-ag",
-      "slugRegex": "\\bkrdn/([a-z0-9][a-z0-9_.-]*)(?:#\\d+)?\\b",
+      "slugRegex": "\\bkrdn/(?!alpha-|feat-|fix-|rsi-|chore-|hotfix-|pr-)([a-z0-9][a-z0-9_-]*)(?![.][.])(?:#\\d+)?(?=$|[\\s.,:;)\"'`\\]}])",
       "slugFlags": "i"
     },
     {
@@ -147,7 +147,7 @@
     {
       "role": "interactive:owner",
       "regexPatterns": [
-        "(?:^|<USER_REQUEST>\\s*)\\s*/(?:grill-me|plan|boost|teamwork)(?:\\s|$)"
+        "(?:^|<USER_REQUEST>(?:\\s|\\\\[nr])*)\\s*/(?:grill-me|plan|boost|teamwork)(?:\\s|\\\\[nr]|$)"
       ]
     }
   ]
