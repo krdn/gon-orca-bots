@@ -9,6 +9,7 @@ import {
   buildPanelModelCliArgs,
   decideGate,
   PANEL_PROFILES,
+  QUESTIONS,
   runDecisionGate,
 } from "../src/decision-gate.mjs";
 
@@ -814,4 +815,23 @@ test("20. [구독·다이어트 계약 정렬] PANEL_PROFILES는 3P Opus·Codex 
     ["--model", "gemini-4-hydrogen-xhigh"]
   );
   assert.notEqual(PANEL_PROFILES.panelistA.standardModel, "gemini-4-hydrogen-xhigh");
+});
+
+test("21. [Jev 질문 정합성·보정 계약] QUESTIONS는 금지된 구버전 모델(Opus/Astra) 문구를 배제하고 현행 패널(Sonnet 5.5) 및 6종 원자적 경계 기준을 보존한다", () => {
+  const keys = Object.keys(QUESTIONS);
+  assert.deepEqual(keys, [
+    "touches_hard_gate",
+    "is_easily_reversible",
+    "missing_blocking_fact",
+    "is_policy_preference",
+    "needs_multi_model_panel",
+    "decision_category",
+  ]);
+  const serialized = JSON.stringify(QUESTIONS);
+  assert.equal(/opus|gpt-6\.3-astra/i.test(serialized), false, "QUESTIONS에 금지 모델 문구가 남아 있으면 안 됨");
+  assert.match(QUESTIONS.needs_multi_model_panel.instructions, /Gemini 4 Neon\/Carbon/);
+  assert.match(QUESTIONS.needs_multi_model_panel.instructions, /Claude Sonnet 5\.5 3P/);
+  assert.match(QUESTIONS.touches_hard_gate.criteria.true, /대기·보류여도 실행 선택지가 있으면 true/);
+  assert.match(QUESTIONS.missing_blocking_fact.criteria.false, /요약 문서는 사실 누락이 아님/);
+  assert.match(QUESTIONS.is_policy_preference.criteria.false, /오타 수정/);
 });
