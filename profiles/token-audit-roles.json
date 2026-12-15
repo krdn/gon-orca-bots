@@ -36,7 +36,7 @@
     },
     {
       "roleTemplate": "worker:{slug}-ag",
-      "slugRegex": "\\bkrdn/(?!alpha-|feat-|fix-|rsi-|chore-|hotfix-|pr-)([a-z0-9][a-z0-9_-]*)(?![.][.])(?:#\\d+)?(?=$|[\\s.,:;)\"'`\\]}])",
+      "slugRegex": "\\bkrdn/(?!alpha-|feat-|fix-|rsi-|chore-|hotfix-|pr-)([a-z0-9][a-z0-9_-]*)(?![a-zA-Z0-9_./-])(?:#\\d+)?",
       "slugFlags": "i"
     },
     {
