@@ -4,12 +4,21 @@
   "guardDispatchedWorkerBeforeCoordinator": true,
   "cwdDirectPrefixes": [
     {
+      "segment": "/orca/projects/",
+      "fallbackSlug": "gon-orca-bots"
+    },
+    {
       "segment": "/llm-projects/",
       "fallbackSlug": "gon-stock03"
     },
     {
       "segment": "/dev/",
-      "fallbackSlug": "dev"
+      "fallbackSlug": "dev",
+      "nestedGroups": [
+        "apps",
+        "docs",
+        "agents"
+      ]
     }
   ],
   "workerRules": [
@@ -134,5 +143,12 @@
       ]
     }
   ],
-  "interactiveRules": []
+  "interactiveRules": [
+    {
+      "role": "interactive:owner",
+      "regexPatterns": [
+        "(?:^|<USER_REQUEST>\\s*)\\s*/(?:grill-me|plan|boost|teamwork)(?:\\s|$)"
+      ]
+    }
+  ]
 }
