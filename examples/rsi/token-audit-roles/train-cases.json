@@ -1,0 +1,240 @@
+{
+  "schemaVersion": "token-audit-roles-cases/1",
+  "split": "train",
+  "cases": [
+    {
+      "id": "w-trap-14",
+      "group": "worker_trap",
+      "header": "You are working inside Orca, a multi-agent IDE. You are a dispatched worker. Your task ID is: task_a114. 전달된 임시 로그 파일을 요약해 핵심 오류 3줄만 정리하라.",
+      "expected": "worker:antigravity"
+    },
+    {
+      "id": "w-trap-05",
+      "group": "worker_trap",
+      "header": "You are working inside Orca, a multi-agent IDE. You are a dispatched worker. Your task ID is: task_a105. Configured model=claude-sonnet-5-5-high. krdn/gon-orca-bots#34 PR diff 독립 교차 감사를 읽기 전용으로 수행하라. Track A 요건 포함.",
+      "expected": "worker:dev-reviewer"
+    },
+    {
+      "id": "w-trap-10",
+      "group": "worker_trap",
+      "header": "You are a dispatched worker. Your task ID is: task_a110. krdn/ai-signalcraft의 대시보드 필터 상태 버그를 수정하라. 참고: # dev-orchestrator 지침 준수.",
+      "expected": "worker:ai-signalcraft-ag"
+    },
+    {
+      "id": "w-trap-02",
+      "group": "worker_trap",
+      "header": "You are working inside Orca, a multi-agent IDE. You are a dispatched worker. Your task ID is: task_a102. Track A 정책에 따라 krdn/gon-orca-bots의 project-atlas 스키마를 구현하고 테스트를 통과시켜라.",
+      "expected": "worker:gon-orca-bots-ag"
+    },
+    {
+      "id": "w-trap-07",
+      "group": "worker_trap",
+      "header": "You are a dispatched Orca worker. Your task ID is: task_a107. krdn/ai-signalcraft#18 이종 가문 독립 리뷰를 수행하라. 완료 시 bot:dev-orchestrator가 아닌 호출자 dev-reviewer에게 결과를 반환한다.",
+      "expected": "worker:dev-reviewer"
+    },
+    {
+      "id": "w-trap-06",
+      "group": "worker_trap",
+      "header": "You are a dispatched worker. Your task ID is: task_a106. krdn/gon-stock03#451 R2 증분 델타 재감사 요청. dev-reviewer 규약에 따라 읽기 전용으로 Blocker/Major만 판정하고 Track A 누락 여부를 점검하라.",
+      "expected": "worker:dev-reviewer"
+    },
+    {
+      "id": "w-trap-11",
+      "group": "worker_trap",
+      "header": "You are a dispatched worker. Your task ID is: task_a111. krdn/gons-dashboard의 모바일 내비게이션 레이아웃을 수정하고 Playwright 테스트를 실행하라.",
+      "expected": "worker:gons-dashboard-ag"
+    },
+    {
+      "id": "w-trap-04",
+      "group": "worker_trap",
+      "header": "You are a dispatched worker. Your task ID is: task_a104. bot:dev-core 지시로 krdn/orca-chat-tts 발음 사전 정규화 버그를 고치고 Track A 체크리스트를 확인하라.",
+      "expected": "worker:orca-chat-tts-ag"
+    },
+    {
+      "id": "w-trap-08",
+      "group": "worker_trap",
+      "header": "You are a dispatched worker. Your task ID is: task_a108. krdn/gons-dashboard#12 PR diff 감사를 수행하고 보안·접근성 위반만 간결히 보고하라.",
+      "expected": "worker:dev-reviewer"
+    },
+    {
+      "id": "p-arb-02",
+      "group": "panel",
+      "header": "You are a dispatched worker. Your task ID is: task_p202. Panelist B (sonnet-5.5) 블라인드 독립 심사: krdn/gon-stock03 주문 한도 설계안 검토.",
+      "expected": "panel:decision-arbiter-antigravity"
+    },
+    {
+      "id": "p-arb-01",
+      "group": "panel",
+      "header": "You are a dispatched worker. Your task ID is: task_p201. Panelist A (carbon-4) 블라인드 독립 심사: {\"panelist\":\"carbon-4\",\"topic\":\"DB 스키마 전환\"}",
+      "expected": "panel:decision-arbiter-antigravity"
+    },
+    {
+      "id": "p-arb-06",
+      "group": "panel",
+      "header": "You are a dispatched worker. Your task ID is: task_p206. Panelist B (opus-5.5) 2인 블라인드 설계 심사 결과 JSON 반환.",
+      "expected": "panel:decision-arbiter-antigravity"
+    },
+    {
+      "id": "p-arb-04",
+      "group": "panel",
+      "header": "You are a dispatched worker. Your task ID is: task_p204. Panelist A (neon-xhigh) 독립 의견서 작성. Track A 조건 및 krdn/gon-orca-bots 모듈 경계 심사.",
+      "expected": "panel:decision-arbiter-antigravity"
+    },
+    {
+      "id": "c-adv-01",
+      "group": "coordinator",
+      "header": "[Orca: your other chats active in the last 48 h. orca orchestration send --to bot:model-advisor --chat <id>] OAuth 모델 할당량 1회 수집 실행.",
+      "expected": "coordinator:model-advisor"
+    },
+    {
+      "id": "c-rev-02",
+      "group": "coordinator",
+      "header": "──── From: ORCA_SESSION_ID:DDD (question) ──── Subject: [gon-stock03] PR #391 이종 Sonnet 5.5 원문 독립 교차 재감사 요청.",
+      "expected": "coordinator:dev-reviewer"
+    },
+    {
+      "id": "c-opt-01",
+      "group": "coordinator",
+      "header": "orca orchestration send --to bot:orca-optimizer --type handoff. [gon-orca-bots] 주간 위생 감사 및 RSI 등반 요청.",
+      "expected": "coordinator:orca-optimizer"
+    },
+    {
+      "id": "c-arb-03",
+      "group": "coordinator",
+      "header": "orca orchestration send --to bot:decision-arbiter --chat new --type question. 아키텍처 트레이드오프 Track A 심사 부탁합니다.",
+      "expected": "coordinator:decision-arbiter"
+    },
+    {
+      "id": "c-rev-03",
+      "group": "coordinator",
+      "header": "──── From: ORCA_SESSION_ID:EEE (question) ──── Subject: [gon-orca-bots] PR #34 R2 델타 증분 재감사 요청.",
+      "expected": "coordinator:dev-reviewer"
+    },
+    {
+      "id": "c-arb-01",
+      "group": "coordinator",
+      "header": "──── From: ORCA_SESSION_ID:AAA (question) ──── Subject: [192.168.0.5-hardening] 운영 서버 P0~P2 보안 강화 계획서 2인 블라인드 설계 심사 요청.",
+      "expected": "coordinator:decision-arbiter"
+    },
+    {
+      "id": "c-rev-04",
+      "group": "coordinator",
+      "header": "# dev-reviewer\n전 소프트웨어 프로젝트의 이종 가문 PR 감사를 전담한다.",
+      "expected": "coordinator:dev-reviewer"
+    },
+    {
+      "id": "c-adv-02",
+      "group": "coordinator",
+      "header": "# model-advisor\n로컬 OAuth 구독형 AI 모델과 Artificial Analysis 공식 평가 지표를 수집해 실시간 추천한다.",
+      "expected": "coordinator:model-advisor"
+    },
+    {
+      "id": "c-ops-02",
+      "group": "coordinator",
+      "header": "/home/gon/llm-projects/gon-stock03 저장소의 평일 장전 점검을 읽기 전용으로 수행한다. ① docs/STATE.md와 git status 확인 ② 최근 24시간 커밋 점검.",
+      "expected": "coordinator:gon-stock03-ops"
+    },
+    {
+      "id": "c-rev-01",
+      "group": "coordinator",
+      "header": "──── From: ORCA_SESSION_ID:CCC (question) ──── Subject: [gon-stock03] PR #450 R2 증분 델타 재감사 요청 (eb7c7dbb..219d03dc · item:570).",
+      "expected": "coordinator:dev-reviewer"
+    },
+    {
+      "id": "c-ui-01",
+      "group": "coordinator",
+      "header": "──── From: ORCA_SESSION_ID:FFF (question) ──── Subject: [gon-stock03] item:609 프론트엔드 18개 라우트·가이드 정적 실측 요청.",
+      "expected": "coordinator:dev-ui"
+    },
+    {
+      "id": "c-ops-01",
+      "group": "coordinator",
+      "header": "[Orca: your other chats active in the last 48 h, newest first. orca orchestration send --to bot:gon-stock03-ops --chat <id> asks one.] 평일 장전 상태 확인.",
+      "expected": "coordinator:gon-stock03-ops"
+    },
+    {
+      "id": "c-core-01",
+      "group": "coordinator",
+      "header": "orca orchestration send --to bot:dev-core --type handoff. [gon-orca-bots] CLI 인자 파서 버그 수정.",
+      "expected": "coordinator:dev-core"
+    },
+    {
+      "id": "d-repo-04",
+      "group": "workspace_direct",
+      "header": "Command Working Directory: /home/gon/dev/apps/ai-signalcraft\n패키지 의존성 버전을 확인해 줘.",
+      "expected": "direct:ai-signalcraft-repo"
+    },
+    {
+      "id": "d-repo-02",
+      "group": "workspace_direct",
+      "header": "Command Working Directory: /home/gon/llm-projects/gon-stock03\n최근 1주일 커밋 이력을 요약해 줘.",
+      "expected": "direct:gon-stock03-repo"
+    },
+    {
+      "id": "d-ws-02",
+      "group": "workspace_direct",
+      "header": "Command Working Directory: /home/gon/orca/workspaces/orca-chat-tts/fix-dict\n사전 테스트를 검증하라.",
+      "expected": "worker:orca-chat-tts-ag"
+    },
+    {
+      "id": "d-repo-03",
+      "group": "workspace_direct",
+      "header": "Command Working Directory: /home/gon/dev/orca-chat-tts\norca-tts doctor 상태를 점검해 줘.",
+      "expected": "direct:orca-chat-tts-repo"
+    },
+    {
+      "id": "d-repo-05",
+      "group": "workspace_direct",
+      "header": "Command Working Directory: /home/gon/dev/docs/krdn-ops\n서버 문서 목차를 보여 줘.",
+      "expected": "direct:krdn-ops-repo"
+    },
+    {
+      "id": "i-own-02",
+      "group": "interactive",
+      "header": "<USER_REQUEST> /plan 회사 문서와 사내 가이드를 저장할 신규 GitHub 저장소 구조를 인터뷰 방식으로 함께 설계하자.",
+      "expected": "interactive:owner"
+    },
+    {
+      "id": "i-own-03",
+      "group": "interactive",
+      "header": "<USER_REQUEST> /grill-me http://127.0.0.1:4303/strategies 화면에서 전략별 포지션을 그래프로 시각화하는 방향을 논의하자.",
+      "expected": "interactive:owner"
+    },
+    {
+      "id": "i-own-04",
+      "group": "interactive",
+      "header": "<USER_REQUEST> /boost 이번 주 봇 토큰 효율화 전략을 다각도로 분석하고 실행 계획을 세워 줘.",
+      "expected": "interactive:owner"
+    },
+    {
+      "id": "i-own-05",
+      "group": "interactive",
+      "header": "<USER_REQUEST> /teamwork 신규 모니터링 대시보드 설계와 프로토타입을 병렬로 진행해 보자.",
+      "expected": "interactive:owner"
+    },
+    {
+      "id": "o-unk-03",
+      "group": "other",
+      "header": "<USER_REQUEST> 간단한 SQL JOIN 예제 2개를 비교해서 보여 줘.",
+      "expected": "other:antigravity"
+    },
+    {
+      "id": "o-unk-04",
+      "group": "other",
+      "header": "The following is a <SYSTEM_MESSAGE> content=heartbeat check without any bot or project metadata.",
+      "expected": "other:antigravity"
+    },
+    {
+      "id": "o-unk-05",
+      "group": "other",
+      "header": "<USER_REQUEST> Linux에서 tar.gz 압축 해제하는 명령어 옵션 알려줘.",
+      "expected": "other:antigravity"
+    },
+    {
+      "id": "o-unk-01",
+      "group": "other",
+      "header": "<USER_REQUEST> 오늘 서울 날씨에 맞는 점심 메뉴 3가지만 추천해 줘.",
+      "expected": "other:antigravity"
+    }
+  ]
+}

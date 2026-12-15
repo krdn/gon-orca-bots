@@ -18,6 +18,7 @@
 import {
   closeSync,
   existsSync,
+  lstatSync,
   openSync,
   readdirSync,
   readFileSync,
@@ -28,7 +29,9 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const HOME_DIR = os.homedir();
 export const DEFAULT_CODEX_DIR = path.join(HOME_DIR, ".codex/sessions");
@@ -332,11 +335,189 @@ export function parseCodexSessionFile(filePath) {
 const ARBITER_PANELIST_ID_PATTERN =
   /\b(?:argon-4|carbon-4|opus-5[.-]5|sonnet-5[.-]5|neon-4|neon-xhigh)\b/i;
 
+/** 단독 스크립트 배포 및 프로파일 파일 누락 시 폴백용 내장 Antigravity 역할 분류 기준선 */
+const EMBEDDED_FALLBACK_ROLE_PROFILE = Object.freeze({
+  schemaVersion: "token-audit-roles/1",
+  target: "antigravity",
+  guardDispatchedWorkerBeforeCoordinator: false,
+  cwdDirectPrefixes: [
+    { segment: "/llm-projects/", fallbackSlug: "gon-stock03" },
+    { segment: "/dev/", fallbackSlug: "dev" },
+  ],
+  workerRules: [{ role: "worker:gon-stock03-ag", anyPatterns: ["gon-stock03"] }],
+  workerFallbackRole: "other:antigravity",
+  coordinatorRules: [
+    { role: "coordinator:dev-orchestrator", anyPatterns: ["to bot:dev-orchestrator", "# dev-orchestrator"] },
+    { role: "coordinator:dev-core", anyPatterns: ["to bot:dev-core", "# dev-core"] },
+    { role: "coordinator:dev-ui", anyPatterns: ["to bot:dev-ui", "# dev-ui"] },
+    { role: "coordinator:dev-reviewer", anyPatterns: ["to bot:dev-reviewer", "# dev-reviewer"] },
+    { role: "coordinator:orca-optimizer", anyPatterns: ["to bot:orca-optimizer", "# orca-optimizer"] },
+    { role: "coordinator:gon-stock03-reviewer", anyPatterns: ["krdn/gon-stock03에 새 PR이 열렸다", "gon-stock03-reviewer"] },
+    { role: "coordinator:bot-2", anyPatterns: ['to "bot:생성봇"', "bot:생성봇"] },
+    { role: "coordinator:decision-arbiter", anyPatterns: ["to bot:decision-arbiter", "Track A"] },
+    { role: "coordinator:gon-stock03-orchestrator", anyPatterns: ["to bot:gon-stock03-orchestrator"] },
+    {
+      role: "coordinator:gon-stock03-analyst",
+      anyPatterns: [
+        "국내 정규장 개장 전 시장·공시 브리핑",
+        "국내 정규장 마감 후 당일 시장 요약",
+      ],
+    },
+  ],
+  interactiveRules: [],
+});
+
+/**
+ * 역할 분류 규칙 목록을 컴파일한다.
+ * @param {unknown[]} rules
+ */
+function compileRoleRuleList(rules) {
+  if (!Array.isArray(rules)) return null;
+  const compiled = [];
+  for (const rule of rules) {
+    if (!rule || typeof rule !== "object" || Array.isArray(rule)) return null;
+    const anyPatterns = Array.isArray(rule.anyPatterns)
+      ? rule.anyPatterns.filter((p) => typeof p === "string" && p.length > 0)
+      : [];
+    const excludePatterns = Array.isArray(rule.excludePatterns)
+      ? rule.excludePatterns.filter((p) => typeof p === "string" && p.length > 0)
+      : [];
+    const compiledRegexes = [];
+    if (Array.isArray(rule.regexPatterns)) {
+      for (const pat of rule.regexPatterns) {
+        if (typeof pat !== "string" || !pat.length) return null;
+        try {
+          compiledRegexes.push(new RegExp(pat));
+        } catch {
+          return null;
+        }
+      }
+    }
+    let slugRe = null;
+    if (typeof rule.slugRegex === "string" && rule.slugRegex.length > 0) {
+      try {
+        slugRe = new RegExp(rule.slugRegex, typeof rule.slugFlags === "string" ? rule.slugFlags : "");
+      } catch {
+        return null;
+      }
+    }
+    if (typeof rule.role !== "string" && !(typeof rule.roleTemplate === "string" && slugRe)) {
+      return null;
+    }
+    compiled.push({
+      role: typeof rule.role === "string" ? rule.role : null,
+      roleTemplate: typeof rule.roleTemplate === "string" ? rule.roleTemplate : null,
+      slugRe,
+      anyPatterns,
+      excludePatterns,
+      compiledRegexes,
+    });
+  }
+  return compiled;
+}
+
+/**
+ * 선언적 `token-audit-roles/1` 프로파일 객체를 컴파일한다.
+ * @param {Record<string, any>} profile
+ */
+function compileTokenAuditRoleProfile(profile) {
+  if (!profile || typeof profile !== "object" || Array.isArray(profile)) return null;
+  if (profile.schemaVersion !== "token-audit-roles/1") return null;
+  if (typeof profile.guardDispatchedWorkerBeforeCoordinator !== "boolean") return null;
+  if (!Array.isArray(profile.cwdDirectPrefixes) || profile.cwdDirectPrefixes.length === 0) {
+    return null;
+  }
+  const workerRules = compileRoleRuleList(profile.workerRules);
+  const coordinatorRules = compileRoleRuleList(profile.coordinatorRules);
+  const interactiveRules = compileRoleRuleList(profile.interactiveRules || []);
+  if (!workerRules || !coordinatorRules || !interactiveRules) return null;
+  if (typeof profile.workerFallbackRole !== "string" || !profile.workerFallbackRole.trim()) {
+    return null;
+  }
+  return Object.freeze({
+    guardDispatchedWorkerBeforeCoordinator: profile.guardDispatchedWorkerBeforeCoordinator,
+    cwdDirectPrefixes: profile.cwdDirectPrefixes,
+    workerRules,
+    workerFallbackRole: profile.workerFallbackRole,
+    coordinatorRules,
+    interactiveRules,
+  });
+}
+
+/**
+ * 동봉된 `profiles/token-audit-roles.json`을 SSOT로 로드하고, 실패 시 내장 기준선으로 안전 폴백한다.
+ * 심볼릭 링크·경로 탈출 시도는 무시하고 폴백한다.
+ * @param {{ candidateDirs?: string[] }} [options]
+ */
+export function loadBundledTokenAuditRoleProfile(options = {}) {
+  const dirs =
+    Array.isArray(options.candidateDirs) && options.candidateDirs.length > 0
+      ? options.candidateDirs.map((d) => path.resolve(d))
+      : [path.resolve(__dirname, "..", "profiles"), path.resolve(__dirname, "profiles")];
+
+  for (const dir of dirs) {
+    const candidate = path.join(dir, "token-audit-roles.json");
+    try {
+      if (!existsSync(candidate)) continue;
+      const lst = lstatSync(candidate);
+      if (lst.isSymbolicLink() || !lst.isFile()) continue;
+      const realDir = realpathSync(dir);
+      const realFile = realpathSync(candidate);
+      if (!realFile.startsWith(`${realDir}${path.sep}`)) continue;
+      const parsed = JSON.parse(readFileSync(realFile, "utf8"));
+      const compiled = compileTokenAuditRoleProfile(parsed);
+      if (compiled) {
+        return Object.freeze({ ok: true, source: "file", filePath: realFile, compiled });
+      }
+    } catch {
+      // 손상된 프로파일은 다음 후보 또는 내장 폴백으로 넘긴다.
+    }
+  }
+  return Object.freeze({
+    ok: false,
+    source: "embedded_fallback",
+    filePath: null,
+    compiled: compileTokenAuditRoleProfile(EMBEDDED_FALLBACK_ROLE_PROFILE),
+  });
+}
+
+const BUNDLED_ROLE_PROFILE_STATE = loadBundledTokenAuditRoleProfile();
+
+/**
+ * 컴파일된 규칙 리스트에서 첫 번째로 일치하는 역할을 반환한다.
+ * @param {string} text
+ * @param {ReturnType<typeof compileRoleRuleList>} compiledRules
+ */
+function matchCompiledRoleRules(text, compiledRules) {
+  for (const rule of compiledRules) {
+    if (rule.excludePatterns.some((ex) => text.includes(ex))) continue;
+    if (rule.slugRe && rule.roleTemplate) {
+      const m = text.match(rule.slugRe);
+      if (m && m[1]) {
+        const slug = m[1].trim().toLowerCase().replace(/[^a-z0-9_.-]/g, "");
+        if (slug) return rule.roleTemplate.replace("{slug}", slug);
+      }
+      continue;
+    }
+    if (
+      rule.anyPatterns.some((p) => text.includes(p)) ||
+      rule.compiledRegexes.some((re) => re.test(text))
+    ) {
+      return rule.role;
+    }
+  }
+  return null;
+}
+
 /**
  * Antigravity 헤더 텍스트로부터 정확한 역할을 분류한다(문자열 오탐 방지).
  * @param {string} headerText
+ * @param {Record<string, any>} [roleProfileOverride]
  */
-export function classifyAntigravityRole(headerText) {
+export function classifyAntigravityRole(headerText, roleProfileOverride) {
+  const compiled =
+    (roleProfileOverride ? compileTokenAuditRoleProfile(roleProfileOverride) : null) ||
+    BUNDLED_ROLE_PROFILE_STATE.compiled;
   const h = String(headerText || "");
   const cwdMatch = h.match(/Command Working Directory:\s*([^\n<"'\\]+)/);
   const cwd = cwdMatch ? cwdMatch[1].trim() : "";
@@ -370,52 +551,43 @@ export function classifyAntigravityRole(headerText) {
     if (isDispatchedWorker) return `worker-in-bot:${botDir}`;
     return `coordinator:${botDir}`;
   }
-  if (cwd.includes("/llm-projects/")) {
-    const projSlug = cwd.split("/llm-projects/")[1]?.split("/")[0] || "gon-stock03";
-    return `direct:${projSlug}-repo`;
+  for (const prefix of compiled.cwdDirectPrefixes) {
+    if (cwd.includes(prefix.segment)) {
+      const rest = cwd.split(prefix.segment)[1] || "";
+      const segs = rest.split("/").filter(Boolean);
+      let projSlug = segs[0] || prefix.fallbackSlug;
+      if (
+        Array.isArray(prefix.nestedGroups) &&
+        prefix.nestedGroups.includes(projSlug) &&
+        segs[1]
+      ) {
+        projSlug = segs[1];
+      }
+      return `direct:${projSlug}-repo`;
+    }
   }
-  if (cwd.includes("/dev/")) {
-    const projSlug = cwd.split("/dev/")[1]?.split("/")[0] || "dev";
-    return `direct:${projSlug}-repo`;
+  // dispatched worker 격리 가드가 활성화된 경우 코디네이터 문자열 오매칭을 차단한다.
+  if (compiled.guardDispatchedWorkerBeforeCoordinator && isDispatchedWorker) {
+    const workerHit = matchCompiledRoleRules(h, compiled.workerRules);
+    if (workerHit) return workerHit;
+    return compiled.workerFallbackRole;
   }
   // CWD가 시스템 프롬프트 외부에 있어 생략된 경우 초기 USER_INPUT의 고유 시그니처로 보조 분류
-  // 범용 4봇(dev-*) 및 orca-optimizer를 주식 키워드보다 먼저 매칭해 gon-stock03을 언급한 범용 세션 오분류를 막는다.
-  if (h.includes("to bot:dev-orchestrator") || h.includes("# dev-orchestrator")) {
-    return "coordinator:dev-orchestrator";
+  const coordHit = matchCompiledRoleRules(h, compiled.coordinatorRules);
+  if (coordHit) return coordHit;
+
+  if (!compiled.guardDispatchedWorkerBeforeCoordinator) {
+    if (h.includes("to bot:gon-stock03-ui")) return "worker:gon-stock03-ag";
+    if (isDispatchedWorker) {
+      const workerHit = matchCompiledRoleRules(h, compiled.workerRules);
+      if (workerHit) return workerHit;
+      return compiled.workerFallbackRole;
+    }
   }
-  if (h.includes("to bot:dev-core") || h.includes("# dev-core")) {
-    return "coordinator:dev-core";
-  }
-  if (h.includes("to bot:dev-ui") || h.includes("# dev-ui")) {
-    return "coordinator:dev-ui";
-  }
-  if (h.includes("to bot:dev-reviewer") || h.includes("# dev-reviewer")) {
-    return "coordinator:dev-reviewer";
-  }
-  if (h.includes("to bot:orca-optimizer") || h.includes("# orca-optimizer")) {
-    return "coordinator:orca-optimizer";
-  }
-  if (h.includes("krdn/gon-stock03에 새 PR이 열렸다") || h.includes("gon-stock03-reviewer")) {
-    return "coordinator:gon-stock03-reviewer";
-  }
-  if (h.includes('to "bot:생성봇"') || h.includes("bot:생성봇")) {
-    return "coordinator:bot-2";
-  }
-  if (h.includes("to bot:decision-arbiter") || h.includes("Track A")) {
-    return "coordinator:decision-arbiter";
-  }
-  if (h.includes("to bot:gon-stock03-orchestrator")) {
-    return "coordinator:gon-stock03-orchestrator";
-  }
-  if (h.includes("to bot:gon-stock03-ui") || (isDispatchedWorker && h.includes("gon-stock03"))) {
-    return "worker:gon-stock03-ag";
-  }
-  if (
-    h.includes("국내 정규장 개장 전 시장·공시 브리핑") ||
-    h.includes("국내 정규장 마감 후 당일 시장 요약")
-  ) {
-    return "coordinator:gon-stock03-analyst";
-  }
+
+  const interactiveHit = matchCompiledRoleRules(h, compiled.interactiveRules);
+  if (interactiveHit) return interactiveHit;
+
   return "other:antigravity";
 }
 
