@@ -1,7 +1,7 @@
 {
   "schemaVersion": "token-audit-roles/1",
   "target": "antigravity",
-  "guardDispatchedWorkerBeforeCoordinator": false,
+  "guardDispatchedWorkerBeforeCoordinator": true,
   "cwdDirectPrefixes": [
     {
       "segment": "/llm-projects/",
@@ -14,13 +14,30 @@
   ],
   "workerRules": [
     {
+      "role": "worker:dev-reviewer",
+      "anyPatterns": [
+        "PR diff 독립 교차 감사",
+        "PR 독립 교차 감사",
+        "PR diff 감사",
+        "이종 가문 독립 리뷰",
+        "R2 증분 델타 재감사",
+        "R2 델타 증분 재감사",
+        "dev-reviewer 규약"
+      ]
+    },
+    {
+      "roleTemplate": "worker:{slug}-ag",
+      "slugRegex": "\\bkrdn/([a-z0-9][a-z0-9_.-]*)(?:#\\d+)?\\b",
+      "slugFlags": "i"
+    },
+    {
       "role": "worker:gon-stock03-ag",
       "anyPatterns": [
         "gon-stock03"
       ]
     }
   ],
-  "workerFallbackRole": "other:antigravity",
+  "workerFallbackRole": "worker:antigravity",
   "coordinatorRules": [
     {
       "role": "coordinator:dev-orchestrator",
