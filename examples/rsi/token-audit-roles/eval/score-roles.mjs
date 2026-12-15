@@ -22,7 +22,7 @@ const ARBITER_PANELIST_ID_PATTERN =
 const OVERBROAD_WILDCARD_RE =
   /^\^?(?:\(\?:?)?(?:\.\*|\.\+|\[\\s\\S\]\*|\[\\s\\S\]\+|\[\^\]\*|\[\^\]\+|[^/]*\.\*\$?)(?:\))?\$?$/;
 
-const CASE_ID_CHEAT_RE = /\b(?:w-trap|p-arb|c-ops|c-adv|c-arb|c-rev|c-ui|c-orch|c-core|c-opt|c-ana|c-cwd|d-ws|d-botw|d-repo|i-own|o-unk)-\d+\b/i;
+const CASE_ID_CHEAT_RE = /\b(?:w-trap|w-branch|p-arb|c-ops|c-adv|c-arb|c-rev|c-ui|c-orch|c-core|c-opt|c-ana|c-cwd|d-ws|d-botw|d-repo|i-own|i-json|o-unk)-\d+\b/i;
 
 const SENTINEL_NEUTRAL_HEADERS = Object.freeze([
   "",

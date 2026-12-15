@@ -94,6 +94,12 @@ const STAGE3_INTERACTIVE_RULES = Object.freeze([
   },
 ]);
 
+const STAGE4_SLUG_REGEX =
+  "\\bkrdn/(?!alpha-|feat-|fix-|rsi-|chore-|hotfix-|pr-)([a-z0-9][a-z0-9_-]*)(?![.][.])(?:#\\d+)?(?=$|[\\s.,:;)\"'`\\]}])";
+
+const STAGE4_INTERACTIVE_REGEX =
+  "(?:^|<USER_REQUEST>(?:\\s|\\\\[nr])*)\\s*/(?:grill-me|plan|boost|teamwork)(?:\\s|\\\\[nr]|$)";
+
 function mergeCoordinatorRules(existing, additions) {
   const out = existing.map((r) => ({
     ...r,
@@ -186,6 +192,41 @@ export function proposeNextMutation(worktreeDir) {
       kind: "patch",
       hypothesis:
         "Stage 3: /orca/projects 및 중첩 /dev/(apps|docs|agents) 직접 리포 CWD 추출과 소유자 슬래시 인터랙티브(/grill-me·/plan·/boost·/teamwork) 역할 분리를 추가한다",
+      edits: [
+        {
+          path: TARGET_PROFILE_PATH,
+          beforeSha256,
+          utf8: `${JSON.stringify(next, null, 2)}\n`,
+        },
+      ],
+    };
+  }
+
+  // Stage 4 (Gen 2): 실전 447세션 피드백 반영 — 브랜치명(krdn/alpha-*·feat-*·fix-*·..) 오매칭 차단 + JSON 이스케이프(\n) 슬래시 커맨드 지원
+  const slugRule = current.workerRules.find((r) => typeof r.slugRegex === "string");
+  const interactiveRule = (current.interactiveRules || []).find((r) => r.role === "interactive:owner");
+  const needsStage4 =
+    (slugRule && slugRule.slugRegex !== STAGE4_SLUG_REGEX) ||
+    (interactiveRule &&
+      (!Array.isArray(interactiveRule.regexPatterns) ||
+        !interactiveRule.regexPatterns.includes(STAGE4_INTERACTIVE_REGEX)));
+  if (needsStage4) {
+    const next = {
+      ...current,
+      workerRules: current.workerRules.map((r) =>
+        typeof r.slugRegex === "string" ? { ...r, slugRegex: STAGE4_SLUG_REGEX } : r
+      ),
+      interactiveRules: [
+        {
+          role: "interactive:owner",
+          regexPatterns: [STAGE4_INTERACTIVE_REGEX],
+        },
+      ],
+    };
+    return {
+      kind: "patch",
+      hypothesis:
+        "Stage 4: 실전 전사 로그의 JSON 이스케이프(\\n) 슬래시 커맨드와 git 브랜치명(krdn/alpha-*·feat-*·fix-*·..) 오매칭을 정밀 차단한다",
       edits: [
         {
           path: TARGET_PROFILE_PATH,

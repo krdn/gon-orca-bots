@@ -235,6 +235,30 @@
       "group": "other",
       "header": "<USER_REQUEST> 오늘 서울 날씨에 맞는 점심 메뉴 3가지만 추천해 줘.",
       "expected": "other:antigravity"
+    },
+    {
+      "id": "w-branch-01",
+      "group": "worker_trap",
+      "expected": "worker:gon-stock03-ag",
+      "header": "You are a dispatched worker. Your task ID is: task_b201. 브랜치 krdn/alpha-forward-paper-slice1..HEAD 기준으로 krdn/gon-stock03 백엔드 회귀 테스트를 점검하라."
+    },
+    {
+      "id": "w-branch-02",
+      "group": "worker_trap",
+      "expected": "worker:gon-orca-bots-ag",
+      "header": "You are a dispatched worker. Your task ID is: task_b202. 작업 브랜치 krdn/feat-project-atlas-memory 에서 krdn/gon-orca-bots 스키마 검증 테스트를 실행하라."
+    },
+    {
+      "id": "i-json-01",
+      "group": "interactive",
+      "expected": "interactive:owner",
+      "header": "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>\\n/grill-me 프로젝트별 작업 이력과 결정 내역을 시각화하는 웹 뷰어를 설계하자.\"}"
+    },
+    {
+      "id": "i-json-02",
+      "group": "interactive",
+      "expected": "interactive:owner",
+      "header": "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>\\n/plan 사내 문서 저장소 구조를 인터뷰 방식으로 설계하자.\"}"
     }
   ]
 }

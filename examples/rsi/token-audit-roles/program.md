@@ -110,7 +110,7 @@
     "maxNetAddedBytes": 6144
   },
   "lineage": {
-    "lineageId": null,
+    "lineageId": "lin-50a01c42a008",
     "parentNodeId": null
   }
 }
