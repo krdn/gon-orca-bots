@@ -58,13 +58,19 @@
       "anyPatterns": [
         "to bot:dev-ui",
         "# dev-ui"
+      ],
+      "regexPatterns": [
+        "프론트엔드\\s+[^\\n]{0,40}정적\\s*실측"
       ]
     },
     {
       "role": "coordinator:dev-reviewer",
       "anyPatterns": [
         "to bot:dev-reviewer",
-        "# dev-reviewer"
+        "# dev-reviewer",
+        "원문 독립 교차 재감사",
+        "R2 증분 델타 재감사",
+        "R2 델타 증분 재감사"
       ]
     },
     {
@@ -92,7 +98,10 @@
       "role": "coordinator:decision-arbiter",
       "anyPatterns": [
         "to bot:decision-arbiter",
-        "Track A"
+        "Track A",
+        "2인 블라인드 설계 심사",
+        "TIER_1 2인 블라인드",
+        "TIER_2 2인 블라인드"
       ]
     },
     {
@@ -106,6 +115,22 @@
       "anyPatterns": [
         "국내 정규장 개장 전 시장·공시 브리핑",
         "국내 정규장 마감 후 당일 시장 요약"
+      ]
+    },
+    {
+      "role": "coordinator:gon-stock03-ops",
+      "anyPatterns": [
+        "to bot:gon-stock03-ops",
+        "# gon-stock03-ops",
+        "평일 장전 점검을 읽기 전용으로 수행",
+        "주간 구조 드리프트 및 분석 산출물 최신성 점검"
+      ]
+    },
+    {
+      "role": "coordinator:model-advisor",
+      "anyPatterns": [
+        "to bot:model-advisor",
+        "# model-advisor"
       ]
     }
   ],
