@@ -2,7 +2,7 @@
 
 Orca 다중 에이전트 환경을 위한 **멀티프로젝트 자율 오케스트레이션 · 이종 모델 가문 교차검증 · 다중 언어(TS/Rust/Docker) 스칼라 정량 평가 · 3계층 재귀적 자가 개선(RSI) 코어 프레임워크**입니다.
 
-- **핵심 스펙**: 외부 npm 의존성 **`0개`** · 순수 Node.js(`>=20.0.0`) 실행 모듈 **`22종`** (`package.json` CLI `bin` `18개`) · 단위/통합/적대적 보안/E2E 테스트 **`20개` 스위트** · 상시 유휴 토큰 **`0`**
+- **핵심 스펙**: 외부 npm 의존성 **`0개`** · 순수 Node.js(`>=20.0.0`) 실행 모듈 **`22종`** (`package.json` CLI `bin` `18개`) · 단위/통합/적대적 보안/E2E 테스트 **`21개` 스위트** · 상시 유휴 토큰 **`0`**
 - **이종 가문 교차 감사 · 단독 `Gemini 4` 구현 · 3P 상한 보호 · 원클릭 배포**: 코디네이터 본체·격리 구현 워커·시황 분석·감사 모두 캐시 친화적 **단독 `Gemini 4`** 모델(일반 `gemini-4-neon-high`, 비금융·비보안 대형설계 `gemini-4-neon-xhigh`, 고위험·`kis_order_ledger`·`security_infra_db`·DB 마이그레이션·`build.rs` `gemini-4-carbon-high`, `docs_chore` `gemini-4-hydrogen-medium`)을 사용하며, 독립 PR 감사는 **3단계 리뷰 우선순위**(① **1순위 로컬 OAuth Claude Code CLI** `--agent claude` 일반 `Sonnet 5.5` / 고위험·외부 `Opus 5.5`, `--timeout-ms 600000` → ② **2순위 정상 한도 소진 시 Antigravity 3P 상한 `claude-sonnet-5-5-high`** `secondaryReviewWorker`, `3p-weekly > 0.10`·`3p-5h` 확인, 3P `Opus` 자동 폴백 및 결제·인증 오류 시 3P 우회 금지 → ③ **3순위 Gemini 4 서브모델 반전 동일 가문 폴백** `fallbackReviewWorker`, Track A·소유자 확인 가드 유지, 1R `PASS`·R2 증분 델타)로 Self-Review를 차단합니다. 다중 계정(`$HOME`) 멱등 부트스트랩 설치·진단기([`scripts/install.mjs`](./scripts/install.mjs))로 어느 Linux·macOS 장비에서도 즉시 배포할 수 있습니다.
 
 ### 6대 핵심 기둥
@@ -135,13 +135,14 @@ flowchart LR
 | 🛠️ **[CLI 및 프로그래밍 API 상세 레퍼런스 (`docs/CLI_AND_API_REFERENCE.md`)](./docs/CLI_AND_API_REFERENCE.md)** | 22종 실행 모듈의 전체 CLI 서브커맨드·플래그, 입출력 JSON 스키마, 종료 코드 및 Node.js ESM Export 명세 |
 | 🧹 **[컨텍스트 정화 의도 선언문 & 1단계 상세 스펙 (`docs/intent/context-hygiene.md` · `docs/plans/context-hygiene-spec.md`)](./docs/plans/context-hygiene-spec.md)** | [의도 선언문](./docs/intent/context-hygiene.md) · Q4 기준선 · `CH001`~`CH009`/`CM001`~`CM003` 규칙 · `G1`~`G7` 가드 · `claude-mem` 재주입 차단 · 2단계 조건부 RSI 계약 |
 | 🧭 **[OAuth 모델 어드바이저 의도 선언문 & 상세 스펙 (`docs/intent/model-advisor.md` · `docs/plans/model-advisor-spec.md`)](./docs/plans/model-advisor-spec.md)** | [의도 선언문](./docs/intent/model-advisor.md) · OAuth 전용 필터링 · Artificial Analysis 평가 · `triage-router` Fail-Safe 오버레이(`applyModelAdvisorReviewOverlay`) · `STANDARD_CORE_BOTS` 등록 |
+| 🏭 **[`생성봇` 특수 자동화 봇·봇 그룹 팩토리 의도 선언문 & V1 스펙 (`docs/intent/special-bot-factory.md` · `docs/plans/special-bot-factory-spec.md`)](./docs/plans/special-bot-factory-spec.md)** | [의도 선언문](./docs/intent/special-bot-factory.md) · Track 1(Q4 개발)/Track 2(외부 저장소 정적 분석·독창적 주제) · 영구 절대선 2개 + `L2` 기본 자율 · 1턴 동시 발행 · `dev-core` 위임 경계 |
 | 🚀 **[신규 프로젝트 온보딩 및 실전 운영 플레이북 (`docs/ONBOARDING_AND_PLAYBOOK.md`)](./docs/ONBOARDING_AND_PLAYBOOK.md)** | 범용 `dev-*` 10초 즉시 온보딩, 3/5/6봇 프로파일 커스터마이징, 기능 개발·Track A·Taste·RSI 4대 운영 시나리오 및 쿼터 폴백 |
 | 📈 **[`gon-stock03` 금융 도메인 실전 적용 및 상세 사용 매뉴얼 (`docs/GON_STOCK03_GUIDE.md`)](./docs/GON_STOCK03_GUIDE.md)** | 장전 브리핑·리플레이 스칼라 채점(`gon-stock03-eval`), 장후 결정론 동기화(`post-close-sync`), KIS·원장 보호 경계 |
 | 🧠 **[Orca 다중 봇 모델 정밀 분석 및 최적 선택 가이드 (`docs/MODEL_SELECTION_GUIDE.md`)](./docs/MODEL_SELECTION_GUIDE.md)** | `Antigravity` 현역 19종 모델 카탈로그, 2원 독립 쿼터 버킷, 실측 트랜스크립트 통계, 역할별 최적 모델 및 안전 폴백 체인 |
 
 ---
 
-## 4. 디렉터리 및 22종 실행 모듈 · 11종 템플릿 · 20개 테스트 스위트 구조
+## 4. 디렉터리 및 22종 실행 모듈 · 12종 템플릿 · 21개 테스트 스위트 구조
 
 ```text
 gon-orca-bots/
@@ -161,8 +162,10 @@ gon-orca-bots/
 │   ├── MODEL_SELECTION_GUIDE.md           # Antigravity 현역 19종 모델 분석 · 2원 쿼터 · 역할별 선택 기준
 │   ├── intent/context-hygiene.md          # Item #313 컨텍스트 정화 의도 선언문 (Q2~Q4 기준선 · 제약 · 비목표)
 │   ├── intent/model-advisor.md            # Item #593 OAuth 모델 어드바이저 의도 선언문
+│   ├── intent/special-bot-factory.md      # 생성봇 특수 자동화 봇·봇 그룹 팩토리 확장 의도 선언문
 │   ├── plans/context-hygiene-spec.md      # context-hygiene 1단계 상세 스펙 (규칙·가드·경로 감옥·일일 gate·2단계 계약)
-│   └── plans/model-advisor-spec.md        # model-advisor 1·2단계 상세 스펙 (OAuth 수집·AA 점수화·triage-router PR-B 연동)
+│   ├── plans/model-advisor-spec.md        # model-advisor 1·2단계 상세 스펙 (OAuth 수집·AA 점수화·triage-router PR-B 연동)
+│   └── plans/special-bot-factory-spec.md  # 생성봇 특수 자동화 봇·봇 그룹 팩토리 V1 상세 스펙 (2-Track · L2 기본 · dev-core 위임)
 ├── examples/
 │   └── rsi/                               # 복사 즉시 실행 RSI 스타터 및 실전 파일럿 예제 세트
 │       ├── README.md                      # 스타터 구조 설명 및 단계별 로컬 E2E 가이드
@@ -200,7 +203,8 @@ gon-orca-bots/
 │   ├── project-atlas.mjs                  # 프로젝트 구조·진화·의사결정 아틀라스 통합 CLI (validate/render/query/audit/backfill)
 │   ├── project-atlas-core.mjs             # 분할 스키마 v2 · P0 공개 보안 검증기 · 2KB AI 기억 슬라이스 · 4규칙 드리프트 엔진
 │   └── project-atlas-viewer.mjs           # 외부 의존성 0개 4뷰 인터랙티브 한국어 SVG·타임라인·의사결정 HTML 뷰어
-├── templates/                             # 표준 봇 SOUL(7종) 및 운영·감사 SKILL(4종) 템플릿 (총 11종)
+├── templates/                             # 표준 봇 SOUL(8종) 및 운영·감사 SKILL(4종) 템플릿 (총 12종)
+│   ├── bot-factory.SOUL.md                # 생성봇 표준 지침 (Track 1 개발 온보딩 + Track 2 특수 자동화 봇·봇 그룹 팩토리)
 │   ├── dev-orchestrator.SOUL.md           # 범용 총괄 봇 표준 지침
 │   ├── dev-core.SOUL.md                   # 범용 백엔드·Rust·Docker·문서 구현 봇 표준 지침
 │   ├── dev-ui.SOUL.md                     # 범용 프론트엔드·4중 브라우저 격리 봇 표준 지침
@@ -212,7 +216,7 @@ gon-orca-bots/
 │   ├── multi-bot-factory.SKILL.md         # 다중 봇 팩토리 토폴로지 설계·온보딩 스킬
 │   ├── pr-review-checklist.SKILL.md       # 범용 TS/Rust/SQL/Docker PR 감사 체크리스트 스킬
 │   └── bug-reproduction.SKILL.md          # 최소 재현 테스트 선행 디버깅 스킬
-└── tests/                                 # 단위 · 통합 · 적대적 보안 · E2E 테스트 스위트 (20파일)
+└── tests/                                 # 단위 · 통합 · 적대적 보안 · E2E 테스트 스위트 (21파일)
     ├── install-bootstrap.test.mjs         # 임시 HOME 2회 멱등 설치 · --with-tts 격리 env · model-advisor 등록 · ARBITER 폐포 검증 (14종)
     ├── v2-multi-project.test.mjs          # 4종 표기 · 슬러그 보안 · 복합 스택 · Q4 군단 매핑 · Compose 15종 검증 (9종)
     ├── triage-router.test.mjs             # 단독 Gemini 4 · Author-Agent 가문 판별 · 3단계 리뷰 분기 · ReDoS/SSOT Fail-Closed (30종)
@@ -232,7 +236,8 @@ gon-orca-bots/
     ├── context-hygiene.test.mjs           # CH001~CH009·CM001~CM003·G1~G7·3단계 CH002-SOUL·PR-B 통합 해소 검증 (49종)
     ├── pipeline-6bottlenecks.test.mjs     # 6대 병목 최적화 · 기상 handoff · Orchestrator/CH002 SOUL 정합성 검증 (4종)
     ├── ci-workflow.test.mjs               # GitHub Actions Node 20/22 CI 워크플로 정적 검증 (4종)
-    └── project-atlas.test.mjs             # P0 공개 보안 차단 · 결정론 compile/render · 2KB query · 드리프트 4규칙 · gon-stock03 확장 (10종)
+    ├── project-atlas.test.mjs             # P0 공개 보안 차단 · 결정론 compile/render · 2KB query · 드리프트 4규칙 · gon-stock03 확장 (10종)
+    └── special-bot-factory.test.mjs       # 생성봇 2-Track·영구 절대선·L2 기본·RRSI 예산·install/doctor·context-hygiene 회귀 검증 (5종)
 ```
 
 ---

@@ -7,7 +7,7 @@
  *    중립 심볼릭 링크 `~/.local/opt/gon-orca-bots` 및 `~/.local/opt/decision-arbiter`를 동기화한다.
  * 2. 동적 홈 치환 설치: 현재 장비의 `$HOME`에 맞춰 전역 스킬(`~/.agents/skills/gon-orca-bots/SKILL.md`),
  *    봇별 전용 스킬(`multi-bot-factory`, `bug-reproduction`, `pr-review-checklist`),
- *    그리고 요청 시(`--apply-souls`) 표준 `SOUL.md` 7종을 `bot.json` 이름 매칭으로 주입한다.
+ *    그리고 요청 시(`--apply-souls`) 표준 `SOUL.md` 8종을 `bot.json` 이름 매칭으로 주입한다.
  * 3. 봇 생성 카드 일괄 발행(`--offer-bots`): 누락된 기본 봇에 대해 `orca bot create --offer`를 실행한다.
  * 4. 무변경 상태 진단(`--check`): 필수 도구, 심볼릭 링크, 배포본 해시 정합성, 봇 구성 상태를 검사한다.
  */
@@ -65,8 +65,8 @@ export const STANDARD_CORE_BOTS = Object.freeze([
   Object.freeze({
     name: "생성봇",
     offerByDefault: false,
-    purpose: "프로젝트별 다중 봇 토폴로지 설계·생성 카드 발행 및 저장소 허용목록 온보딩 팩토리 봇",
-    soulTemplate: null,
+    purpose: "프로젝트별 다중 개발 봇 온보딩 및 특수 임무 자동화 봇·봇 그룹 설계·발행 팩토리 봇",
+    soulTemplate: "bot-factory.SOUL.md",
     skills: Object.freeze([
       Object.freeze({ skillName: "multi-bot-factory", template: "multi-bot-factory.SKILL.md" }),
     ]),
@@ -1453,7 +1453,7 @@ export function main(argv = process.argv.slice(2)) {
         "",
         "옵션:",
         "  (기본)               ~/.local/opt/{gon-orca-bots,decision-arbiter}, 전역 스킬, 기존 봇 전용 스킬/원장 설치",
-        "  --apply-souls        탐지된 표준 봇(dev-* · decision-arbiter · orca-optimizer · model-advisor)에 표준 SOUL.md 덮어쓰기 반영",
+        "  --apply-souls        탐지된 표준 봇(생성봇 · dev-* · decision-arbiter · orca-optimizer · model-advisor)에 표준 SOUL.md 덮어쓰기 반영",
         "  --offer-bots         미생성 표준 봇에 대해 'orca bot create --offer' 카드 일괄 발행",
         "  --with-tts           [Linux 전용] orca-chat-tts 자동 클론·설치 및 봇별 음성·화자 호칭(bot-voices on) 연동",
         "  --tts-repo <URL|경로> --with-tts에 사용할 orca-chat-tts Git 저장소 URL 또는 로컬 경로 지정",

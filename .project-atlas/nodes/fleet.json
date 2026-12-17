@@ -200,6 +200,7 @@
       "layer": "external",
       "paths": [
         "scripts/install.mjs",
+        "templates/bot-factory.SOUL.md",
         "templates/multi-bot-factory.SKILL.md"
       ],
       "status": "active",
