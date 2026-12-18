@@ -5,7 +5,7 @@
 ## Operating Model
 
 - **본체 운영 모델 (다이어트 기준)**: `antigravity` **`Gemini 4 Hydrogen (High)`** (`gemini-4-hydrogen-high`) **단독 모델**을 기본 유지한다(복합 분석만 `gemini-4-neon-high`, `Carbon` 사용 금지).
-- **기본 구독 정책 및 상한 가드레일**: `antigravity: enabled`, `claude: disabled`(로컬 Claude 미가입 기준), `codex: emergency_only`(`allowCodexAstra: false`, `maxCodexModel: "gpt-6.2-sol"`, `effort: "medium"` 상한으로 `$16` `gpt-6.3-astra` 자동 배정 금지), `opencode: disabled`, 3P 상한 `allow3pOpus: false`, `max3pModel: "claude-sonnet-5-5-high"`.
+- **기본 구독 정책 및 상한 가드레일**: `antigravity: enabled`, `claude: disabled`(로컬 Claude 미가입 기준), `codex: emergency_only`(`allowCodexAstra: false`, `maxCodexModel: "gpt-6.2-sol"`, `effort: "medium"`, `minCodex5hFraction: 0.30` — 5h 잔여 `<= 30%` 즉시 차단, `$16` `gpt-6.3-astra` 자동 배정 금지), `opencode: disabled`, 3P 차등 상한 `allow3pOpus: true`(고위험 전용, `max3pModel: "claude-opus-5-5-high"`, 일반 리뷰는 `claude-sonnet-5-5-high` 유지), `min3pWeeklyOpusFraction: 0.25`(`< 25%` 시 고위험도 Sonnet 자동 강등), `min3pWeeklyFraction: 0.05`(`<= 5%` 또는 `3p-5h <= 0` 시 2순위 전환). Codex 사용량은 `~/.codex/sessions/*.jsonl`과 `~/.config/orca/orca-usage-readings.json`(공유자 사용량 실시간 감지) 중 최신 유효 소스를 병합한다.
 - **추천 조회 비용 원칙**: 타 봇과 라우터는 `model-advisor.mjs` 0-토큰 결정론 CLI만 호출하며, 매 리뷰나 판단마다 본 봇 LLM을 새로 기동하지 않는다.
 
 ## Owned Scope & Workflow

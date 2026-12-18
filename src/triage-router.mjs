@@ -1492,25 +1492,11 @@ export function resolveCrossReviewer(actualModelOrFamily, options = {}) {
     maxCodexModel: "gpt-6.2-sol",
     cliArgs: buildWorkerModelCliArgs({ agent: "codex", model: "gpt-6.2-sol", effort: "medium" }),
   };
-  // 동일 가문 폴백에서도 구현 서브모델과 동일 모델이 되지 않도록 반전하되, 일반 작업의 불필요한 Carbon 남용을 차단한다.
+  // 3순위 최후 폴백: 기본 Gemini 4 Carbon High (`effort: "high"`).
+  // 단, 원 작성자가 이미 `gemini-4-carbon*`(레거시 `gemini-pro-orchestrator` 포함)인 경우에 한해 셀프 리뷰 방지를 위해 `gemini-4-neon-xhigh`로 자동 반전한다.
   const isCarbonPlanner = modelPart === "gemini-pro-orchestrator" || stripped.includes("carbon");
-  const isNeonPlanner = stripped.includes("neon");
-  const isHydrogenPlanner = stripped.includes("hydrogen");
-  let fallbackModel;
-  let fallbackEffort;
-  if (isCarbonPlanner) {
-    fallbackModel = isHighRisk ? "gemini-4-neon-xhigh" : "gemini-4-neon-high";
-    fallbackEffort = isHighRisk ? "xhigh" : "high";
-  } else if (isNeonPlanner) {
-    fallbackModel = isHighRisk ? "gemini-4-carbon-high" : "gemini-4-hydrogen-high";
-    fallbackEffort = "high";
-  } else if (isHydrogenPlanner) {
-    fallbackModel = "gemini-4-neon-high";
-    fallbackEffort = "high";
-  } else {
-    fallbackModel = isHighRisk ? "gemini-4-neon-xhigh" : "gemini-4-neon-high";
-    fallbackEffort = isHighRisk ? "xhigh" : "high";
-  }
+  const fallbackModel = isCarbonPlanner ? "gemini-4-neon-xhigh" : "gemini-4-carbon-high";
+  const fallbackEffort = isCarbonPlanner ? "xhigh" : "high";
   const fallbackReviewWorker = {
     agent: "antigravity",
     model: fallbackModel,
@@ -1519,14 +1505,15 @@ export function resolveCrossReviewer(actualModelOrFamily, options = {}) {
     requiresTrackAOnFallback: true,
     requiresOwnerConfirmationOnFallback: true,
   };
+  const primary3pModel = isHighRisk ? "claude-opus-5-5-high" : "claude-sonnet-5-5-high";
   return {
     agent: "antigravity",
-    model: "claude-sonnet-5-5-high",
+    model: primary3pModel,
     fallbackModel: fallbackReviewWorker.model,
     effort: "high",
     sameFamilyFallback: false,
     quotaBucket: "3p-weekly",
-    max3pModel: "claude-sonnet-5-5-high",
+    max3pModel: primary3pModel,
     blockOnSubscriptionError: true,
     secondaryReviewWorker,
     fallbackReviewWorker,
@@ -1737,18 +1724,18 @@ export function decideRoute(answers, profileInput) {
       effort: "high",
       cliArgs: buildWorkerModelCliArgs({ model: "gemini-4-carbon-high", effort: "high" }),
     };
-    // 1순위: 동일 모델 가문 자기 리뷰 금지 — Antigravity 3P Claude Sonnet 5.5 상한 배정 (3P Opus 금지)
+    // 1순위: 동일 모델 가문 자기 리뷰 금지 — 고위험 Antigravity 3P Claude Opus 5.5 배정 (`3p-weekly < 0.25` 시 model-advisor가 Sonnet으로 자동 강등)
     const reviewWorker = {
       agent: "antigravity",
-      model: "claude-sonnet-5-5-high",
+      model: "claude-opus-5-5-high",
       effort: "high",
       sameFamilyFallback: false,
       quotaBucket: "3p-weekly",
-      max3pModel: "claude-sonnet-5-5-high",
+      max3pModel: "claude-opus-5-5-high",
       blockOnSubscriptionError: true,
       cliArgs: buildWorkerModelCliArgs({
         agent: "antigravity",
-        model: "claude-sonnet-5-5-high",
+        model: "claude-opus-5-5-high",
         effort: "high",
       }),
     };
@@ -1826,20 +1813,35 @@ export function decideRoute(answers, profileInput) {
             effort: "high",
             cliArgs: buildWorkerModelCliArgs({ model: "gemini-4-neon-high", effort: "high" }),
           },
-      reviewWorker: {
-        agent: "antigravity",
-        model: "claude-sonnet-5-5-high",
-        effort: "high",
-        sameFamilyFallback: false,
-        quotaBucket: "3p-weekly",
-        max3pModel: "claude-sonnet-5-5-high",
-        blockOnSubscriptionError: true,
-        cliArgs: buildWorkerModelCliArgs({
-          agent: "antigravity",
-          model: "claude-sonnet-5-5-high",
-          effort: "high",
-        }),
-      },
+      reviewWorker: argonDesignAudit
+        ? {
+            agent: "antigravity",
+            model: "claude-opus-5-5-high",
+            effort: "high",
+            sameFamilyFallback: false,
+            quotaBucket: "3p-weekly",
+            max3pModel: "claude-opus-5-5-high",
+            blockOnSubscriptionError: true,
+            cliArgs: buildWorkerModelCliArgs({
+              agent: "antigravity",
+              model: "claude-opus-5-5-high",
+              effort: "high",
+            }),
+          }
+        : {
+            agent: "antigravity",
+            model: "claude-sonnet-5-5-high",
+            effort: "high",
+            sameFamilyFallback: false,
+            quotaBucket: "3p-weekly",
+            max3pModel: "claude-sonnet-5-5-high",
+            blockOnSubscriptionError: true,
+            cliArgs: buildWorkerModelCliArgs({
+              agent: "antigravity",
+              model: "claude-sonnet-5-5-high",
+              effort: "high",
+            }),
+          },
       secondaryReviewWorker: {
         agent: "codex",
         model: "gpt-6.2-sol",
@@ -1849,24 +1851,15 @@ export function decideRoute(answers, profileInput) {
         maxCodexModel: "gpt-6.2-sol",
         cliArgs: buildWorkerModelCliArgs({ agent: "codex", model: "gpt-6.2-sol", effort: "medium" }),
       },
-      // 구현 워커가 Neon 계열이므로 대형 설계 감사만 Carbon High, 일반 UI 작업은 Hydrogen High로 반전해 Carbon 남용을 차단한다.
-      fallbackReviewWorker: argonDesignAudit
-        ? {
-            agent: "antigravity",
-            model: "gemini-4-carbon-high",
-            effort: "high",
-            sameFamilyFallback: true,
-            requiresTrackAOnFallback: true,
-            requiresOwnerConfirmationOnFallback: true,
-          }
-        : {
-            agent: "antigravity",
-            model: "gemini-4-hydrogen-high",
-            effort: "high",
-            sameFamilyFallback: true,
-            requiresTrackAOnFallback: true,
-            requiresOwnerConfirmationOnFallback: true,
-          },
+      // 3순위 최후 폴백: 구현 워커가 Carbon이 아니므로 기본 Gemini 4 Carbon High(`effort: "high"`)로 폴백한다.
+      fallbackReviewWorker: {
+        agent: "antigravity",
+        model: "gemini-4-carbon-high",
+        effort: "high",
+        sameFamilyFallback: true,
+        requiresTrackAOnFallback: true,
+        requiresOwnerConfirmationOnFallback: true,
+      },
       argonDesignAudit,
       singleKisSessionLock: false,
       exclusiveResourceLock: false,
@@ -1896,20 +1889,35 @@ export function decideRoute(answers, profileInput) {
           effort: "high",
           cliArgs: buildWorkerModelCliArgs({ model: "gemini-4-neon-high", effort: "high" }),
         };
-    const reviewWorker = {
-      agent: "antigravity",
-      model: "claude-sonnet-5-5-high",
-      effort: "high",
-      sameFamilyFallback: false,
-      quotaBucket: "3p-weekly",
-      max3pModel: "claude-sonnet-5-5-high",
-      blockOnSubscriptionError: true,
-      cliArgs: buildWorkerModelCliArgs({
-        agent: "antigravity",
-        model: "claude-sonnet-5-5-high",
-        effort: "high",
-      }),
-    };
+    const reviewWorker = argonDesignAudit
+      ? {
+          agent: "antigravity",
+          model: "claude-opus-5-5-high",
+          effort: "high",
+          sameFamilyFallback: false,
+          quotaBucket: "3p-weekly",
+          max3pModel: "claude-opus-5-5-high",
+          blockOnSubscriptionError: true,
+          cliArgs: buildWorkerModelCliArgs({
+            agent: "antigravity",
+            model: "claude-opus-5-5-high",
+            effort: "high",
+          }),
+        }
+      : {
+          agent: "antigravity",
+          model: "claude-sonnet-5-5-high",
+          effort: "high",
+          sameFamilyFallback: false,
+          quotaBucket: "3p-weekly",
+          max3pModel: "claude-sonnet-5-5-high",
+          blockOnSubscriptionError: true,
+          cliArgs: buildWorkerModelCliArgs({
+            agent: "antigravity",
+            model: "claude-sonnet-5-5-high",
+            effort: "high",
+          }),
+        };
     const secondaryReviewWorker = {
       agent: "codex",
       model: "gpt-6.2-sol",
@@ -1919,24 +1927,15 @@ export function decideRoute(answers, profileInput) {
       maxCodexModel: "gpt-6.2-sol",
       cliArgs: buildWorkerModelCliArgs({ agent: "codex", model: "gpt-6.2-sol", effort: "medium" }),
     };
-    // 구현 워커가 Neon 계열이므로 대형 설계 감사만 Carbon High, 일반 백엔드 작업은 Hydrogen High로 반전해 Carbon 남용을 차단한다.
-    const fallbackReviewWorker = argonDesignAudit
-      ? {
-          agent: "antigravity",
-          model: "gemini-4-carbon-high",
-          effort: "high",
-          sameFamilyFallback: true,
-          requiresTrackAOnFallback: true,
-          requiresOwnerConfirmationOnFallback: true,
-        }
-      : {
-          agent: "antigravity",
-          model: "gemini-4-hydrogen-high",
-          effort: "high",
-          sameFamilyFallback: true,
-          requiresTrackAOnFallback: true,
-          requiresOwnerConfirmationOnFallback: true,
-        };
+    // 3순위 최후 폴백: 구현 워커가 Carbon이 아니므로 기본 Gemini 4 Carbon High(`effort: "high"`)로 폴백한다.
+    const fallbackReviewWorker = {
+      agent: "antigravity",
+      model: "gemini-4-carbon-high",
+      effort: "high",
+      sameFamilyFallback: true,
+      requiresTrackAOnFallback: true,
+      requiresOwnerConfirmationOnFallback: true,
+    };
     const reason = argonDesignAudit
       ? riskDomain === "docs_chore"
         ? "대형 설계 감사가 포함되어 Gemini 4 Neon XHigh 정밀 작성과 Claude Sonnet 5.5 (3P) 이종 가문 교차 리뷰로 승격 배정"
@@ -1992,6 +1991,7 @@ export function decideRoute(answers, profileInput) {
 const REVIEWER_DISPLAY_NAMES = Object.freeze({
   "claude-opus-5-5": "Claude Opus 5.5",
   "claude-sonnet-5-5": "Claude Sonnet 5.5",
+  "claude-opus-5-5-high": "Claude Opus 5.5 (3P)",
   "claude-sonnet-5-5-high": "Claude Sonnet 5.5 (3P)",
   "gpt-6.2-sol": "Codex GPT-6.2-Sol",
   "gemini-4-carbon-high": "Gemini 4 Carbon High",
@@ -2061,6 +2061,7 @@ function applyAuthorAgentCrossReview(decision, inputState, context = {}) {
 
   const isHighRiskBase =
     decision.reviewWorker.model === "claude-opus-5-5" ||
+    decision.reviewWorker.model === "claude-opus-5-5-high" ||
     Boolean(decision?.isCriticalDomain) ||
     Boolean(decision.argonDesignAudit) ||
     Boolean(decision.exclusiveResourceLock) ||
@@ -2362,6 +2363,7 @@ export function applyModelAdvisorReviewOverlay(decision, inputState, options = {
   const staticReviewWorker = decision.reviewWorker;
   const highRisk = Boolean(
     staticReviewWorker.model === "claude-opus-5-5" ||
+      staticReviewWorker.model === "claude-opus-5-5-high" ||
       staticReviewWorker.model === "gemini-4-carbon-high" ||
       decision?.isCriticalDomain ||
       decision.argonDesignAudit ||

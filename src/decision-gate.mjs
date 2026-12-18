@@ -115,10 +115,10 @@ export function buildPanelModelCliArgs(worker) {
  * 고정 패널 정의 (Google Gemini 4 ↔ 이종 3단계 사다리 2인 블라인드 대결, C 타이브레이커 폐지).
  * - Panelist A (`Google` · 고사양 다이어트): 고위험(금융·보안·DB·인프라) `antigravity / gemini-4-carbon-high` (`effort: "high"`),
  *   일반/표준(`TIER_1` 등 비고위험) `antigravity / gemini-4-neon-high` (`effort: "high"`).
- * - Panelist B (이종 3단계 사다리 · 로컬 `claude: disabled`, `codex: emergency_only`, `allow3pOpus: false`):
- *   1순위 `antigravity / claude-sonnet-5-5-high` (`effort: "high"`, `quotaBucket: "3p-weekly"`, `max3pModel: "claude-sonnet-5-5-high"`),
- *   2순위 비상 `codex / gpt-6.2-sol` (`effort: "medium"`, `emergencyOnly: true`, `maxCodexModel: "gpt-6.2-sol"`),
- *   3순위 동일 가문 서브모델 반전 `Gemini 4` (`sameFamilyFallback: true`, `requiresOwnerConfirmationOnFallback: true`).
+ * - Panelist B (이종 3단계 사다리 · 로컬 `claude: disabled`, `codex: emergency_only`, `allow3pOpus: true` [고위험 전용]):
+ *   1순위 일반 `antigravity / claude-sonnet-5-5-high` / 고위험 `antigravity / claude-opus-5-5-high` (`effort: "high"`, `quotaBucket: "3p-weekly"`, `3p-weekly < 0.25` 시 Sonnet 자동 강등, `<= 0.05` 시 전환),
+ *   2순위 비상 `codex / gpt-6.2-sol` (`effort: "medium"`, `emergencyOnly: true`, `maxCodexModel: "gpt-6.2-sol"`, `minCodex5hFraction: 0.30`),
+ *   3순위 동일 가문 최후 폴백 `Gemini 4 Carbon High` (Panelist A가 `Carbon`인 경우 `Gemini 4 Neon XHigh` 반전, `sameFamilyFallback: true`, `requiresOwnerConfirmationOnFallback: true`).
  */
 export const PANEL_PROFILES = Object.freeze({
   panelistA: Object.freeze({
@@ -142,14 +142,15 @@ export const PANEL_PROFILES = Object.freeze({
     lens: "아키텍처·정책 일관성·시스템 리스크",
   }),
   panelistB: Object.freeze({
-    id: "sonnet-5.5",
+    id: "opus-5.5",
+    standardId: "sonnet-5.5",
     agent: "antigravity",
-    model: "claude-sonnet-5-5-high",
+    model: "claude-opus-5-5-high",
     standardModel: "claude-sonnet-5-5-high",
     effort: "high",
     cliArgs: buildPanelModelCliArgs({
       agent: "antigravity",
-      model: "claude-sonnet-5-5-high",
+      model: "claude-opus-5-5-high",
       effort: "high",
     }),
     standardCliArgs: buildPanelModelCliArgs({
@@ -157,8 +158,9 @@ export const PANEL_PROFILES = Object.freeze({
       model: "claude-sonnet-5-5-high",
       effort: "high",
     }),
-    allow3pOpus: false,
-    max3pModel: "claude-sonnet-5-5-high",
+    allow3pOpus: true,
+    max3pModel: "claude-opus-5-5-high",
+    min3pWeeklyOpusFraction: 0.25,
     quotaBucket: "3p-weekly",
     blockOnSubscriptionError: true,
     secondaryFallback: Object.freeze({
@@ -176,7 +178,7 @@ export const PANEL_PROFILES = Object.freeze({
     tertiaryFallback: Object.freeze({
       agent: "antigravity",
       model: "gemini-4-neon-xhigh",
-      standardModel: "gemini-4-hydrogen-high",
+      standardModel: "gemini-4-carbon-high",
       effort: "xhigh",
       standardEffort: "high",
       cliArgs: buildPanelModelCliArgs({
@@ -186,7 +188,7 @@ export const PANEL_PROFILES = Object.freeze({
       }),
       standardCliArgs: buildPanelModelCliArgs({
         agent: "antigravity",
-        model: "gemini-4-hydrogen-high",
+        model: "gemini-4-carbon-high",
         effort: "high",
       }),
       sameFamilyFallback: true,

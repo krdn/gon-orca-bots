@@ -205,13 +205,13 @@ test("install-3. 격리된 타 계정 HOME 환경변수 하위 프로세스에�
     assert.equal(stockJson.decision.exclusiveLockPath, "/tmp/gon-stock03-kis.lock");
     assert.deepEqual(stockJson.decision.reviewWorker, {
       agent: "antigravity",
-      model: "claude-sonnet-5-5-high",
+      model: "claude-opus-5-5-high",
       effort: "high",
       sameFamilyFallback: false,
       quotaBucket: "3p-weekly",
-      max3pModel: "claude-sonnet-5-5-high",
+      max3pModel: "claude-opus-5-5-high",
       blockOnSubscriptionError: true,
-      cliArgs: ["--model", "claude-sonnet-5-5-high", "--effort", "high"],
+      cliArgs: ["--model", "claude-opus-5-5-high", "--effort", "high"],
     });
     assert.deepEqual(stockJson.decision.secondaryReviewWorker, {
       agent: "codex",
@@ -282,7 +282,7 @@ test("install-3. 격리된 타 계정 HOME 환경변수 하위 프로세스에�
     });
     assert.deepEqual(devJson.decision.fallbackReviewWorker, {
       agent: "antigravity",
-      model: "gemini-4-hydrogen-high",
+      model: "gemini-4-carbon-high",
       effort: "high",
       sameFamilyFallback: true,
       requiresTrackAOnFallback: true,
@@ -297,11 +297,9 @@ test("install-3. 격리된 타 계정 HOME 환경변수 하위 프로세스에�
     const revSoulText = readFileSync(path.join(REPO_ROOT, "templates/dev-reviewer.SOUL.md"), "utf8");
     assert.match(revSoulText, /--agent antigravity --model claude-sonnet-5-5-high --effort high/);
     assert.match(revSoulText, /--agent codex --model gpt-6\.2-sol --effort medium/);
-    assert.doesNotMatch(
-      revSoulText,
-      /claude-opus-5-5-high/,
-      "dev-reviewer SOUL에서 3P claude-opus-5-5-high 자동 폴백 금지 필수"
-    );
+    assert.match(revSoulText, /--agent antigravity --model claude-opus-5-5-high --effort high/);
+    assert.match(revSoulText, /0\.25/);
+    assert.match(revSoulText, /minCodex5hFraction:\s*0\.30/);
     assert.match(revSoulText, /payment is past due/);
     assert.match(revSoulText, /3p-weekly/);
     assert.match(revSoulText, /3p-5h/);

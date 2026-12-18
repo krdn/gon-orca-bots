@@ -1,0 +1,22 @@
+{
+  "id": "evt-pending-ultra-3p-codex-5h-guard",
+  "pr": "pending",
+  "commitSha": null,
+  "date": "2026-12-18",
+  "milestoneId": "m7-project-atlas-pr-a",
+  "type": "decision",
+  "status": "in_progress",
+  "affectedNodes": [
+    "model-advisor"
+  ],
+  "decisionRefs": [
+    "dec-3p-sonnet-codex-sol-ladder"
+  ],
+  "easy": {
+    "oneLine": "Ultra 3P 리뷰 전용 + Codex 5h 30% 실시간 가드 + 3순위 Carbon 정책 개편",
+    "why": "일반 구현·최적화 봇의 3P·Codex 소비를 차단하고, 고위험 리뷰에 3P Opus(25% 미만 Sonnet 강등, 5% 전환)를 허용하며, 공유 ChatGPT Plus 계정의 5시간 한도 30%를 실시간(orca-usage-readings.json)으로 유보하기 위함",
+    "impact": "관련 구성 요소의 동작 및 아틀라스 진화 이력에 반영됩니다."
+  },
+  "before": "",
+  "after": ""
+}
