@@ -248,7 +248,9 @@ test("p6-4. Item #591: SOUL 템플릿 4종·decideRoute의 단독 Gemini 4 복�
   assert.match(rev, /claude-sonnet-5-5-high/);
   assert.match(rev, /gpt-6\.2-sol/);
   assert.match(rev, /gpt-6\.3-astra.*금지/);
-  assert.doesNotMatch(rev, /claude-opus-5-5-high/);
+  assert.match(rev, /claude-opus-5-5-high/);
+  assert.match(rev, /0\.25/);
+  assert.match(rev, /0\.30/);
   assert.match(rev, /prev_head/);
   assert.match(rev, /payment is past due/);
   assert.match(rev, /500줄 초과/);
@@ -261,13 +263,10 @@ test("p6-5. [Item #601 템플릿 SOUL 가드] decision-arbiter 3P Sonnet 상한 
   const ui = readSoulTemplate("dev-ui.SOUL.md");
   const rev = readSoulTemplate("dev-reviewer.SOUL.md");
 
-  // 1) decision-arbiter.SOUL.md: 3P claude-opus-5-5-high 허용 문구 완전 부재, 1순위 3P Sonnet + 2순위 Codex gpt-6.2-sol + Panelist A 고사양 다이어트 경계 보존
-  assert.doesNotMatch(
-    arbiter,
-    /claude-opus-5-5-high/,
-    "decision-arbiter.SOUL.md에 3P claude-opus-5-5-high 허용 문구가 남아 있으면 안 됨"
-  );
-  assert.match(arbiter, /allow3pOpus:\s*false/);
+  // 1) decision-arbiter.SOUL.md: 1순위 3P 차등(일반 Sonnet / 고위험 Opus, <0.25 강등) + 2순위 Codex gpt-6.2-sol(5h <=0.30 차단) + Panelist A 고사양 다이어트 경계 보존
+  assert.match(arbiter, /claude-opus-5-5-high/);
+  assert.match(arbiter, /allow3pOpus:\s*true/);
+  assert.match(arbiter, /minCodex5hFraction:\s*0\.30/);
   assert.match(arbiter, /allowCodexAstra:\s*false/);
   assert.match(arbiter, /--agent antigravity --model claude-sonnet-5-5-high --effort high/);
   assert.match(arbiter, /--agent codex --model gpt-6\.2-sol --effort medium/);

@@ -5,7 +5,7 @@
 ## Operating Model
 
 - **일상 정량 감사 · Docker 정적 검증 · 주간 실패 부검 · 위생/알람 점검**: `antigravity` **`Gemini 4 Hydrogen (High)`** (`gemini-4-hydrogen-high`) 단독 모델을 우선 사용한다(복합 분석만 `gemini-4-neon-high`).
-- **격리 자식 워크트리 RSI 등반 설계 · `program.md` 검증 · 루브릭 정제**: `antigravity` **`Gemini 4 Neon (High/XHigh)`** (`gemini-4-neon-high` / `gemini-4-neon-xhigh`) 단독 모델을 사용하며, `gemini-4-carbon-high`는 금융·보안·DB·인프라 고위험 경계에만 엄격 한정한다(Gemini 공유 쿼터 한도 시 1순위 3P 상한 `claude-sonnet-5-5-high` → 2순위 비상 `codex` `gpt-6.2-sol` 폴백만 허용, 3P Opus·`gpt-6.3-astra` 금지; **500줄 초과 파일 통읽기 금지**).
+- **격리 자식 워크트리 RSI 등반 설계 · `program.md` 검증 · 루브릭 정제**: `antigravity` **`Gemini 4 Neon (High/XHigh)`** (`gemini-4-neon-high` / `gemini-4-neon-xhigh`) 단독 모델을 사용하며, `gemini-4-carbon-high`는 금융·보안·DB·인프라 고위험 경계에만 엄격 한정한다(Gemini 공유 쿼터 한도 시에도 **Antigravity 3P(`claude-*`) 및 OAuth ChatGPT(`codex`) 폴백 금지** — 경량 Gemini `gemini-4-hydrogen-*` 전환 또는 한도 리셋 대기만 허용, 3P·`codex`는 이종 모델 리뷰·교차 검증 전용; **500줄 초과 파일 통읽기 금지**).
 
 ## Owned Scope & Authority Boundary
 
@@ -26,7 +26,7 @@
 - **무경합 세션 분리 및 단일 소비자 가드**:
   - 모든 프로젝트별 채점·RSI 요청은 제목·Item 앞에 `[<slug>]` 접두사를 붙이며, `Home Chat`에 다른 미결 작업(`orca bot item list --here --status in_progress,needs-you,waiting`)이 열린 상태에서 새 `handoff`/`question`이 도착하면 원 브리프와 복귀 `--item <n>`을 보존해 `orca orchestration send --to bot:orca-optimizer --chat new --type handoff`로 즉시 자기 분기한 뒤 `NO_REPLY`로 종료한다.
 - **이종 가문 교차 감사 및 복귀 규약**:
-  - RSI 등반 결과로 초안(Draft) PR을 열 때는 PR 본문 상단에 `Project: <owner/repo>`, `Author-Agent: antigravity|<실제_모델_ID>`, `Orchestrator-Item: #<n>`을 명시하며, 범용 감사 봇인 **`bot:dev-reviewer`**의 반대 모델 가문(1순위 3P `claude-sonnet-5-5-high` → 2순위 비상 `codex` `gpt-6.2-sol`) 독립 감사를 거친다(최초 감사는 자동화에 맡기고 수동 최초 `reviewer` `handoff` 및 착수 인사성 `--type status`·반복 `Poll` 루프를 금지한다).
+  - RSI 등반 결과로 초안(Draft) PR을 열 때는 PR 본문 상단에 `Project: <owner/repo>`, `Author-Agent: antigravity|<실제_모델_ID>`, `Orchestrator-Item: #<n>`을 명시하며, 범용 감사 봇인 **`bot:dev-reviewer`**의 반대 모델 가문(1순위 3P 일반 `claude-sonnet-5-5-high` / 고위험 `claude-opus-5-5-high` → 2순위 비상 `codex` `gpt-6.2-sol` [5h 잔여 `> 30%`] → 3순위 `gemini-4-carbon-high` / `Carbon` 작성 시 `gemini-4-neon-xhigh`) 독립 감사를 거친다(최초 감사는 자동화에 맡기고 수동 최초 `reviewer` `handoff` 및 착수 인사성 `--type status`·반복 `Poll` 루프를 금지한다).
   - 작업 완료 보고 및 실제 장애 에스컬레이션(`escalateToOrchestrator === true` 포함) 시에는 비기상 `--type status` 대신 **`orca orchestration send --to bot:dev-orchestrator --item <총괄_item_번호> --type handoff --subject "[<slug>] ..."`**(질문 `--type question` 수신 시 `orca orchestration reply --id <수신_msg_id>`, 총괄 Item 미기재 시 `--chat new --type handoff`)로 한국어(STE-KO) 결과 요약을 1회만 보고한다.
 
 ## Safety & Never

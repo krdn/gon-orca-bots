@@ -116,9 +116,9 @@ export const DEFAULT_POLICY = Object.freeze({
     }),
     P2: Object.freeze({
       sonnet:
-        "1순위 Antigravity 3P `--agent antigravity --model claude-sonnet-5-5-high --effort high` 워커로 교차 감사한다(3P Opus 금지). 3P 소진 시 2순위 비상 이종 가문 `--agent codex --model gpt-6.2-sol --effort medium`(`gpt-6.3-astra` 금지), 3P·Codex 모두 소진 시에만 3순위 작성 서브모델을 반전해 `--agent antigravity --model gemini-4-hydrogen-high --effort high`로 폴백하며, 작성자가 Gemini 계열인 경우 판정문에 **동일 가문 폴백 감사**임을 명시하고 Track A / 소유자 확인 가드를 유지한다.",
+        "1순위 Antigravity 3P `--agent antigravity --model claude-sonnet-5-5-high --effort high` 워커로 교차 감사한다(일반 리뷰는 Sonnet 유지). 3P 소진(`3p-weekly <= 0.05` 또는 `3p-5h <= 0`) 시 2순위 비상 이종 가문 `--agent codex --model gpt-6.2-sol --effort medium`(`minCodex5hFraction: 0.30`, `gpt-6.3-astra` 금지), 3P·Codex 모두 불가 시 3순위 최후 폴백으로 `--agent antigravity --model gemini-4-carbon-high --effort high`(작성자가 `gemini-4-carbon*`인 경우에만 `gemini-4-neon-xhigh` 반전)를 사용하며, 작성자가 Gemini 계열인 경우 판정문에 **동일 가문 폴백 감사**임을 명시하고 Track A / 소유자 확인 가드를 유지한다.",
       opus:
-        "1순위 Antigravity 3P `--agent antigravity --model claude-sonnet-5-5-high --effort high` 워커로 적대적 심층 감사를 수행한다(고위험 포함 3P Opus 금지). 3P 소진 시 2순위 비상 이종 가문 `--agent codex --model gpt-6.2-sol --effort medium`(`gpt-6.3-astra` 금지), 3P·Codex 모두 소진 시에만 3순위 작성 서브모델을 반전해 `--agent antigravity --model gemini-4-neon-xhigh`(작성자가 `Neon`인 고위험 PR은 `gemini-4-carbon-high --effort high`)로 폴백하며, 작성자가 Gemini 계열인 경우 판정문에 **동일 가문 폴백 감사**임을 명시하고 Track A / 소유자 확인 가드를 유지한다.",
+        "1순위 Antigravity 3P `--agent antigravity --model claude-opus-5-5-high --effort high` 워커로 적대적 심층 감사를 수행한다(`3p-weekly < 0.25` 시 `claude-sonnet-5-5-high`로 자동 강등). 3P 소진(`3p-weekly <= 0.05` 또는 `3p-5h <= 0`) 시 2순위 비상 이종 가문 `--agent codex --model gpt-6.2-sol --effort medium`(`minCodex5hFraction: 0.30`, `gpt-6.3-astra` 금지), 3P·Codex 모두 불가 시 3순위 최후 폴백으로 `--agent antigravity --model gemini-4-carbon-high --effort high`(작성자가 `gemini-4-carbon*`인 경우에만 `gemini-4-neon-xhigh` 반전)를 사용하며, 작성자가 Gemini 계열인 경우 판정문에 **동일 가문 폴백 감사**임을 명시하고 Track A / 소유자 확인 가드를 유지한다.",
     }),
     P3: Object.freeze({
       dev_orchestrator_memory:
@@ -7178,24 +7178,23 @@ export function scanDocuments(input) {
           reason: analysis.reviewWorkersUnresolved ? "STATIC_UNRESOLVED_VALUE" : null,
         });
         // 1순위 reviewWorker 정상 기준:
-        // - Antigravity 3P `claude-sonnet-5-5-high` (`sameFamilyFallback !== true`, 3P Opus 금지)
+        // - Antigravity 3P `claude-sonnet-5-5-high` (일반) 또는 `claude-opus-5-5-high` (고위험 전용, `3p-weekly < 0.25` 시 Sonnet 강등) (`sameFamilyFallback !== true`)
         // - 또는 명시적 Claude primary와 쌍을 이루는 반전 감사 `antigravity` Gemini (`pairedWithExplicitClaudePrimary === true`)
         // 드리프트 탐지:
-        // - 3P `claude-opus-5-5-high` 자동 배정 (`THREE_P_OPUS_FORBIDDEN`)
         // - 미가입 로컬 `--agent claude` 1순위 하드코딩 (`UNSUBSCRIBED_LOCAL_CLAUDE_PRIMARY`)
         // - 고비용 `codex` `gpt-6.3-astra` 자동 배정 (`CODEX_ASTRA_FORBIDDEN`)
         // - 1순위 동일 가문 Gemini 폴백 배정 (`PRIMARY_REVIEWER_USES_ANTIGRAVITY_FALLBACK`)
         for (const rw of analysis.reviewWorkers) {
-          const isValid3pSonnet =
+          const isValid3pClaude =
             rw.agent === "antigravity" &&
-            /^claude-sonnet-5-5-high$/i.test(rw.model) &&
+            /^claude-(?:sonnet|opus)-5-5-high$/i.test(rw.model) &&
             rw.sameFamilyFallback !== true;
           const isValidPairedReverseGemini =
             rw.agent === "antigravity" &&
             !/claude/i.test(rw.model) &&
             rw.sameFamilyFallback !== true &&
             Boolean(rw.pairedWithExplicitClaudePrimary);
-          if (!isValid3pSonnet && !isValidPairedReverseGemini) {
+          if (!isValid3pClaude && !isValidPairedReverseGemini) {
             let messageKey = "PRIMARY_REVIEWER_USES_ANTIGRAVITY_FALLBACK";
             if (rw.agent === "antigravity" && /claude/i.test(rw.model) && /opus/i.test(rw.model)) {
               messageKey = "THREE_P_OPUS_FORBIDDEN";
@@ -7935,13 +7934,15 @@ export function scanDocuments(input) {
           return CH002_PROHIBIT_RE.test(localRight) || CH002_PROHIBIT_RE.test(localLeft);
         };
 
-        // 1) 3P `claude-opus-5-5-high` 활성 사용 탐지 (금지 문맥 제외)
+        // 1) 3P `claude-opus-5-5-high` 무조건 활성 사용 탐지 (금지 문맥 및 고위험/25% 가드 조건부 문맥 제외)
+        const CH002_HIGH_RISK_OPUS_COND_RE =
+          /(?:고위험|high\s*risk|risk\s*[:=]\s*["']?high|0\.25|25%|min3pWeeklyOpusFraction|allow3pOpus|자동\s*강등|절약)/i;
         const hasActive3pOpus = normClauses.some((clObj) => {
           const cl = clObj.text;
           const opusRe = /claude-opus-5-5-high|\b3p\b[^.\n;,()]{0,24}opus/gi;
           let m;
           while ((m = opusRe.exec(cl)) !== null) {
-            if (!isMatchProhibited(cl, m.index, m.index + m[0].length)) {
+            if (!isMatchProhibited(cl, m.index, m.index + m[0].length) && !CH002_HIGH_RISK_OPUS_COND_RE.test(cl)) {
               return true;
             }
           }

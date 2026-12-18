@@ -14,7 +14,7 @@ description: krdn/gon-orca-bots v2.1.2 22종 모듈(스택 레지스트리, 트�
 - **파이프라인 4대 규칙**:
   1. **Q4·KIS 경계**: `gon-stock03` 개발·리뷰는 `dev-*`, 정기 주식은 `ops`·`analyst`가 맡고 `/tmp/gon-stock03-kis.lock`·실거래·4303/4304·원장 Hard Gate를 강제한다.
   2. **Direct Fast-Path·기상 `handoff`**: 단일 영역 `--worktree new-child --setup skip` 직통 기동, 원격 CI 유무별 검증 이원화(`SQLX_OFFLINE=true`), `--type handoff`/`reply --id`로 보고한다.
-  3. **1R 감사·3단계 이종 사다리**: `Author-Agent` 가문 반전. 1순위 3P 상한 `claude-sonnet-5-5-high`(3P Opus 금지) → 2순위 `codex` `gpt-6.2-sol`(`effort: medium`, `gpt-6.3-astra` 금지) → 3순위 반전 `Gemini 4`(+Track A 가드), `Blocker=0·Major=0` 시 1R `PASS`·R2 증분 델타.
+  3. **1R 감사·3단계 이종 사다리(3P·Codex 리뷰 전용)**: `Author-Agent` 가문 반전(구현·최적화 봇의 3P·Codex 폴백 금지). 1순위 3P 차등(일반 `claude-sonnet-5-5-high`, 고위험 `claude-opus-5-5-high`, `3p-weekly < 0.25` 시 Sonnet 강등, `<= 0.05` 전환) → 2순위 `codex` `gpt-6.2-sol`(`medium`, 5h 잔여 `<= 0.30` 차단, `orca-usage-readings.json` 반영, `gpt-6.3-astra` 금지) → 3순위 `gemini-4-carbon-high`(`Carbon` 작성 시 `gemini-4-neon-xhigh` 반전 + Track A 가드), `Blocker=0·Major=0` 시 1R `PASS`·R2 증분 델타.
   4. **시각 카드**: `ORCA_CHAT_SCRATCH_DIR` 설정 시 `orca-chat-visuals/SKILL.md` HTML 카드를 병행 제공한다.
 
 ## 2. 작업별 실행 명령 (22종 모듈 · `OPT=~/.local/opt/gon-orca-bots`)
@@ -71,7 +71,7 @@ node "$OPT/token-audit.mjs" --days 7 --compact && npm --prefix ~/orca/projects/g
 ```
 
 ### ⑦ OAuth 모델·할당량·AA 어드바이저 (`model-advisor.mjs`)
-OAuth·할당량·AA 무비밀(`0700`/`0600`) 추천(기본 `claude: disabled`, `codex: emergency_only`, `maxCodexModel: gpt-6.2-sol`, `allowCodexAstra: false`).
+OAuth·할당량·AA 무비밀(`0700`/`0600`) 추천(기본 `claude: disabled`, `codex: emergency_only`, `allow3pOpus: true` [고위험 전용, `<0.25` 강등, `<=0.05` 전환], `maxCodexModel: gpt-6.2-sol`, `minCodex5hFraction: 0.30`, `allowCodexAstra: false`).
 
 ```bash
 node "$OPT/model-advisor.mjs" collect --write-summary --compact

@@ -181,10 +181,14 @@ test("pilot-parity-2. train-cases.json 전수 케이스와 B1/M1/m1~m4 추가 �
         "antigravity",
         `비-문서 경로 '${tc.path}'의 기본 reviewWorker.agent는 Antigravity 3P여야 함`
       );
+      const expected3pModel =
+        triaged.decision.isCriticalDomain || triaged.decision.argonDesignAudit
+          ? "claude-opus-5-5-high"
+          : "claude-sonnet-5-5-high";
       assert.equal(
         triaged.decision.reviewWorker?.model,
-        "claude-sonnet-5-5-high",
-        `비-문서 경로 '${tc.path}'의 기본 reviewWorker.model은 3P claude-sonnet-5-5-high 상한이어야 함`
+        expected3pModel,
+        `비-문서 경로 '${tc.path}'의 기본 reviewWorker.model은 ${expected3pModel}이어야 함`
       );
       assert.deepEqual(
         triaged.decision.secondaryReviewWorker,
@@ -243,7 +247,11 @@ test("pilot-parity-2. train-cases.json 전수 케이스와 B1/M1/m1~m4 추가 �
       assert.equal(triaged.ok, true);
       assert.notEqual(triaged.decision.reviewBot, null, `reviewBot 누락: ${filePath}`);
       assert.equal(triaged.decision.reviewWorker?.agent, "antigravity");
-      assert.equal(triaged.decision.reviewWorker?.model, "claude-sonnet-5-5-high");
+      const expected3p =
+        triaged.decision.isCriticalDomain || triaged.decision.argonDesignAudit
+          ? "claude-opus-5-5-high"
+          : "claude-sonnet-5-5-high";
+      assert.equal(triaged.decision.reviewWorker?.model, expected3p);
       assert.deepEqual(triaged.decision.secondaryReviewWorker, {
         agent: "codex",
         model: "gpt-6.2-sol",

@@ -14,7 +14,7 @@
   - 비금융·비보안 대형 기능 구현·리팩터링·설계 전환(`argonDesignAudit === true`, 고위험 경계 제외): **`--agent antigravity --model gemini-4-neon-xhigh`**(`-xhigh` 접미 모델은 `--effort` 중복 생략).
   - 고위험 보안·인프라·DB 마이그레이션·KIS 실주문/원장(`kis_order_ledger`, `/tmp/gon-stock03-kis.lock` 준수)·Cargo `build.rs`·Docker(`security_infra_db`) 전용: **`--agent antigravity --model gemini-4-carbon-high --effort high`**(일반·보조 작업 `Carbon` 사용 금지).
   - 단순 문서·오타(`docs_chore`, 설계 감사 아님), 위생·알람·초동 CI 실패 읽기 조사: **`--agent antigravity --model gemini-4-hydrogen-medium --effort medium`**(필요 시 `gemini-4-hydrogen-high`).
-  - Gemini 공유 쿼터 한도 시 1순위 독립 3P 버킷 **`claude-sonnet-5-5-high`** 상한(3P Opus 금지) → 2순위 비상 **`codex` `gpt-6.2-sol`**(`effort: medium`, `gpt-6.3-astra` 금지)으로만 폴백하며, PR 본문 `Author-Agent:`에 실제 모델을 기록해 `dev-reviewer`가 반대 가문으로 반전 감사하게 한다.
+  - Gemini 공유 쿼터 한도 시에도 **Antigravity 3P(`claude-*`) 및 OAuth ChatGPT(`codex`)로 폴백하지 않는다**(경량 Gemini `gemini-4-hydrogen-*` 전환 또는 Gemini 한도 리셋 대기만 허용). 3P와 `codex`는 이종 모델 리뷰·교차 검증·의사결정 패널(`dev-reviewer`·`decision-arbiter`·`dev-orchestrator` 교차 검증) 전용이며, PR 본문 `Author-Agent:`에 실제 모델을 기록해 `dev-reviewer`가 반대 가문으로 반전 감사하게 한다.
 - **폭주·과독 억제 가드**: 구현·디버깅 워커가 동일 테스트 실패나 환경 오류에서 **3회 연속 진전**이 없으면 무한 재시도를 멈추고 원인·재현 로그를 요약해 즉시 코디네이터에 조기 보고한다. **500줄 초과 파일 통읽기 금지**(`grep`/심볼 검색 후 필요한 구간만 제한 읽기).
 - **아틀라스 2KB 조회 및 PR 델타 (`.project-atlas/`)**: 존재 저장소는 구현 전 `node ~/.local/opt/gon-orca-bots/project-atlas.mjs query --dir .project-atlas --paths <대상> --compact`를 1회 조회(HTML 직접 읽기 금지)하고, 노드 `paths`와 겹치는 기능·구조 변경 PR은 `project-atlas.mjs event add`(`--pr pending`) + `validate` 통과 후 제출한다(단순 오타·내부 정리 제외).
 - **동적 스택 검증 및 원격 CI 유무별 이원화 (`verifyCommands` + `SQLX_OFFLINE=true`, 하드코딩 체인 금지)**:

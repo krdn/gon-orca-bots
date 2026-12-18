@@ -274,13 +274,13 @@ test("v2-4. Rust Cargo 워크스페이스 + React/TS 서브패키지 + Docker �
     assert.equal(rustCritical.decision.primaryWorker?.effort, "high");
     assert.deepEqual(rustCritical.decision.reviewWorker, {
       agent: "antigravity",
-      model: "claude-sonnet-5-5-high",
+      model: "claude-opus-5-5-high",
       effort: "high",
       sameFamilyFallback: false,
       quotaBucket: "3p-weekly",
-      max3pModel: "claude-sonnet-5-5-high",
+      max3pModel: "claude-opus-5-5-high",
       blockOnSubscriptionError: true,
-      cliArgs: ["--model", "claude-sonnet-5-5-high", "--effort", "high"],
+      cliArgs: ["--model", "claude-opus-5-5-high", "--effort", "high"],
     });
     assert.deepEqual(rustCritical.decision.secondaryReviewWorker, {
       agent: "codex",
@@ -789,13 +789,13 @@ test("v2-9. Q4 역할 분담(dev-* 개발 라우팅 vs 정기 작업 전용 봇 
   assert.equal(stockPr.decision.primaryWorker?.effort, "high");
   assert.deepEqual(stockPr.decision.reviewWorker, {
     agent: "antigravity",
-    model: "claude-sonnet-5-5-high",
+    model: "claude-opus-5-5-high",
     effort: "high",
     sameFamilyFallback: false,
     quotaBucket: "3p-weekly",
-    max3pModel: "claude-sonnet-5-5-high",
+    max3pModel: "claude-opus-5-5-high",
     blockOnSubscriptionError: true,
-    cliArgs: ["--model", "claude-sonnet-5-5-high", "--effort", "high"],
+    cliArgs: ["--model", "claude-opus-5-5-high", "--effort", "high"],
   });
   assert.deepEqual(stockPr.decision.secondaryReviewWorker, {
     agent: "codex",

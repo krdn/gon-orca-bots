@@ -134,13 +134,13 @@ test("4. kis_order_ledger + needs_argon_design_audit >= 0.7 이면 Carbon 구현
   });
   assert.deepEqual(decision.reviewWorker, {
     agent: "antigravity",
-    model: "claude-sonnet-5-5-high",
+    model: "claude-opus-5-5-high",
     effort: "high",
     sameFamilyFallback: false,
     quotaBucket: "3p-weekly",
-    max3pModel: "claude-sonnet-5-5-high",
+    max3pModel: "claude-opus-5-5-high",
     blockOnSubscriptionError: true,
-    cliArgs: ["--model", "claude-sonnet-5-5-high", "--effort", "high"],
+    cliArgs: ["--model", "claude-opus-5-5-high", "--effort", "high"],
   });
   assert.deepEqual(decision.secondaryReviewWorker, {
     agent: "codex",
@@ -184,13 +184,13 @@ test("5. kis_order_ledger + planning_design 이면 Carbon 주 설계에 3P Claud
   });
   assert.deepEqual(decision.reviewWorker, {
     agent: "antigravity",
-    model: "claude-sonnet-5-5-high",
+    model: "claude-opus-5-5-high",
     effort: "high",
     sameFamilyFallback: false,
     quotaBucket: "3p-weekly",
-    max3pModel: "claude-sonnet-5-5-high",
+    max3pModel: "claude-opus-5-5-high",
     blockOnSubscriptionError: true,
-    cliArgs: ["--model", "claude-sonnet-5-5-high", "--effort", "high"],
+    cliArgs: ["--model", "claude-opus-5-5-high", "--effort", "high"],
   });
   assert.deepEqual(decision.secondaryReviewWorker, {
     agent: "codex",
@@ -251,7 +251,7 @@ test("6. ui_ux_frontend 이면 단독 Gemini 4 Neon High 구현, 3P Claude Sonne
   });
   assert.deepEqual(decision.fallbackReviewWorker, {
     agent: "antigravity",
-    model: "gemini-4-hydrogen-high",
+    model: "gemini-4-carbon-high",
     effort: "high",
     sameFamilyFallback: true,
     requiresTrackAOnFallback: true,
@@ -312,12 +312,12 @@ test("9. resolveCrossReviewer는 1순위 Antigravity 3P Sonnet·2순위 Codex gp
   const forGeminiCarbonHigh = resolveCrossReviewer("antigravity|gemini-4-carbon-high");
   assert.deepEqual(forGeminiCarbonHigh, {
     agent: "antigravity",
-    model: "claude-sonnet-5-5-high",
+    model: "claude-opus-5-5-high",
     fallbackModel: "gemini-4-neon-xhigh",
     effort: "high",
     sameFamilyFallback: false,
     quotaBucket: "3p-weekly",
-    max3pModel: "claude-sonnet-5-5-high",
+    max3pModel: "claude-opus-5-5-high",
     blockOnSubscriptionError: true,
     secondaryReviewWorker: {
       agent: "codex",
@@ -338,13 +338,44 @@ test("9. resolveCrossReviewer는 1순위 Antigravity 3P Sonnet·2순위 Codex gp
     },
   });
 
-  // 고위험 서브모델 미특정 Gemini 작성물 -> Neon XHigh 반전
+  // 고위험 서브모델 미특정 Gemini 작성물 -> 3순위 최후 폴백 Carbon High (Carbon 작성물만 Neon XHigh 반전)
   const forGeminiGenericHigh = resolveCrossReviewer("gemini");
-  assert.deepEqual(forGeminiGenericHigh, forGeminiCarbonHigh);
+  assert.equal(forGeminiGenericHigh.model, "claude-opus-5-5-high");
+  assert.equal(forGeminiGenericHigh.fallbackReviewWorker.model, "gemini-4-carbon-high");
 
-  // 고위험 Neon 작성물(예: 대형 설계 Neon XHigh) -> 3순위 폴백은 Carbon High로 서브모델 반전 + Track A/소유자 확인 가드
+  // 고위험 Neon 작성물(예: 대형 설계 Neon XHigh) -> 3순위 폴백은 Carbon High + Track A/소유자 확인 가드
   const forGeminiNeonHigh = resolveCrossReviewer("antigravity|gemini-4-neon-high");
   assert.deepEqual(forGeminiNeonHigh, {
+    agent: "antigravity",
+    model: "claude-opus-5-5-high",
+    fallbackModel: "gemini-4-carbon-high",
+    effort: "high",
+    sameFamilyFallback: false,
+    quotaBucket: "3p-weekly",
+    max3pModel: "claude-opus-5-5-high",
+    blockOnSubscriptionError: true,
+    secondaryReviewWorker: {
+      agent: "codex",
+      model: "gpt-6.2-sol",
+      effort: "medium",
+      sameFamilyFallback: false,
+      emergencyOnly: true,
+      maxCodexModel: "gpt-6.2-sol",
+      cliArgs: ["--model", "gpt-6.2-sol", "--effort", "medium"],
+    },
+    fallbackReviewWorker: {
+      agent: "antigravity",
+      model: "gemini-4-carbon-high",
+      effort: "high",
+      sameFamilyFallback: true,
+      requiresTrackAOnFallback: true,
+      requiresOwnerConfirmationOnFallback: true,
+    },
+  });
+
+  // 일반 미특정 Gemini 작성물 -> 3순위 최후 폴백 Carbon High
+  const forGeminiStandard = resolveCrossReviewer("gemini", { highRisk: false });
+  assert.deepEqual(forGeminiStandard, {
     agent: "antigravity",
     model: "claude-sonnet-5-5-high",
     fallbackModel: "gemini-4-carbon-high",
@@ -372,36 +403,6 @@ test("9. resolveCrossReviewer는 1순위 Antigravity 3P Sonnet·2순위 Codex gp
     },
   });
 
-  // 일반 미특정 Gemini 작성물 -> 3순위 폴백은 Neon High (Carbon 남용 차단)
-  const forGeminiStandard = resolveCrossReviewer("gemini", { highRisk: false });
-  assert.deepEqual(forGeminiStandard, {
-    agent: "antigravity",
-    model: "claude-sonnet-5-5-high",
-    fallbackModel: "gemini-4-neon-high",
-    effort: "high",
-    sameFamilyFallback: false,
-    quotaBucket: "3p-weekly",
-    max3pModel: "claude-sonnet-5-5-high",
-    blockOnSubscriptionError: true,
-    secondaryReviewWorker: {
-      agent: "codex",
-      model: "gpt-6.2-sol",
-      effort: "medium",
-      sameFamilyFallback: false,
-      emergencyOnly: true,
-      maxCodexModel: "gpt-6.2-sol",
-      cliArgs: ["--model", "gpt-6.2-sol", "--effort", "medium"],
-    },
-    fallbackReviewWorker: {
-      agent: "antigravity",
-      model: "gemini-4-neon-high",
-      effort: "high",
-      sameFamilyFallback: true,
-      requiresTrackAOnFallback: true,
-      requiresOwnerConfirmationOnFallback: true,
-    },
-  });
-
   const forGeminiCarbonStandard = resolveCrossReviewer("antigravity|gemini-4-carbon-high", {
     highRisk: false,
   });
@@ -416,8 +417,8 @@ test("9. resolveCrossReviewer는 1순위 Antigravity 3P Sonnet·2순위 Codex gp
   });
   assert.deepEqual(forGeminiCarbonStandard.fallbackReviewWorker, {
     agent: "antigravity",
-    model: "gemini-4-neon-high",
-    effort: "high",
+    model: "gemini-4-neon-xhigh",
+    effort: "xhigh",
     sameFamilyFallback: true,
     requiresTrackAOnFallback: true,
     requiresOwnerConfirmationOnFallback: true,
@@ -471,13 +472,13 @@ test("9. resolveCrossReviewer는 1순위 Antigravity 3P Sonnet·2순위 Codex gp
   assert.equal(kisCi.primaryWorker?.model, "gemini-4-carbon-high");
   assert.deepEqual(kisCi.reviewWorker, {
     agent: "antigravity",
-    model: "claude-sonnet-5-5-high",
+    model: "claude-opus-5-5-high",
     effort: "high",
     sameFamilyFallback: false,
     quotaBucket: "3p-weekly",
-    max3pModel: "claude-sonnet-5-5-high",
+    max3pModel: "claude-opus-5-5-high",
     blockOnSubscriptionError: true,
-    cliArgs: ["--model", "claude-sonnet-5-5-high", "--effort", "high"],
+    cliArgs: ["--model", "claude-opus-5-5-high", "--effort", "high"],
   });
   assert.deepEqual(kisCi.secondaryReviewWorker, {
     agent: "codex",
@@ -515,7 +516,7 @@ test("10. PR 이벤트 경로 결정론 단락은 Jev 없이도 공급망·보�
   assert.equal(prSecurity.decision.singleKisSessionLock, true);
   assert.equal(prSecurity.decision.exclusiveLockPath, "/tmp/gon-stock03-kis.lock");
   assert.equal(prSecurity.decision.reviewWorker?.agent, "antigravity");
-  assert.equal(prSecurity.decision.reviewWorker?.model, "claude-sonnet-5-5-high");
+  assert.equal(prSecurity.decision.reviewWorker?.model, "claude-opus-5-5-high");
   assert.deepEqual(prSecurity.decision.secondaryReviewWorker, {
     agent: "codex",
     model: "gpt-6.2-sol",
@@ -766,7 +767,7 @@ test("17. backend_general 일반 작업은 단독 Gemini 4 Neon High·로컬 Cla
   });
   assert.deepEqual(standardBackend.fallbackReviewWorker, {
     agent: "antigravity",
-    model: "gemini-4-hydrogen-high",
+    model: "gemini-4-carbon-high",
     effort: "high",
     sameFamilyFallback: true,
     requiresTrackAOnFallback: true,
@@ -794,13 +795,13 @@ test("17. backend_general 일반 작업은 단독 Gemini 4 Neon High·로컬 Cla
   });
   assert.deepEqual(backendWithDesignAudit.reviewWorker, {
     agent: "antigravity",
-    model: "claude-sonnet-5-5-high",
+    model: "claude-opus-5-5-high",
     effort: "high",
     sameFamilyFallback: false,
     quotaBucket: "3p-weekly",
-    max3pModel: "claude-sonnet-5-5-high",
+    max3pModel: "claude-opus-5-5-high",
     blockOnSubscriptionError: true,
-    cliArgs: ["--model", "claude-sonnet-5-5-high", "--effort", "high"],
+    cliArgs: ["--model", "claude-opus-5-5-high", "--effort", "high"],
   });
   assert.deepEqual(backendWithDesignAudit.secondaryReviewWorker, {
     agent: "codex",
@@ -845,13 +846,13 @@ test("17. backend_general 일반 작업은 단독 Gemini 4 Neon High·로컬 Cla
   });
   assert.deepEqual(docsWithDesignAudit.reviewWorker, {
     agent: "antigravity",
-    model: "claude-sonnet-5-5-high",
+    model: "claude-opus-5-5-high",
     effort: "high",
     sameFamilyFallback: false,
     quotaBucket: "3p-weekly",
-    max3pModel: "claude-sonnet-5-5-high",
+    max3pModel: "claude-opus-5-5-high",
     blockOnSubscriptionError: true,
-    cliArgs: ["--model", "claude-sonnet-5-5-high", "--effort", "high"],
+    cliArgs: ["--model", "claude-opus-5-5-high", "--effort", "high"],
   });
   assert.deepEqual(docsWithDesignAudit.secondaryReviewWorker, {
     agent: "codex",
@@ -988,7 +989,7 @@ test("18. Orchestrator 배정 시 effort === null 및 buildWorkerModelCliArgs --
     "--model",
     "gemini-4-neon-xhigh",
   ]);
-  assert.equal(uiDesignAudit.reviewWorker?.model, "claude-sonnet-5-5-high");
+  assert.equal(uiDesignAudit.reviewWorker?.model, "claude-opus-5-5-high");
   assert.equal(uiDesignAudit.secondaryReviewWorker?.model, "gpt-6.2-sol");
   assert.equal(uiDesignAudit.fallbackReviewWorker?.model, "gemini-4-carbon-high");
   assert.equal(uiDesignAudit.fallbackReviewWorker?.requiresTrackAOnFallback, true);
@@ -1019,31 +1020,31 @@ test("19. Author-Agent 작성 모델 가문 판별(gemini-pro-orchestrator*·cod
   assert.equal(neonStd.model, "claude-sonnet-5-5-high");
   assert.equal(neonStd.secondaryReviewWorker?.agent, "codex");
   assert.equal(neonStd.secondaryReviewWorker?.model, "gpt-6.2-sol");
-  assert.equal(neonStd.fallbackReviewWorker.model, "gemini-4-hydrogen-high");
+  assert.equal(neonStd.fallbackReviewWorker.model, "gemini-4-carbon-high");
   assert.equal(neonStd.fallbackReviewWorker.requiresTrackAOnFallback, true);
 
   const neonHigh = resolveCrossReviewer("antigravity|gemini-pro-orchestrator-neon", { highRisk: true });
-  assert.equal(neonHigh.model, "claude-sonnet-5-5-high");
+  assert.equal(neonHigh.model, "claude-opus-5-5-high");
   assert.equal(neonHigh.secondaryReviewWorker?.model, "gpt-6.2-sol");
   assert.equal(neonHigh.fallbackReviewWorker.model, "gemini-4-carbon-high");
   assert.equal(neonHigh.fallbackReviewWorker.requiresTrackAOnFallback, true);
 
   const carbonOrch = resolveCrossReviewer("antigravity|gemini-pro-orchestrator");
-  assert.equal(carbonOrch.model, "claude-sonnet-5-5-high");
+  assert.equal(carbonOrch.model, "claude-opus-5-5-high");
   assert.equal(carbonOrch.secondaryReviewWorker?.model, "gpt-6.2-sol");
   assert.equal(carbonOrch.fallbackReviewWorker.model, "gemini-4-neon-xhigh");
   assert.equal(carbonOrch.fallbackReviewWorker.requiresTrackAOnFallback, true);
 
   const carbonDisplayStd = resolveCrossReviewer("Orchestrator (Carbon)", { highRisk: false });
   assert.equal(carbonDisplayStd.model, "claude-sonnet-5-5-high");
-  assert.equal(carbonDisplayStd.fallbackReviewWorker.model, "gemini-4-neon-high");
+  assert.equal(carbonDisplayStd.fallbackReviewWorker.model, "gemini-4-neon-xhigh");
 
   const argonOrch = resolveCrossReviewer("gemini-pro-orchestrator-argon");
-  assert.equal(argonOrch.model, "claude-sonnet-5-5-high");
-  assert.equal(argonOrch.fallbackReviewWorker.model, "gemini-4-neon-xhigh");
+  assert.equal(argonOrch.model, "claude-opus-5-5-high");
+  assert.equal(argonOrch.fallbackReviewWorker.model, "gemini-4-carbon-high");
 
   const externalUnknown = resolveCrossReviewer("dependabot[bot]", { highRisk: false });
-  assert.equal(externalUnknown.model, "claude-sonnet-5-5-high");
+  assert.equal(externalUnknown.model, "claude-opus-5-5-high");
   assert.equal(externalUnknown.secondaryReviewWorker?.model, "gpt-6.2-sol");
   assert.equal(externalUnknown.fallbackReviewWorker.requiresTrackAOnFallback, true);
 
@@ -1071,7 +1072,7 @@ test("19. Author-Agent 작성 모델 가문 판별(gemini-pro-orchestrator*·cod
   assert.equal(prNeonStd.decision.reviewWorker?.agent, "antigravity");
   assert.equal(prNeonStd.decision.reviewWorker?.model, "claude-sonnet-5-5-high");
   assert.equal(prNeonStd.decision.secondaryReviewWorker?.model, "gpt-6.2-sol");
-  assert.equal(prNeonStd.decision.fallbackReviewWorker?.model, "gemini-4-hydrogen-high");
+  assert.equal(prNeonStd.decision.fallbackReviewWorker?.model, "gemini-4-carbon-high");
 
   const prCarbonCrit = runTriage(
     {
@@ -1083,7 +1084,7 @@ test("19. Author-Agent 작성 모델 가문 판별(gemini-pro-orchestrator*·cod
     { profile: "standard-web-docker", jevBin: "/nonexistent/jev", useModelAdvisor: false }
   );
   assert.equal(prCarbonCrit.decision.authorModelFamily, "google");
-  assert.equal(prCarbonCrit.decision.reviewWorker?.model, "claude-sonnet-5-5-high");
+  assert.equal(prCarbonCrit.decision.reviewWorker?.model, "claude-opus-5-5-high");
   assert.equal(prCarbonCrit.decision.fallbackReviewWorker?.model, "gemini-4-neon-xhigh");
 
   const prClaudeFallbackStd = runTriage(
@@ -1109,7 +1110,7 @@ test("19. Author-Agent 작성 모델 가문 판별(gemini-pro-orchestrator*·cod
     { jevBin: "/nonexistent/jev", useModelAdvisor: false }
   );
   assert.equal(prExternalStdFile.decision.authorModelFamily, "unknown");
-  assert.equal(prExternalStdFile.decision.reviewWorker?.model, "claude-sonnet-5-5-high");
+  assert.equal(prExternalStdFile.decision.reviewWorker?.model, "claude-opus-5-5-high");
   assert.equal(prExternalStdFile.decision.secondaryReviewWorker?.model, "gpt-6.2-sol");
 });
 
@@ -1137,19 +1138,19 @@ test("20. [B1·M1 회귀 1] isExternalAuthor: true이면 본문 및 구조화 Au
     assert.equal(res.decision.authorAgent, null);
     assert.deepEqual(res.decision.reviewWorker, {
       agent: "antigravity",
-      model: "claude-sonnet-5-5-high",
+      model: "claude-opus-5-5-high",
       effort: "high",
       sameFamilyFallback: false,
       quotaBucket: "3p-weekly",
-      max3pModel: "claude-sonnet-5-5-high",
+      max3pModel: "claude-opus-5-5-high",
       blockOnSubscriptionError: true,
-      cliArgs: ["--model", "claude-sonnet-5-5-high", "--effort", "high"],
+      cliArgs: ["--model", "claude-opus-5-5-high", "--effort", "high"],
     });
     assert.equal(res.decision.secondaryReviewWorker?.model, "gpt-6.2-sol");
     assert.equal(res.decision.fallbackReviewWorker?.requiresTrackAOnFallback, true);
     assert.equal(res.decision.fallbackReviewWorker?.requiresOwnerConfirmationOnFallback, true);
-    assert.match(res.decision.reason, /Claude Sonnet 5\.5 \(3P\)/);
-    assert.match(res.decision.reason, /claude-sonnet-5-5-high/);
+    assert.match(res.decision.reason, /Claude Opus 5\.5 \(3P\)/);
+    assert.match(res.decision.reason, /claude-opus-5-5-high/);
   }
 });
 
@@ -1183,11 +1184,11 @@ test("21. [B1·M1 회귀 2] isCrossRepository: true 포크 PR은 본문·필드 
     assert.equal(res.decision.authorModelFamily, "unknown");
     assert.equal(res.decision.authorAgent, null);
     assert.equal(res.decision.reviewWorker?.agent, "antigravity");
-    assert.equal(res.decision.reviewWorker?.model, "claude-sonnet-5-5-high");
+    assert.equal(res.decision.reviewWorker?.model, "claude-opus-5-5-high");
     assert.equal(res.decision.secondaryReviewWorker?.model, "gpt-6.2-sol");
     assert.equal(res.decision.fallbackReviewWorker?.requiresTrackAOnFallback, true);
     assert.equal(res.decision.fallbackReviewWorker?.requiresOwnerConfirmationOnFallback, true);
-    assert.match(res.decision.reason, /claude-sonnet-5-5-high/);
+    assert.match(res.decision.reason, /claude-opus-5-5-high/);
   }
 });
 
@@ -1251,12 +1252,12 @@ test("23. [B1·m3 회귀 4] kis_order_ledger·미확인 본문 Author-Agent: cla
     assert.equal(kisSpoof.decision.authorModelFamily, "unknown");
     assert.equal(kisSpoof.decision.authorAgent, null);
     assert.equal(kisSpoof.decision.reviewWorker?.agent, "antigravity");
-    assert.equal(kisSpoof.decision.reviewWorker?.model, "claude-sonnet-5-5-high");
+    assert.equal(kisSpoof.decision.reviewWorker?.model, "claude-opus-5-5-high");
     assert.notEqual(kisSpoof.decision.reviewWorker?.model, kisSpoof.decision.primaryWorker?.model);
     assert.equal(kisSpoof.decision.secondaryReviewWorker?.model, "gpt-6.2-sol");
     assert.equal(kisSpoof.decision.fallbackReviewWorker?.requiresTrackAOnFallback, true);
     assert.equal(kisSpoof.decision.fallbackReviewWorker?.requiresOwnerConfirmationOnFallback, true);
-    assert.match(kisSpoof.decision.reason, /claude-sonnet-5-5-high/);
+    assert.match(kisSpoof.decision.reason, /claude-opus-5-5-high/);
   }
 
   // 2) 일반 도메인에서도 isCrossRepository 확인 없이 본문 문자열 단독 claude 반전 시도 시 Fail-Closed 차단
@@ -1270,7 +1271,7 @@ test("23. [B1·m3 회귀 4] kis_order_ledger·미확인 본문 Author-Agent: cla
     { jevBin: "/nonexistent/jev", useModelAdvisor: false }
   );
   assert.equal(unverifiedStdBodyClaude.decision.authorModelFamily, "unknown");
-  assert.equal(unverifiedStdBodyClaude.decision.reviewWorker?.model, "claude-sonnet-5-5-high");
+  assert.equal(unverifiedStdBodyClaude.decision.reviewWorker?.model, "claude-opus-5-5-high");
   assert.equal(unverifiedStdBodyClaude.decision.fallbackReviewWorker?.requiresTrackAOnFallback, true);
   assert.equal(
     unverifiedStdBodyClaude.decision.fallbackReviewWorker?.requiresOwnerConfirmationOnFallback,
@@ -1516,7 +1517,7 @@ test("26. [#7 ReDoS Fail-Closed] 초장문(4KB/16KB/64KB) 및 과다 파일 수 
     assert.equal(triaged.decision.action, "DISPATCH_ISOLATED_WORKER");
     assert.notEqual(triaged.decision.reviewBot, null);
     assert.equal(triaged.decision.reviewWorker?.agent, "antigravity");
-    assert.equal(triaged.decision.reviewWorker?.model, "claude-sonnet-5-5-high");
+    assert.equal(triaged.decision.reviewWorker?.model, "claude-opus-5-5-high");
     assert.equal(triaged.decision.fallbackReviewWorker?.requiresTrackAOnFallback, true);
     assert.equal(triaged.decision.failClosed, true);
     assert.equal(triaged.decision.failClosedReason, "MAX_TRIAGE_PATH_LENGTH_EXCEEDED");
@@ -1633,7 +1634,7 @@ test("27. [#7 SSOT·로드 실패 Fail-Closed] BUILTIN_PROFILES와 profiles/*.js
       assert.equal(triaged.decision.action, "DISPATCH_ISOLATED_WORKER", "docs_chore 완화 금지");
       assert.notEqual(triaged.decision.reviewBot, null);
       assert.equal(triaged.decision.reviewWorker?.agent, "antigravity");
-      assert.equal(triaged.decision.reviewWorker?.model, "claude-sonnet-5-5-high");
+      assert.equal(triaged.decision.reviewWorker?.model, "claude-opus-5-5-high");
       assert.equal(triaged.decision.fallbackReviewWorker?.requiresTrackAOnFallback, true);
       assert.equal(triaged.decision.failClosed, true);
       assert.equal(triaged.decision.failClosedReason, "PROFILE_LOAD_FALLBACK_FAIL_CLOSED");
@@ -1824,7 +1825,7 @@ test("29. [PR #25 R1 Major-2] 무인자 프로파일(state.project / --require-e
     assert.equal(minRes.res.decision.targetBot, "bot:minimal-3bot-core");
     assert.equal(minRes.res.decision.reviewBot, "bot:minimal-3bot-reviewer");
     assert.equal(minRes.res.decision.reviewWorker?.agent, "antigravity");
-    assert.equal(minRes.res.decision.reviewWorker?.model, "claude-sonnet-5-5-high");
+    assert.equal(minRes.res.decision.reviewWorker?.model, "claude-opus-5-5-high");
     assert.equal(minRes.res.decision.fallbackReviewWorker?.requiresTrackAOnFallback, true);
     assert.equal(minRes.res.decision.failClosed, true);
     assert.equal(minRes.res.decision.failClosedReason, "PROFILE_LOAD_FALLBACK_FAIL_CLOSED");
@@ -1914,9 +1915,14 @@ test("30. [Item #591 Option A 회귀] decideRoute 전 분기 단독 Gemini 4 복
           );
         }
         if (decision.reviewWorker) {
+          const isHigh =
+            riskDomain === "kis_order_ledger" ||
+            riskDomain === "security_infra_db" ||
+            Boolean(decision.argonDesignAudit);
+          const expected3p = isHigh ? "claude-opus-5-5-high" : "claude-sonnet-5-5-high";
           assert.equal(decision.reviewWorker.agent, "antigravity");
-          assert.equal(decision.reviewWorker.model, "claude-sonnet-5-5-high");
-          assert.equal(decision.reviewWorker.max3pModel, "claude-sonnet-5-5-high");
+          assert.equal(decision.reviewWorker.model, expected3p);
+          assert.equal(decision.reviewWorker.max3pModel, expected3p);
           assert.equal(decision.reviewWorker.blockOnSubscriptionError, true);
         }
         if (decision.secondaryReviewWorker) {
@@ -1936,8 +1942,8 @@ test("30. [Item #591 Option A 회귀] decideRoute 전 분기 단독 Gemini 4 복
 
   // resolveCrossReviewer + applyAuthorAgentCrossReview: 1순위 3P Sonnet + 2순위 Codex gpt-6.2-sol + 3순위 반전 Gemini
   const carbonCross = resolveCrossReviewer("antigravity|gemini-4-carbon-high", { highRisk: true });
-  assert.equal(carbonCross.model, "claude-sonnet-5-5-high");
-  assert.equal(carbonCross.max3pModel, "claude-sonnet-5-5-high");
+  assert.equal(carbonCross.model, "claude-opus-5-5-high");
+  assert.equal(carbonCross.max3pModel, "claude-opus-5-5-high");
   assert.equal(carbonCross.blockOnSubscriptionError, true);
   assert.equal(carbonCross.secondaryReviewWorker?.agent, "codex");
   assert.equal(carbonCross.secondaryReviewWorker?.model, "gpt-6.2-sol");
@@ -1947,7 +1953,7 @@ test("30. [Item #591 Option A 회귀] decideRoute 전 분기 단독 Gemini 4 복
   const neonCross = resolveCrossReviewer("antigravity|gemini-4-neon-high", { highRisk: false });
   assert.equal(neonCross.model, "claude-sonnet-5-5-high");
   assert.equal(neonCross.secondaryReviewWorker?.model, "gpt-6.2-sol");
-  assert.equal(neonCross.fallbackReviewWorker.model, "gemini-4-hydrogen-high");
+  assert.equal(neonCross.fallbackReviewWorker.model, "gemini-4-carbon-high");
 
   // 레거시 Author-Agent: gemini-pro-orchestrator-neon 하위 호환 -> google 가문 인식 + Hydrogen 반전(일반) + 3P Sonnet 상한
   assert.equal(detectAuthorModelFamily("Author-Agent: gemini-pro-orchestrator-neon"), "google");
@@ -1966,9 +1972,9 @@ test("30. [Item #591 Option A 회귀] decideRoute 전 분기 단독 Gemini 4 복
   assert.equal(legacyPr.decision.reviewWorker?.model, "claude-sonnet-5-5-high");
   assert.equal(legacyPr.decision.reviewWorker?.blockOnSubscriptionError, true);
   assert.equal(legacyPr.decision.secondaryReviewWorker?.model, "gpt-6.2-sol");
-  assert.equal(legacyPr.decision.fallbackReviewWorker?.model, "gemini-4-hydrogen-high");
+  assert.equal(legacyPr.decision.fallbackReviewWorker?.model, "gemini-4-carbon-high");
 
-  // unknown 작성자 고위험 승격: 3P Sonnet 상한 + blockOnSubscriptionError: true + 2순위 Codex gpt-6.2-sol
+  // unknown 작성자 고위험 승격: 3P Opus + blockOnSubscriptionError: true + 2순위 Codex gpt-6.2-sol
   const unknownPr = runTriage(
     {
       repo: "krdn/gon-orca-bots",
@@ -1978,7 +1984,7 @@ test("30. [Item #591 Option A 회귀] decideRoute 전 분기 단독 Gemini 4 복
     },
     { jevBin: "/nonexistent/jev", useModelAdvisor: false }
   );
-  assert.equal(unknownPr.decision.reviewWorker?.model, "claude-sonnet-5-5-high");
+  assert.equal(unknownPr.decision.reviewWorker?.model, "claude-opus-5-5-high");
   assert.equal(unknownPr.decision.reviewWorker?.blockOnSubscriptionError, true);
   assert.equal(unknownPr.decision.secondaryReviewWorker?.model, "gpt-6.2-sol");
 });
@@ -2002,8 +2008,8 @@ test("32. [Item #601 회귀 가드] 비금융·비보안 대형 구현은 Neon X
       cliArgs: ["--model", "gemini-4-neon-xhigh"],
     });
     assert.equal(dec.reviewWorker?.agent, "antigravity");
-    assert.equal(dec.reviewWorker?.model, "claude-sonnet-5-5-high");
-    assert.equal(dec.reviewWorker?.max3pModel, "claude-sonnet-5-5-high");
+    assert.equal(dec.reviewWorker?.model, "claude-opus-5-5-high");
+    assert.equal(dec.reviewWorker?.max3pModel, "claude-opus-5-5-high");
     assert.equal(dec.reviewWorker?.blockOnSubscriptionError, true);
     assert.equal(dec.secondaryReviewWorker?.agent, "codex");
     assert.equal(dec.secondaryReviewWorker?.model, "gpt-6.2-sol");
@@ -2053,7 +2059,7 @@ test("32. [Item #601 회귀 가드] 비금융·비보안 대형 구현은 Neon X
       `${tc.label}는 gemini-4-carbon-high (effort: high) 유지 필수`
     );
     assert.equal(res.decision.reviewWorker?.agent, "antigravity");
-    assert.equal(res.decision.reviewWorker?.model, "claude-sonnet-5-5-high");
+    assert.equal(res.decision.reviewWorker?.model, "claude-opus-5-5-high");
     assert.equal(res.decision.secondaryReviewWorker?.agent, "codex");
     assert.equal(res.decision.secondaryReviewWorker?.model, "gpt-6.2-sol");
     assert.equal(res.decision.fallbackReviewWorker?.model, "gemini-4-neon-xhigh");
