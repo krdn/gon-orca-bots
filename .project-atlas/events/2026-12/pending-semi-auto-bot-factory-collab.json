@@ -1,0 +1,21 @@
+{
+  "id": "evt-pending-semi-auto-bot-factory-collab",
+  "pr": "pending",
+  "commitSha": null,
+  "date": "2026-12-19",
+  "milestoneId": "m7-project-atlas-pr-a",
+  "type": "feature",
+  "status": "in_progress",
+  "affectedNodes": [
+    "bootstrap-installer",
+    "bot-dev-orchestrator"
+  ],
+  "decisionRefs": [],
+  "easy": {
+    "oneLine": "dev-orchestrator × 생성봇 반자동 상설 봇 제안·협업 프로토콜 정식 도입 (Item #802)",
+    "why": "일회성 작업의 Bot Sprawl을 차단하고 상설 역할 공백 감지 시에만 bot:생성봇 --type question 자문 → 소유자 현재 채팅창 orca bot create --offer 1클릭 승인 → --type handoff 위임 흐름을 표준화하기 위함",
+    "impact": "templates/dev-orchestrator.SOUL.md·bot-factory.SOUL.md·multi-bot-factory.SKILL.md·gon-orca-bots.SKILL.md를 무손실 1-in-1-out 압축으로 동기화하고 회귀 테스트(sbf-6)로 검증"
+  },
+  "before": "",
+  "after": ""
+}

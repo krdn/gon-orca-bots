@@ -5,11 +5,11 @@ description: 소프트웨어 개발 다중 봇 온보딩(Track 1)과 외부 저�
 
 # Multi-Bot Factory Skill (2-Track)
 
-기존 저장소·봇 현황을 점검한 뒤 **Track 1(개발 온보딩)**과 **Track 2(특수 임무 자동화 봇·봇 그룹)**를 구분해 설계하고 생성 카드를 발행한다.
+**Track 1(개발 온보딩)**과 **Track 2(특수 임무 자동화 봇·봇 그룹)**를 분기 설계·발행한다.
 
 ## 1단계: 현황 점검 및 트랙 분기
 
-설계 전 반드시 최신 명령 출력으로 기존 봇과 역할 중복 여부를 확인한다.
+설계 전 기존 봇·역할 중복을 확인한다.
 
 ```bash
 "${ORCA_CLI_COMMAND:-orca}" repo list
@@ -39,12 +39,12 @@ description: 소프트웨어 개발 다중 봇 온보딩(Track 1)과 외부 저�
    - 교차 감사만 3단계 사다리(① 3P 일반 `claude-sonnet-5-5-high`/고위험 `claude-opus-5-5-high` [`<0.25` 강등, `<=0.05` 전환] → ② `codex` `gpt-6.2-sol` `medium` [5h `<=0.30` 차단, `allowCodexAstra: false`] → ③ `gemini-4-carbon-high`) 적용. 구현 봇은 3P·Codex 폴백 금지.
    - 무인 자동화는 `/swarm`·`/teamwork` 금지, 주기 스케줄은 0-토큰 스킵 `precheck`와 `MEMORY.md` 3KB 상한을 적용한다.
 
-## 3단계: 1턴 동시 발행 (설계표 + `--offer` 카드 + `dev-core` 위임)
+## 3단계: 1턴 동시 발행 (설계표 + `--offer` + `dev-core` 위임)
 
-분석을 마치면 **한 턴**에 핵심 설계표와 생성 카드를 함께 제시한다(영구 절대선 충돌 또는 `L3` opt-in 필요 시만 카드 발행 전 1회 확인).
+분석 후 **한 턴**에 설계표·카드를 제시한다(영구 절대선 충돌·`L3` opt-in 시만 사전 1회 확인).
 
-1. **핵심 설계표 출력**: 구성 형태(단일 vs 그룹·진입 창구), 자율 등급(`L1`/`L2`/`L3`), 허용 대상(Allowlist), 자동화 주기·`precheck`, 봇별 역할·권장 모델·`--does` 요약.
-2. **생성 카드 연속 발행**: `--does`와 `Never`에 자율 등급과 영구 절대선 2개를 명시한다(`--worktree`는 첫 턴 인수 대상이 있을 때만 포함).
+1. **핵심 설계표**: 구성(단일 vs 그룹·진입 창구)·자율 등급(`L1`/`L2`/`L3`)·Allowlist·주기/`precheck`·봇별 역할·모델·`--does`.
+2. **생성 카드**: `--does`·`Never`에 자율 등급과 영구 절대선 2개를 명시한다(`--worktree`는 인수 대상 있을 때만).
 
 ```bash
 "${ORCA_CLI_COMMAND:-orca}" bot create --offer \
@@ -55,10 +55,11 @@ description: 소프트웨어 개발 다중 봇 온보딩(Track 1)과 외부 저�
   --reports "<보고 채널·한국어 STE-KO·::orca-visual>"
 ```
 
-3. **`dev-core` 위임 경계 (전용 코드 비직접 구현)**: 기존 도구·스킬 조합이면 카드로 완결하고, 외부 도구 설치·전용 CLI·`precheck` 스크립트·테스트 구현이 필요할 때만 `[dev-core 위임 필요]` 3줄 블록(목적·대상 경로·검증 기준)을 함께 출력한다.
+3. **`dev-core` 위임 경계**: 기존 도구·스킬 조합이면 카드로 완결하고, 외부 도구 설치·CLI·`precheck`·테스트 구현 시만 `[dev-core 위임 필요]` 3줄(목적·경로·검증)을 출력한다.
+4. **타 봇 `--type question` 자문 응답 (반자동 협업)**: `dev-orchestrator` 등 타 봇이 상설 역할 공백으로 Track 2 설계를 자문하면 **자체 채팅에 `--offer`를 띄우지 않고**, 설계 요약(단독 모델·`L1`/`L2`·영구 절대선 2개·`[dev-core 위임 필요]`)과 `orca bot create --offer` 플래그 명세를 `orca orchestration reply --id <수신_msg_id>`로 회신한다(발의 봇이 소유자 현재 채팅에 발행 후 수락 시 `--type handoff` 위임).
 
 ## 4단계: 협업 격리·시각화·`gon-orca-bots` 연동
 
-- **봇 그룹 협업 규약**: 대표 봇이 `orca orchestration send --to bot:<member> --chat new --type handoff`로 작업을 분배하고 결과를 취합 보고한다(중복 `Poll`·인사성 `--type status` 금지, 누적 15만 토큰 시 `orca bot new-chat` 안내).
-- **인라인 시각화 (`::orca-visual`)**: `ORCA_CHAT_SCRATCH_DIR` 설정 채팅에서 토폴로지·평가·시각화 보고 시 `$ORCA_CHAT_SCRATCH_DIR/<name>.html`을 생성해 `::orca-visual{file="<name>.html" title="<제목>"}`로 출력한다.
-- **모듈 연동**: 생성 후 트리아지·채점·의사결정·RSI·컨텍스트 정화는 공용 스킬 `gon-orca-bots` (`~/.agents/skills/gon-orca-bots/SKILL.md`) 표준 CLI를 사용한다.
+- **봇 그룹 협업**: 대표 봇이 `orca orchestration send --to bot:<member> --chat new --type handoff`로 분배·취합한다(중복 `Poll`·인사 `--type status` 금지, 15만 토큰 시 `orca bot new-chat`).
+- **시각화 (`::orca-visual`)**: `ORCA_CHAT_SCRATCH_DIR` 설정 시 `$ORCA_CHAT_SCRATCH_DIR/<name>.html`을 `::orca-visual{file="<name>.html" title="<제목>"}`로 출력한다.
+- **모듈 연동**: 트리아지·채점·의사결정·RSI·정화는 공용 스킬 `gon-orca-bots` (`~/.agents/skills/gon-orca-bots/SKILL.md`) CLI를 쓴다.
