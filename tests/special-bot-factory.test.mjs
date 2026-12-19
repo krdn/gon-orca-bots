@@ -339,3 +339,81 @@ test("sbf-5. 의도 선언문·V1 스펙·README 상호 링크 실재 및 고정
   assert.equal(readmeText.includes("./docs/plans/special-bot-factory-spec.md"), true);
   assert.equal(readmeText.includes("bot-factory.SOUL.md"), true);
 });
+
+test("sbf-6. [Item #802] dev-orchestrator × 생성봇 반자동 상설 봇 제안·협업 프로토콜 계약 및 예산·위생 게이트를 검증한다", () => {
+  const orchSoul = readFileSync(path.join(REPO_ROOT, "templates/dev-orchestrator.SOUL.md"), "utf8");
+  const factorySoul = readFileSync(path.join(REPO_ROOT, "templates/bot-factory.SOUL.md"), "utf8");
+  const factorySkill = readFileSync(path.join(REPO_ROOT, "templates/multi-bot-factory.SKILL.md"), "utf8");
+  const mainSkill = readFileSync(path.join(REPO_ROOT, "templates/gon-orca-bots.SKILL.md"), "utf8");
+
+  // 1) dev-orchestrator: 일회성 vs 상설 경계 + 3대 역할 공백 발동 조건 + 3단계 반자동 흐름
+  assert.match(orchSoul, /12개 상설 봇/, "dev-orchestrator SOUL에 기존 12개 상설 봇 경계 명시 필수");
+  assert.match(orchSoul, /worker-start/, "dev-orchestrator SOUL에 일회성 worker-start 경계 명시 필수");
+  assert.match(orchSoul, /Bot Sprawl/, "dev-orchestrator SOUL에 상설 봇 난립(Bot Sprawl) 방지 명시 필수");
+  assert.match(orchSoul, /상설 역할 공백/, "dev-orchestrator SOUL에 상설 역할 공백 발동 조건 명시 필수");
+  assert.match(orchSoul, /정기 스케줄.*상시 이벤트/, "발동 조건 ① 정기 스케줄·상시 이벤트 명시 필수");
+  assert.match(orchSoul, /Allowlist/, "발동 조건 ② 커넥터·Allowlist 권한 분리 명시 필수");
+  assert.match(orchSoul, /Track 2/, "발동 조건 ③ 외부 방법론·도구 상설 자동화(Track 2) 명시 필수");
+  assert.match(orchSoul, /bot:생성봇/, "dev-orchestrator SOUL에 bot:생성봇 자문 대상 명시 필수");
+  assert.match(orchSoul, /--type question/, "dev-orchestrator SOUL에 --type question 자문 규약 필수");
+  assert.match(orchSoul, /orca bot create --offer/, "dev-orchestrator SOUL에 현재 채팅 --offer 발행 규약 필수");
+  assert.match(orchSoul, /현재 채팅창/, "dev-orchestrator SOUL에 채팅 이동 없는 현재 채팅창 발행 명시 필수");
+  assert.match(orchSoul, /플랫폼·권한·인증 한계[^\n]*Needs you/, "자율 진행 중 플랫폼·권한·인증 한계 시 Needs you 지원 요청 명시 필수");
+  assert.match(orchSoul, /--type handoff/, "수락 후 새 상설 봇에 --type handoff 위임 명시 필수");
+
+  // 2) 생성봇 SOUL & multi-bot-factory SKILL: 타 봇 --type question 자문 응답 모드
+  for (const [label, text] of [
+    ["bot-factory.SOUL.md", factorySoul],
+    ["multi-bot-factory.SKILL.md", factorySkill],
+  ]) {
+    assert.match(text, /--type question/, `${label}에 타 봇 --type question 자문 수신 모드 필수`);
+    assert.match(text, /자체 채팅에[^.\n]*않고/, `${label}에 자체 채팅 카드 미발행 규칙 필수`);
+    assert.match(
+      text,
+      /orca orchestration reply --id <수신_msg_id>/,
+      `${label}에 reply --id 플래그 명세 회신 규약 필수`
+    );
+    assert.match(text, /현재 채팅/, `${label}에 발의 봇 현재 채팅창 1클릭 승인 흐름 명시 필수`);
+  }
+
+  // 3) gon-orca-bots.SKILL.md: 반자동 협업 요약 + 80% 포화선 미만 + RRSI 압축 게이트 통과
+  assert.match(mainSkill, /bot:생성봇/);
+  assert.match(mainSkill, /--type question/);
+  assert.match(mainSkill, /orca bot create --offer/);
+  assert.match(mainSkill, /Bot Sprawl/);
+
+  const skillBudget = DEFAULT_COMPRESSION_BUDGETS["SKILL.md"];
+  const saturation = DEFAULT_COMPRESSION_BUDGETS.common.saturation;
+  const maxSatBytes = Math.floor(skillBudget.maxBytes * saturation);
+  const maxSatLines = Math.floor(skillBudget.maxLines * saturation);
+
+  const mainBytes = Buffer.byteLength(mainSkill, "utf8");
+  const mainLines = mainSkill.replace(/\r\n/g, "\n").trimEnd().split("\n").length;
+  assert.ok(mainBytes <= maxSatBytes, `gon-orca-bots.SKILL.md 크기(${mainBytes}B)가 80% 포화선(${maxSatBytes}B) 이하여야 함`);
+  assert.ok(mainLines <= maxSatLines, `gon-orca-bots.SKILL.md 줄 수(${mainLines}줄)가 80% 포화선(${maxSatLines}줄) 이하여야 함`);
+
+  const headMain = spawnSync("git", ["show", "HEAD:templates/gon-orca-bots.SKILL.md"], {
+    cwd: REPO_ROOT,
+    encoding: "utf8",
+  });
+  const mainGate = evaluateCompressionGate({
+    path: "templates/gon-orca-bots.SKILL.md",
+    before: headMain.status === 0 ? headMain.stdout : mainSkill,
+    after: mainSkill,
+  });
+  assert.equal(mainGate.pass, true, `gon-orca-bots.SKILL.md 압축 게이트 실패: ${JSON.stringify(mainGate)}`);
+
+  // 4) SOUL 템플릿 2종: 바이트·줄 수 상한(<= 12288B, <= 250줄) 및 SOUL_MD_HARD_GATE 보호 확인
+  for (const [relPath, text] of [
+    ["templates/dev-orchestrator.SOUL.md", orchSoul],
+    ["templates/bot-factory.SOUL.md", factorySoul],
+  ]) {
+    const bytes = Buffer.byteLength(text, "utf8");
+    const lines = text.replace(/\r\n/g, "\n").trimEnd().split("\n").length;
+    assert.ok(bytes <= skillBudget.maxBytes, `${relPath} 크기(${bytes}B)가 상한(${skillBudget.maxBytes}B) 이하여야 함`);
+    assert.ok(lines <= skillBudget.maxLines, `${relPath} 줄 수(${lines}줄)가 상한(${skillBudget.maxLines}줄) 이하여야 함`);
+    const soulGate = evaluateCompressionGate({ path: relPath, before: text, after: text });
+    assert.equal(soulGate.pass, false);
+    assert.deepEqual(soulGate.reasonCodes, ["SOUL_MD_HARD_GATE"]);
+  }
+});
