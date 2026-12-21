@@ -1144,3 +1144,129 @@ test("mai-9. [PR #30 R1 M1 회귀] exclusiveLockKey: null 프로파일의 securi
     await rm(tmp, { recursive: true, force: true });
   }
 });
+
+test("mai-10. [Gemini Helium 1-A E2E 회귀] 3p-weekly <= 5% 긴급 경계(고위험 Sol 근거 인용 vs 일반 PR 미배정) 및 3P·Sol 동시 불가 시 Fail-Closed 자동 승인 보류를 검증한다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "mai-t10-helium-"));
+  try {
+    const { home, runner } = setupAdvisorHomeAndRunner(tmp);
+    const depleted3pRunner = (cmd, args) => {
+      if (`${cmd}:${args.join(" ")}` === "agy:usage --json") {
+        return {
+          ok: true,
+          status: 0,
+          stdout: JSON.stringify({
+            groups: [
+              {
+                id: "gemini",
+                buckets: [
+                  { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.85, reset_time: "2026-12-19T00:00:00Z", disabled: false },
+                  { id: "gemini-5h", window: "5h", remaining_fraction: 0.85, reset_time: "2026-12-12T20:00:00Z", disabled: false },
+                ],
+              },
+              {
+                id: "claude-and-gpt",
+                buckets: [
+                  { id: "3p-weekly", window: "weekly", remaining_fraction: 0.05, reset_time: "2026-12-19T00:00:00Z", disabled: false },
+                  { id: "3p-5h", window: "5h", remaining_fraction: 0.0, reset_time: "2026-12-12T20:00:00Z", disabled: false },
+                ],
+              },
+            ],
+          }),
+          stderr: "",
+        };
+      }
+      return runner(cmd, args);
+    };
+    await collectOAuthProfile({ home, asOf: AS_OF, skipBenchmarks: true, runner: depleted3pRunner });
+
+    // 1) 고위험 보안/DB PR + gemini-helium-high 작성 + 3p-weekly <= 5% -> codex/gpt-6.2-sol 승격 + 근거 인용 가드
+    const highRiskHeliumPr = runTriage(
+      {
+        project: "krdn/gon-orca-bots",
+        event: "pr_opened",
+        files: ["migrations/20261221_helium_guard.sql"],
+        authorAgent: "antigravity|gemini-helium-high",
+        isCrossRepository: false,
+        isExternalAuthor: false,
+      },
+      {
+        profile: "standard-web-docker",
+        advisorHome: home,
+        advisorOffline: true,
+        advisorAsOf: AS_OF,
+      }
+    );
+    assert.equal(highRiskHeliumPr.decision.authorModelFamily, "google");
+    assert.equal(highRiskHeliumPr.decision.reviewWorker.agent, "codex");
+    assert.equal(highRiskHeliumPr.decision.reviewWorker.model, "gpt-6.2-sol");
+    assert.equal(highRiskHeliumPr.decision.reviewWorker.effort, "medium");
+    assert.equal(highRiskHeliumPr.decision.reviewWorker.requiresEvidenceCitation, true);
+    assert.equal(highRiskHeliumPr.decision.reviewAdvisor.requiresEvidenceCitation, true);
+    assert.equal(highRiskHeliumPr.decision.reviewAdvisor.evidenceCitationGuard?.nonHallucinationBaselinePct, 38.9);
+    assert.equal(highRiskHeliumPr.decision.reviewAdvisor.failClosed, false);
+
+    // 2) 일반(standard) PR + 3p-weekly <= 5% -> codex 비상 슬롯 미배정 (동일 가문 반전 + 소유자 확인 가드)
+    const stdHeliumPr = runTriage(
+      {
+        project: "krdn/gon-orca-bots",
+        event: "pr_opened",
+        files: ["src/triage-router.mjs"],
+        authorAgent: "antigravity|gemini-helium-high",
+        isCrossRepository: false,
+        isExternalAuthor: false,
+      },
+      {
+        profile: "standard-web-docker",
+        advisorHome: home,
+        advisorOffline: true,
+        advisorAsOf: AS_OF,
+      }
+    );
+    assert.notEqual(stdHeliumPr.decision.reviewWorker.agent, "codex");
+    assert.equal(stdHeliumPr.decision.reviewWorker.model, "gemini-4-neon-high");
+    assert.equal(stdHeliumPr.decision.reviewWorker.sameFamilyFallback, true);
+    assert.equal(stdHeliumPr.decision.reviewWorker.requiresTrackAOnFallback, true);
+    assert.equal(stdHeliumPr.decision.reviewWorker.requiresOwnerConfirmationOnFallback, true);
+
+    // 3) 고위험 PR에서 3P와 Sol 모두 불가 -> Fail-Closed 자동 승인 보류(requiresUserApproval: true, failClosed: true)
+    updateCooldown({
+      home,
+      asOf: AS_OF,
+      provider: "codex",
+      action: "set",
+      reason: "usage_limit",
+      until: "2026-12-12T22:00:00+09:00",
+    });
+    const highFailClosedPr = runTriage(
+      {
+        project: "krdn/gon-orca-bots",
+        event: "pr_opened",
+        files: ["migrations/20261221_helium_guard.sql"],
+        authorAgent: "antigravity|gemini-helium-high",
+        isCrossRepository: false,
+        isExternalAuthor: false,
+      },
+      {
+        profile: "standard-web-docker",
+        advisorHome: home,
+        advisorOffline: true,
+        advisorAsOf: AS_OF,
+      }
+    );
+    assert.equal(highFailClosedPr.decision.failClosed, true);
+    assert.equal(
+      highFailClosedPr.decision.failClosedReason,
+      "independent_cross_family_unavailable_fail_closed"
+    );
+    assert.equal(highFailClosedPr.decision.requiresUserApproval, true);
+    assert.equal(highFailClosedPr.decision.reviewAdvisor.failClosed, true);
+    assert.equal(highFailClosedPr.decision.reviewAdvisor.autoApproveBlocked, true);
+    assert.equal(highFailClosedPr.decision.reviewAdvisor.ownerEscalationRequired, true);
+    assert.equal(highFailClosedPr.decision.reviewWorker.model, "gemini-4-carbon-high");
+    assert.equal(highFailClosedPr.decision.reviewWorker.sameFamilyFallback, true);
+    assert.equal(highFailClosedPr.decision.reviewWorker.requiresTrackAOnFallback, true);
+    assert.equal(highFailClosedPr.decision.reviewWorker.requiresOwnerConfirmationOnFallback, true);
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});

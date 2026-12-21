@@ -1,0 +1,24 @@
+{
+  "id": "evt-pending-gemini-helium-1a",
+  "pr": "pending",
+  "commitSha": null,
+  "date": "2026-12-21",
+  "milestoneId": "m7-project-atlas-pr-a",
+  "type": "feature",
+  "status": "in_progress",
+  "affectedNodes": [
+    "model-advisor",
+    "triage-router",
+    "context-hygiene-linter",
+    "bot-orca-optimizer",
+    "bot-dev-workers"
+  ],
+  "decisionRefs": [],
+  "easy": {
+    "oneLine": "Gemini Helium 1단계(1-A) 코드·SOUL 정합화 및 3p-weekly<=5% 긴급 경계·Fail-Closed 명문화",
+    "why": "정규 3축(Carbon·Neon·Helium) 인식·반전·순위 정합화, 3p-weekly<=5% 고위험 전용 Codex Sol 경계 및 38.9% 비환각률 보완 근거 인용·Fail-Closed 보류, 1-B 파일럿·Helium XHigh 4대 진입/금지 조건 반영",
+    "impact": "관련 구성 요소의 동작 및 아틀라스 진화 이력에 반영됩니다."
+  },
+  "before": "",
+  "after": ""
+}

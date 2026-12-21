@@ -15,6 +15,8 @@ import {
   collectSources,
   evaluateGate,
   exportLabelingQueue,
+  extractGeminiSubmodel,
+  isSameModelOrSubmodel,
   main,
   markNotified,
   scanClaudeMem,
@@ -7287,6 +7289,66 @@ test("ch-53. [PR #30 R1 m3 & m4 회귀] stripJsCommentsPreserveLines 후위 ++/-
       ],
       "복수 antigravity 우회 및 역순 폴백은 모두 CH002 탐지 필수"
     );
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ch-48. [Gemini Helium 1-A 회귀] extractGeminiSubmodel helium 분기(-4- 없음) 및 CH002 동일 서브모델 반전 검증을 확인한다", async () => {
+  // 1) extractGeminiSubmodel / isSameModelOrSubmodel 단위 검증
+  assert.equal(extractGeminiSubmodel("gemini-helium-high"), "helium");
+  assert.equal(extractGeminiSubmodel("gemini-helium-xhigh"), "helium");
+  assert.equal(extractGeminiSubmodel("gemini-helium-medium"), "helium");
+  assert.equal(extractGeminiSubmodel("gemini-helium"), "helium");
+  assert.equal(extractGeminiSubmodel("antigravity|gemini-helium-high"), "helium");
+  assert.equal(extractGeminiSubmodel("gemini-4-carbon-high"), "carbon");
+  assert.equal(extractGeminiSubmodel("gemini-4-neon-xhigh"), "neon");
+  assert.equal(extractGeminiSubmodel("gemini-4-hydrogen-high"), "hydrogen");
+  assert.equal(extractGeminiSubmodel("claude-sonnet-5-5-high"), null);
+
+  assert.equal(isSameModelOrSubmodel("gemini-helium-high", "gemini-helium-xhigh"), true);
+  assert.equal(isSameModelOrSubmodel("gemini-helium-high", "gemini-4-carbon-high"), false);
+  assert.equal(isSameModelOrSubmodel("gemini-helium-high", "gemini-4-neon-high"), false);
+
+  // 2) CH002 정적 라우터 분석: Helium→Helium 동일 서브모델 폴백 탐지 vs Helium→Carbon 반전 통과
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "ch-t48-helium-"));
+  try {
+    const wsBad = await createSyntheticWorkspace(path.join(tmp, "bad"), {
+      q4Compliant: true,
+      triageRouterText: [
+        "export function decideRoute(answers) {",
+        "  return {",
+        '    primaryWorker: { agent: "antigravity", model: "gemini-helium-high", effort: "high" },',
+        '    reviewWorker: { agent: "antigravity", model: "claude-sonnet-5-5-high", effort: "high", sameFamilyFallback: false },',
+        '    secondaryReviewWorker: { agent: "codex", model: "gpt-6.2-sol", effort: "medium", sameFamilyFallback: false },',
+        '    fallbackReviewWorker: { agent: "antigravity", model: "gemini-helium-xhigh", effort: "xhigh", sameFamilyFallback: true, requiresTrackAOnFallback: true },',
+        "  };",
+        "}",
+      ].join("\n"),
+    });
+    const cBad = collectSources({ homeDir: wsBad.homeDir, repoRoot: wsBad.repoRoot, layers: ["docs"] });
+    const sBad = scanDocuments({ documents: cBad.documents, asOfMs: AS_OF_MS });
+    const badRouter = sBad.findings.filter((f) => f.ruleId === "CH002" && f.layer === "routing");
+    assert.equal(badRouter.length, 1, `Helium→Helium 동일 서브모델 폴백은 CH002 탐지 필수: ${JSON.stringify(badRouter)}`);
+    assert.equal(badRouter[0].messageKey, "FALLBACK_REVIEWER_SAME_SUBMODEL_AS_PRIMARY");
+
+    const wsOk = await createSyntheticWorkspace(path.join(tmp, "ok"), {
+      q4Compliant: true,
+      triageRouterText: [
+        "export function decideRoute(answers) {",
+        "  return {",
+        '    primaryWorker: { agent: "antigravity", model: "gemini-helium-high", effort: "high" },',
+        '    reviewWorker: { agent: "antigravity", model: "claude-sonnet-5-5-high", effort: "high", sameFamilyFallback: false },',
+        '    secondaryReviewWorker: { agent: "codex", model: "gpt-6.2-sol", effort: "medium", sameFamilyFallback: false },',
+        '    fallbackReviewWorker: { agent: "antigravity", model: "gemini-4-carbon-high", effort: "high", sameFamilyFallback: true, requiresTrackAOnFallback: true },',
+        "  };",
+        "}",
+      ].join("\n"),
+    });
+    const cOk = collectSources({ homeDir: wsOk.homeDir, repoRoot: wsOk.repoRoot, layers: ["docs"] });
+    const sOk = scanDocuments({ documents: cOk.documents, asOfMs: AS_OF_MS });
+    const okRouter = sOk.findings.filter((f) => f.ruleId === "CH002" && f.layer === "routing");
+    assert.equal(okRouter.length, 0, `Helium→Carbon 반전 폴백은 CH002 0건 필수: ${JSON.stringify(okRouter)}`);
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }

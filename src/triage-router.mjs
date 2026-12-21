@@ -1154,7 +1154,7 @@ export function isOrchestratorModel(modelId) {
 }
 
 /**
- * Antigravity `-xhigh` 접미 모델(`gemini-4-neon-xhigh`, `gemini-4-hydrogen-xhigh` 등) 여부를 판별한다.
+ * Antigravity `-xhigh` 접미 모델(`gemini-4-neon-xhigh`, `gemini-helium-xhigh`, `gemini-4-hydrogen-xhigh` 등) 여부를 판별한다.
  * Orca CLI는 `-xhigh` 접미 모델을 자동으로 `effort: "xhigh"`로 해석하므로 `--effort`를 중복 전달하면
  * `invalid_argument` 오류가 발생한다.
  *
@@ -1180,7 +1180,7 @@ export function isAntigravityXHighSuffixModel(modelId, agent) {
 /**
  * 워커 스펙(`{ agent, model, effort }`)으로부터 CLI 모델 인자 배열을 조립한다.
  * - `Orchestrator` 계열 모델은 호출자가 `effort`를 전달해도 `--effort`를 절대 붙이지 않는다.
- * - Antigravity `-xhigh` 접미 모델(`gemini-4-neon-xhigh`, `gemini-4-hydrogen-xhigh` 등)은
+ * - Antigravity `-xhigh` 접미 모델(`gemini-4-neon-xhigh`, `gemini-helium-xhigh`, `gemini-4-hydrogen-xhigh` 등)은
  *   Orca CLI가 자동으로 `effort: "xhigh"`로 해석하므로 `--effort`를 중복 추가하지 않는다.
  *
  * @param {{ agent?: unknown, model?: unknown, effort?: unknown } | null | undefined} worker
@@ -1234,7 +1234,7 @@ export function detectAuthorModelFamily(actualModelOrFamily) {
     stripped.includes("gemini") ||
     stripped.includes("google") ||
     isOrchestratorModel(stripped) ||
-    /\b(?:carbon|neon|argon|hydrogen)\b/i.test(stripped) ||
+    /\b(?:carbon|neon|argon|helium|hydrogen)\b/i.test(stripped) ||
     stripped === "antigravity"
   ) {
     return "google";
@@ -1492,11 +1492,21 @@ export function resolveCrossReviewer(actualModelOrFamily, options = {}) {
     maxCodexModel: "gpt-6.2-sol",
     cliArgs: buildWorkerModelCliArgs({ agent: "codex", model: "gpt-6.2-sol", effort: "medium" }),
   };
-  // 3순위 최후 폴백: 기본 Gemini 4 Carbon High (`effort: "high"`).
-  // 단, 원 작성자가 이미 `gemini-4-carbon*`(레거시 `gemini-pro-orchestrator` 포함)인 경우에 한해 셀프 리뷰 방지를 위해 `gemini-4-neon-xhigh`로 자동 반전한다.
-  const isCarbonPlanner = modelPart === "gemini-pro-orchestrator" || stripped.includes("carbon");
-  const fallbackModel = isCarbonPlanner ? "gemini-4-neon-xhigh" : "gemini-4-carbon-high";
-  const fallbackEffort = isCarbonPlanner ? "xhigh" : "high";
+  // 3순위 최후 폴백: Google 내부 Carbon / Neon / Helium 간 서브모델 반전(관점 다양화일 뿐 독립 가문 검증이 아니므로
+  // sameFamilyFallback / requiresTrackAOnFallback / requiresOwnerConfirmationOnFallback 표식을 절대 완화하지 않는다).
+  const authorSubmodel = detectGeminiSubmodel(actualModelOrFamily);
+  let fallbackModel;
+  let fallbackEffort;
+  if (authorSubmodel === "carbon") {
+    fallbackModel = "gemini-4-neon-xhigh";
+    fallbackEffort = "xhigh";
+  } else if (authorSubmodel === "helium") {
+    fallbackModel = isHighRisk ? "gemini-4-carbon-high" : "gemini-4-neon-high";
+    fallbackEffort = "high";
+  } else {
+    fallbackModel = "gemini-4-carbon-high";
+    fallbackEffort = "high";
+  }
   const fallbackReviewWorker = {
     agent: "antigravity",
     model: fallbackModel,
@@ -1997,6 +2007,9 @@ const REVIEWER_DISPLAY_NAMES = Object.freeze({
   "gemini-4-carbon-high": "Gemini 4 Carbon High",
   "gemini-4-neon-xhigh": "Gemini 4 Neon XHigh",
   "gemini-4-neon-high": "Gemini 4 Neon High",
+  "gemini-helium-xhigh": "Gemini Helium XHigh",
+  "gemini-helium-high": "Gemini Helium High",
+  "gemini-helium-medium": "Gemini Helium Medium",
   "gemini-4-hydrogen-high": "Gemini 4 Hydrogen High",
 });
 
@@ -2168,6 +2181,12 @@ function formatAdvisorReviewWorker(cand) {
     if (cand.maxCodexModel) {
       worker.maxCodexModel = cand.maxCodexModel;
     }
+    if (cand.requiresEvidenceCitation) {
+      worker.requiresEvidenceCitation = true;
+    }
+    if (Array.isArray(cand.evidenceCitationRequirements) && cand.evidenceCitationRequirements.length > 0) {
+      worker.evidenceCitationRequirements = [...cand.evidenceCitationRequirements];
+    }
   }
   if (cand.sameFamilyFallback) {
     worker.sameFamilyFallback = true;
@@ -2203,6 +2222,12 @@ function formatAdvisorSecondaryWorker(cand) {
       : {}),
     ...(isCodex && cand.emergencyOnly !== undefined ? { emergencyOnly: Boolean(cand.emergencyOnly) } : {}),
     ...(isCodex && cand.maxCodexModel ? { maxCodexModel: cand.maxCodexModel } : {}),
+    ...(isCodex && cand.requiresEvidenceCitation ? { requiresEvidenceCitation: true } : {}),
+    ...(isCodex &&
+    Array.isArray(cand.evidenceCitationRequirements) &&
+    cand.evidenceCitationRequirements.length > 0
+      ? { evidenceCitationRequirements: [...cand.evidenceCitationRequirements] }
+      : {}),
     cliArgs: buildWorkerModelCliArgs({ agent: cand.agent, model: cand.model, effort }),
   };
 }
@@ -2241,12 +2266,13 @@ function formatAdvisorFallbackWorker(cand, prevFallback, highRisk) {
 }
 
 /**
- * Gemini 서브모델 패밀리(`"neon"` | `"carbon"` | `"hydrogen"` | `null`)를 판별한다.
- * `<agent>|` 접두(`antigravity|gemini-pro-orchestrator` 등) 및 `Author-Agent:` 접두를 정규화해 비교한다.
+ * Gemini 서브모델 패밀리(`"neon"` | `"carbon"` | `"helium"` | `"hydrogen"` | `null`)를 판별한다.
+ * `gemini-helium-*`(`-4-` 없음), `<agent>|` 접두(`antigravity|gemini-helium-high`, `antigravity|gemini-pro-orchestrator` 등) 및
+ * `Author-Agent:` 접두를 정규화해 비교한다.
  * @param {unknown} model
- * @returns {"neon" | "carbon" | "hydrogen" | null}
+ * @returns {"neon" | "carbon" | "helium" | "hydrogen" | null}
  */
-function detectGeminiSubmodel(model) {
+export function detectGeminiSubmodel(model) {
   const stripped = String(model ?? "")
     .trim()
     .replace(/^author[-_\s]*agent\s*:\s*/i, "")
@@ -2261,6 +2287,9 @@ function detectGeminiSubmodel(model) {
   if (modelPart.includes("neon")) {
     return "neon";
   }
+  if (/(?:^|[-_\s(])helium(?:$|[-_\s)])/i.test(modelPart)) {
+    return "helium";
+  }
   if (modelPart.includes("hydrogen")) {
     return "hydrogen";
   }
@@ -2268,8 +2297,10 @@ function detectGeminiSubmodel(model) {
 }
 
 /**
- * 동일 가문 폴백 워커(`sameFamilyFallback === true`)가 `primaryWorker`와 동일 Gemini 서브모델(`neon` / `carbon` / `hydrogen`)로
- * 충돌할 경우 반대 서브모델로 강제 반전한다(일반 작업의 불필요한 Carbon 남용 차단).
+ * 동일 가문 폴백 워커(`sameFamilyFallback === true`)가 `primaryWorker`와 동일 Gemini 서브모델(`carbon` / `neon` / `helium` / `hydrogen`)로
+ * 충돌할 경우 반대 서브모델로 강제 반전한다.
+ * Google 내부 반전은 관점 다양화일 뿐 독립 가문 검증이 아니므로 `sameFamilyFallback: true`,
+ * `requiresTrackAOnFallback: true`, `requiresOwnerConfirmationOnFallback: true` 표식을 절대 완화하지 않는다.
  * @param {Record<string, any> | null} worker
  * @param {unknown} primaryWorkerModel
  * @param {boolean} [highRisk]
@@ -2289,11 +2320,14 @@ function enforceInvertedSameFamilyFallback(worker, primaryWorkerModel, highRisk 
   let invertedModel;
   let invertedEffort;
   if (primarySubmodel === "neon") {
-    invertedModel = highRisk ? "gemini-4-carbon-high" : "gemini-4-hydrogen-high";
+    invertedModel = highRisk ? "gemini-4-carbon-high" : "gemini-helium-high";
     invertedEffort = "high";
   } else if (primarySubmodel === "carbon") {
     invertedModel = highRisk ? "gemini-4-neon-xhigh" : "gemini-4-neon-high";
     invertedEffort = highRisk ? "xhigh" : "high";
+  } else if (primarySubmodel === "helium") {
+    invertedModel = highRisk ? "gemini-4-carbon-high" : "gemini-4-neon-high";
+    invertedEffort = "high";
   } else {
     invertedModel = "gemini-4-neon-high";
     invertedEffort = "high";
@@ -2302,6 +2336,9 @@ function enforceInvertedSameFamilyFallback(worker, primaryWorkerModel, highRisk 
     ...worker,
     model: invertedModel,
     effort: invertedEffort,
+    sameFamilyFallback: true,
+    requiresTrackAOnFallback: true,
+    requiresOwnerConfirmationOnFallback: true,
     cliArgs: buildWorkerModelCliArgs({
       agent: worker.agent,
       model: invertedModel,
@@ -2422,12 +2459,27 @@ export function applyModelAdvisorReviewOverlay(decision, inputState, options = {
     };
   }
 
+  const riskDomainHint =
+    typeof options?.riskDomain === "string" && options.riskDomain.trim()
+      ? options.riskDomain.trim()
+      : inputState && typeof inputState === "object" && !Array.isArray(inputState) && typeof inputState.riskDomain === "string"
+        ? inputState.riskDomain.trim()
+        : undefined;
+  const workCategoryHint =
+    typeof options?.workCategory === "string" && options.workCategory.trim()
+      ? options.workCategory.trim()
+      : inputState && typeof inputState === "object" && !Array.isArray(inputState) && typeof inputState.workCategory === "string"
+        ? inputState.workCategory.trim()
+        : undefined;
+
   let rec;
   try {
     rec = recommendModelsFn({
       task: "pr_review",
       risk: highRisk ? "high" : "standard",
       authorAgent,
+      ...(riskDomainHint ? { riskDomain: riskDomainHint } : {}),
+      ...(workCategoryHint ? { workCategory: workCategoryHint } : {}),
       ...(options.advisorHome ? { homeDir: options.advisorHome } : {}),
       offline: Boolean(options.advisorOffline),
       ...(options.advisorAsOf ? { asOf: options.advisorAsOf } : {}),
@@ -2571,8 +2623,29 @@ export function applyModelAdvisorReviewOverlay(decision, inputState, options = {
     highRisk
   );
 
+  const independentCrossFamilyFailClosed = Boolean(
+    rec.failClosed === true ||
+      (highRisk &&
+        (allReviewersUnavailable ||
+          highRiskSubscriptionErrorHalt ||
+          (Boolean(calibratedReviewWorker?.sameFamilyFallback) && selectedSlot === "fallback")))
+  );
+  const autoApproveBlocked = Boolean(
+    rec.autoApproveBlocked === true || independentCrossFamilyFailClosed || ownerEscalationRequired
+  );
+  const advisorFailClosedReason = independentCrossFamilyFailClosed
+    ? rec.failClosedReason || "independent_cross_family_unavailable_fail_closed"
+    : null;
+
   return {
     ...decision,
+    ...(independentCrossFamilyFailClosed
+      ? {
+          requiresUserApproval: true,
+          failClosed: true,
+          failClosedReason: decision.failClosedReason || advisorFailClosedReason,
+        }
+      : {}),
     reviewWorker: calibratedReviewWorker,
     secondaryReviewWorker: nextSecondaryReviewWorker,
     fallbackReviewWorker: nextFallbackReviewWorker,
@@ -2584,9 +2657,14 @@ export function applyModelAdvisorReviewOverlay(decision, inputState, options = {
       allReviewersUnavailable,
       opusFloorPreserved,
       highRiskSubscriptionErrorHalt,
-      ownerEscalationRequired,
+      ownerEscalationRequired: Boolean(ownerEscalationRequired || independentCrossFamilyFailClosed),
+      autoApproveBlocked,
+      failClosed: independentCrossFamilyFailClosed,
+      failClosedReason: advisorFailClosedReason,
       sameFamilyFallback: Boolean(rec.sameFamilyFallback),
       subscriptionErrorBlocked: Boolean(rec.subscriptionErrorBlocked),
+      requiresEvidenceCitation: Boolean(calibratedReviewWorker?.requiresEvidenceCitation),
+      evidenceCitationGuard: rec.evidenceCitationGuard ?? null,
       warnings,
       benchmarkSource: rec.evaluationBasis
         ? {
@@ -2812,6 +2890,7 @@ export function runTriage(inputState, options = {}) {
       advisorOffline: options.advisorOffline,
       advisorAsOf: options.advisorAsOf,
       advisorRunner: options.advisorRunner,
+      riskDomain: fileClassification.domain,
     });
     if (fileClassification.failClosed) {
       decision.failClosed = true;
