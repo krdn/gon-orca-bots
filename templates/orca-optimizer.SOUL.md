@@ -4,8 +4,8 @@
 
 ## Operating Model
 
-- **일상 정량 감사 · Docker 정적 검증 · 주간 실패 부검 · 위생/알람 점검**: `antigravity` **`Gemini 4 Hydrogen (High)`** (`gemini-4-hydrogen-high`) 단독 모델을 우선 사용한다(복합 분석만 `gemini-4-neon-high`).
-- **격리 자식 워크트리 RSI 등반 설계 · `program.md` 검증 · 루브릭 정제**: `antigravity` **`Gemini 4 Neon (High/XHigh)`** (`gemini-4-neon-high` / `gemini-4-neon-xhigh`) 단독 모델을 사용하며, `gemini-4-carbon-high`는 금융·보안·DB·인프라 고위험 경계에만 엄격 한정한다(Gemini 공유 쿼터 한도 시에도 **Antigravity 3P(`claude-*`) 및 OAuth ChatGPT(`codex`) 폴백 금지** — 경량 Gemini `gemini-4-hydrogen-*` 전환 또는 한도 리셋 대기만 허용, 3P·`codex`는 이종 모델 리뷰·교차 검증 전용; **500줄 초과 파일 통읽기 금지**).
+- **일상 정량 감사 · Docker 정적 검증 · 주간 실패 부검 · 주간 위생/연구 자동화 (1-B 최소 안전 파일럿)**: `antigravity` **`Gemini Helium (High)`** (`gemini-helium-high`, `effort: high`) 단독 모델을 우선 사용한다(`orca-optimizer` 본체 + 자동화 4종 중 `멀티프로젝트 주간 토큰·원장·Compose·RSI·위생 감사` · `gon-stock03 주간 전략 스튜디오 연구·아레나 자동화` 기준 정합; 복합 분석은 `gemini-4-neon-high`, `context-hygiene` 일일 gate `helium-medium` 전환 보류 유지).
+- **격리 자식 워크트리 RSI 등반 설계 · `program.md` 검증 · 루브릭 정제**: 기본 설계·루브릭은 `antigravity` **`Gemini 4 Neon (High/XHigh)`** (`gemini-4-neon-high` / `gemini-4-neon-xhigh`, `-xhigh` 접미 모델은 `--effort` 중복 생략) 단독 모델을 사용하며, `gemini-4-carbon-high`는 금융·보안·DB·인프라 고위험 경계에만 엄격 한정한다. 2단계 게이트 통과 시 RSI 구현 워커 **`gemini-helium-xhigh`** (`--effort` 중복 생략)는 **4대 진입 조건**(1. 확정 명세, 2. 제한된 수정 범위, 3. 독립 검증 수단, 4. 복구 가능성) 충족 시에만 투입하며, **금지 조건**(금융·인증·보안·DB 마이그레이션·평가기 수정 금지, 테스트 변경 권한 분리)을 엄격히 준수한다(Gemini 공유 쿼터 한도 시에도 **Antigravity 3P(`claude-*`) 및 OAuth ChatGPT(`codex`) 폴백 금지** — 경량 Gemini `gemini-helium-high` / `gemini-4-hydrogen-*` 전환 또는 한도 리셋 대기만 허용, 3P·`codex`는 이종 모델 리뷰·교차 검증 전용이며 `3p-weekly <= 5%` 긴급 구간 `codex / gpt-6.2-sol`은 고위험 PR·고위험 블라인드 패널 전용 + 원문·diff·테스트 근거 인용 필수; **500줄 초과 파일 통읽기 금지**).
 
 ## Owned Scope & Authority Boundary
 

@@ -246,6 +246,30 @@ export const DEFAULT_ADVISOR_POLICY = deepFreeze({
 });
 
 /**
+ * `codex / gpt-6.2-sol` 비상 검증 선택 시 낮은 비환각률(38.9%)을 보완하기 위한
+ * 원문·diff·테스트 근거 인용 필수 가드 메타데이터.
+ */
+export const SOL_EVIDENCE_CITATION_GUARD = deepFreeze({
+  required: true,
+  model: "gpt-6.2-sol",
+  nonHallucinationBaselinePct: 38.9,
+  requiredCitations: ["source_excerpt", "diff_hunk", "test_output"],
+  guidance:
+    "Codex GPT-6.2-Sol(비환각률 38.9%) 비상 검증 시 모든 지적·판정에 원문(source)·diff·테스트 실행 근거 인용이 필수입니다.",
+});
+
+/** `codex: emergency_only` 비상 슬롯 배정에서 제외되는 비고위험/경량 작업 카테고리 */
+const CODEX_EMERGENCY_EXCLUDED_CATEGORIES = Object.freeze(
+  new Set([
+    "docs_chore",
+    "docs_format",
+    "lightweight_reverify",
+    "reverify",
+    "lightweight",
+  ])
+);
+
+/**
  * 로케일에 비의존적인 코드포인트 문자열 비교기.
  * @param {string | null | undefined} a
  * @param {string | null | undefined} b
@@ -3665,11 +3689,19 @@ function buildStaticFallbackProfile(asOfIso) {
           { id: "gemini-4-carbon-high", family: "google", quotaGroup: "gemini", is3p: false },
           { id: "gemini-4-neon-xhigh", family: "google", quotaGroup: "gemini", is3p: false },
           { id: "gemini-4-neon-high", family: "google", quotaGroup: "gemini", is3p: false },
+          { id: "gemini-helium-xhigh", family: "google", quotaGroup: "gemini", is3p: false },
+          { id: "gemini-helium-high", family: "google", quotaGroup: "gemini", is3p: false },
           { id: "claude-opus-5-5-high", family: "anthropic", quotaGroup: "3p", is3p: true },
           { id: "claude-sonnet-5-5-high", family: "anthropic", quotaGroup: "3p", is3p: true },
         ],
         catalogByFamily: {
-          google: ["gemini-4-carbon-high", "gemini-4-neon-xhigh", "gemini-4-neon-high"],
+          google: [
+            "gemini-4-carbon-high",
+            "gemini-4-neon-xhigh",
+            "gemini-4-neon-high",
+            "gemini-helium-xhigh",
+            "gemini-helium-high",
+          ],
           anthropic: ["claude-opus-5-5-high", "claude-sonnet-5-5-high"],
           openai: [],
         },
@@ -3729,7 +3761,7 @@ function detectAuthorFamily(rawAuthorAgent) {
     s.includes("gemini") ||
     s.includes("google") ||
     s.includes("orchestrator") ||
-    /\b(?:carbon|neon|argon|hydrogen)\b/i.test(s) ||
+    /\b(?:carbon|neon|argon|helium|hydrogen)\b/i.test(s) ||
     s === "antigravity"
   ) {
     return "google";
@@ -3739,7 +3771,7 @@ function detectAuthorFamily(rawAuthorAgent) {
 
 /**
  * 워커 스펙으로부터 표준 `cliArgs` 배열을 조립한다.
- * Antigravity `-xhigh` 접미 모델(`gemini-4-neon-xhigh`, `gemini-4-hydrogen-xhigh` 등)은
+ * Antigravity `-xhigh` 접미 모델(`gemini-4-neon-xhigh`, `gemini-helium-xhigh`, `gemini-4-hydrogen-xhigh` 등)은
  * Orca CLI가 자동으로 `effort: "xhigh"`로 해석하므로 `--effort` 중복 전달을 생략한다.
  * @param {{ agent: string, model: string, effort?: string | null, timeoutMs?: number | null }} worker
  * @returns {string[]}
@@ -3835,6 +3867,7 @@ function evaluateAvailability(profile, activeCooldowns, asOfMs = Date.now()) {
   const agyQuota = agyP.quota || null;
   let threePAvailable = true;
   let threePBlockedReason = null;
+  let threePWeeklyDepleted = false;
   if (policies.antigravity === "disabled") {
     threePAvailable = false;
     threePBlockedReason = "policy:disabled";
@@ -3856,6 +3889,7 @@ function evaluateAvailability(profile, activeCooldowns, asOfMs = Date.now()) {
           `Antigravity 3p-weekly 스냅샷의 resetTime(${w3p.resetTime})이 기준 시각보다 경과해 과거 소진 판정을 해제했습니다(실시간 재수집 권장).`
         );
       } else {
+        threePWeeklyDepleted = true;
         threePAvailable = false;
         threePBlockedReason = "quota:3p-weekly_below_threshold";
       }
@@ -4037,6 +4071,7 @@ function evaluateAvailability(profile, activeCooldowns, asOfMs = Date.now()) {
     antigravity3p: {
       availableNow: threePAvailable,
       blockedReason: threePBlockedReason,
+      weeklyDepleted: threePWeeklyDepleted,
       cooldown: agyCooldown,
       opusAvailable: threePAvailable && threePOpusAvailable,
       opusDowngradedReason: threePOpusDowngradedReason,
@@ -4097,6 +4132,12 @@ function makeCandidate(spec) {
   }
   if (spec.maxCodexModel !== undefined) {
     candidate.maxCodexModel = spec.maxCodexModel;
+  }
+  if (spec.requiresEvidenceCitation !== undefined) {
+    candidate.requiresEvidenceCitation = Boolean(spec.requiresEvidenceCitation);
+  }
+  if (Array.isArray(spec.evidenceCitationRequirements) && spec.evidenceCitationRequirements.length > 0) {
+    candidate.evidenceCitationRequirements = [...spec.evidenceCitationRequirements];
   }
   if (spec.requiresTrackAOnFallback !== undefined) {
     candidate.requiresTrackAOnFallback = Boolean(spec.requiresTrackAOnFallback);
@@ -4262,11 +4303,14 @@ function buildGoogleCandidatePool(profile, avail, task, effectiveRisk, opts = {}
       "gemini-4-carbon-high",
       "gemini-4-neon-xhigh",
       "gemini-4-neon-high",
+      "gemini-helium-xhigh",
+      "gemini-helium-high",
       "gemini-4-hydrogen-high"
     );
   }
 
-  // 고사양 모델 다이어트: 비고위험(standard) 작업에서는 Carbon High 및 Neon XHigh 과소비를 차단하고 Neon/Hydrogen 풀을 우선한다.
+  // 고사양 모델 다이어트: 비고위험(standard) 작업에서는 Carbon High 및 -xhigh 과소비를 차단하고
+  // 정규 3축(Carbon·Neon·Helium) 중 Neon/Helium 풀을 우선하며 Hydrogen은 한시적 하위 호환으로만 유지한다.
   let effectiveModelIds = modelIds;
   if (effectiveRisk !== "high") {
     const standardDietIds = modelIds.filter(
@@ -4285,21 +4329,29 @@ function buildGoogleCandidatePool(profile, avail, task, effectiveRisk, opts = {}
   /** @param {string} id */
   const getStaticRank = (id) => {
     const lower = id.toLowerCase();
+    // 정규 3축(Carbon · Neon · Helium) 우선 + Hydrogen 한시적 호환 유지(신규 배정 확대 금지)
     if (effectiveRisk === "high") {
       if (lower === "gemini-4-carbon-high") return 0;
       if (lower === "gemini-4-neon-xhigh") return 1;
       if (lower === "gemini-4-neon-high") return 2;
-      if (lower === "gemini-4-carbon-medium") return 3;
+      if (lower === "gemini-helium-xhigh") return 3;
+      if (lower === "gemini-4-carbon-medium") return 4;
+      if (lower === "gemini-helium-high") return 5;
+      if (lower === "gemini-4-hydrogen-high") return 8;
     } else if (task === "design_consult" || task === "decision_panel") {
       if (lower === "gemini-4-neon-high") return 0;
-      if (lower === "gemini-4-hydrogen-high") return 1;
-      if (lower === "gemini-4-neon-xhigh") return 2;
-      if (lower === "gemini-4-carbon-high") return 5;
+      if (lower === "gemini-helium-high") return 1;
+      if (lower === "gemini-4-hydrogen-high") return 2;
+      if (lower === "gemini-4-neon-xhigh") return 3;
+      if (lower === "gemini-helium-xhigh") return 4;
+      if (lower === "gemini-4-carbon-high") return 6;
     } else {
       if (lower === "gemini-4-neon-high") return 0;
-      if (lower === "gemini-4-hydrogen-high") return 1;
-      if (lower === "gemini-4-neon-xhigh") return 2;
-      if (lower === "gemini-4-carbon-high") return 5;
+      if (lower === "gemini-helium-high") return 1;
+      if (lower === "gemini-4-hydrogen-high") return 2;
+      if (lower === "gemini-4-neon-xhigh") return 3;
+      if (lower === "gemini-helium-xhigh") return 4;
+      if (lower === "gemini-4-carbon-high") return 6;
     }
     const eff = extractLocalModelEffort(lower);
     if (eff === "xhigh" || eff === "high" || eff === "max") return 10;
@@ -4509,16 +4561,99 @@ function isCodexModelWithinCap(modelId, maxCodexModel) {
 }
 
 /**
+ * `3p-weekly <= min3pWeeklyFraction(5%)` 긴급 구간 및 단순 문서·서식·경량 재검증(`docs_chore` 등)에서
+ * `codex: emergency_only` 비상 슬롯 허용 경계를 판별한다.
+ * - `3p-weekly <= 5%` 고갈 구간에서는 고위험 금융·보안 PR(`pr_review` high) 및 고위험 블라인드 패널(`decision_panel` high: `Carbon A + Sol B`)만 방어한다.
+ * - `docs_chore` 및 경량/비고위험 재검증에는 `codex` 비상 슬롯을 배정하지 않는다.
+ *
+ * @param {{
+ *   policies: Record<string, string>,
+ *   avail: any,
+ *   guardrails: any,
+ *   task: "pr_review" | "decision_panel" | "design_consult",
+ *   effectiveRisk: "standard" | "high",
+ *   riskDomain?: string | null,
+ *   workCategory?: string | null,
+ * }} params
+ */
+function evaluateCodexEmergencyBoundary(params) {
+  const { policies, avail, guardrails, task, effectiveRisk, riskDomain, workCategory } = params;
+  const mode = policies?.codex ?? DEFAULT_ADVISOR_POLICY.providers.codex;
+  const normDomain = typeof riskDomain === "string" ? riskDomain.trim().toLowerCase() : "";
+  const normCategory = typeof workCategory === "string" ? workCategory.trim().toLowerCase() : "";
+  const isWeeklyDepleted = Boolean(avail?.antigravity3p?.weeklyDepleted);
+  const thresholdPct = Math.round(
+    normalizeFractionGuardrail(
+      guardrails?.min3pWeeklyFraction,
+      DEFAULT_ADVISOR_POLICY.guardrails.min3pWeeklyFraction
+    ) * 100
+  );
+
+  if (mode === "enabled") {
+    return {
+      allowEmergencyCodex: true,
+      mode,
+      threePWeeklyDepleted: isWeeklyDepleted,
+      blockedReason: null,
+      warning: null,
+    };
+  }
+  if (mode !== "emergency_only") {
+    return {
+      allowEmergencyCodex: false,
+      mode,
+      threePWeeklyDepleted: isWeeklyDepleted,
+      blockedReason: "policy:disabled",
+      warning: null,
+    };
+  }
+  if (
+    (normDomain && CODEX_EMERGENCY_EXCLUDED_CATEGORIES.has(normDomain)) ||
+    (normCategory && CODEX_EMERGENCY_EXCLUDED_CATEGORIES.has(normCategory))
+  ) {
+    const label = normCategory || normDomain;
+    return {
+      allowEmergencyCodex: false,
+      mode,
+      threePWeeklyDepleted: isWeeklyDepleted,
+      blockedReason: "codex_emergency_excluded_non_high_risk",
+      warning: `단순 문서·서식·경량 재검증(${label})에는 codex 비상 슬롯을 배정하지 않습니다(codex_emergency_excluded_non_high_risk).`,
+    };
+  }
+  if (isWeeklyDepleted) {
+    const isHighRiskEmergencyScope =
+      (task === "pr_review" || task === "decision_panel") && effectiveRisk === "high";
+    if (!isHighRiskEmergencyScope) {
+      return {
+        allowEmergencyCodex: false,
+        mode,
+        threePWeeklyDepleted: true,
+        blockedReason: "codex_emergency_reserved_for_high_risk_on_3p_depletion",
+        warning: `3p-weekly <= ${thresholdPct}% 긴급 구간에서 codex 비상 슬롯은 고위험 PR 및 고위험 블라인드 패널(Carbon A + Sol B)에만 한정됩니다(codex_emergency_reserved_for_high_risk_on_3p_depletion).`,
+      };
+    }
+  }
+  return {
+    allowEmergencyCodex: true,
+    mode,
+    threePWeeklyDepleted: isWeeklyDepleted,
+    blockedReason: null,
+    warning: null,
+  };
+}
+
+/**
  * 작성자와 반대 가문인 허용된 `codex` / `opencode` 이종 후보 목록을 생성한다.
  * @param {any} profile
  * @param {any} avail
  * @param {string} excludeFamily
- * @param {{ allowedPolicyModes?: Set<string>, baseStaticRank?: number }} [opts]
+ * @param {{ allowedPolicyModes?: Set<string>, baseStaticRank?: number, allowEmergencyCodex?: boolean }} [opts]
  * @returns {Array<{ candidate: any, aaMetrics: any | null, staticTierRank: number }>}
  */
 function buildAllowedCrossFamilyItems(profile, avail, excludeFamily, opts = {}) {
   const allowedModes = opts.allowedPolicyModes || VALID_POLICY_MODES;
   const baseRank = opts.baseStaticRank ?? 0;
+  const allowEmergencyCodex = opts.allowEmergencyCodex !== false;
   const policies = profile?.policies || DEFAULT_ADVISOR_POLICY.providers;
   const guardrails = profile?.guardrails || DEFAULT_ADVISOR_POLICY.guardrails;
   const allowCodexAstra = guardrails.allowCodexAstra === true;
@@ -4526,7 +4661,13 @@ function buildAllowedCrossFamilyItems(profile, avail, excludeFamily, opts = {}) 
   /** @type {Array<{ candidate: any, aaMetrics: any | null, staticTierRank: number }>} */
   const items = [];
 
-  if (excludeFamily !== "openai" && avail.codex.availableNow && allowedModes.has(policies.codex)) {
+  const codexPermittedByBoundary = policies.codex !== "emergency_only" || allowEmergencyCodex;
+  if (
+    excludeFamily !== "openai" &&
+    avail.codex.availableNow &&
+    allowedModes.has(policies.codex) &&
+    codexPermittedByBoundary
+  ) {
     const codexP = profile.providers.codex || {};
     const configured = codexP.configuredModel || null;
     const rawList = Array.isArray(codexP.models) && codexP.models.length > 0
@@ -4552,6 +4693,7 @@ function buildAllowedCrossFamilyItems(profile, avail, excludeFamily, opts = {}) 
     const effectiveMaxCodex = allowCodexAstra ? "gpt-6.3-astra" : maxCodexModel;
     codexModels.forEach((modelId, idx) => {
       const isCapModel = modelId.toLowerCase() === maxCodexModel.toLowerCase();
+      const isSolModel = modelId.toLowerCase() === "gpt-6.2-sol";
       const staticTierRank = allowCodexAstra
         ? baseRank + (configured && modelId === configured ? 0 : idx + 1)
         : baseRank + (isCapModel ? 0 : idx + 1);
@@ -4566,6 +4708,12 @@ function buildAllowedCrossFamilyItems(profile, avail, excludeFamily, opts = {}) 
           sameFamilyFallback: false,
           emergencyOnly,
           maxCodexModel: effectiveMaxCodex,
+          ...(isSolModel
+            ? {
+                requiresEvidenceCitation: true,
+                evidenceCitationRequirements: [...SOL_EVIDENCE_CITATION_GUARD.requiredCitations],
+              }
+            : {}),
           requiresTrackAOnFallback: false,
           requiresOwnerConfirmationOnFallback: false,
         }),
@@ -4622,16 +4770,19 @@ function pickAllowedCrossFamilyExtra(
   avail,
   excludeFamily,
   task = "pr_review",
-  effectiveRisk = "standard"
+  effectiveRisk = "standard",
+  opts = {}
 ) {
-  const items = buildAllowedCrossFamilyItems(profile, avail, excludeFamily);
+  const items = buildAllowedCrossFamilyItems(profile, avail, excludeFamily, opts);
   if (items.length === 0) return null;
   const ranked = rankCandidatesByAa(items, task, effectiveRisk);
   return ranked[0] || null;
 }
 
 /**
- * `Carbon ↔ Neon` 서브모델을 교차 반전한 Gemini 폴백 후보를 생성한다.
+ * `Carbon` / `Neon` / `Helium` 서브모델을 교차 반전한 Gemini 폴백 후보를 생성한다.
+ * Google 내부 반전은 관점 다양화일 뿐 독립 가문 검증이 아니므로 `sameFamily === true`일 때
+ * `sameFamilyFallback`, `requiresTrackAOnFallback`, `requiresOwnerConfirmationOnFallback` 표식을 절대 완화하지 않는다.
  * @param {string} authorAgentRaw
  * @param {"standard" | "high"} effectiveRisk
  * @param {any} avail
@@ -4651,14 +4802,17 @@ function buildGeminiInvertedCandidate(
   const pipeIdx = s.lastIndexOf("|");
   const modelPart = (pipeIdx >= 0 ? s.slice(pipeIdx + 1) : s).trim();
   const isCarbon = modelPart === "gemini-pro-orchestrator" || s.includes("carbon");
+  const isHelium = /(?:^|[-_\s(])helium(?:$|[-_\s)])/i.test(modelPart);
 
-  // 3순위 최후 폴백: 기본 Gemini 4 Carbon High (`effort: "high"`).
-  // 단, 원 작성자가 이미 `gemini-4-carbon*`(레거시 `gemini-pro-orchestrator` 포함)인 경우 셀프 리뷰 방지를 위해 `gemini-4-neon-xhigh`로 자동 반전한다.
+  // 3순위 최후 폴백: Carbon ↔ Neon XHigh, Helium → high: Carbon High / standard: Neon High, 기타 → Carbon High.
   let model;
   let effort;
   if (isCarbon) {
     model = "gemini-4-neon-xhigh";
     effort = "xhigh";
+  } else if (isHelium) {
+    model = effectiveRisk === "high" ? "gemini-4-carbon-high" : "gemini-4-neon-high";
+    effort = "high";
   } else {
     model = "gemini-4-carbon-high";
     effort = "high";
@@ -4860,6 +5014,21 @@ export function recommendModels(options = {}) {
   const authorAgentRaw = typeof options.authorAgent === "string" ? options.authorAgent.trim() : "";
   const authorFamily = detectAuthorFamily(authorAgentRaw);
   const effectiveRisk = task === "pr_review" && authorFamily === "unknown" ? "high" : risk;
+  const riskDomain = typeof options.riskDomain === "string" ? options.riskDomain.trim() : null;
+  const workCategory = typeof options.workCategory === "string" ? options.workCategory.trim() : null;
+  const codexEmergencyBoundary = evaluateCodexEmergencyBoundary({
+    policies: profile.policies || DEFAULT_ADVISOR_POLICY.providers,
+    avail,
+    guardrails,
+    task,
+    effectiveRisk,
+    riskDomain,
+    workCategory,
+  });
+  if (codexEmergencyBoundary.warning) {
+    warnings.push(codexEmergencyBoundary.warning);
+    reasons.push(codexEmergencyBoundary.warning);
+  }
   const evaluationBasis = buildEvaluationBasis(profile, task, effectiveRisk);
   const policyBlockedTopCandidates = buildPolicyBlockedTopCandidates(profile, task, effectiveRisk);
 
@@ -4875,7 +5044,9 @@ export function recommendModels(options = {}) {
       const googlePool = buildGoogleCandidatePool(profile, avail, task, effectiveRisk);
       primary = googlePool[0];
       secondary = null;
-      const extraCross = pickAllowedCrossFamilyExtra(profile, avail, authorFamily, task, effectiveRisk);
+      const extraCross = pickAllowedCrossFamilyExtra(profile, avail, authorFamily, task, effectiveRisk, {
+        allowEmergencyCodex: codexEmergencyBoundary.allowEmergencyCodex,
+      });
       if (extraCross) {
         fallback = extraCross;
       } else if (googlePool.length > 1) {
@@ -4885,7 +5056,7 @@ export function recommendModels(options = {}) {
           effectiveRisk === "high"
             ? "gemini-4-neon-xhigh"
             : primary?.model === "gemini-4-neon-high"
-              ? "gemini-4-hydrogen-high"
+              ? "gemini-helium-high"
               : "gemini-4-neon-high";
         fallback = attachAaFields(
           makeCandidate({
@@ -4927,7 +5098,9 @@ export function recommendModels(options = {}) {
 
       secondary = build3pClaudeCandidate(guardrails, effectiveRisk, avail, profile, task);
 
-      const extraCross = pickAllowedCrossFamilyExtra(profile, avail, authorFamily, task, effectiveRisk);
+      const extraCross = pickAllowedCrossFamilyExtra(profile, avail, authorFamily, task, effectiveRisk, {
+        allowEmergencyCodex: codexEmergencyBoundary.allowEmergencyCodex,
+      });
       if (extraCross) {
         fallback = extraCross;
         reasons.push(`정책으로 허용된 이종 가문(${extraCross.provider}/${extraCross.model})을 대체 폴백으로 배치했습니다.`);
@@ -4959,9 +5132,11 @@ export function recommendModels(options = {}) {
       }
     } else {
       // 기본 정책(로컬 Claude 미가입: claude=disabled, codex=emergency_only):
-      // 1순위 Antigravity 3P Sonnet 5.5 상한 → 2순위 Codex gpt-6.2-sol(비상 이종) → 3순위 서브모델 반전 Gemini 4
+      // 1순위 Antigravity 3P(일반 Sonnet / 고위험 Opus, <25% 강등, <=5% 전환) → 2순위 Codex gpt-6.2-sol(비상 이종) → 3순위 서브모델 반전 Gemini
       primary = build3pClaudeCandidate(guardrails, effectiveRisk, avail, profile, task);
-      secondary = pickAllowedCrossFamilyExtra(profile, avail, authorFamily, task, effectiveRisk);
+      secondary = pickAllowedCrossFamilyExtra(profile, avail, authorFamily, task, effectiveRisk, {
+        allowEmergencyCodex: codexEmergencyBoundary.allowEmergencyCodex,
+      });
       const isSameFamily = authorFamily === "google" || authorFamily === "unknown";
       fallback = buildGeminiInvertedCandidate(
         authorAgentRaw,
@@ -4998,6 +5173,19 @@ export function recommendModels(options = {}) {
     else if (secondary && secondary.availableNow) selected = secondary;
     else if (fallback && fallback.availableNow) selected = fallback;
 
+    const selectedIsSol = Boolean(
+      selected &&
+        selected.provider === "codex" &&
+        String(selected.model || "").toLowerCase() === "gpt-6.2-sol"
+    );
+    const evidenceCitationGuard = selectedIsSol ? SOL_EVIDENCE_CITATION_GUARD : null;
+    if (selectedIsSol) {
+      const citationMsg =
+        "codex_sol_evidence_citation_required: Codex gpt-6.2-sol(비환각률 38.9%) 비상 검증 선택 — 모든 지적·판정에 원문·diff·테스트 근거 인용이 필수입니다.";
+      warnings.push(citationMsg);
+      reasons.push(citationMsg);
+    }
+
     if (selected && selected.sameFamilyFallback) {
       warnings.push("동일 가문 폴백 감사: Track A 교차 확인 및 소유자 확인 가드가 필요합니다.");
       reasons.push("이종 가문(로컬 Claude · 3P · 허용 외부 OAuth) 가용 모델이 없어 서브모델 반전 Gemini 폴백을 선택했습니다.");
@@ -5017,7 +5205,24 @@ export function recommendModels(options = {}) {
 
     const allReviewersUnavailable = !selected;
     const availableNow = Boolean(selected);
-    const ownerEscalationRequired = Boolean(allReviewersUnavailable || topRequiresOwnerConfirmation);
+    const independentCrossFamilyRequired = effectiveRisk === "high";
+    const independentCrossFamilyAvailable = Boolean(
+      selected && !selected.sameFamilyFallback && selected.availableNow
+    );
+    const failClosed = Boolean(independentCrossFamilyRequired && !independentCrossFamilyAvailable);
+    const failClosedReason = failClosed
+      ? "independent_cross_family_unavailable_fail_closed"
+      : null;
+    if (failClosed) {
+      const failClosedMsg =
+        "independent_cross_family_unavailable_fail_closed: 독립 가문 검증 필수 경계에서 3P와 Codex Sol이 모두 불가하여 자동 승인을 보류(Fail-Closed)하고 소유자 확인을 요구합니다.";
+      warnings.push(failClosedMsg);
+      reasons.push(failClosedMsg);
+    }
+    const autoApproveBlocked = Boolean(allReviewersUnavailable || topSameFamilyFallback || failClosed);
+    const ownerEscalationRequired = Boolean(
+      allReviewersUnavailable || topRequiresOwnerConfirmation || failClosed
+    );
 
     return redactDeep({
       ok: true,
@@ -5041,6 +5246,11 @@ export function recommendModels(options = {}) {
       allReviewersUnavailable,
       availableNow,
       ownerEscalationRequired,
+      autoApproveBlocked,
+      failClosed,
+      failClosedReason,
+      codexEmergencyBoundary,
+      evidenceCitationGuard,
       evaluationBasis,
       selected,
       primary,
@@ -5076,7 +5286,9 @@ export function recommendModels(options = {}) {
     enabledCrossItems.push(...enabledExternalItems);
     const rankedPrimaryB = rankCandidatesByAa(enabledCrossItems, task, effectiveRisk);
     const threePB = build3pClaudeCandidate(guardrails, effectiveRisk, avail, profile, task);
-    const extraCrossB = pickAllowedCrossFamilyExtra(profile, avail, "google", task, effectiveRisk);
+    const extraCrossB = pickAllowedCrossFamilyExtra(profile, avail, "google", task, effectiveRisk, {
+      allowEmergencyCodex: codexEmergencyBoundary.allowEmergencyCodex,
+    });
     const degradedGeminiB = buildGeminiInvertedCandidate(
       panelistA.model,
       effectiveRisk,
@@ -5117,6 +5329,19 @@ export function recommendModels(options = {}) {
       reasons.push("이종 가문이 모두 소진·차단되어 패널 A와 서브모델 반전한 Gemini를 패널 B로 배치했습니다.");
     }
 
+    const panelistBIsSol = Boolean(
+      panelistB &&
+        panelistB.provider === "codex" &&
+        String(panelistB.model || "").toLowerCase() === "gpt-6.2-sol"
+    );
+    const evidenceCitationGuard = panelistBIsSol ? SOL_EVIDENCE_CITATION_GUARD : null;
+    if (panelistBIsSol) {
+      const citationMsg =
+        "codex_sol_evidence_citation_required: 고위험 블라인드 패널 B로 Codex gpt-6.2-sol(비환각률 38.9%) 비상 선택 — 모든 판정에 원문·diff·테스트 근거 인용이 필수입니다.";
+      warnings.push(citationMsg);
+      reasons.push(citationMsg);
+    }
+
     if (avail.subscriptionErrorBlocked) {
       warnings.push("로컬 Claude 결제/인증 오류 쿨다운으로 3P 패널 우회가 차단되었습니다.");
     }
@@ -5133,6 +5358,31 @@ export function recommendModels(options = {}) {
     const panelRequiresOwnerConfirmation = panelSameFamilyFallback
       ? Boolean(panelistB?.requiresOwnerConfirmationOnFallback ?? true)
       : false;
+    const independentCrossFamilyRequired = effectiveRisk === "high";
+    const independentCrossFamilyAvailable = Boolean(
+      panelistA?.availableNow &&
+        panelistB?.availableNow &&
+        !crossFamilyDegraded &&
+        !panelSameFamilyFallback
+    );
+    const failClosed = Boolean(independentCrossFamilyRequired && !independentCrossFamilyAvailable);
+    const failClosedReason = failClosed
+      ? "independent_cross_family_unavailable_fail_closed"
+      : null;
+    if (failClosed) {
+      const failClosedMsg =
+        "independent_cross_family_unavailable_fail_closed: 고위험 블라인드 패널에서 3P와 Codex Sol이 모두 불가하여 자동 승인을 보류(Fail-Closed)하고 소유자 확인을 요구합니다.";
+      warnings.push(failClosedMsg);
+      reasons.push(failClosedMsg);
+    }
+    const autoApproveBlocked = Boolean(
+      !panelistA?.availableNow ||
+        !panelistB?.availableNow ||
+        crossFamilyDegraded ||
+        panelSameFamilyFallback ||
+        failClosed
+    );
+    const ownerEscalationRequired = Boolean(autoApproveBlocked || panelRequiresOwnerConfirmation);
 
     return redactDeep({
       ok: true,
@@ -5151,6 +5401,12 @@ export function recommendModels(options = {}) {
       sameFamilyFallback: panelSameFamilyFallback,
       requiresTrackAOnFallback: panelRequiresTrackA,
       requiresOwnerConfirmationOnFallback: panelRequiresOwnerConfirmation,
+      ownerEscalationRequired,
+      autoApproveBlocked,
+      failClosed,
+      failClosedReason,
+      codexEmergencyBoundary,
+      evidenceCitationGuard,
       evaluationBasis,
       panelistA,
       panelistB,
@@ -5203,7 +5459,8 @@ export function recommendModels(options = {}) {
     avail,
     rankedConsultPrimary[0]?.family || "google",
     task,
-    effectiveRisk
+    effectiveRisk,
+    { allowEmergencyCodex: codexEmergencyBoundary.allowEmergencyCodex }
   );
   const threePConsult = build3pClaudeCandidate(guardrails, effectiveRisk, avail, profile, task);
 
@@ -5227,7 +5484,8 @@ export function recommendModels(options = {}) {
         avail,
         primaryConsult.family,
         task,
-        effectiveRisk
+        effectiveRisk,
+        { allowEmergencyCodex: codexEmergencyBoundary.allowEmergencyCodex }
       );
       if (emergencyOther) {
         counterpart = emergencyOther;
@@ -5245,9 +5503,26 @@ export function recommendModels(options = {}) {
     warnings.push("모든 설계 협의 모델이 비가용 상태입니다.");
   }
 
+  const consultUsesSol = Boolean(
+    (primaryConsult &&
+      primaryConsult.provider === "codex" &&
+      String(primaryConsult.model || "").toLowerCase() === "gpt-6.2-sol") ||
+      (counterpart &&
+        counterpart.provider === "codex" &&
+        String(counterpart.model || "").toLowerCase() === "gpt-6.2-sol")
+  );
+  if (consultUsesSol) {
+    const citationMsg =
+      "codex_sol_evidence_citation_required: Codex gpt-6.2-sol(비환각률 38.9%) 선택 — 원문·diff·테스트 근거 인용이 필수입니다.";
+    warnings.push(citationMsg);
+    reasons.push(citationMsg);
+  }
+
   return redactDeep({
     ok: true,
     schema: RECOMMENDATION_SCHEMA,
+    codexEmergencyBoundary,
+    evidenceCitationGuard: consultUsesSol ? SOL_EVIDENCE_CITATION_GUARD : null,
     task,
     asOf: asOfInfo.iso,
     risk,
@@ -5727,6 +6002,8 @@ export async function main(argv = process.argv.slice(2), options = {}) {
       let task;
       let risk = "standard";
       let authorAgent;
+      let riskDomain;
+      let workCategory;
       let asOf;
       let home;
       let offline = false;
@@ -5744,6 +6021,12 @@ export async function main(argv = process.argv.slice(2), options = {}) {
         } else if (arg === "--author-agent") {
           authorAgent = takeArgValue(rest, i, "--author-agent");
           i += 1;
+        } else if (arg === "--risk-domain") {
+          riskDomain = takeArgValue(rest, i, "--risk-domain");
+          i += 1;
+        } else if (arg === "--work-category") {
+          workCategory = takeArgValue(rest, i, "--work-category");
+          i += 1;
         } else if (arg === "--as-of") {
           asOf = takeArgValue(rest, i, "--as-of");
           i += 1;
@@ -5759,6 +6042,8 @@ export async function main(argv = process.argv.slice(2), options = {}) {
         task,
         risk,
         authorAgent,
+        ...(riskDomain ? { riskDomain } : {}),
+        ...(workCategory ? { workCategory } : {}),
         asOf,
         home,
         offline,

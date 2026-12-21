@@ -34,7 +34,9 @@ import {
   classifyFilesByPath,
   decideRoute,
   detectAuthorModelFamily,
+  detectGeminiSubmodel,
   extractAuthorAgentFromState,
+  isAntigravityXHighSuffixModel,
   isOrchestratorModel,
   loadBundledStandardWebDockerProfile,
   loadProfile,
@@ -2216,4 +2218,80 @@ test("34. [PR #30 R1 M1 & N1 회귀] lock 없는 프로파일 핵심 고위험 �
   for (const nonOpenaiVal of ["sol", "sol-bot", "Team Sol", "sol/developer", "astra"]) {
     assert.equal(detectAuthorModelFamily(nonOpenaiVal), "unknown", `일반 영단어 오탐 금지: ${nonOpenaiVal}`);
   }
+});
+
+test("35. [Gemini Helium 1-A 회귀] helium 1급 서브모델·가문 판별, -xhigh --effort 중복 방지 및 Carbon/Neon/Helium 반전 가드 불변을 검증한다", () => {
+  // 1) detectGeminiSubmodel: gemini-helium-* (-4- 없음) 및 접두사 정규화
+  for (const heliumVal of [
+    "gemini-helium-high",
+    "gemini-helium-medium",
+    "gemini-helium-xhigh",
+    "gemini-helium",
+    "antigravity|gemini-helium-high",
+    "Author-Agent: antigravity|gemini-helium-xhigh",
+    "Gemini Helium (High)",
+  ]) {
+    assert.equal(detectGeminiSubmodel(heliumVal), "helium", `helium 서브모델 인식 필수: ${heliumVal}`);
+  }
+  assert.equal(detectGeminiSubmodel("gemini-4-carbon-high"), "carbon");
+  assert.equal(detectGeminiSubmodel("gemini-4-neon-xhigh"), "neon");
+  assert.equal(detectGeminiSubmodel("gemini-4-hydrogen-high"), "hydrogen");
+  assert.equal(detectGeminiSubmodel("claude-sonnet-5-5-high"), null);
+
+  // 2) detectAuthorModelFamily: helium 가문 google 분류
+  for (const googleVal of [
+    "gemini-helium-high",
+    "gemini-helium-xhigh",
+    "antigravity|gemini-helium-medium",
+    "Helium XHigh",
+    "helium",
+  ]) {
+    assert.equal(detectAuthorModelFamily(googleVal), "google", `google 가문 분류 필수: ${googleVal}`);
+  }
+
+  // 3) gemini-helium-xhigh (-xhigh 접미사, -4- 없음) --effort 중복 방지 호환성
+  assert.equal(isAntigravityXHighSuffixModel("gemini-helium-xhigh", "antigravity"), true);
+  assert.equal(isAntigravityXHighSuffixModel("antigravity|gemini-helium-xhigh"), true);
+  assert.equal(isAntigravityXHighSuffixModel("gemini-helium-high", "antigravity"), false);
+  assert.deepEqual(
+    buildWorkerModelCliArgs({ agent: "antigravity", model: "gemini-helium-xhigh", effort: "xhigh" }),
+    ["--model", "gemini-helium-xhigh"]
+  );
+  assert.deepEqual(
+    buildWorkerModelCliArgs({ agent: "antigravity", model: "gemini-helium-high", effort: "high" }),
+    ["--model", "gemini-helium-high", "--effort", "high"]
+  );
+
+  // 4) Carbon / Neon / Helium 간 동일 가문 반전 및 3대 표식 절대 불변
+  const heliumHighCross = resolveCrossReviewer("antigravity|gemini-helium-high", { highRisk: true });
+  assert.equal(heliumHighCross.model, "claude-opus-5-5-high");
+  assert.equal(heliumHighCross.fallbackReviewWorker.model, "gemini-4-carbon-high");
+  assert.equal(heliumHighCross.fallbackReviewWorker.sameFamilyFallback, true);
+  assert.equal(heliumHighCross.fallbackReviewWorker.requiresTrackAOnFallback, true);
+  assert.equal(heliumHighCross.fallbackReviewWorker.requiresOwnerConfirmationOnFallback, true);
+
+  const heliumStdCross = resolveCrossReviewer("antigravity|gemini-helium-high", { highRisk: false });
+  assert.equal(heliumStdCross.model, "claude-sonnet-5-5-high");
+  assert.equal(heliumStdCross.fallbackReviewWorker.model, "gemini-4-neon-high");
+  assert.equal(heliumStdCross.fallbackReviewWorker.sameFamilyFallback, true);
+  assert.equal(heliumStdCross.fallbackReviewWorker.requiresTrackAOnFallback, true);
+  assert.equal(heliumStdCross.fallbackReviewWorker.requiresOwnerConfirmationOnFallback, true);
+
+  const heliumXHighPr = runTriage(
+    {
+      event: "pr_opened",
+      project: "krdn/gon-orca-bots",
+      authorAgent: "antigravity|gemini-helium-xhigh",
+      files: ["src/triage-router.mjs"],
+      isCrossRepository: false,
+      isExternalAuthor: false,
+    },
+    { profile: "standard-web-docker", useModelAdvisor: false }
+  );
+  assert.equal(heliumXHighPr.decision.authorModelFamily, "google");
+  assert.equal(heliumXHighPr.decision.reviewWorker.model, "claude-sonnet-5-5-high");
+  assert.equal(heliumXHighPr.decision.fallbackReviewWorker.model, "gemini-4-neon-high");
+  assert.equal(heliumXHighPr.decision.fallbackReviewWorker.sameFamilyFallback, true);
+  assert.equal(heliumXHighPr.decision.fallbackReviewWorker.requiresTrackAOnFallback, true);
+  assert.equal(heliumXHighPr.decision.fallbackReviewWorker.requiresOwnerConfirmationOnFallback, true);
 });

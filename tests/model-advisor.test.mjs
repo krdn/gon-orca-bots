@@ -15,6 +15,7 @@ import {
   DEFAULT_COOLDOWN_REASONS,
   PROFILE_SCHEMA,
   RECOMMENDATION_SCHEMA,
+  SOL_EVIDENCE_CITATION_GUARD,
   applyLiveOverlay,
   collectOAuthProfile,
   computeArtificialAnalysisTaskScores,
@@ -2604,9 +2605,14 @@ test("ma-24. [신규 회귀] decision_panel 일반/비금융 안건은 panelistA
       runner: exhausted3pMock.runner,
     });
     assert.ok(panelStdCodexFallback.panelistA.model.includes("neon"));
-    assert.equal(panelStdCodexFallback.panelistB.agent, "codex");
-    assert.equal(panelStdCodexFallback.panelistB.model, "gpt-6.2-sol");
-    assert.equal(panelStdCodexFallback.panelistB.effort, "medium");
+    // 3p-weekly <= 5% 긴급 구간에서 standard 패널은 codex 비상 슬롯을 소비하지 않고 반전 Gemini로 폴백한다.
+    assert.equal(panelStdCodexFallback.panelistB.agent, "antigravity");
+    assert.equal(panelStdCodexFallback.crossFamilyDegraded, true);
+    assert.equal(panelStdCodexFallback.sameFamilyFallback, true);
+    assert.equal(
+      panelStdCodexFallback.codexEmergencyBoundary.blockedReason,
+      "codex_emergency_reserved_for_high_risk_on_3p_depletion"
+    );
 
     const panelHighCodexFallback = recommendModels({
       home,
@@ -2619,6 +2625,8 @@ test("ma-24. [신규 회귀] decision_panel 일반/비금융 안건은 panelistA
     assert.equal(panelHighCodexFallback.panelistB.agent, "codex");
     assert.equal(panelHighCodexFallback.panelistB.model, "gpt-6.2-sol");
     assert.equal(panelHighCodexFallback.panelistB.effort, "medium");
+    assert.equal(panelHighCodexFallback.panelistB.requiresEvidenceCitation, true);
+    assert.equal(panelHighCodexFallback.evidenceCitationGuard?.nonHallucinationBaselinePct, 38.9);
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }
@@ -3133,6 +3141,288 @@ test("ma-29. [policy CLI & 하위 호환성] --min-codex-5h·--min-3p-weekly-opu
       const res = await invoke(["policy", "--home", home, "--provider", "codex", ...bad]);
       assert.equal(res.exitCode, 2, `잘못된 인자 거부 필요: ${bad.join(" ")}`);
     }
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ma-30. [Gemini Helium 1-A 회귀] 정규 3축(Carbon·Neon·Helium) 우선 순위, Hydrogen 한시적 호환 유지 및 helium -xhigh --effort 생략을 검증한다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "ma-t30-helium-"));
+  try {
+    const home = setupMockHome(tmp);
+    const { runner } = createMockRunner({
+      agyModels: [
+        "gemini-4-carbon-high\tGemini 4 Carbon (High)",
+        "gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)",
+        "gemini-4-neon-high\tGemini 4 Neon (High)",
+        "gemini-helium-xhigh\tGemini Helium (XHigh)",
+        "gemini-helium-high\tGemini Helium (High)",
+        "gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)",
+        "claude-opus-5-5-high\tClaude Opus 5.5 (High)",
+        "claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)",
+      ].join("\n"),
+    });
+    await collectOAuthProfile({ home, asOf: AS_OF, skipBenchmarks: true, runner });
+
+    // 1) helium authorAgent -> google 가문 인식 + 3순위 반전 (high: Carbon, standard: Neon) + 동일 가문 가드 유지
+    for (const heliumAuthor of [
+      "antigravity|gemini-helium-high",
+      "antigravity|gemini-helium-xhigh",
+      "Helium High",
+    ]) {
+      const recHigh = recommendModels({
+        home,
+        asOf: AS_OF,
+        task: "pr_review",
+        risk: "high",
+        authorAgent: heliumAuthor,
+        offline: true,
+        runner,
+      });
+      assert.equal(recHigh.authorFamily, "google");
+      assert.equal(recHigh.fallback.model, "gemini-4-carbon-high");
+      assert.equal(recHigh.fallback.sameFamilyFallback, true);
+      assert.equal(recHigh.fallback.requiresTrackAOnFallback, true);
+      assert.equal(recHigh.fallback.requiresOwnerConfirmationOnFallback, true);
+
+      const recStd = recommendModels({
+        home,
+        asOf: AS_OF,
+        task: "pr_review",
+        risk: "standard",
+        authorAgent: heliumAuthor,
+        offline: true,
+        runner,
+      });
+      assert.equal(recStd.authorFamily, "google");
+      assert.equal(recStd.fallback.model, "gemini-4-neon-high");
+      assert.equal(recStd.fallback.sameFamilyFallback, true);
+      assert.equal(recStd.fallback.requiresTrackAOnFallback, true);
+      assert.equal(recStd.fallback.requiresOwnerConfirmationOnFallback, true);
+    }
+
+    // 2) 정규 3축(Carbon·Neon·Helium) 우선 > Hydrogen 하위 호환:
+    //    standard Claude 작성 PR에서 codex 비활성화 시 primary=neon-high, fallback=helium-high (hydrogen보다 우선)
+    updateProviderPolicy({ home, asOf: AS_OF, provider: "codex", mode: "disabled" });
+    const stdClaude = recommendModels({
+      home,
+      asOf: AS_OF,
+      task: "pr_review",
+      risk: "standard",
+      authorAgent: "claude|claude-sonnet-5-5",
+      offline: true,
+      runner,
+    });
+    assert.equal(stdClaude.selected.model, "gemini-4-neon-high");
+    assert.equal(stdClaude.fallback.model, "gemini-helium-high");
+    assert.notEqual(stdClaude.fallback.model, "gemini-4-hydrogen-high");
+
+    // 3) gemini-helium-xhigh 단독 풀일 때 --effort 중복 전달 생략
+    const homeHeliumOnly = setupMockHome(path.join(tmp, "helium-only"));
+    const heliumOnlyRunner = createMockRunner({
+      agyModels: "gemini-helium-xhigh\tGemini Helium (XHigh)\n",
+    }).runner;
+    await collectOAuthProfile({ home: homeHeliumOnly, asOf: AS_OF, skipBenchmarks: true, runner: heliumOnlyRunner });
+    updateProviderPolicy({ home: homeHeliumOnly, asOf: AS_OF, provider: "codex", mode: "disabled" });
+    const recXHigh = recommendModels({
+      home: homeHeliumOnly,
+      asOf: AS_OF,
+      task: "pr_review",
+      risk: "high",
+      authorAgent: "claude|claude-opus-5-5",
+      offline: true,
+      runner: heliumOnlyRunner,
+    });
+    assert.equal(recXHigh.selected.model, "gemini-helium-xhigh");
+    assert.equal(recXHigh.selected.cliArgs.includes("--effort"), false);
+
+    // 4) 프로파일 미존재 정적 기본 폴백에서도 Carbon·Neon·Helium 3축 포함 & Hydrogen 신규 배정 미확대
+    const emptyHome = path.join(tmp, "empty-static-home");
+    mkdirSync(emptyHome, { recursive: true });
+    const staticStd = recommendModels({
+      home: emptyHome,
+      asOf: AS_OF,
+      task: "pr_review",
+      risk: "standard",
+      authorAgent: "claude|claude-sonnet-5-5",
+      offline: true,
+      runner,
+    });
+    assert.equal(staticStd.fallbackToStaticDefaults, true);
+    assert.equal(staticStd.selected.model, "gemini-4-neon-high");
+    assert.equal(staticStd.fallback.model, "gemini-helium-high");
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ma-31. [3p-weekly <= 5% 긴급 경계·Sol 38.9% 근거 인용·Fail-Closed 보류·전역 정책 불변]을 정밀 검증한다", async () => {
+  // 1) 전역 정책 불변 확인
+  assert.equal(DEFAULT_ADVISOR_POLICY.providers.codex, "emergency_only");
+  assert.equal(DEFAULT_ADVISOR_POLICY.guardrails.allowCodexAstra, false);
+  assert.equal(DEFAULT_ADVISOR_POLICY.guardrails.maxCodexModel, "gpt-6.2-sol");
+  assert.equal(DEFAULT_ADVISOR_POLICY.guardrails.minCodex5hFraction, 0.3);
+  assert.equal(DEFAULT_ADVISOR_POLICY.guardrails.min3pWeeklyFraction, 0.05);
+
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "ma-t31-boundary-"));
+  try {
+    const home = setupMockHome(tmp);
+    const makeRunner = (w3p, h3p = 0.5) =>
+      createMockRunner({
+        agyUsageJson: {
+          command: {
+            data: {
+              groups: [
+                {
+                  name: "Gemini",
+                  buckets: [
+                    { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.85 },
+                    { id: "gemini-5h", window: "5h", remaining_fraction: 0.85 },
+                  ],
+                },
+                {
+                  name: "3P",
+                  buckets: [
+                    { id: "3p-weekly", window: "weekly", remaining_fraction: w3p },
+                    { id: "3p-5h", window: "5h", remaining_fraction: h3p, disabled: false },
+                  ],
+                },
+              ],
+            },
+          },
+        },
+      }).runner;
+
+    await collectOAuthProfile({ home, asOf: AS_OF, skipBenchmarks: true, runner: makeRunner(0.05, 0) });
+
+    // 2) 3p-weekly <= 5%: 고위험 금융·보안 PR -> codex/gpt-6.2-sol (effort: medium) + 원문·diff·테스트 근거 인용 필수
+    const highPr = recommendModels({
+      home,
+      asOf: AS_OF,
+      task: "pr_review",
+      risk: "high",
+      authorAgent: "antigravity|gemini-helium-high",
+      runner: makeRunner(0.05, 0),
+    });
+    assert.equal(highPr.selected.provider, "codex");
+    assert.equal(highPr.selected.model, "gpt-6.2-sol");
+    assert.equal(highPr.selected.effort, "medium");
+    assert.equal(highPr.selected.requiresEvidenceCitation, true);
+    assert.deepEqual(highPr.selected.evidenceCitationRequirements, SOL_EVIDENCE_CITATION_GUARD.requiredCitations);
+    assert.equal(highPr.evidenceCitationGuard?.nonHallucinationBaselinePct, 38.9);
+    assert.ok(highPr.warnings.some((w) => w.includes("codex_sol_evidence_citation_required")));
+    assert.equal(highPr.failClosed, false);
+
+    // 3) 3p-weekly <= 5%: 고위험 블라인드 패널 -> Carbon A + Sol B + 근거 인용 필수
+    const highPanel = recommendModels({
+      home,
+      asOf: AS_OF,
+      task: "decision_panel",
+      risk: "high",
+      runner: makeRunner(0.05, 0),
+    });
+    assert.equal(highPanel.panelistA.model, "gemini-4-carbon-high");
+    assert.equal(highPanel.panelistB.provider, "codex");
+    assert.equal(highPanel.panelistB.model, "gpt-6.2-sol");
+    assert.equal(highPanel.panelistB.effort, "medium");
+    assert.equal(highPanel.panelistB.requiresEvidenceCitation, true);
+    assert.equal(highPanel.evidenceCitationGuard?.nonHallucinationBaselinePct, 38.9);
+    assert.equal(highPanel.failClosed, false);
+
+    // 4) 3p-weekly <= 5%: 비고위험 PR(standard) 및 단순 문서·서식·재검증(docs_chore/lightweight_reverify)에는 codex 비상 슬롯 미배정
+    const stdPrDepleted = recommendModels({
+      home,
+      asOf: AS_OF,
+      task: "pr_review",
+      risk: "standard",
+      authorAgent: "antigravity|gemini-4-neon-high",
+      runner: makeRunner(0.05, 0),
+    });
+    assert.notEqual(stdPrDepleted.selected.provider, "codex");
+    assert.equal(stdPrDepleted.secondary, null);
+    assert.equal(
+      stdPrDepleted.codexEmergencyBoundary.blockedReason,
+      "codex_emergency_reserved_for_high_risk_on_3p_depletion"
+    );
+
+    const docsChoreHealthy = recommendModels({
+      home,
+      asOf: AS_OF,
+      task: "pr_review",
+      risk: "standard",
+      riskDomain: "docs_chore",
+      authorAgent: "antigravity|gemini-helium-high",
+      runner: makeRunner(0.5, 0.5),
+    });
+    assert.equal(docsChoreHealthy.secondary, null);
+    assert.equal(
+      docsChoreHealthy.codexEmergencyBoundary.blockedReason,
+      "codex_emergency_excluded_non_high_risk"
+    );
+
+    const lightweightReverify = recommendModels({
+      home,
+      asOf: AS_OF,
+      task: "pr_review",
+      risk: "high",
+      workCategory: "lightweight_reverify",
+      authorAgent: "antigravity|gemini-helium-high",
+      runner: makeRunner(0.05, 0),
+    });
+    assert.notEqual(lightweightReverify.selected.provider, "codex");
+    assert.equal(
+      lightweightReverify.codexEmergencyBoundary.blockedReason,
+      "codex_emergency_excluded_non_high_risk"
+    );
+
+    // 5) Fail-Closed: 독립 가문 검증 필수 경계(high)에서 3P와 Sol 모두 불가하면 자동 승인 보류(Fail-Closed)
+    updateCooldown({
+      home,
+      asOf: AS_OF,
+      provider: "codex",
+      action: "set",
+      reason: "usage_limit",
+      until: "2026-12-12T22:00:00+09:00",
+    });
+    const highPrBothUnavailable = recommendModels({
+      home,
+      asOf: AS_OF,
+      task: "pr_review",
+      risk: "high",
+      authorAgent: "antigravity|gemini-helium-high",
+      runner: makeRunner(0.05, 0),
+    });
+    assert.equal(highPrBothUnavailable.selected.model, "gemini-4-carbon-high");
+    assert.equal(highPrBothUnavailable.sameFamilyFallback, true);
+    assert.equal(highPrBothUnavailable.requiresTrackAOnFallback, true);
+    assert.equal(highPrBothUnavailable.requiresOwnerConfirmationOnFallback, true);
+    assert.equal(highPrBothUnavailable.failClosed, true);
+    assert.equal(
+      highPrBothUnavailable.failClosedReason,
+      "independent_cross_family_unavailable_fail_closed"
+    );
+    assert.equal(highPrBothUnavailable.autoApproveBlocked, true);
+    assert.equal(highPrBothUnavailable.ownerEscalationRequired, true);
+    assert.ok(
+      highPrBothUnavailable.warnings.some((w) => w.includes("independent_cross_family_unavailable_fail_closed"))
+    );
+
+    const highPanelBothUnavailable = recommendModels({
+      home,
+      asOf: AS_OF,
+      task: "decision_panel",
+      risk: "high",
+      runner: makeRunner(0.05, 0),
+    });
+    assert.equal(highPanelBothUnavailable.crossFamilyDegraded, true);
+    assert.equal(highPanelBothUnavailable.sameFamilyFallback, true);
+    assert.equal(highPanelBothUnavailable.failClosed, true);
+    assert.equal(
+      highPanelBothUnavailable.failClosedReason,
+      "independent_cross_family_unavailable_fail_closed"
+    );
+    assert.equal(highPanelBothUnavailable.autoApproveBlocked, true);
+    assert.equal(highPanelBothUnavailable.ownerEscalationRequired, true);
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }

@@ -1860,17 +1860,21 @@ function parseObjectLiteralProps(blockText, fullText, blockStartOffset) {
 }
 
 /**
- * Gemini 모델 문자열에서 서브모델 계열(`carbon` | `neon` | `argon` | `hydrogen`)을 추출한다.
- * `gemini-pro-orchestrator`(접미사 없음)는 Carbon 플래너로 분류한다.
+ * Gemini 모델 문자열에서 서브모델 계열(`carbon` | `neon` | `argon` | `helium` | `hydrogen`)을 추출한다.
+ * `gemini-helium-*`(`-4-` 없음) 및 `gemini-pro-orchestrator`(접미사 없음 → Carbon)를 1급 서브모델로 분류한다.
  * @param {unknown} model
- * @returns {"carbon" | "neon" | "argon" | "hydrogen" | null}
+ * @returns {"carbon" | "neon" | "argon" | "helium" | "hydrogen" | null}
  */
-function extractGeminiSubmodel(model) {
-  const m = String(model ?? "").trim().toLowerCase();
+export function extractGeminiSubmodel(model) {
+  const m = String(model ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/^antigravity\|/i, "");
   if (!/^gemini-/i.test(m)) return null;
   if (m === "gemini-pro-orchestrator" || /(?:^|-)carbon(?:$|-)/i.test(m)) return "carbon";
   if (/(?:^|-)neon(?:$|-)/i.test(m)) return "neon";
   if (/(?:^|-)argon(?:$|-)/i.test(m)) return "argon";
+  if (/(?:^|-)helium(?:$|-)/i.test(m)) return "helium";
   if (/(?:^|-)hydrogen(?:$|-)/i.test(m)) return "hydrogen";
   return null;
 }
@@ -1881,7 +1885,7 @@ function extractGeminiSubmodel(model) {
  * @param {unknown} fallbackModel
  * @returns {boolean}
  */
-function isSameModelOrSubmodel(primaryModel, fallbackModel) {
+export function isSameModelOrSubmodel(primaryModel, fallbackModel) {
   const pm = String(primaryModel ?? "").trim().toLowerCase();
   const fm = String(fallbackModel ?? "").trim().toLowerCase();
   if (!pm || !fm) return false;
@@ -9716,7 +9720,7 @@ function selectProposalReplacement(finding, originalText, policy, botName = null
       selectedTemplate = group.sonnet ?? null;
     } else if (/gemini-4-carbon/i.test(originalText)) {
       selectedTemplate = group.opus ?? null;
-    } else if (/gemini-4-neon/i.test(originalText)) {
+    } else if (/gemini-4-neon/i.test(originalText) || /gemini-helium/i.test(originalText)) {
       selectedTemplate = group.sonnet ?? null;
     }
     return selectedTemplate ? buildP2Replacement(originalText, selectedTemplate) : null;

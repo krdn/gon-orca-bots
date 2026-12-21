@@ -334,3 +334,38 @@ test("p6-5. [Item #601 템플릿 SOUL 가드] decision-arbiter 3P Sonnet 상한 
     );
   }
 });
+
+test("p6-6. [Gemini Helium 1-A SOUL 정합] orca-optimizer·dev-core의 1-B 최소 안전 파일럿, Helium XHigh 4대 진입·금지 조건 및 -xhigh --effort 중복 금지를 검증한다", () => {
+  const opt = readSoulTemplate("orca-optimizer.SOUL.md");
+  const core = readSoulTemplate("dev-core.SOUL.md");
+
+  for (const [label, text] of [
+    ["orca-optimizer", opt],
+    ["dev-core", core],
+  ]) {
+    assert.match(text, /gemini-helium-high/, `${label} SOUL에 1-B 파일럿 gemini-helium-high 명시 필수`);
+    assert.match(text, /gemini-helium-xhigh/, `${label} SOUL에 2단계 게이트 gemini-helium-xhigh 명시 필수`);
+    assert.doesNotMatch(
+      text,
+      /gemini-helium-xhigh\s+--effort\s+xhigh/i,
+      `${label} SOUL에 gemini-helium-xhigh --effort xhigh 중복 전달 금지`
+    );
+    for (const gateToken of [
+      "확정 명세",
+      "제한된 수정 범위",
+      "독립 검증 수단",
+      "복구 가능성",
+      "평가기 수정 금지",
+      "테스트 변경 권한 분리",
+      "원문·diff·테스트 근거 인용 필수",
+    ]) {
+      assert.ok(text.includes(gateToken), `${label} SOUL에 필수 게이트 문구('${gateToken}') 누락`);
+    }
+  }
+
+  // 1-B 자동화 4종 정합화 확인
+  assert.ok(opt.includes("멀티프로젝트 주간 토큰·원장·Compose·RSI·위생 감사"));
+  assert.ok(opt.includes("gon-stock03 주간 전략 스튜디오 연구·아레나 자동화"));
+  assert.ok(core.includes("범용 프로젝트 CI 실패 감시"));
+  assert.ok(core.includes("gon-stock03 주간 구조·산출물 점검"));
+});
