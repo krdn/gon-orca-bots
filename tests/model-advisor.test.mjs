@@ -3427,3 +3427,288 @@ test("ma-31. [3p-weekly <= 5% 긴급 경계·Sol 38.9% 근거 인용·Fail-Close
     await rm(tmp, { recursive: true, force: true });
   }
 });
+
+test("ma-32. [표준 패널·설계 협의 Neon 하한 회귀] $6 vs $3 AA 효율 역전에서도 decision_panel·design_consult(standard)는 Neon → Helium → Hydrogen 순을 보장하고 high·pr_review는 불변을 유지한다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "ma-t32-neon-floor-"));
+  try {
+    const rawAaModels = [
+      ...buildMockAaRawModels().filter(
+        (m) => m.id !== "aa-gem-neon-high" && m.id !== "aa-gem-hydrogen-high"
+      ),
+      {
+        id: "aa-gem-neon-high",
+        release: { slug: "gemini-4-neon", name: "Gemini 4 Neon" },
+        name: "Gemini 4 Neon (High)",
+        shortName: "Gemini 4 Neon (high)",
+        suffix: "High",
+        modelCreatorName: "Google",
+        intelligenceIndex: 56.83,
+        contextWindowTokens: 1000000,
+        price1mInputTokens: 3,
+        price1mOutputTokens: 15,
+        scores: {
+          "terminalbench-4-1": 0.636,
+          "frontiercode-2-0": 0.433,
+          "omniscience-non-hallucination": 0.861,
+        },
+      },
+      {
+        id: "aa-gem-helium-high",
+        release: { slug: "gemini-helium", name: "Gemini Helium" },
+        name: "Gemini Helium (High)",
+        shortName: "Gemini Helium (high)",
+        suffix: "High",
+        modelCreatorName: "Google",
+        intelligenceIndex: 49.81,
+        contextWindowTokens: 1000000,
+        price1mInputTokens: 1.5,
+        price1mOutputTokens: 7.5,
+        scores: {
+          "terminalbench-4-1": 0.581,
+          "frontiercode-2-0": 0.371,
+          "omniscience-non-hallucination": 0.842,
+        },
+      },
+      {
+        id: "aa-gem-hydrogen-high",
+        release: { slug: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" },
+        name: "Gemini 4 Hydrogen (High)",
+        shortName: "Gemini 4 Hydrogen (high)",
+        suffix: "High",
+        modelCreatorName: "Google",
+        intelligenceIndex: 55.5,
+        contextWindowTokens: 1000000,
+        price1mInputTokens: 1.5,
+        price1mOutputTokens: 7.5,
+        scores: {
+          "terminalbench-4-1": 0.59,
+          "frontiercode-2-0": 0.42,
+          "omniscience-non-hallucination": 0.92,
+        },
+      },
+    ];
+    const leaderboardHtml = buildMockLeaderboardHtml(rawAaModels);
+    const mockFetchFn = async () => new Response(leaderboardHtml, { status: 200 });
+
+    // 1) Neon + Helium + Hydrogen 모두 존재 + $6 vs $3 단가 페널티 역전 재현
+    const homeFull = setupMockHome(path.join(tmp, "full"));
+    const fullRunner = createMockRunner({
+      agyModels: [
+        "gemini-4-carbon-high\tGemini 4 Carbon (High)",
+        "gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)",
+        "gemini-4-neon-high\tGemini 4 Neon (High)",
+        "gemini-helium-xhigh\tGemini Helium (XHigh)",
+        "gemini-helium-high\tGemini Helium (High)",
+        "gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)",
+        "claude-opus-5-5-high\tClaude Opus 5.5 (High)",
+        "claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)",
+      ].join("\n"),
+    }).runner;
+    const collectedFull = await collectOAuthProfile({
+      home: homeFull,
+      asOf: AS_OF,
+      runner: fullRunner,
+      fetchFn: mockFetchFn,
+    });
+
+    // 픽스처가 실제로 $6 vs $3 AA efficiency 역전을 재현하는지 선행 검증
+    const aaMap = collectedFull.profile.providers.antigravity.artificialAnalysis;
+    for (const taskName of ["decision_panel", "design_consult"]) {
+      const neonEff = computeArtificialAnalysisTaskScores(aaMap["gemini-4-neon-high"], {
+        task: taskName,
+      }).aaEfficiencyScore;
+      const heliumEff = computeArtificialAnalysisTaskScores(aaMap["gemini-helium-high"], {
+        task: taskName,
+      }).aaEfficiencyScore;
+      const hydrogenEff = computeArtificialAnalysisTaskScores(aaMap["gemini-4-hydrogen-high"], {
+        task: taskName,
+      }).aaEfficiencyScore;
+      assert.ok(
+        hydrogenEff > heliumEff && heliumEff > neonEff,
+        `${taskName} AA 효율 역전 픽스처 전제 확인: hydrogen(${hydrogenEff}) > helium(${heliumEff}) > neon(${neonEff})`
+      );
+    }
+
+    const panelStd = recommendModels({
+      home: homeFull,
+      asOf: AS_OF,
+      task: "decision_panel",
+      risk: "standard",
+      offline: true,
+      runner: fullRunner,
+    });
+    assert.equal(panelStd.panelistA.model, "gemini-4-neon-high");
+    assert.equal(panelStd.panel.panelistA.model, "gemini-4-neon-high");
+    assert.equal(panelStd.panelistB.model, "claude-sonnet-5-5-high");
+    assert.equal(typeof panelStd.panelistA.aaScore, "number");
+
+    const consultStd = recommendModels({
+      home: homeFull,
+      asOf: AS_OF,
+      task: "design_consult",
+      risk: "standard",
+      offline: true,
+      runner: fullRunner,
+    });
+    assert.equal(consultStd.primary.model, "gemini-4-neon-high");
+    assert.equal(consultStd.counterpart.model, "claude-sonnet-5-5-high");
+    assert.equal(typeof consultStd.primary.aaScore, "number");
+
+    // 2) risk: "high" (decision_panel / design_consult) 및 pr_review 기존 동작 불변 검증
+    const panelHigh = recommendModels({
+      home: homeFull,
+      asOf: AS_OF,
+      task: "decision_panel",
+      risk: "high",
+      offline: true,
+      runner: fullRunner,
+    });
+    assert.equal(panelHigh.panelistA.model, "gemini-4-neon-xhigh");
+    assert.equal(panelHigh.evaluationBasis.riskMode, "quality_first");
+
+    const consultHigh = recommendModels({
+      home: homeFull,
+      asOf: AS_OF,
+      task: "design_consult",
+      risk: "high",
+      offline: true,
+      runner: fullRunner,
+    });
+    assert.equal(consultHigh.primary.model, "gemini-4-neon-xhigh");
+    assert.equal(consultHigh.evaluationBasis.riskMode, "quality_first");
+
+    const prReviewStdClaude = recommendModels({
+      home: homeFull,
+      asOf: AS_OF,
+      task: "pr_review",
+      risk: "standard",
+      authorAgent: "claude|claude-opus-5-5",
+      offline: true,
+      runner: fullRunner,
+    });
+    assert.equal(prReviewStdClaude.selected.model, "gemini-4-hydrogen-high");
+
+    const prReviewHigh = recommendModels({
+      home: homeFull,
+      asOf: AS_OF,
+      task: "pr_review",
+      risk: "high",
+      authorAgent: "antigravity|gemini-4-neon-high",
+      offline: true,
+      runner: fullRunner,
+    });
+    assert.equal(prReviewHigh.selected.model, "claude-opus-5-5-high");
+
+    // 3) Neon 카탈로그 부재 시: Hydrogen efficiency가 더 높아도 Helium 우선 폴백
+    const homeNoNeon = setupMockHome(path.join(tmp, "no-neon"));
+    const noNeonRunner = createMockRunner({
+      agyModels: [
+        "gemini-4-carbon-high\tGemini 4 Carbon (High)",
+        "gemini-helium-xhigh\tGemini Helium (XHigh)",
+        "gemini-helium-high\tGemini Helium (High)",
+        "gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)",
+        "claude-opus-5-5-high\tClaude Opus 5.5 (High)",
+        "claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)",
+      ].join("\n"),
+    }).runner;
+    await collectOAuthProfile({
+      home: homeNoNeon,
+      asOf: AS_OF,
+      runner: noNeonRunner,
+      fetchFn: mockFetchFn,
+    });
+
+    const panelNoNeon = recommendModels({
+      home: homeNoNeon,
+      asOf: AS_OF,
+      task: "decision_panel",
+      risk: "standard",
+      offline: true,
+      runner: noNeonRunner,
+    });
+    assert.equal(panelNoNeon.panelistA.model, "gemini-helium-high");
+    assert.notEqual(panelNoNeon.panelistA.model, "gemini-4-hydrogen-high");
+
+    const consultNoNeon = recommendModels({
+      home: homeNoNeon,
+      asOf: AS_OF,
+      task: "design_consult",
+      risk: "standard",
+      offline: true,
+      runner: noNeonRunner,
+    });
+    assert.equal(consultNoNeon.primary.model, "gemini-helium-high");
+    assert.notEqual(consultNoNeon.primary.model, "gemini-4-hydrogen-high");
+
+    // 4) Neon·Helium 모두 부재 시에만 Hydrogen 폴백
+    const homeHydrogenOnly = setupMockHome(path.join(tmp, "hydrogen-only"));
+    const hydrogenOnlyRunner = createMockRunner({
+      agyModels: [
+        "gemini-4-carbon-high\tGemini 4 Carbon (High)",
+        "gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)",
+        "claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)",
+      ].join("\n"),
+    }).runner;
+    await collectOAuthProfile({
+      home: homeHydrogenOnly,
+      asOf: AS_OF,
+      runner: hydrogenOnlyRunner,
+      fetchFn: mockFetchFn,
+    });
+
+    const panelHydrogenOnly = recommendModels({
+      home: homeHydrogenOnly,
+      asOf: AS_OF,
+      task: "decision_panel",
+      risk: "standard",
+      offline: true,
+      runner: hydrogenOnlyRunner,
+    });
+    assert.equal(panelHydrogenOnly.panelistA.model, "gemini-4-hydrogen-high");
+
+    const consultHydrogenOnly = recommendModels({
+      home: homeHydrogenOnly,
+      asOf: AS_OF,
+      task: "design_consult",
+      risk: "standard",
+      offline: true,
+      runner: hydrogenOnlyRunner,
+    });
+    assert.equal(consultHydrogenOnly.primary.model, "gemini-4-hydrogen-high");
+
+    // 5) Antigravity 쿨다운(비가용) 시 쿨다운/가용성 필터 준수 검증
+    updateProviderPolicy({ home: homeFull, asOf: AS_OF, provider: "claude", mode: "enabled" });
+    updateCooldown({
+      home: homeFull,
+      asOf: AS_OF,
+      provider: "antigravity",
+      action: "set",
+      reason: "usage_limit",
+      until: "2026-12-12T22:00:00+09:00",
+    });
+    const consultAgyCooldown = recommendModels({
+      home: homeFull,
+      asOf: AS_OF,
+      task: "design_consult",
+      risk: "standard",
+      offline: true,
+      runner: fullRunner,
+    });
+    assert.equal(consultAgyCooldown.primary.provider, "claude");
+    assert.equal(consultAgyCooldown.primary.availableNow, true);
+
+    const panelAgyCooldown = recommendModels({
+      home: homeFull,
+      asOf: AS_OF,
+      task: "decision_panel",
+      risk: "standard",
+      offline: true,
+      runner: fullRunner,
+    });
+    assert.equal(panelAgyCooldown.panelistA.availableNow, false);
+    assert.equal(panelAgyCooldown.autoApproveBlocked, true);
+    assert.equal(panelAgyCooldown.ownerEscalationRequired, true);
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
