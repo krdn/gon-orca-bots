@@ -4226,7 +4226,8 @@ function attachAaFields(candidate, aaMetrics, task, effectiveRisk) {
 /**
  * 허용된 후보 목록을 Artificial Analysis 작업별 점수(`high` -> 품질, `standard` -> 3:1 효율)로 정렬한다.
  * AA 매칭이 없는 후보는 뒤로 배치하며, 전체가 미매칭이면 기존 정적 티어 순서(`staticTierRank`)를 유지한다.
- * `opts.enforceStaticTierFirst === true`인 경우(예: 고위험 `pr_review` 로컬 Claude 풀)에는
+ * `opts.enforceStaticTierFirst === true`인 경우(예: 고위험 `pr_review` 로컬 Claude 풀,
+ * 표준 위험 `decision_panel`·`design_consult` Google `Neon` 하한 풀)에는
  * AA 매칭 여부나 점수 역전보다 정적 티어(`staticTierRank`)를 최우선으로 보장해 하향 정렬을 차단한다.
  *
  * @param {Array<{ candidate: any, aaMetrics: any | null, staticTierRank: number }>} items
@@ -4355,8 +4356,20 @@ function buildGoogleCandidatePool(profile, avail, task, effectiveRisk, opts = {}
     }
     const eff = extractLocalModelEffort(lower);
     if (eff === "xhigh" || eff === "high" || eff === "max") return 10;
-    if (eff === "medium") return 20;
-    return 30;
+    if (eff === "medium") {
+      if (effectiveRisk !== "high" && (task === "design_consult" || task === "decision_panel")) {
+        if (/(?:^|-)neon(?:$|-)/i.test(lower)) return 20;
+        if (/(?:^|-)helium(?:$|-)/i.test(lower)) return 21;
+        if (/(?:^|-)hydrogen(?:$|-)/i.test(lower)) return 22;
+      }
+      return 25;
+    }
+    if (effectiveRisk !== "high" && (task === "design_consult" || task === "decision_panel")) {
+      if (/(?:^|-)neon(?:$|-)/i.test(lower)) return 30;
+      if (/(?:^|-)helium(?:$|-)/i.test(lower)) return 31;
+      if (/(?:^|-)hydrogen(?:$|-)/i.test(lower)) return 32;
+    }
+    return 35;
   };
 
   const items = effectiveModelIds.map((modelId) => ({
@@ -4374,7 +4387,9 @@ function buildGoogleCandidatePool(profile, avail, task, effectiveRisk, opts = {}
     staticTierRank: baseRank + getStaticRank(modelId),
   }));
 
-  return rankCandidatesByAa(items, task, effectiveRisk);
+  const enforceStaticTierFirst =
+    (task === "decision_panel" || task === "design_consult") && effectiveRisk !== "high";
+  return rankCandidatesByAa(items, task, effectiveRisk, { enforceStaticTierFirst });
 }
 
 /**
@@ -5467,8 +5482,14 @@ export function recommendModels(options = {}) {
   let primaryConsult = null;
   let counterpart = null;
 
+  const applyStandardNeonFloor =
+    effectiveRisk !== "high" &&
+    consultPolicies.antigravity === "enabled" &&
+    avail.antigravityGemini.availableNow &&
+    googleConsultPool.length > 0;
+
   if (rankedConsultPrimary.length > 0) {
-    primaryConsult = rankedConsultPrimary[0];
+    primaryConsult = applyStandardNeonFloor ? googleConsultPool[0] : rankedConsultPrimary[0];
     reasons.push(`주 설계 협의 모델로 ${primaryConsult.model}(요금제·잔여 할당량·AA 기준 확인됨)을 선정했습니다.`);
 
     const crossEnabled = rankedConsultPrimary.filter((c) => c.family !== primaryConsult.family);
