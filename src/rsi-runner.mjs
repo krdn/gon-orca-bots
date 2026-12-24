@@ -27,6 +27,7 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+import { createEgressGateway } from "./egress-gateway.mjs";
 import { formatAttentionDigest, runHillClimbLoop } from "./rsi-climber.mjs";
 import {
   buildMutationEnv,
@@ -36,6 +37,7 @@ import {
   detectSandbox,
   runBoundedProcess,
 } from "./rsi-exec.mjs";
+import { buildBridgeEnvMap, DEFAULT_EGRESS_BRIDGE_PATH } from "./sandbox-runtime.mjs";
 import {
   assertIsolatedRsiWorktree,
   computeImportClosure,
@@ -511,6 +513,9 @@ export async function executeRsiRun(options) {
     };
   }
 
+  /** @type {Awaited<ReturnType<typeof createEgressGateway>> | null} */
+  let egressGateway = null;
+
   try {
     // 4. 신뢰 baseSha의 Git blob으로부터 프로그램 잠금 및 스냅샷 생성 (기존 runDir 재사용 즉시 거부)
     let programLock;
@@ -522,6 +527,7 @@ export async function executeRsiRun(options) {
         runId,
         hardenedGit,
         runtimeEntryFiles: [__filename],
+        allowInsecureLoopbackForTest: options.allowInsecureLoopbackForTest === true,
       });
     } catch (err) {
       return {
@@ -534,6 +540,7 @@ export async function executeRsiRun(options) {
     }
 
     const contract = programLock.contract;
+    const securityWarnings = Array.isArray(contract.securityWarnings) ? [...contract.securityWarnings] : [];
     const lineageId =
       contract.lineage.lineageId || computeLineageId(contract.project, programLock.programSha256);
 
@@ -550,6 +557,8 @@ export async function executeRsiRun(options) {
         trustedBaseSha: programLock.trustedBaseSha,
         lockSha256: programLock.lockSha256,
         sandbox: useSandbox ? "bwrap" : "unsandboxed",
+        mutationNetwork: contract.mutation.network,
+        securityWarnings,
         runDir,
       };
     }
@@ -1157,6 +1166,37 @@ export async function executeRsiRun(options) {
       }
     }
 
+    // 변이 단계가 egress-gateway 모드인 경우에만 온디맨드 0600 UDS 게이트웨이 기동 (subject/scorer에는 절대 미연결)
+    const egressAuditPath =
+      contract.mutation.network === "egress-gateway"
+        ? path.join(runDir, "egress-audit.jsonl")
+        : null;
+    /** @type {Record<string, string> | null} */
+    let egressBridgeEnvMap = null;
+    if (contract.mutation.network === "egress-gateway") {
+      if (!useSandbox) {
+        return {
+          ok: false,
+          exitCode: 4,
+          code: "EGRESS_REQUIRES_SANDBOX",
+          error: "mutation.network='egress-gateway' 모드는 커널 샌드박스(bwrap --unshare-net) 없이 실행할 수 없습니다.",
+          runId,
+        };
+      }
+      egressGateway = await createEgressGateway({
+        policy: contract.mutation.egressPolicy,
+        hostEnv: options.egressHostEnv ?? process.env,
+        auditLogPath: egressAuditPath,
+        resolver: options.egressResolver,
+        allowInsecureLoopbackForTest: options.allowInsecureLoopbackForTest === true,
+      });
+      egressBridgeEnvMap = buildBridgeEnvMap({
+        policy: egressGateway.policy,
+        sessionToken: egressGateway.sessionToken,
+        routeEnvMap: contract.mutation.routeEnvMap || {},
+      });
+    }
+
     const baseMutationSandbox = useSandbox
       ? {
           worktree: wtInfo.worktree,
@@ -1170,16 +1210,23 @@ export async function executeRsiRun(options) {
           holdoutSnapDir: programLock.holdoutSnapDir,
           externalHoldoutPaths: allSecretHoldoutPaths,
           authRoBinds:
-            contract.mutation.adapter === "agent-cli"
+            contract.mutation.adapter === "agent-cli" && contract.mutation.network !== "egress-gateway"
               ? contract.mutation.authRoBinds || []
               : [],
           roBinds: [...new Set(extraMutRoBinds)],
+          ...(egressGateway
+            ? {
+                egressSocketPath: egressGateway.socketPath,
+                egressBridgePath: DEFAULT_EGRESS_BRIDGE_PATH,
+              }
+            : {}),
         }
       : null;
 
     const mutationEnv = buildMutationEnv({
       kind: contract.mutation.adapter,
       passEnv: contract.mutation.passEnv,
+      forbiddenEnvNames: egressGateway ? egressGateway.forbiddenSecretEnvNames : [],
     });
 
     const adapterInstance =
@@ -1199,6 +1246,7 @@ export async function executeRsiRun(options) {
               worktree: wtInfo.worktree,
               timeoutMs: contract.mutation.timeoutMs,
               sandbox: baseMutationSandbox,
+              egressBridgeEnvMap: egressBridgeEnvMap || undefined,
               env: mutationEnv,
             })
           : createAgentCliAdapter({
@@ -1208,6 +1256,7 @@ export async function executeRsiRun(options) {
               timeoutMs: contract.mutation.timeoutMs,
               shareNet: contract.mutation.network === "shared",
               sandbox: baseMutationSandbox,
+              egressBridgeEnvMap: egressBridgeEnvMap || undefined,
               env: mutationEnv,
             });
 
@@ -1235,8 +1284,10 @@ export async function executeRsiRun(options) {
         programSha256: programLock.programSha256,
         lockSha256: programLock.lockSha256,
         evaluatorRuntimeSha256: programLock.evaluatorRuntimeSha256,
-        adapter: { kind: contract.mutation.adapter },
+        adapter: { kind: contract.mutation.adapter, network: contract.mutation.network },
         sandbox: useSandbox ? "bwrap" : "unsandboxed",
+        securityWarnings,
+        egressAuditPath,
         startedAtKst: formatKstTimestamp(),
         baseline: {
           train: trainBase.totalScore,
@@ -1490,10 +1541,19 @@ export async function executeRsiRun(options) {
       finalScore: summary.finalScore,
       totalImprovement: summary.totalImprovement,
       branchSuggestions,
+      securityWarnings,
+      egressAuditPath,
       runDir,
       ledgerPath,
     };
   } finally {
+    if (egressGateway) {
+      try {
+        await egressGateway.close();
+      } catch {
+        // 무시
+      }
+    }
     await wtLock.release();
   }
 }
@@ -1670,6 +1730,7 @@ export function buildRunDigestFromDir(options) {
   return {
     runId: startRec.runId,
     digest: formatAttentionDigest(summary, options.label || startRec.project || "자율 개선 루프"),
+    securityWarnings: Array.isArray(startRec.securityWarnings) ? startRec.securityWarnings : [],
     summary,
   };
 }

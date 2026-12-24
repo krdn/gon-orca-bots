@@ -2678,6 +2678,197 @@ export function applyModelAdvisorReviewOverlay(decision, inputState, options = {
   };
 }
 
+/** 비신뢰 외부 기여자 GitHub authorAssociation 집합 */
+const UNTRUSTED_AUTHOR_ASSOCIATIONS = new Set([
+  "NONE",
+  "FIRST_TIME_CONTRIBUTOR",
+  "FIRST_TIMER",
+  "CONTRIBUTOR",
+  "MANNEQUIN",
+]);
+
+/** 비신뢰 실행 격리가 필수인 외부 워크로드 종류 */
+const UNTRUSTED_WORKLOAD_KINDS = new Set([
+  "fork_pr",
+  "web_scraper",
+  "third_party_mcp",
+  "untrusted_exec",
+]);
+
+/** PR 계열 이벤트 집합 */
+const PR_EVENT_TYPES = new Set([
+  "pr_opened",
+  "pr_pushed",
+  "pull_request",
+  "pull_request_target",
+]);
+
+/** 자동 의존성·봇 작성자 식별 패턴 */
+const DEPENDABOT_AUTHOR_RE = /^(?:app\/)?dependabot(?:\[bot\])?$/i;
+
+/**
+ * 추가 Jev 호출 없이 `<1ms` 결정론 규칙으로 작업의 실행 신뢰 등급과 샌드박스 격리 정책을 분류한다.
+ * - 무효/누락/비객체 입력은 Fail-Closed로 `tier: "untrusted_sandbox"`, `sandboxRequired: true`를 반환한다(m-1).
+ * - 정상 내부 신뢰 저장소 입력은 `tier: "fast_path"`, `sandboxRequired: false`를 반환해
+ *   기존 `--setup skip` Fast-Path 및 기존 `action`/`worktreeMode` 계약을 100% 그대로 보존한다.
+ * - 외부 포크 PR(`isFork`), 외부 기여자 PR(`authorAssociation`, `MANNEQUIN` 포함), 봇/Dependabot 작성자,
+ *   또는 비신뢰 워크로드(`fork_pr`/`web_scraper`/`third_party_mcp`/`untrusted_exec`)는
+ *   `tier: "untrusted_sandbox"`로 분류한다.
+ *
+ * @param {unknown} inputState - 트리아지 입력 상태
+ * @param {Record<string, any> | null} [decision] - 산출된 라우팅 결정 객체(선택)
+ * @returns {{
+ *   tier: "fast_path" | "untrusted_sandbox",
+ *   sandboxRequired: boolean,
+ *   recommendedBackend: "none" | "bwrap",
+ *   networkPolicy: "host" | "none" | "egress-gateway",
+ *   recommendedProfile: null | "fork-pr-verify" | "web-fetch-isolated" | "mcp-untrusted",
+ *   zeroCredentialsInSandbox: boolean,
+ *   reasons: string[],
+ * }}
+ */
+export function classifyExecutionTrust(inputState, decision = null) {
+  const fastPath = {
+    tier: /** @type {const} */ ("fast_path"),
+    sandboxRequired: false,
+    recommendedBackend: /** @type {const} */ ("none"),
+    networkPolicy: /** @type {const} */ ("host"),
+    recommendedProfile: /** @type {null} */ (null),
+    zeroCredentialsInSandbox: false,
+    reasons: /** @type {string[]} */ ([]),
+  };
+
+  // m-1: 무효/누락/비객체 입력은 절대 fast_path로 열지 않고 Fail-Closed 격리 반환
+  if (!inputState || typeof inputState !== "object" || Array.isArray(inputState)) {
+    return {
+      tier: /** @type {const} */ ("untrusted_sandbox"),
+      sandboxRequired: true,
+      recommendedBackend: /** @type {const} */ ("bwrap"),
+      networkPolicy: /** @type {const} */ ("none"),
+      recommendedProfile: /** @type {const} */ ("fork-pr-verify"),
+      zeroCredentialsInSandbox: true,
+      reasons: ["invalid_or_missing_input_fail_closed"],
+    };
+  }
+
+  const s = /** @type {Record<string, any>} */ (inputState);
+  /** @type {string[]} */
+  const reasons = [];
+
+  const isExplicitFork =
+    s.isFork === true || s.is_fork === true || s.isCrossRepository === true || s.is_cross_repository === true;
+  const headRepo =
+    typeof s.headRepo === "string"
+      ? s.headRepo.trim().toLowerCase()
+      : typeof s.head_repo === "string"
+        ? s.head_repo.trim().toLowerCase()
+        : "";
+  const baseRepo =
+    typeof s.baseRepo === "string"
+      ? s.baseRepo.trim().toLowerCase()
+      : typeof s.base_repo === "string"
+        ? s.base_repo.trim().toLowerCase()
+        : "";
+  const repoDiffers = Boolean(headRepo && baseRepo && headRepo !== baseRepo);
+
+  if (isExplicitFork || repoDiffers) {
+    reasons.push("external_fork_pr");
+  }
+
+  const workloadKind =
+    typeof s.workloadKind === "string"
+      ? s.workloadKind.trim().toLowerCase()
+      : typeof s.workload_kind === "string"
+        ? s.workload_kind.trim().toLowerCase()
+        : "";
+  if (workloadKind && UNTRUSTED_WORKLOAD_KINDS.has(workloadKind)) {
+    reasons.push(`workload_${workloadKind}`);
+  }
+
+  const explicitUntrusted = s.untrusted === true;
+  if (explicitUntrusted) {
+    reasons.push("explicit_untrusted_flag");
+  }
+
+  const isExternalAuthorFlag = s.isExternalAuthor === true || s.is_external_author === true;
+  if (isExternalAuthorFlag) {
+    reasons.push("external_author");
+  }
+
+  // m-1: 봇/Dependabot 작성자 신호 탐지
+  const authorObj = s.author && typeof s.author === "object" && !Array.isArray(s.author) ? s.author : null;
+  const authorLoginCandidates = [
+    typeof s.author === "string" ? s.author : "",
+    typeof s.authorLogin === "string" ? s.authorLogin : "",
+    typeof s.author_login === "string" ? s.author_login : "",
+    typeof authorObj?.login === "string" ? authorObj.login : "",
+    typeof authorObj?.name === "string" ? authorObj.name : "",
+  ]
+    .map((v) => v.trim())
+    .filter(Boolean);
+  const isBotSignal =
+    s.isBot === true ||
+    s.is_bot === true ||
+    authorObj?.is_bot === true ||
+    authorObj?.isBot === true ||
+    (typeof authorObj?.type === "string" && authorObj.type.trim().toLowerCase() === "bot");
+  const isDependabotSignal = authorLoginCandidates.some((login) => DEPENDABOT_AUTHOR_RE.test(login));
+  if (isBotSignal || isDependabotSignal) {
+    reasons.push(isDependabotSignal ? "bot_author_dependabot" : "bot_author");
+  }
+
+  const eventType = typeof s.event === "string" ? s.event.trim().toLowerCase() : "";
+  const rawAssoc =
+    typeof s.authorAssociation === "string"
+      ? s.authorAssociation.trim().toUpperCase()
+      : typeof s.author_association === "string"
+        ? s.author_association.trim().toUpperCase()
+        : "";
+  if (
+    rawAssoc &&
+    UNTRUSTED_AUTHOR_ASSOCIATIONS.has(rawAssoc) &&
+    (PR_EVENT_TYPES.has(eventType) ||
+      s.externalPr === true ||
+      isExternalAuthorFlag ||
+      explicitUntrusted ||
+      isExplicitFork ||
+      repoDiffers ||
+      rawAssoc === "MANNEQUIN")
+  ) {
+    reasons.push(`external_author_${rawAssoc.toLowerCase()}`);
+  }
+
+  if (reasons.length === 0) {
+    return fastPath;
+  }
+
+  /** @type {"fork-pr-verify" | "web-fetch-isolated" | "mcp-untrusted"} */
+  let recommendedProfile = "fork-pr-verify";
+  /** @type {"none" | "egress-gateway"} */
+  let networkPolicy = "none";
+
+  if (workloadKind === "web_scraper") {
+    recommendedProfile = "web-fetch-isolated";
+    networkPolicy = "egress-gateway";
+  } else if (workloadKind === "third_party_mcp") {
+    recommendedProfile = "mcp-untrusted";
+    networkPolicy = "egress-gateway";
+  } else if (decision?.isCriticalDomain) {
+    recommendedProfile = "fork-pr-verify";
+    networkPolicy = "none";
+  }
+
+  return {
+    tier: /** @type {const} */ ("untrusted_sandbox"),
+    sandboxRequired: true,
+    recommendedBackend: /** @type {const} */ ("bwrap"),
+    networkPolicy,
+    recommendedProfile,
+    zeroCredentialsInSandbox: true,
+    reasons: [...new Set(reasons)],
+  };
+}
+
 /**
  * fail-closed 기본 폴백 응답 객체를 생성한다.
  * @param {string} errorMessage - 실패 사유
@@ -2709,6 +2900,7 @@ function buildFailClosedResult(errorMessage, profileName = DEFAULT_PROFILE_NAME)
       exclusiveLockPath: null,
       verifyCommands: [],
       useOrcaBrowser: false,
+      executionIsolation: classifyExecutionTrust(null, null),
     },
   };
 }
@@ -2904,6 +3096,7 @@ export function runTriage(inputState, options = {}) {
         decision.reason = `${decision.reason} (${fileClassification.failClosedDetail})`;
       }
     }
+    decision.executionIsolation = classifyExecutionTrust(inputState, decision);
     return {
       ok: true,
       profile: profile.project,
@@ -3001,6 +3194,7 @@ export function runTriage(inputState, options = {}) {
       decision.reason = `${decision.reason} (${fileClassification.failClosedDetail})`;
     }
   }
+  decision.executionIsolation = classifyExecutionTrust(inputState, decision);
 
   return {
     ok: true,

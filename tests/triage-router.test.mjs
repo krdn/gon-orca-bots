@@ -31,6 +31,7 @@ import {
   buildJevPayload,
   buildQuestions,
   buildWorkerModelCliArgs,
+  classifyExecutionTrust,
   classifyFilesByPath,
   decideRoute,
   detectAuthorModelFamily,
@@ -2294,4 +2295,118 @@ test("35. [Gemini Helium 1-A 회귀] helium 1급 서브모델·가문 판별, -x
   assert.equal(heliumXHighPr.decision.fallbackReviewWorker.sameFamilyFallback, true);
   assert.equal(heliumXHighPr.decision.fallbackReviewWorker.requiresTrackAOnFallback, true);
   assert.equal(heliumXHighPr.decision.fallbackReviewWorker.requiresOwnerConfirmationOnFallback, true);
+  assert.equal(heliumXHighPr.decision.executionIsolation.tier, "fast_path");
+  assert.equal(heliumXHighPr.decision.executionIsolation.sandboxRequired, false);
+});
+
+test("36. 실행 신뢰 등급 분류(classifyExecutionTrust): 신뢰 내부 Fast-Path 무회귀 및 외부 포크·웹수집·서드파티 MCP untrusted_sandbox 격리 판정", () => {
+  // 1) 신뢰 내부 PR: fast_path 유지, 기존 action/worktreeMode 100% 불변
+  const trustedPr = runTriage(
+    {
+      event: "pr_opened",
+      project: "krdn/gon-orca-bots",
+      files: ["src/triage-router.mjs"],
+      isFork: false,
+      authorAssociation: "OWNER",
+    },
+    { profile: "standard-web-docker", jevBin: "/nonexistent/jev", useModelAdvisor: false }
+  );
+  assert.equal(trustedPr.ok, true);
+  assert.equal(trustedPr.decision.action, "DISPATCH_ISOLATED_WORKER");
+  assert.equal(trustedPr.decision.worktreeMode, "new-child");
+  assert.deepEqual(trustedPr.decision.executionIsolation, {
+    tier: "fast_path",
+    sandboxRequired: false,
+    recommendedBackend: "none",
+    networkPolicy: "host",
+    recommendedProfile: null,
+    zeroCredentialsInSandbox: false,
+    reasons: [],
+  });
+
+  // 2) 외부 포크 PR (isFork: true) -> untrusted_sandbox + fork-pr-verify (network: none, 시크릿 0B)
+  const forkPr = runTriage(
+    {
+      event: "pr_opened",
+      project: "krdn/gon-orca-bots",
+      files: ["src/triage-router.mjs"],
+      isFork: true,
+      authorAssociation: "FIRST_TIME_CONTRIBUTOR",
+    },
+    { profile: "standard-web-docker", jevBin: "/nonexistent/jev", useModelAdvisor: false }
+  );
+  assert.equal(forkPr.ok, true);
+  assert.equal(forkPr.decision.executionIsolation.tier, "untrusted_sandbox");
+  assert.equal(forkPr.decision.executionIsolation.sandboxRequired, true);
+  assert.equal(forkPr.decision.executionIsolation.recommendedBackend, "bwrap");
+  assert.equal(forkPr.decision.executionIsolation.networkPolicy, "none");
+  assert.equal(forkPr.decision.executionIsolation.recommendedProfile, "fork-pr-verify");
+  assert.equal(forkPr.decision.executionIsolation.zeroCredentialsInSandbox, true);
+  assert.ok(forkPr.decision.executionIsolation.reasons.includes("external_fork_pr"));
+  assert.ok(forkPr.decision.executionIsolation.reasons.includes("external_author_first_time_contributor"));
+
+  // 3) headRepo != baseRepo 교차 저장소 PR 감지
+  const crossRepoTrust = classifyExecutionTrust({
+    event: "pr_opened",
+    headRepo: "outsider/gon-orca-bots",
+    baseRepo: "krdn/gon-orca-bots",
+  });
+  assert.equal(crossRepoTrust.tier, "untrusted_sandbox");
+  assert.equal(crossRepoTrust.recommendedProfile, "fork-pr-verify");
+
+  // 4) 웹 수집기 워크로드 -> web-fetch-isolated + egress-gateway
+  const webTrust = classifyExecutionTrust({ workloadKind: "web_scraper" });
+  assert.equal(webTrust.tier, "untrusted_sandbox");
+  assert.equal(webTrust.recommendedProfile, "web-fetch-isolated");
+  assert.equal(webTrust.networkPolicy, "egress-gateway");
+  assert.equal(webTrust.zeroCredentialsInSandbox, true);
+
+  // 5) 서드파티 MCP 워크로드 -> mcp-untrusted + egress-gateway
+  const mcpTrust = classifyExecutionTrust({ workloadKind: "third_party_mcp" });
+  assert.equal(mcpTrust.tier, "untrusted_sandbox");
+  assert.equal(mcpTrust.recommendedProfile, "mcp-untrusted");
+  assert.equal(mcpTrust.networkPolicy, "egress-gateway");
+  assert.equal(mcpTrust.zeroCredentialsInSandbox, true);
+
+  // 6) [R2 m-1] 무효/오류 입력 및 Fail-Closed 폴백은 fast_path가 아닌 untrusted_sandbox(Fail-Closed) 반환
+  for (const invalidInput of [null, undefined, "raw-text", [], 123]) {
+    const fc = classifyExecutionTrust(invalidInput);
+    assert.equal(fc.tier, "untrusted_sandbox");
+    assert.equal(fc.sandboxRequired, true);
+    assert.equal(fc.networkPolicy, "none");
+    assert.equal(fc.zeroCredentialsInSandbox, true);
+  }
+  const jevFailRes = runTriage(
+    { event: "manual_task", project: "krdn/gon-orca-bots" },
+    { profile: "standard-web-docker", jevBin: "/nonexistent/jev-r2-test", useModelAdvisor: false }
+  );
+  assert.equal(jevFailRes.ok, false);
+  assert.equal(jevFailRes.decision.executionIsolation.tier, "untrusted_sandbox");
+  assert.equal(jevFailRes.decision.executionIsolation.sandboxRequired, true);
+  assert.equal(jevFailRes.decision.executionIsolation.zeroCredentialsInSandbox, true);
+
+  // 7) [R2 m-1] MANNEQUIN · isBot · author.is_bot · dependabot 작성자 신호 -> untrusted_sandbox
+  const mannequinTrust = classifyExecutionTrust({
+    event: "pr_opened",
+    authorAssociation: "MANNEQUIN",
+  });
+  assert.equal(mannequinTrust.tier, "untrusted_sandbox");
+  assert.ok(mannequinTrust.reasons.includes("external_author_mannequin"));
+
+  const botFlagTrust = classifyExecutionTrust({ event: "pr_opened", isBot: true });
+  assert.equal(botFlagTrust.tier, "untrusted_sandbox");
+  assert.equal(botFlagTrust.sandboxRequired, true);
+
+  const authorBotTrust = classifyExecutionTrust({
+    event: "pr_opened",
+    author: { is_bot: true, login: "renovate[bot]" },
+  });
+  assert.equal(authorBotTrust.tier, "untrusted_sandbox");
+
+  const dependabotTrust = classifyExecutionTrust({
+    event: "pr_opened",
+    author: { login: "dependabot[bot]" },
+  });
+  assert.equal(dependabotTrust.tier, "untrusted_sandbox");
+  assert.ok(dependabotTrust.reasons.includes("bot_author_dependabot"));
 });

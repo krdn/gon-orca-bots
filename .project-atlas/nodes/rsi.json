@@ -187,7 +187,7 @@
     },
     {
       "id": "rsi-bwrap-isolation",
-      "title": "bwrap 커널 샌드박스 & Git 변조 방어 가드",
+      "title": "bwrap 커널 샌드박스 · 무자격증명 Egress 게이트웨이 & 플러그형 격리 런타임",
       "humanTitle": "격리된 커널 안전 실험실",
       "controlMode": "safety_gate",
       "kind": "external",
@@ -195,37 +195,58 @@
       "layer": "external",
       "paths": [
         "src/rsi-exec.mjs",
-        "src/rsi-guard.mjs"
+        "src/rsi-guard.mjs",
+        "src/egress-gateway.mjs",
+        "src/egress-uds-bridge.mjs",
+        "src/sandbox-runtime.mjs",
+        "src/sandbox-exec.mjs"
       ],
       "status": "active",
       "riskClass": "critical",
       "hardGate": false,
       "introducedIn": "m2-bwrap-rsi-sandbox",
-      "updatedIn": [],
+      "updatedIn": [
+        "m7-project-atlas-pr-a"
+      ],
       "deprecatedIn": null,
       "easy": {
-        "oneLine": "리눅스 커널 격리막(bwrap)으로 실험 중인 코드가 홈 폴더, 인터넷, 비공개 정답지에 절대 접근하지 못하게 가둡니다.",
-        "why": "똑똑한 AI가 점수를 높이기 위해 채점기를 고치거나 숨겨둔 정답 파일을 읽는 반칙을 원천 차단하기 위해서입니다.",
-        "impact": "후보 실행(subject)과 채점(scorer)이 물리적으로 분리되어 정직한 실력 향상만 점수로 인정받습니다."
+        "oneLine": "리눅스 커널 격리막(bwrap)과 무자격증명 UDS 게이트웨이로 워커의 홈 폴더·내부망·시크릿 접근을 차단합니다.",
+        "why": "실험 코드나 비신뢰 외부 작업이 정답지를 읽거나 호스트 시크릿·운영 서버에 접근하는 우회를 원천 차단하기 위해서입니다.",
+        "impact": "워커 내부 시크릿 0바이트를 유지하며 bwrap·Docker·향후 K8s Substrate로 무수정 전환할 수 있습니다."
       },
       "detail": {
-        "summary": "bwrap 홈·임시폴더 tmpfs 은닉, 네트워크 차단, subject(무Git·무Holdout)→scorer(무워크트리·fd 3 nonce) 분리 실행 및 Git 제어면 TOCTOU 감지를 수행합니다.",
+        "summary": "bwrap 5단계 봉인·2단계 subject/scorer 격리(rsi-exec/rsi-guard), 온디맨드 0600 UDS 이중모드 무자격증명 게이트웨이(egress-gateway/egress-uds-bridge), 3계층 플러그형 샌드박스·Orca environmentRecipes 계약(sandbox-runtime/sandbox-exec)을 구현합니다.",
         "evidence": [
           {
             "type": "file",
             "ref": "src/rsi-exec.mjs",
-            "note": "bubblewrap 5단계 마운트 봉인 및 프로세스 그룹 격리"
+            "note": "bubblewrap 5단계 마운트 봉인·UDS 브리지 마운트 및 프로세스 그룹 격리"
+          },
+          {
+            "type": "file",
+            "ref": "src/egress-gateway.mjs",
+            "note": "reverse_inject·connect_allowlist 이중 모드 무자격증명 UDS 게이트웨이"
+          },
+          {
+            "type": "file",
+            "ref": "src/sandbox-runtime.mjs",
+            "note": "bwrap·docker(runsc)·substrate(kubectl ate) 3계층 백엔드 및 Orca 레시피 계약"
           },
           {
             "type": "test",
-            "ref": "tests/rsi-adversarial.test.mjs",
-            "note": "적대적 커밋 우회·TOCTOU·제어면 변조 차단 12종 검증"
+            "ref": "tests/egress-gateway.test.mjs",
+            "note": "IPv4/IPv6 금지 대역·DNS Rebinding·30x 차단·스머글링·UDS 수명주기 검증"
+          },
+          {
+            "type": "test",
+            "ref": "tests/sandbox-runtime.test.mjs",
+            "note": "실제 bwrap --unshare-net UDS E2E 격리 및 Docker/Substrate 계약 검증"
           }
         ]
       },
       "basis": {
-        "rev": "7ac118b",
-        "checkedAt": "2026-12-14"
+        "rev": "586cc06",
+        "checkedAt": "2026-12-24"
       },
       "verification": "observed",
       "edges": [

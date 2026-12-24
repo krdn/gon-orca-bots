@@ -750,6 +750,25 @@ function prepareBwrapSandbox(profile) {
   const readOnlyWorktree = Boolean(profile.readOnlyWorktree);
   const maskWorktree = Boolean(profile.maskWorktree);
   const shareNet = Boolean(profile.shareNet);
+  const egressSocketPath =
+    typeof profile.egressSocketPath === "string" && profile.egressSocketPath.trim()
+      ? !assumeExisting && existsSync(profile.egressSocketPath)
+        ? realpathSync(path.resolve(profile.egressSocketPath))
+        : path.resolve(profile.egressSocketPath)
+      : null;
+  const egressBridgePath =
+    typeof profile.egressBridgePath === "string" && profile.egressBridgePath.trim()
+      ? !assumeExisting && existsSync(profile.egressBridgePath)
+        ? realpathSync(path.resolve(profile.egressBridgePath))
+        : path.resolve(profile.egressBridgePath)
+      : null;
+  if (egressSocketPath && shareNet) {
+    const err = new Error(
+      "계약 보안 위반: egressSocketPath 사용 시 shareNet: true는 금지되며 --unshare-net이 필수입니다."
+    );
+    err.code = "EGRESS_REQUIRES_UNSHARE_NET";
+    throw err;
+  }
   const protectNodeModules = profile.protectWorktreeNodeModules ?? true;
 
   // Astra Major 1: 설정된 HOME뿐 아니라 os.homedir(), os.userInfo().homedir, process.env.HOME의 실경로를 모두 합집합으로 은닉!
@@ -1221,6 +1240,30 @@ function prepareBwrapSandbox(profile) {
       }
     }
 
+    // 6단계(Egress UDS 격리 브리지 마운트): /run tmpfs 격리 이후 오직 단일 0600 UDS와 읽기전용 브리지만 노출(--unshare-net 강제 유지)
+    if (egressSocketPath) {
+      if (!assumeExisting) {
+        const sockStat = lstatSync(egressSocketPath);
+        if (!sockStat.isSocket()) {
+          const err = new Error(`egressSocketPath가 UNIX 도메인 소켓이 아닙니다: '${egressSocketPath}'`);
+          err.code = "INVALID_EGRESS_SOCKET";
+          throw err;
+        }
+      }
+      args.push("--dir", "/run/egress", "--bind", egressSocketPath, "/run/egress/gateway.sock");
+      if (egressBridgePath) {
+        if (!assumeExisting) {
+          const brStat = lstatSync(egressBridgePath);
+          if (!brStat.isFile()) {
+            const err = new Error(`egressBridgePath가 정규 파일이 아닙니다: '${egressBridgePath}'`);
+            err.code = "INVALID_EGRESS_BRIDGE";
+            throw err;
+          }
+        }
+        args.push("--ro-bind", egressBridgePath, "/run/egress/bridge.mjs");
+      }
+    }
+
     args.push("--unshare-pid", "--unshare-ipc", "--unshare-uts");
     if (!shareNet) {
       args.push("--unshare-net");
@@ -1258,6 +1301,7 @@ export function buildBwrapArgs(profile) {
  *   kind?: "patch-json" | "command" | "agent-cli" | "eval",
  *   sourceEnv?: Record<string, string | undefined>,
  *   passEnv?: string[],
+ *   forbiddenEnvNames?: Iterable<string>,
  *   homeDir?: string,
  *   tmpDir?: string,
  *   extraFixed?: Record<string, string>,
@@ -1267,6 +1311,11 @@ export function buildBwrapArgs(profile) {
 export function buildMutationEnv(options = {}) {
   const sourceEnv = options.sourceEnv ?? process.env;
   const base = buildSafeExecEnv(sourceEnv, DEFAULT_SAFE_ENV_POLICY);
+  const dynamicForbidden = new Set(
+    [...(options.forbiddenEnvNames || [])]
+      .filter((k) => typeof k === "string" && k.trim())
+      .map((k) => k.trim())
+  );
 
   /** @type {Record<string, string>} */
   const env = {
@@ -1281,6 +1330,13 @@ export function buildMutationEnv(options = {}) {
   for (const key of options.passEnv || []) {
     const trimmedKey = String(key || "").trim();
     if (!trimmedKey) continue;
+    if (dynamicForbidden.has(trimmedKey)) {
+      const err = new Error(
+        `계약 보안 위반: Egress 게이트웨이 호스트 시크릿 환경변수('${trimmedKey}')는 샌드박스에 전달할 수 없습니다.`
+      );
+      err.code = "FORBIDDEN_SECRET_ENV_IN_SANDBOX";
+      throw err;
+    }
     if (FORBIDDEN_MUTATION_ENV_RE.test(trimmedKey)) {
       const err = new Error(
         `계약 보안 위반: 금지된 민감 환경변수('${trimmedKey}')는 passEnv로 전달할 수 없습니다.`
@@ -1296,6 +1352,13 @@ export function buildMutationEnv(options = {}) {
 
   if (options.extraFixed) {
     for (const [k, v] of Object.entries(options.extraFixed)) {
+      if (dynamicForbidden.has(k)) {
+        const err = new Error(
+          `Egress 게이트웨이 호스트 시크릿 환경변수('${k}') 주입이 차단됐습니다.`
+        );
+        err.code = "FORBIDDEN_SECRET_ENV_IN_SANDBOX";
+        throw err;
+      }
       if (FORBIDDEN_MUTATION_ENV_RE.test(k)) {
         const err = new Error(`금지된 환경변수('${k}') 주입이 차단됐습니다.`);
         err.code = "FORBIDDEN_PASS_ENV";
@@ -1306,7 +1369,7 @@ export function buildMutationEnv(options = {}) {
   }
 
   for (const k of Object.keys(env)) {
-    if (FORBIDDEN_MUTATION_ENV_RE.test(k)) {
+    if (FORBIDDEN_MUTATION_ENV_RE.test(k) || dynamicForbidden.has(k)) {
       delete env[k];
     }
   }
@@ -1998,10 +2061,21 @@ export function createCommandAdapter(config) {
       });
 
       const sandboxProfile = config.sandbox ? { ...config.sandbox, shareNet: false } : null;
+      const useEgressBridge = Boolean(sandboxProfile?.egressSocketPath && sandboxProfile?.egressBridgePath);
+      const effectiveArgv = useEgressBridge
+        ? [process.execPath, "/run/egress/bridge.mjs", "--uds", "/run/egress/gateway.sock", "--", ...config.argv]
+        : config.argv;
+      const extraInternalEnv = useEgressBridge
+        ? {
+            EGRESS_BRIDGE_UDS: "/run/egress/gateway.sock",
+            EGRESS_BRIDGE_ENV_MAP_JSON: JSON.stringify(config.egressBridgeEnvMap || {}),
+          }
+        : undefined;
       const res = await runBoundedProcess({
-        argv: config.argv,
+        argv: effectiveArgv,
         cwd: worktreeRoot,
         env: config.env ?? buildMutationEnv({ kind: "command" }),
+        extraInternalEnv,
         stdinText,
         timeoutMs: config.timeoutMs,
         sandbox: sandboxProfile,
@@ -2089,18 +2163,32 @@ export function createAgentCliAdapter(config) {
           .replaceAll("{ITERATION}", String(ctx.iteration))
       );
 
+      const useEgressBridge = Boolean(
+        config.sandbox?.egressSocketPath && config.sandbox?.egressBridgePath
+      );
       const sandboxProfile = config.sandbox
         ? {
             ...config.sandbox,
-            shareNet: config.shareNet ?? true,
+            shareNet: useEgressBridge ? false : (config.shareNet ?? true),
             roBinds: [...(config.sandbox.roBinds || []), promptFile],
           }
         : null;
 
+      const effectiveArgv = useEgressBridge
+        ? [process.execPath, "/run/egress/bridge.mjs", "--uds", "/run/egress/gateway.sock", "--", ...argv]
+        : argv;
+      const extraInternalEnv = useEgressBridge
+        ? {
+            EGRESS_BRIDGE_UDS: "/run/egress/gateway.sock",
+            EGRESS_BRIDGE_ENV_MAP_JSON: JSON.stringify(config.egressBridgeEnvMap || {}),
+          }
+        : undefined;
+
       const res = await runBoundedProcess({
-        argv,
+        argv: effectiveArgv,
         cwd: worktreeRoot,
         env: config.env ?? buildMutationEnv({ kind: "agent-cli" }),
+        extraInternalEnv,
         timeoutMs: config.timeoutMs,
         sandbox: sandboxProfile,
       });

@@ -1,0 +1,20 @@
+{
+  "id": "evt-40-model-advisor-neon-floor-helium-fallback",
+  "pr": 40,
+  "commitSha": "586cc06aae05b1580afb3cc2452d4135df90032a",
+  "date": "2026-12-21",
+  "milestoneId": "m7-project-atlas-pr-a",
+  "type": "fix",
+  "status": "done",
+  "affectedNodes": [
+    "model-advisor"
+  ],
+  "decisionRefs": [],
+  "easy": {
+    "oneLine": "model-advisor 표준 패널·설계 협의의 Neon 하한을 보정하고 Helium→Hydrogen 폴백 순서를 고정했습니다.",
+    "why": "표준 패널과 설계 협의에서 의도치 않은 하위 모델 추천을 방지하고 폴백 우선순위를 결정론적으로 유지하기 위함입니다.",
+    "impact": "model-advisor 추천 결과의 일관성과 폴백 안전성이 강화되었습니다."
+  },
+  "before": "표준 패널·설계 협의의 Neon 하한과 Helium→Hydrogen 폴백 순서가 일부 경계 조건에서 불일치했습니다.",
+  "after": "Neon 하한과 Helium→Hydrogen 폴백 순서가 결정론적으로 고정되었습니다."
+}

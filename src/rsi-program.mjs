@@ -28,6 +28,7 @@ import {
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+import { extractForbiddenSecretEnvNames, validateEgressPolicy } from "./egress-gateway.mjs";
 import { FORBIDDEN_MUTATION_ENV_RE } from "./rsi-exec.mjs";
 import {
   computeImportClosure,
@@ -82,6 +83,8 @@ const ALLOWED_MUTATION_KEYS = new Set([
   "authRoBinds",
   "timeoutMs",
   "network",
+  "egressPolicy",
+  "routeEnvMap",
   "passEnv",
 ]);
 const ALLOWED_EVAL_KEYS = new Set([
@@ -649,8 +652,9 @@ function validateEvalCommandSpec(rawSpec, label) {
  * 파싱된 `rsi-program/1` 계약 객체를 엄격 검증하고 기본값이 채워진 정규 객체를 반환한다.
  *
  * @param {unknown} rawContract
+ * @param {{ allowInsecureLoopbackForTest?: boolean }} [options]
  */
-export function validateProgramContract(rawContract) {
+export function validateProgramContract(rawContract, options = {}) {
   if (!rawContract || typeof rawContract !== "object" || Array.isArray(rawContract)) {
     throw contractError("INVALID_CONTRACT", "프로그램 계약은 JSON 객체여야 합니다.");
   }
@@ -773,13 +777,61 @@ export function validateProgramContract(rawContract) {
       : adapter === "agent-cli"
         ? "shared"
         : "none";
-  if (network !== "none" && network !== "shared") {
+  if (network !== "none" && network !== "shared" && network !== "egress-gateway") {
     throw contractError("INVALID_MUTATION_NETWORK", `유효하지 않은 mutation.network: ${String(network)}`);
   }
   if ((adapter === "command" || adapter === "patch-json") && network === "shared") {
     throw contractError(
       "FORBIDDEN_MUTATION_NETWORK",
       `'${adapter}' 어댑터는 네트워크 공유('shared')가 금지됩니다.`
+    );
+  }
+  if (adapter === "patch-json" && network === "egress-gateway") {
+    throw contractError(
+      "FORBIDDEN_MUTATION_NETWORK",
+      "'patch-json' 어댑터는 네트워크('egress-gateway')를 사용할 수 없습니다."
+    );
+  }
+
+  let normalizedEgressPolicy = null;
+  /** @type {Record<string, string>} */
+  const routeEnvMap = {};
+  if (network === "egress-gateway") {
+    if (!c.mutation.egressPolicy || typeof c.mutation.egressPolicy !== "object") {
+      throw contractError(
+        "MISSING_EGRESS_POLICY",
+        "mutation.network가 'egress-gateway'일 때는 유효한 mutation.egressPolicy 객체가 필수입니다."
+      );
+    }
+    try {
+      normalizedEgressPolicy = validateEgressPolicy(c.mutation.egressPolicy, {
+        allowInsecureLoopbackForTest: options?.allowInsecureLoopbackForTest === true,
+      });
+    } catch (err) {
+      throw contractError(
+        err?.code || "INVALID_EGRESS_POLICY",
+        `mutation.egressPolicy 검증 실패: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+    if (c.mutation.routeEnvMap !== undefined) {
+      if (
+        !c.mutation.routeEnvMap ||
+        typeof c.mutation.routeEnvMap !== "object" ||
+        Array.isArray(c.mutation.routeEnvMap)
+      ) {
+        throw contractError("INVALID_MUTATION", "mutation.routeEnvMap은 문자열 매핑 객체여야 합니다.");
+      }
+      for (const [k, v] of Object.entries(c.mutation.routeEnvMap)) {
+        if (typeof k !== "string" || typeof v !== "string" || !k.trim() || !v.trim()) {
+          throw contractError("INVALID_MUTATION", "mutation.routeEnvMap의 키와 값은 비어 있지 않은 문자열이어야 합니다.");
+        }
+        routeEnvMap[k.trim()] = v.trim();
+      }
+    }
+  } else if (c.mutation.egressPolicy !== undefined && c.mutation.egressPolicy !== null) {
+    throw contractError(
+      "INVALID_MUTATION",
+      "mutation.egressPolicy는 mutation.network가 'egress-gateway'일 때만 지정할 수 있습니다."
     );
   }
 
@@ -810,6 +862,14 @@ export function validateProgramContract(rawContract) {
   /** @type {string[]} */
   const authRoBinds = [];
   if (c.mutation.authRoBinds !== undefined) {
+    if (network === "egress-gateway") {
+      if (Array.isArray(c.mutation.authRoBinds) && c.mutation.authRoBinds.length > 0) {
+        throw contractError(
+          "FORBIDDEN_AUTH_RO_BIND_WITH_EGRESS",
+          "mutation.network가 'egress-gateway'일 때는 authRoBinds를 지정할 수 없습니다(샌드박스 시크릿 0바이트 불변식)."
+        );
+      }
+    }
     if (adapter !== "agent-cli") {
       throw contractError(
         "INVALID_MUTATION",
@@ -818,6 +878,12 @@ export function validateProgramContract(rawContract) {
     }
     if (!Array.isArray(c.mutation.authRoBinds)) {
       throw contractError("INVALID_MUTATION", "mutation.authRoBinds는 절대경로 문자열 배열이어야 합니다.");
+    }
+    if (network === "egress-gateway" && c.mutation.authRoBinds.length > 0) {
+      throw contractError(
+        "FORBIDDEN_AUTH_RO_BIND_WITH_EGRESS",
+        "mutation.network가 'egress-gateway'일 때는 authRoBinds를 지정할 수 없습니다(샌드박스 시크릿 0바이트 불변식)."
+      );
     }
     for (const rawAuth of c.mutation.authRoBinds) {
       if (typeof rawAuth !== "string" || !path.isAbsolute(rawAuth)) {
@@ -841,6 +907,7 @@ export function validateProgramContract(rawContract) {
 
   /** @type {string[]} */
   const passEnv = [];
+  const forbiddenEgressSecretEnvs = new Set(extractForbiddenSecretEnvNames(normalizedEgressPolicy));
   if (c.mutation.passEnv !== undefined) {
     if (!Array.isArray(c.mutation.passEnv)) {
       throw contractError("INVALID_MUTATION", "mutation.passEnv는 문자열 배열이어야 합니다.");
@@ -848,6 +915,12 @@ export function validateProgramContract(rawContract) {
     for (const k of c.mutation.passEnv) {
       if (typeof k !== "string" || !k.trim()) {
         throw contractError("INVALID_MUTATION", "mutation.passEnv에 잘못된 키가 있습니다.");
+      }
+      if (forbiddenEgressSecretEnvs.has(k.trim())) {
+        throw contractError(
+          "FORBIDDEN_SECRET_ENV_IN_SANDBOX",
+          `Egress 게이트웨이 호스트 시크릿 환경변수('${k.trim()}')는 mutation.passEnv로 샌드박스에 전달할 수 없습니다.`
+        );
       }
       if (FORBIDDEN_MUTATION_ENV_RE.test(k.trim())) {
         throw contractError(
@@ -980,10 +1053,17 @@ export function validateProgramContract(rawContract) {
     throw contractError("INVALID_LINEAGE", "lineage.parentNodeId는 문자열 또는 null이어야 합니다.");
   }
 
+  /** @type {string[]} */
+  const securityWarnings =
+    network === "shared"
+      ? ["SHARED_HOST_NETNS_EXPOSES_LOOPBACK_AND_ABSTRACT_SOCKETS"]
+      : [];
+
   return {
     schemaVersion: /** @type {"rsi-program/1"} */ ("rsi-program/1"),
     project: c.project.trim(),
     objective: c.objective.trim(),
+    securityWarnings,
     scope: {
       allowedPatterns,
       extraForbiddenPatterns,
@@ -1005,6 +1085,8 @@ export function validateProgramContract(rawContract) {
       authRoBinds: [...new Set(authRoBinds)].sort(),
       timeoutMs: mutationTimeoutMs,
       network,
+      egressPolicy: normalizedEgressPolicy,
+      routeEnvMap,
       passEnv,
     },
     evaluation: {
@@ -1111,8 +1193,9 @@ function scanAllFencedBlocks(text) {
  * `~~~json`이나 추가 정보 문자열이 붙은 펜스(` ```json title `) 및 복수 JSON 블록 혼동 우회를 모두 거부한다.
  *
  * @param {string} rawMarkdown
+ * @param {{ allowInsecureLoopbackForTest?: boolean }} [options]
  */
-export function parseProgramMarkdown(rawMarkdown) {
+export function parseProgramMarkdown(rawMarkdown, options = {}) {
   if (typeof rawMarkdown !== "string") {
     throw contractError("INVALID_PROGRAM_MARKDOWN", "program.md 원문은 문자열이어야 합니다.");
   }
@@ -1172,7 +1255,7 @@ export function parseProgramMarkdown(rawMarkdown) {
     );
   }
 
-  const contract = validateProgramContract(rawContract);
+  const contract = validateProgramContract(rawContract, options);
   const withoutContract =
     normalizedText.slice(0, targetBlock.startOffset) + normalizedText.slice(targetBlock.endOffset);
   const instructions = withoutContract.trim();
@@ -1357,7 +1440,8 @@ export function createProgramLock(options) {
     }
 
     const { contract, instructions, programSha256 } = parseProgramMarkdown(
-      programBlobBuf.toString("utf8")
+      programBlobBuf.toString("utf8"),
+      { allowInsecureLoopbackForTest: options.allowInsecureLoopbackForTest === true }
     );
 
     // 2) 평가기 인자 내 워크트리 절대경로 참조 차단 (Claude R2 #2)
