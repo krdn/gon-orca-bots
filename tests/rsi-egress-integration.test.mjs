@@ -10,6 +10,7 @@ import test from "node:test";
 
 import { parseProgramMarkdown } from "../src/rsi-program.mjs";
 import { buildRunDigestFromDir, executeRsiRun, verifyRunDirectory } from "../src/rsi-runner.mjs";
+import { createSandboxBackend } from "../src/sandbox-runtime.mjs";
 
 function makeBaseProgramMd(mutationOverride) {
   const contract = {
@@ -230,33 +231,63 @@ console.log(JSON.stringify({
     git(mainRepo, ["commit", "-m", "chore: init rsi egress test"]);
     git(mainRepo, ["worktree", "add", "-b", "rsi/egress-test", linkedWt, "HEAD"]);
 
-    const res = await executeRsiRun({
+    // M-1: bwrap 미설치 환경에서는 allowUnsandboxed: true를 주더라도 egress-gateway가 우회되지 않고
+    // exitCode 4 (EGRESS_REQUIRES_SANDBOX)로 Fail-Closed 종료됨을 환경 무관하게 검증
+    const unsandboxedRefused = await executeRsiRun({
       worktree: linkedWt,
       programRef: "HEAD:program.md",
-      stateDir,
+      stateDir: path.join(tmpBase, "state-no-bwrap"),
+      bwrapBin: "/nonexistent/bwrap-missing",
+      allowUnsandboxed: true,
       egressHostEnv: { RSI_UPSTREAM_CRED: hostSecret },
       allowInsecureLoopbackForTest: true,
     });
+    assert.equal(unsandboxedRefused.ok, false);
+    assert.equal(unsandboxedRefused.exitCode, 4);
+    assert.equal(unsandboxedRefused.code, "EGRESS_REQUIRES_SANDBOX");
 
-    assert.equal(res.ok, true, `RSI egress 실행 실패: ${JSON.stringify(res)}`);
-    assert.equal(res.keptCount, 1);
-    assert.equal(res.initialScore, 10);
-    assert.equal(res.finalScore, 100);
-    assert.equal(upstreamAuthHeader, `Bearer ${hostSecret}`);
-    assert.deepEqual(res.securityWarnings, []);
+    const bwrapProbe = await createSandboxBackend("bwrap").probe();
+    if (bwrapProbe.available) {
+      const res = await executeRsiRun({
+        worktree: linkedWt,
+        programRef: "HEAD:program.md",
+        stateDir,
+        egressHostEnv: { RSI_UPSTREAM_CRED: hostSecret },
+        allowInsecureLoopbackForTest: true,
+      });
 
-    // egress-audit.jsonl 존재 및 무비밀(0바이트 시크릿) 확인
-    assert.ok(res.egressAuditPath && existsSync(res.egressAuditPath));
-    const auditText = readFileSync(res.egressAuditPath, "utf8");
-    assert.equal(auditText.includes(hostSecret), false, "egress-audit.jsonl에 시크릿이 기록되어서는 안 됨");
-    const entries = auditText.trim().split("\n").map((l) => JSON.parse(l));
-    assert.ok(entries.some((e) => e.routeId === "advisor" && e.statusCode === 200));
+      assert.equal(res.ok, true, `RSI egress 실행 실패: ${JSON.stringify(res)}`);
+      assert.equal(res.keptCount, 1);
+      assert.equal(res.initialScore, 10);
+      assert.equal(res.finalScore, 100);
+      assert.equal(upstreamAuthHeader, `Bearer ${hostSecret}`);
+      assert.deepEqual(res.securityWarnings, []);
 
-    // 사후 무결성 검증 및 다이제스트 확인
-    const verified = verifyRunDirectory({ runDir: res.runDir, worktree: linkedWt });
-    assert.equal(verified.ok, true, `verifyRunDirectory 실패: ${JSON.stringify(verified.issues)}`);
-    const digest = buildRunDigestFromDir({ runDir: res.runDir });
-    assert.deepEqual(digest.securityWarnings, []);
+      // egress-audit.jsonl 존재 및 무비밀(0바이트 시크릿) 확인
+      assert.ok(res.egressAuditPath && existsSync(res.egressAuditPath));
+      const auditText = readFileSync(res.egressAuditPath, "utf8");
+      assert.equal(auditText.includes(hostSecret), false, "egress-audit.jsonl에 시크릿이 기록되어서는 안 됨");
+      const entries = auditText.trim().split("\n").map((l) => JSON.parse(l));
+      assert.ok(entries.some((e) => e.routeId === "advisor" && e.statusCode === 200));
+
+      // 사후 무결성 검증 및 다이제스트 확인
+      const verified = verifyRunDirectory({ runDir: res.runDir, worktree: linkedWt });
+      assert.equal(verified.ok, true, `verifyRunDirectory 실패: ${JSON.stringify(verified.issues)}`);
+      const digest = buildRunDigestFromDir({ runDir: res.runDir });
+      assert.deepEqual(digest.securityWarnings, []);
+    } else {
+      // bwrap 미설치 CI 러너: 기본 모드(SANDBOX_UNAVAILABLE) 및 allowUnsandboxed(EGRESS_REQUIRES_SANDBOX) 모두 exit 4 Fail-Closed
+      const noSandboxRes = await executeRsiRun({
+        worktree: linkedWt,
+        programRef: "HEAD:program.md",
+        stateDir,
+        egressHostEnv: { RSI_UPSTREAM_CRED: hostSecret },
+        allowInsecureLoopbackForTest: true,
+      });
+      assert.equal(noSandboxRes.ok, false);
+      assert.equal(noSandboxRes.exitCode, 4);
+      assert.equal(noSandboxRes.code, "SANDBOX_UNAVAILABLE");
+    }
   } finally {
     await new Promise((r) => mockUpstream.close(r));
     await rm(tmpBase, { recursive: true, force: true });

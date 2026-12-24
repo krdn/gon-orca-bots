@@ -119,7 +119,9 @@ export async function runUntrustedProfile(options) {
     throw err;
   }
 
-  const backend = createSandboxBackend(backendKind);
+  const backend =
+    options.backendInstance ||
+    createSandboxBackend(backendKind, options.bwrapBin ? { bwrapBin: options.bwrapBin } : {});
   const probeRes = await backend.probe();
   if (!probeRes.available) {
     const err = new Error(
@@ -200,6 +202,51 @@ export async function runOrcaLifecycleVerb(options) {
   const env = options.env ?? process.env;
   const backend = options.backendInstance || createSandboxBackend(backendKind);
 
+  /**
+   * m-4: Docker SSH 모드에서 호스트 자신(`127.0.0.1:22` 등)으로의 기본 폴백 오접속을 Fail-Closed 차단하고
+   * 명시적 격리 대상(`--ssh-host`, `--ssh-port`)을 강제 검증한다.
+   * @param {"ssh" | "orca-server"} mode
+   */
+  const resolveValidatedSshTarget = (mode) => {
+    if (mode !== "ssh") return null;
+    if (backendKind === "docker") {
+      const host = typeof options.sshHost === "string" ? options.sshHost.trim() : "";
+      const port = options.sshPort;
+      if (!host || !Number.isInteger(port) || port < 1 || port > 65535) {
+        const err = new Error(
+          "Docker SSH 모드에서는 기본값(127.0.0.1:22) 폴백이 금지됩니다. 컨테이너에 매핑된 --ssh-host와 --ssh-port를 명시하거나 --connection-mode orca-server를 사용하세요."
+        );
+        err.code = "MISSING_EXPLICIT_DOCKER_SSH_TARGET";
+        err.exitCode = 2;
+        throw err;
+      }
+      const lowerHost = host.toLowerCase();
+      if ((lowerHost === "127.0.0.1" || lowerHost === "localhost" || lowerHost === "::1") && port === 22) {
+        const err = new Error(
+          "Docker SSH 모드에서 루프백 22번 포트(호스트 sshd 오접속 위험)는 허용되지 않습니다. 컨테이너 랜덤 매핑 포트(예: -p 127.0.0.1::22)를 명시하세요."
+        );
+        err.code = "FORBIDDEN_HOST_DEFAULT_SSH_PORT";
+        err.exitCode = 2;
+        throw err;
+      }
+      return {
+        host,
+        port,
+        username: options.sshUsername || "orca",
+        identityFile: options.sshIdentityFile,
+        identitiesOnly: Boolean(options.sshIdentityFile),
+      };
+    }
+
+    return {
+      host: options.sshHost || "127.0.0.1",
+      port: options.sshPort ?? 22,
+      username: options.sshUsername || "orca",
+      identityFile: options.sshIdentityFile,
+      identitiesOnly: Boolean(options.sshIdentityFile),
+    };
+  };
+
   if (verb === "create") {
     const recipeId = String(env.ORCA_RECIPE_ID || backendKind).trim();
     const instanceId = String(env.ORCA_VM_INSTANCE_ID || "").trim();
@@ -209,6 +256,8 @@ export async function runOrcaLifecycleVerb(options) {
       err.exitCode = 2;
       throw err;
     }
+    const mode = options.connectionMode || "ssh";
+    const sshTarget = resolveValidatedSshTarget(mode);
     const resourceName = buildDeterministicResourceName(recipeId, instanceId);
     const projectRoot = options.projectRoot || "/workspace";
 
@@ -223,7 +272,6 @@ export async function runOrcaLifecycleVerb(options) {
       requireGvisor: Boolean(options.requireGvisor),
     });
 
-    const mode = options.connectionMode || "ssh";
     return formatOrcaRecipeResult({
       mode,
       projectRoot: handle.projectRoot || projectRoot,
@@ -232,15 +280,7 @@ export async function runOrcaLifecycleVerb(options) {
       instanceId,
       atespace: handle.atespace,
       ...(mode === "ssh"
-        ? {
-            ssh: {
-              host: options.sshHost || "127.0.0.1",
-              port: options.sshPort ?? 22,
-              username: options.sshUsername || "orca",
-              identityFile: options.sshIdentityFile,
-              identitiesOnly: Boolean(options.sshIdentityFile),
-            },
-          }
+        ? { ssh: sshTarget }
         : {
             pairingCode: options.pairingCode || "",
           }),
@@ -261,6 +301,8 @@ export async function runOrcaLifecycleVerb(options) {
   }
 
   if (verb === "resume") {
+    const mode = options.connectionMode || "ssh";
+    const sshTarget = resolveValidatedSshTarget(mode);
     const resumed = await backend.resume({
       resourceId: parsed.resourceId,
       actorName: parsed.resourceId,
@@ -269,7 +311,6 @@ export async function runOrcaLifecycleVerb(options) {
       atespace: parsed.atespace,
       projectRoot: parsed.projectRoot,
     });
-    const mode = options.connectionMode || "ssh";
     return formatOrcaRecipeResult({
       mode,
       projectRoot: resumed.projectRoot || parsed.projectRoot,
@@ -278,15 +319,7 @@ export async function runOrcaLifecycleVerb(options) {
       instanceId: parsed.instanceId,
       atespace: resumed.atespace || parsed.atespace,
       ...(mode === "ssh"
-        ? {
-            ssh: {
-              host: options.sshHost || "127.0.0.1",
-              port: options.sshPort ?? 22,
-              username: options.sshUsername || "orca",
-              identityFile: options.sshIdentityFile,
-              identitiesOnly: Boolean(options.sshIdentityFile),
-            },
-          }
+        ? { ssh: sshTarget }
         : {
             pairingCode: options.pairingCode || "",
           }),

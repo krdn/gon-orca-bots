@@ -739,10 +739,12 @@ export function validateEgressPolicy(rawPolicy, options = {}) {
     );
   }
 
-  const requireSessionToken =
-    typeof rawPolicy.requireSessionToken === "boolean"
+  // Nit-1: 시크릿 주입(auth) 라우트가 1개 이상이면 requireSessionToken: false 지정 시에도 강제 true 유지
+  const requireSessionToken = hasAnyAuthRoute
+    ? true
+    : typeof rawPolicy.requireSessionToken === "boolean"
       ? rawPolicy.requireSessionToken
-      : hasAnyAuthRoute;
+      : false;
 
   return {
     schemaVersion: "egress-policy/1",
@@ -1256,7 +1258,16 @@ export async function createEgressGateway(options) {
     totalRequests += 1;
     activeRequests += 1;
     let released = false;
+    /** @type {ReturnType<typeof setTimeout> | null} */
+    let requestDeadlineTimer = null;
+    const clearDeadlineTimer = () => {
+      if (requestDeadlineTimer !== null) {
+        clearTimeout(requestDeadlineTimer);
+        requestDeadlineTimer = null;
+      }
+    };
     const releaseSlot = () => {
+      clearDeadlineTimer();
       if (released) return;
       released = true;
       activeRequests = Math.max(0, activeRequests - 1);
@@ -1380,14 +1391,45 @@ export async function createEgressGateway(options) {
       outHeaders[route.auth.headerName.toLowerCase()] = injectedHeaderVal;
     }
 
-    // 7. 요청 본문 수신(바이트 상한 강제) 후 단일 DNS 피닝 업스트림 호출
+    // 7. 요청 전체 하드 데드라인 타이머(Nit-2: slow-drip 요청·응답 지연 차단) + 본문 수신 후 단일 DNS 피닝 업스트림 호출
     /** @type {Buffer[]} */
     const bodyChunks = [];
     let bytesIn = 0;
     let bodyAborted = false;
+    let deadlineExceeded = false;
+    /** @type {http.ClientRequest | null} */
+    let activeUpReq = null;
+    /** @type {http.IncomingMessage | null} */
+    let activeUpRes = null;
+
+    requestDeadlineTimer = setTimeout(() => {
+      if (res.writableEnded || deadlineExceeded) return;
+      deadlineExceeded = true;
+      bodyAborted = true;
+      if (activeUpRes && !activeUpRes.destroyed) activeUpRes.destroy();
+      if (activeUpReq && !activeUpReq.destroyed) activeUpReq.destroy();
+      if (!req.destroyed) req.destroy();
+      sendJsonError(
+        res,
+        504,
+        "EGRESS_REQUEST_DEADLINE_EXCEEDED",
+        `요청 전체 하드 데드라인(${route.timeoutMs}ms)을 초과하여 연결을 중단했습니다.`,
+        {
+          mode: "reverse_inject",
+          routeId: route.id,
+          method,
+          targetHost: route.upstreamHostname,
+          bytesIn,
+          durationMs: performance.now() - startPerf,
+        }
+      );
+    }, route.timeoutMs);
+    if (typeof requestDeadlineTimer.unref === "function") {
+      requestDeadlineTimer.unref();
+    }
 
     req.on("data", (/** @type {Buffer} */ chunk) => {
-      if (bodyAborted) return;
+      if (bodyAborted || deadlineExceeded) return;
       bytesIn += chunk.length;
       if (bytesIn > route.maxRequestBytes) {
         bodyAborted = true;
@@ -1410,7 +1452,7 @@ export async function createEgressGateway(options) {
     });
 
     req.on("end", () => {
-      if (bodyAborted || res.writableEnded) return;
+      if (bodyAborted || deadlineExceeded || res.writableEnded) return;
       const bodyBuf = bodyChunks.length > 0 ? Buffer.concat(bodyChunks) : null;
       if (bodyBuf && bodyBuf.length > 0) {
         outHeaders["content-length"] = String(bodyBuf.length);
@@ -1439,6 +1481,11 @@ export async function createEgressGateway(options) {
       };
 
       const upReq = transport.request(reqOpts, (upRes) => {
+        activeUpRes = upRes;
+        if (deadlineExceeded) {
+          upRes.destroy();
+          return;
+        }
         const upStatus = upRes.statusCode ?? 502;
 
         // 8. 30x Redirect 자동 추종 금지 및 교차 오리진 자격증명 유출 원천 차단
@@ -1475,7 +1522,7 @@ export async function createEgressGateway(options) {
         let bytesOut = 0;
         let respOverflow = false;
         upRes.on("data", (/** @type {Buffer} */ chunk) => {
-          if (respOverflow) return;
+          if (respOverflow || deadlineExceeded) return;
           bytesOut += chunk.length;
           if (bytesOut > route.maxResponseBytes) {
             respOverflow = true;
@@ -1499,7 +1546,8 @@ export async function createEgressGateway(options) {
         });
 
         upRes.on("end", () => {
-          if (respOverflow) return;
+          if (respOverflow || deadlineExceeded) return;
+          clearDeadlineTimer();
           if (!res.writableEnded) res.end();
           recordAudit({
             mode: "reverse_inject",
@@ -1518,12 +1566,14 @@ export async function createEgressGateway(options) {
           if (!res.writableEnded) res.destroy();
         });
       });
+      activeUpReq = upReq;
 
       upReq.on("timeout", () => {
         upReq.destroy(policyError("EGRESS_UPSTREAM_TIMEOUT", "업스트림 응답 시간이 초과되었습니다."));
       });
 
       upReq.on("error", (err) => {
+        if (deadlineExceeded) return;
         const code =
           err && typeof err === "object" && typeof err.code === "string" && err.code.startsWith("EGRESS_")
             ? err.code

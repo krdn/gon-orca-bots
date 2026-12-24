@@ -2367,4 +2367,46 @@ test("36. 실행 신뢰 등급 분류(classifyExecutionTrust): 신뢰 내부 Fas
   assert.equal(mcpTrust.recommendedProfile, "mcp-untrusted");
   assert.equal(mcpTrust.networkPolicy, "egress-gateway");
   assert.equal(mcpTrust.zeroCredentialsInSandbox, true);
+
+  // 6) [R2 m-1] 무효/오류 입력 및 Fail-Closed 폴백은 fast_path가 아닌 untrusted_sandbox(Fail-Closed) 반환
+  for (const invalidInput of [null, undefined, "raw-text", [], 123]) {
+    const fc = classifyExecutionTrust(invalidInput);
+    assert.equal(fc.tier, "untrusted_sandbox");
+    assert.equal(fc.sandboxRequired, true);
+    assert.equal(fc.networkPolicy, "none");
+    assert.equal(fc.zeroCredentialsInSandbox, true);
+  }
+  const jevFailRes = runTriage(
+    { event: "manual_task", project: "krdn/gon-orca-bots" },
+    { profile: "standard-web-docker", jevBin: "/nonexistent/jev-r2-test", useModelAdvisor: false }
+  );
+  assert.equal(jevFailRes.ok, false);
+  assert.equal(jevFailRes.decision.executionIsolation.tier, "untrusted_sandbox");
+  assert.equal(jevFailRes.decision.executionIsolation.sandboxRequired, true);
+  assert.equal(jevFailRes.decision.executionIsolation.zeroCredentialsInSandbox, true);
+
+  // 7) [R2 m-1] MANNEQUIN · isBot · author.is_bot · dependabot 작성자 신호 -> untrusted_sandbox
+  const mannequinTrust = classifyExecutionTrust({
+    event: "pr_opened",
+    authorAssociation: "MANNEQUIN",
+  });
+  assert.equal(mannequinTrust.tier, "untrusted_sandbox");
+  assert.ok(mannequinTrust.reasons.includes("external_author_mannequin"));
+
+  const botFlagTrust = classifyExecutionTrust({ event: "pr_opened", isBot: true });
+  assert.equal(botFlagTrust.tier, "untrusted_sandbox");
+  assert.equal(botFlagTrust.sandboxRequired, true);
+
+  const authorBotTrust = classifyExecutionTrust({
+    event: "pr_opened",
+    author: { is_bot: true, login: "renovate[bot]" },
+  });
+  assert.equal(authorBotTrust.tier, "untrusted_sandbox");
+
+  const dependabotTrust = classifyExecutionTrust({
+    event: "pr_opened",
+    author: { login: "dependabot[bot]" },
+  });
+  assert.equal(dependabotTrust.tier, "untrusted_sandbox");
+  assert.ok(dependabotTrust.reasons.includes("bot_author_dependabot"));
 });

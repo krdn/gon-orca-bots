@@ -2678,16 +2678,13 @@ export function applyModelAdvisorReviewOverlay(decision, inputState, options = {
   };
 }
 
-/**
- * fail-closed 기본 폴백 응답 객체를 생성한다.
- * @param {string} errorMessage - 실패 사유
- * @param {string} [profileName] - 프로파일 이름
 /** 비신뢰 외부 기여자 GitHub authorAssociation 집합 */
 const UNTRUSTED_AUTHOR_ASSOCIATIONS = new Set([
   "NONE",
   "FIRST_TIME_CONTRIBUTOR",
   "FIRST_TIMER",
   "CONTRIBUTOR",
+  "MANNEQUIN",
 ]);
 
 /** 비신뢰 실행 격리가 필수인 외부 워크로드 종류 */
@@ -2706,12 +2703,17 @@ const PR_EVENT_TYPES = new Set([
   "pull_request_target",
 ]);
 
+/** 자동 의존성·봇 작성자 식별 패턴 */
+const DEPENDABOT_AUTHOR_RE = /^(?:app\/)?dependabot(?:\[bot\])?$/i;
+
 /**
  * 추가 Jev 호출 없이 `<1ms` 결정론 규칙으로 작업의 실행 신뢰 등급과 샌드박스 격리 정책을 분류한다.
- * - 내부 신뢰 저장소 입력은 `tier: "fast_path"`, `sandboxRequired: false`를 반환해
+ * - 무효/누락/비객체 입력은 Fail-Closed로 `tier: "untrusted_sandbox"`, `sandboxRequired: true`를 반환한다(m-1).
+ * - 정상 내부 신뢰 저장소 입력은 `tier: "fast_path"`, `sandboxRequired: false`를 반환해
  *   기존 `--setup skip` Fast-Path 및 기존 `action`/`worktreeMode` 계약을 100% 그대로 보존한다.
- * - 외부 포크 PR(`isFork`), 외부 기여자 PR(`authorAssociation`), 또는 비신뢰 워크로드
- *   (`fork_pr`/`web_scraper`/`third_party_mcp`/`untrusted_exec`)는 `tier: "untrusted_sandbox"`로 분류한다.
+ * - 외부 포크 PR(`isFork`), 외부 기여자 PR(`authorAssociation`, `MANNEQUIN` 포함), 봇/Dependabot 작성자,
+ *   또는 비신뢰 워크로드(`fork_pr`/`web_scraper`/`third_party_mcp`/`untrusted_exec`)는
+ *   `tier: "untrusted_sandbox"`로 분류한다.
  *
  * @param {unknown} inputState - 트리아지 입력 상태
  * @param {Record<string, any> | null} [decision] - 산출된 라우팅 결정 객체(선택)
@@ -2736,8 +2738,17 @@ export function classifyExecutionTrust(inputState, decision = null) {
     reasons: /** @type {string[]} */ ([]),
   };
 
+  // m-1: 무효/누락/비객체 입력은 절대 fast_path로 열지 않고 Fail-Closed 격리 반환
   if (!inputState || typeof inputState !== "object" || Array.isArray(inputState)) {
-    return fastPath;
+    return {
+      tier: /** @type {const} */ ("untrusted_sandbox"),
+      sandboxRequired: true,
+      recommendedBackend: /** @type {const} */ ("bwrap"),
+      networkPolicy: /** @type {const} */ ("none"),
+      recommendedProfile: /** @type {const} */ ("fork-pr-verify"),
+      zeroCredentialsInSandbox: true,
+      reasons: ["invalid_or_missing_input_fail_closed"],
+    };
   }
 
   const s = /** @type {Record<string, any>} */ (inputState);
@@ -2784,6 +2795,28 @@ export function classifyExecutionTrust(inputState, decision = null) {
     reasons.push("external_author");
   }
 
+  // m-1: 봇/Dependabot 작성자 신호 탐지
+  const authorObj = s.author && typeof s.author === "object" && !Array.isArray(s.author) ? s.author : null;
+  const authorLoginCandidates = [
+    typeof s.author === "string" ? s.author : "",
+    typeof s.authorLogin === "string" ? s.authorLogin : "",
+    typeof s.author_login === "string" ? s.author_login : "",
+    typeof authorObj?.login === "string" ? authorObj.login : "",
+    typeof authorObj?.name === "string" ? authorObj.name : "",
+  ]
+    .map((v) => v.trim())
+    .filter(Boolean);
+  const isBotSignal =
+    s.isBot === true ||
+    s.is_bot === true ||
+    authorObj?.is_bot === true ||
+    authorObj?.isBot === true ||
+    (typeof authorObj?.type === "string" && authorObj.type.trim().toLowerCase() === "bot");
+  const isDependabotSignal = authorLoginCandidates.some((login) => DEPENDABOT_AUTHOR_RE.test(login));
+  if (isBotSignal || isDependabotSignal) {
+    reasons.push(isDependabotSignal ? "bot_author_dependabot" : "bot_author");
+  }
+
   const eventType = typeof s.event === "string" ? s.event.trim().toLowerCase() : "";
   const rawAssoc =
     typeof s.authorAssociation === "string"
@@ -2799,7 +2832,8 @@ export function classifyExecutionTrust(inputState, decision = null) {
       isExternalAuthorFlag ||
       explicitUntrusted ||
       isExplicitFork ||
-      repoDiffers)
+      repoDiffers ||
+      rawAssoc === "MANNEQUIN")
   ) {
     reasons.push(`external_author_${rawAssoc.toLowerCase()}`);
   }
@@ -2836,9 +2870,9 @@ export function classifyExecutionTrust(inputState, decision = null) {
 }
 
 /**
- * Fail-Closed 기본 오류 응답을 생성한다.
- * @param {string} errorMessage
- * @param {string} [profileName]
+ * fail-closed 기본 폴백 응답 객체를 생성한다.
+ * @param {string} errorMessage - 실패 사유
+ * @param {string} [profileName] - 프로파일 이름
  * @returns {{ ok: false, error: string, decision: object }}
  */
 function buildFailClosedResult(errorMessage, profileName = DEFAULT_PROFILE_NAME) {

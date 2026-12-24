@@ -251,25 +251,17 @@ export function parseDockerRuntimesJson(rawJson) {
 }
 
 /**
- * 현재 호스트에서 사용 가능한 3계층 샌드박스 백엔드(`bwrap`, `docker`, `substrate`)를 읽기 전용으로 프로브한다.
- *
- * @param {{
- *   bwrapBin?: string,
- *   dockerBin?: string,
- *   kubectlBin?: string,
- *   execSync?: (bin: string, args: string[], opts?: any) => string,
- * }} [options]
+ * `bwrap` 백엔드만 단독으로 경량 프로브한다(`docker info`·`kubectl ate` 미호출, Nit-6).
+ * @param {{ bwrapBin?: string, execSync?: (bin: string, args: string[], opts?: any) => string }} [options]
  */
-export function detectSandboxBackends(options = {}) {
+function probeBwrapOnly(options = {}) {
   const bwrapBin = options.bwrapBin || "bwrap";
-  const dockerBin = options.dockerBin || "docker";
-  const kubectlBin = options.kubectlBin || "kubectl";
   const runSync =
     typeof options.execSync === "function"
       ? options.execSync
-      : (bin, args, opts) => execFileSync(bin, args, { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "pipe"], ...opts });
+      : (bin, args, opts) =>
+          execFileSync(bin, args, { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "pipe"], ...opts });
 
-  // 1. bwrap 프로브 (--unshare-net 포함)
   const bwrapBase = detectSandbox({ bwrapBin });
   let bwrapNetns = false;
   if (bwrapBase.available) {
@@ -300,7 +292,31 @@ export function detectSandboxBackends(options = {}) {
     }
   }
 
-  // 2. docker 프로브 (rootful 경계 존중: 명시적 선택용, runsc 자동 감지)
+  return {
+    available: bwrapBase.available && bwrapNetns,
+    bin: bwrapBin,
+    capabilities: {
+      netns: bwrapNetns,
+      udsBridge: bwrapBase.available && bwrapNetns,
+      suspendResume: false,
+      seccomp: false,
+    },
+    reason: bwrapBase.available ? (bwrapNetns ? null : "bwrap --unshare-net 프로브 실패") : bwrapBase.reason,
+  };
+}
+
+/**
+ * `docker` 백엔드만 단독 프로브한다(rootful 경계 존중: 명시적 선택용, `runsc` 자동 감지).
+ * @param {{ dockerBin?: string, execSync?: (bin: string, args: string[], opts?: any) => string }} [options]
+ */
+function probeDockerOnly(options = {}) {
+  const dockerBin = options.dockerBin || "docker";
+  const runSync =
+    typeof options.execSync === "function"
+      ? options.execSync
+      : (bin, args, opts) =>
+          execFileSync(bin, args, { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "pipe"], ...opts });
+
   let dockerAvailable = false;
   let dockerRuntimes = [];
   let gvisorAvailable = false;
@@ -315,7 +331,34 @@ export function detectSandboxBackends(options = {}) {
     dockerReason = `docker 프로브 실패: ${err instanceof Error ? err.message : String(err)}`;
   }
 
-  // 3. substrate (`kubectl ate`) 프로브
+  return {
+    available: dockerAvailable,
+    bin: dockerBin,
+    runtimes: dockerRuntimes,
+    gvisorAvailable,
+    explicitOptInOnly: true,
+    capabilities: {
+      netns: dockerAvailable,
+      udsBridge: dockerAvailable,
+      suspendResume: dockerAvailable,
+      seccomp: dockerAvailable,
+    },
+    reason: dockerReason,
+  };
+}
+
+/**
+ * `substrate`(`kubectl ate`) 백엔드만 단독 프로브한다.
+ * @param {{ kubectlBin?: string, execSync?: (bin: string, args: string[], opts?: any) => string }} [options]
+ */
+function probeSubstrateOnly(options = {}) {
+  const kubectlBin = options.kubectlBin || "kubectl";
+  const runSync =
+    typeof options.execSync === "function"
+      ? options.execSync
+      : (bin, args, opts) =>
+          execFileSync(bin, args, { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "pipe"], ...opts });
+
   let substrateAvailable = false;
   let substrateReason = null;
   try {
@@ -326,42 +369,33 @@ export function detectSandboxBackends(options = {}) {
   }
 
   return {
-    bwrap: {
-      available: bwrapBase.available && bwrapNetns,
-      bin: bwrapBin,
-      capabilities: {
-        netns: bwrapNetns,
-        udsBridge: bwrapBase.available && bwrapNetns,
-        suspendResume: false,
-        seccomp: false,
-      },
-      reason: bwrapBase.available ? (bwrapNetns ? null : "bwrap --unshare-net 프로브 실패") : bwrapBase.reason,
+    available: substrateAvailable,
+    bin: kubectlBin,
+    capabilities: {
+      netns: substrateAvailable,
+      udsBridge: false,
+      suspendResume: substrateAvailable,
+      seccomp: substrateAvailable,
     },
-    docker: {
-      available: dockerAvailable,
-      bin: dockerBin,
-      runtimes: dockerRuntimes,
-      gvisorAvailable,
-      explicitOptInOnly: true,
-      capabilities: {
-        netns: dockerAvailable,
-        udsBridge: dockerAvailable,
-        suspendResume: dockerAvailable,
-        seccomp: dockerAvailable,
-      },
-      reason: dockerReason,
-    },
-    substrate: {
-      available: substrateAvailable,
-      bin: kubectlBin,
-      capabilities: {
-        netns: substrateAvailable,
-        udsBridge: false,
-        suspendResume: substrateAvailable,
-        seccomp: substrateAvailable,
-      },
-      reason: substrateReason,
-    },
+    reason: substrateReason,
+  };
+}
+
+/**
+ * 현재 호스트에서 사용 가능한 3계층 샌드박스 백엔드(`bwrap`, `docker`, `substrate`)를 읽기 전용으로 프로브한다.
+ *
+ * @param {{
+ *   bwrapBin?: string,
+ *   dockerBin?: string,
+ *   kubectlBin?: string,
+ *   execSync?: (bin: string, args: string[], opts?: any) => string,
+ * }} [options]
+ */
+export function detectSandboxBackends(options = {}) {
+  return {
+    bwrap: probeBwrapOnly(options),
+    docker: probeDockerOnly(options),
+    substrate: probeSubstrateOnly(options),
   };
 }
 
@@ -370,7 +404,7 @@ export function detectSandboxBackends(options = {}) {
  * `--unshare-net`을 상시 강제하고, `network: "egress-gateway"` 요청 시에만 온디맨드 UDS 게이트웨이를
  * `create`에서 시작해 `destroy`에서 즉시 정리한다.
  *
- * @param {{ bwrapBin?: string, bridgePath?: string }} [options]
+ * @param {{ bwrapBin?: string, bridgePath?: string, execSync?: (bin: string, args: string[], opts?: any) => string }} [options]
  */
 export function createBwrapBackend(options = {}) {
   const bwrapBin = options.bwrapBin || "bwrap";
@@ -380,8 +414,7 @@ export function createBwrapBackend(options = {}) {
     id: /** @type {const} */ ("bwrap"),
 
     async probe() {
-      const res = detectSandboxBackends({ bwrapBin });
-      return res.bwrap;
+      return probeBwrapOnly({ bwrapBin, execSync: options.execSync });
     },
 
     /**
@@ -406,6 +439,14 @@ export function createBwrapBackend(options = {}) {
     async create(spec) {
       if (!spec || typeof spec.worktree !== "string" || !spec.worktree.trim()) {
         throw runtimeError("INVALID_SANDBOX_SPEC", "BwrapBackend.create: worktree 경로가 필수입니다.", 2);
+      }
+      const probeRes = probeBwrapOnly({ bwrapBin, execSync: options.execSync });
+      if (!probeRes.available) {
+        throw runtimeError(
+          "SANDBOX_UNAVAILABLE",
+          probeRes.reason || "bwrap 커널 샌드박스를 사용할 수 없어 Fail-Closed로 차단합니다.",
+          4
+        );
       }
       const network = spec.network ?? "none";
       if (network !== "none" && network !== "egress-gateway") {
@@ -439,29 +480,40 @@ export function createBwrapBackend(options = {}) {
           resolver: spec.resolver,
           allowInsecureLoopbackForTest: spec.allowInsecureLoopbackForTest === true,
         });
-        bridgeEnvMap = buildBridgeEnvMap({
-          policy: gateway.policy,
-          sessionToken: gateway.sessionToken,
-          routeEnvMap: spec.routeEnvMap || {},
-        });
       }
 
-      return {
-        backend: /** @type {const} */ ("bwrap"),
-        resourceId: instanceId,
-        instanceId,
-        worktree: worktreeAbs,
-        network,
-        readOnlyWorktree: Boolean(spec.readOnlyWorktree),
-        exposeGitMetadata: Boolean(spec.exposeGitMetadata),
-        roBinds: spec.roBinds || [],
-        writableExtra: spec.writableExtra || [],
-        hidePaths: spec.hidePaths || [],
-        gateway,
-        bridgeEnvMap,
-        forbiddenSecretEnvNames: gateway ? gateway.forbiddenSecretEnvNames : [],
-        destroyed: false,
-      };
+      // m-2: createEgressGateway 성공 이후 후속 단계 예외 시 UDS 리스너·소켓 디렉터리 즉시 정리
+      try {
+        if (gateway) {
+          bridgeEnvMap = buildBridgeEnvMap({
+            policy: gateway.policy,
+            sessionToken: gateway.sessionToken,
+            routeEnvMap: spec.routeEnvMap || {},
+          });
+        }
+
+        return {
+          backend: /** @type {const} */ ("bwrap"),
+          resourceId: instanceId,
+          instanceId,
+          worktree: worktreeAbs,
+          network,
+          readOnlyWorktree: Boolean(spec.readOnlyWorktree),
+          exposeGitMetadata: Boolean(spec.exposeGitMetadata),
+          roBinds: spec.roBinds || [],
+          writableExtra: spec.writableExtra || [],
+          hidePaths: spec.hidePaths || [],
+          gateway,
+          bridgeEnvMap,
+          forbiddenSecretEnvNames: gateway ? gateway.forbiddenSecretEnvNames : [],
+          destroyed: false,
+        };
+      } catch (err) {
+        if (gateway) {
+          await gateway.close().catch(() => {});
+        }
+        throw err;
+      }
     },
 
     /**
@@ -613,6 +665,14 @@ export function buildDockerRunArgs(spec) {
       4
     );
   }
+  // m-5: gVisor(runsc)는 기본적으로 호스트 UDS 연결을 차단하므로 allowRunscHostUds: true 없이 egress UDS 바인드 금지
+  if (spec.gvisorAvailable && spec.egressSocketPath && spec.allowRunscHostUds !== true) {
+    throw runtimeError(
+      "GVISOR_UDS_REQUIRES_HOST_UDS_OPEN",
+      "runsc(gVisor) 런타임에서 호스트 Egress UDS 소켓을 사용하려면 호스트 런타임 --host-uds=open 구성을 확인한 뒤 allowRunscHostUds: true를 명시해야 합니다.",
+      2
+    );
+  }
 
   const uid = typeof spec.uid === "number" ? spec.uid : typeof process.getuid === "function" ? process.getuid() : 1000;
   const gid = typeof spec.gid === "number" ? spec.gid : typeof process.getgid === "function" ? process.getgid() : 1000;
@@ -700,7 +760,64 @@ export function createDockerBackend(options = {}) {
   const bridgePath = options.bridgePath || DEFAULT_EGRESS_BRIDGE_PATH;
   const runner = options.runner || defaultExecFileAsync;
 
-  const probeInternal = () => detectSandboxBackends({ dockerBin, execSync: options.execSync }).docker;
+  const probeInternal = () => probeDockerOnly({ dockerBin, execSync: options.execSync });
+
+  /**
+   * m-3: 외부 운영 컨테이너(예: gon-stock03-api-1) 오조작 방지를 위해
+   * `docker inspect`로 `gon-orca-bots.managed === "true"` 및 `instance` 라벨 일치를 사전 검증한다.
+   *
+   * @param {string} resourceId
+   * @param {string | null | undefined} expectedInstanceId
+   * @param {{ allowMissing?: boolean }} [opts]
+   * @returns {Promise<{ exists: boolean }>}
+   */
+  const assertManagedDockerContainer = async (resourceId, expectedInstanceId, opts = {}) => {
+    const inspectRes = await runner(
+      dockerBin,
+      ["inspect", "--format", "{{json .Config.Labels}}", resourceId],
+      { timeoutMs: 15_000 }
+    );
+    if (inspectRes.exitCode !== 0) {
+      if (opts.allowMissing && /no such (?:object|container)/i.test(inspectRes.stderr || "")) {
+        return { exists: false };
+      }
+      throw runtimeError(
+        "DOCKER_INSPECT_FAILED",
+        `Docker 관리 라벨 검증 실패(${resourceId}): ${(inspectRes.stderr || "").trim().slice(0, 200)}`,
+        1
+      );
+    }
+
+    let labels = null;
+    try {
+      labels = JSON.parse(String(inspectRes.stdout || "").trim() || "{}");
+    } catch {
+      throw runtimeError(
+        "DOCKER_UNMANAGED_CONTAINER",
+        `Docker 컨테이너(${resourceId}) 라벨 JSON을 파싱할 수 없어 Fail-Closed로 차단합니다.`,
+        2
+      );
+    }
+    if (!labels || typeof labels !== "object" || labels["gon-orca-bots.managed"] !== "true") {
+      throw runtimeError(
+        "DOCKER_UNMANAGED_CONTAINER",
+        `관리 라벨(gon-orca-bots.managed=true)이 없는 외부 컨테이너('${resourceId}') 조작을 차단했습니다.`,
+        2
+      );
+    }
+    if (
+      typeof expectedInstanceId === "string" &&
+      expectedInstanceId.trim() &&
+      labels["gon-orca-bots.instance"] !== expectedInstanceId.trim()
+    ) {
+      throw runtimeError(
+        "DOCKER_INSTANCE_MISMATCH",
+        `컨테이너('${resourceId}')의 instance 라벨이 요청('${expectedInstanceId}')과 일치하지 않아 조작을 차단했습니다.`,
+        2
+      );
+    }
+    return { exists: true };
+  };
 
   return {
     id: /** @type {const} */ ("docker"),
@@ -730,6 +847,15 @@ export function createDockerBackend(options = {}) {
       const containerName = buildDeterministicResourceName(recipeId, instanceId);
       const network = spec.network ?? "none";
 
+      // m-5: gVisor + egress-gateway 조합 사전 가드 (게이트웨이 생성 전에 차단)
+      if (network === "egress-gateway" && probeRes.gvisorAvailable && spec.allowRunscHostUds !== true) {
+        throw runtimeError(
+          "GVISOR_UDS_REQUIRES_HOST_UDS_OPEN",
+          "runsc(gVisor) 런타임에서 egress-gateway(호스트 UDS 바인드)를 사용하려면 allowRunscHostUds: true를 명시해야 합니다.",
+          2
+        );
+      }
+
       let gateway = null;
       let bridgeEnvMap = null;
       if (network === "egress-gateway") {
@@ -744,65 +870,76 @@ export function createDockerBackend(options = {}) {
           resolver: spec.resolver,
           allowInsecureLoopbackForTest: spec.allowInsecureLoopbackForTest === true,
         });
-        bridgeEnvMap = buildBridgeEnvMap({
-          policy: gateway.policy,
-          sessionToken: gateway.sessionToken,
-          routeEnvMap: spec.routeEnvMap || {},
+      }
+
+      // m-2: createEgressGateway 이후 모든 후속 검증/기동 예외 시 UDS 소켓·디렉터리 즉시 100% 정리
+      try {
+        if (gateway) {
+          bridgeEnvMap = buildBridgeEnvMap({
+            policy: gateway.policy,
+            sessionToken: gateway.sessionToken,
+            routeEnvMap: spec.routeEnvMap || {},
+          });
+        }
+
+        const env = sanitizeEnvForSandbox({
+          sourceEnv: spec.sourceEnv ?? process.env,
+          passEnv: spec.passEnv || [],
+          extraFixed: spec.extraFixedEnv,
+          egressPolicy: gateway?.policy ?? null,
         });
+
+        const runArgs = buildDockerRunArgs({
+          containerName,
+          instanceId,
+          image: spec.image || "node:22-slim",
+          worktree: spec.worktree || null,
+          readOnlyWorktree: Boolean(spec.readOnlyWorktree),
+          egressSocketPath: gateway?.socketPath || null,
+          egressBridgePath: gateway ? bridgePath : null,
+          memory: spec.memory || "1024m",
+          cpus: spec.cpus || "2",
+          pidsLimit: spec.pidsLimit ?? 256,
+          gvisorAvailable: probeRes.gvisorAvailable,
+          requireGvisor: Boolean(spec.requireGvisor),
+          allowRunscHostUds: Boolean(spec.allowRunscHostUds),
+          detached: true,
+          command: spec.entrypointCommand || ["sleep", "infinity"],
+          env,
+        });
+
+        const res = await runner(dockerBin, runArgs, { timeoutMs: spec.timeoutMs ?? 60_000 });
+        if (res.exitCode !== 0) {
+          throw runtimeError(
+            "DOCKER_CREATE_FAILED",
+            `Docker 컨테이너 기동 실패(code=${res.exitCode}): ${res.stderr.trim().slice(0, 240)}`,
+            1
+          );
+        }
+
+        const containerId = res.stdout.trim() || containerName;
+        return {
+          backend: /** @type {const} */ ("docker"),
+          resourceId: containerName,
+          containerId,
+          instanceId,
+          recipeId,
+          runtime: probeRes.gvisorAvailable ? "runsc" : "runc",
+          worktree: spec.worktree ? path.resolve(spec.worktree) : null,
+          projectRoot: spec.projectRoot || "/workspace",
+          network,
+          gateway,
+          bridgeEnvMap,
+          forbiddenSecretEnvNames: gateway ? gateway.forbiddenSecretEnvNames : [],
+          runArgs,
+          destroyed: false,
+        };
+      } catch (err) {
+        if (gateway) {
+          await gateway.close().catch(() => {});
+        }
+        throw err;
       }
-
-      const env = sanitizeEnvForSandbox({
-        sourceEnv: spec.sourceEnv ?? process.env,
-        passEnv: spec.passEnv || [],
-        extraFixed: spec.extraFixedEnv,
-        egressPolicy: gateway?.policy ?? null,
-      });
-
-      const runArgs = buildDockerRunArgs({
-        containerName,
-        instanceId,
-        image: spec.image || "node:22-slim",
-        worktree: spec.worktree || null,
-        readOnlyWorktree: Boolean(spec.readOnlyWorktree),
-        egressSocketPath: gateway?.socketPath || null,
-        egressBridgePath: gateway ? bridgePath : null,
-        memory: spec.memory || "1024m",
-        cpus: spec.cpus || "2",
-        pidsLimit: spec.pidsLimit ?? 256,
-        gvisorAvailable: probeRes.gvisorAvailable,
-        requireGvisor: Boolean(spec.requireGvisor),
-        detached: true,
-        command: spec.entrypointCommand || ["sleep", "infinity"],
-        env,
-      });
-
-      const res = await runner(dockerBin, runArgs, { timeoutMs: spec.timeoutMs ?? 60_000 });
-      if (res.exitCode !== 0) {
-        if (gateway) await gateway.close();
-        throw runtimeError(
-          "DOCKER_CREATE_FAILED",
-          `Docker 컨테이너 기동 실패(code=${res.exitCode}): ${res.stderr.trim().slice(0, 240)}`,
-          1
-        );
-      }
-
-      const containerId = res.stdout.trim() || containerName;
-      return {
-        backend: /** @type {const} */ ("docker"),
-        resourceId: containerName,
-        containerId,
-        instanceId,
-        recipeId,
-        runtime: probeRes.gvisorAvailable ? "runsc" : "runc",
-        worktree: spec.worktree ? path.resolve(spec.worktree) : null,
-        projectRoot: spec.projectRoot || "/workspace",
-        network,
-        gateway,
-        bridgeEnvMap,
-        forbiddenSecretEnvNames: gateway ? gateway.forbiddenSecretEnvNames : [],
-        runArgs,
-        destroyed: false,
-      };
     },
 
     async exec(handle, cmd) {
@@ -848,6 +985,7 @@ export function createDockerBackend(options = {}) {
           buildDeterministicResourceName(handleOrRef?.recipeId || "sandbox", handleOrRef?.instanceId),
         "resourceId"
       );
+      await assertManagedDockerContainer(resourceId, handleOrRef?.instanceId, { allowMissing: false });
       const res = await runner(dockerBin, ["stop", "-t", "10", resourceId], { timeoutMs: 30_000 });
       if (res.exitCode !== 0) {
         throw runtimeError("DOCKER_SUSPEND_FAILED", `Docker suspend 실패: ${res.stderr.trim().slice(0, 200)}`, 1);
@@ -866,6 +1004,7 @@ export function createDockerBackend(options = {}) {
           buildDeterministicResourceName(handleOrRef?.recipeId || "sandbox", handleOrRef?.instanceId),
         "resourceId"
       );
+      await assertManagedDockerContainer(resourceId, handleOrRef?.instanceId, { allowMissing: false });
       const res = await runner(dockerBin, ["start", resourceId], { timeoutMs: 30_000 });
       if (res.exitCode !== 0) {
         throw runtimeError("DOCKER_RESUME_FAILED", `Docker resume 실패: ${res.stderr.trim().slice(0, 200)}`, 1);
@@ -887,6 +1026,15 @@ export function createDockerBackend(options = {}) {
       );
       if (handleOrRef?.gateway) {
         await handleOrRef.gateway.close();
+      }
+      const inspectCheck = await assertManagedDockerContainer(resourceId, handleOrRef?.instanceId, {
+        allowMissing: true,
+      });
+      if (!inspectCheck.exists) {
+        if (handleOrRef && typeof handleOrRef === "object") {
+          handleOrRef.destroyed = true;
+        }
+        return;
       }
       const res = await runner(dockerBin, ["rm", "-f", resourceId], { timeoutMs: 30_000 });
       if (handleOrRef && typeof handleOrRef === "object") {
@@ -918,7 +1066,7 @@ export function createSubstrateBackend(options = {}) {
     id: /** @type {const} */ ("substrate"),
 
     async probe() {
-      return detectSandboxBackends({ kubectlBin, execSync: options.execSync }).substrate;
+      return probeSubstrateOnly({ kubectlBin, execSync: options.execSync });
     },
 
     async create(spec) {

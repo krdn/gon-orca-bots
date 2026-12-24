@@ -538,3 +538,106 @@ test("egress-5. parseAndValidateReverseTarget 순수 경계 단위 검증", () =
   assert.equal(badSibling.ok, false);
   assert.equal(badSibling.statusCode, 403);
 });
+
+test("egress-6. [R2 Nit-1 & Nit-2] auth 라우트 시 requireSessionToken:false 강제 무시(true 유지) 및 slow-drip 전체 요청 하드 데드라인 차단", async () => {
+  // Nit-1: auth 라우트가 존재하면 requireSessionToken: false를 지정해도 강제 true 유지
+  const forcedPolicy = validateEgressPolicy({
+    requireSessionToken: false,
+    routes: [
+      {
+        id: "sec",
+        upstreamOrigin: "https://api.github.com",
+        allowedPathPrefixes: ["/repos"],
+        auth: { headerName: "Authorization", prefix: "Bearer ", secretEnv: "HOST_ONLY_TEST_TOK" },
+      },
+    ],
+  });
+  assert.equal(forcedPolicy.requireSessionToken, true);
+
+  // Nit-2: slow-drip 업스트림 응답(50ms마다 1바이트씩 지속 송신)이 유휴 타임아웃을 우회하려 해도
+  // 요청 전체 하드 데드라인(timeoutMs: 150ms)에 도달하면 강제 종료 검증
+  /** @type {Set<ReturnType<typeof setInterval>>} */
+  const timers = new Set();
+  const slowDripServer = http.createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "text/plain" });
+    res.write("s");
+    const iv = setInterval(() => {
+      if (!res.writableEnded && !res.destroyed) {
+        res.write("x");
+      } else {
+        clearInterval(iv);
+        timers.delete(iv);
+      }
+    }, 40);
+    timers.add(iv);
+    res.once("close", () => {
+      clearInterval(iv);
+      timers.delete(iv);
+    });
+  });
+  await new Promise((r) => slowDripServer.listen(0, "127.0.0.1", r));
+  const slowPort = /** @type {net.AddressInfo} */ (slowDripServer.address()).port;
+
+  /** @type {Array<Record<string, any>>} */
+  const auditEvents = [];
+  const gw = await createEgressGateway({
+    policy: {
+      requireSessionToken: false,
+      routes: [
+        {
+          id: "slow",
+          upstreamOrigin: `http://127.0.0.1:${slowPort}`,
+          allowedMethods: ["GET"],
+          allowedPathPrefixes: ["/drip"],
+          timeoutMs: 160,
+          auth: { headerName: "Authorization", prefix: "Bearer ", secretEnv: "HOST_SLOW_CRED" },
+        },
+      ],
+    },
+    hostEnv: { HOST_SLOW_CRED: "SECRET_SLOW_VALUE" },
+    onAudit: (e) => auditEvents.push(e),
+    allowInsecureLoopbackForTest: true,
+  });
+
+  try {
+    // Nit-1 런타임 확인: requireSessionToken: false를 넘겼어도 토큰 미제공 시 403 차단
+    const unauth = await udsHttpRequest(gw.socketPath, {
+      method: "GET",
+      path: "/g/slow/drip",
+    });
+    assert.equal(unauth.statusCode, 403);
+    assert.equal(JSON.parse(unauth.body).error, "EGRESS_INVALID_SESSION_TOKEN");
+
+    // Nit-2 런타임 확인: slow-drip 스트림이 하드 데드라인(160ms) 근처에서 중단됨
+    const startMs = Date.now();
+    await new Promise((resolve) => {
+      const req = http.request(
+        {
+          socketPath: gw.socketPath,
+          method: "GET",
+          path: "/g/slow/drip",
+          headers: { "x-egress-session": gw.sessionToken },
+        },
+        (res) => {
+          res.on("data", () => {});
+          res.on("end", resolve);
+          res.on("close", resolve);
+          res.on("error", resolve);
+        }
+      );
+      req.on("error", resolve);
+      req.end();
+    });
+    const elapsedMs = Date.now() - startMs;
+    assert.ok(elapsedMs < 1500, `slow-drip 요청이 하드 데드라인 내에 끊겨야 함(elapsed=${elapsedMs}ms)`);
+    assert.ok(
+      auditEvents.some((e) => e.blockedReason === "EGRESS_REQUEST_DEADLINE_EXCEEDED"),
+      `감사 로그에 EGRESS_REQUEST_DEADLINE_EXCEEDED 기록 필수: ${JSON.stringify(auditEvents)}`
+    );
+  } finally {
+    for (const iv of timers) clearInterval(iv);
+    timers.clear();
+    await gw.close();
+    await new Promise((r) => slowDripServer.close(r));
+  }
+});
