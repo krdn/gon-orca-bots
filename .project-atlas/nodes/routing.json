@@ -172,12 +172,17 @@
             "type": "pr",
             "ref": "#28",
             "note": "triage-router Fail-Safe 오버레이 및 설치기 통합"
+          },
+          {
+            "type": "pr",
+            "ref": "#40",
+            "note": "표준 패널·설계 협의 Neon 하한 보정 및 Helium→Hydrogen 폴백 순서 고정"
           }
         ]
       },
       "basis": {
-        "rev": "7ac118b",
-        "checkedAt": "2026-12-14"
+        "rev": "586cc06",
+        "checkedAt": "2026-12-21"
       },
       "verification": "observed",
       "edges": [

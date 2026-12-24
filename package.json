@@ -22,7 +22,9 @@
     "post-close-sync": "./src/post-close-sync.mjs",
     "context-hygiene": "./src/context-hygiene.mjs",
     "model-advisor": "./src/model-advisor.mjs",
-    "project-atlas": "./src/project-atlas.mjs"
+    "project-atlas": "./src/project-atlas.mjs",
+    "egress-gateway": "./src/egress-gateway.mjs",
+    "sandbox-exec": "./src/sandbox-exec.mjs"
   },
   "scripts": {
     "test": "node --test tests/*.test.mjs",

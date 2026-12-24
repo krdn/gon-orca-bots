@@ -1,0 +1,23 @@
+{
+  "id": "evt-pending-substrate-egress-sandbox",
+  "pr": "pending",
+  "commitSha": null,
+  "date": "2026-12-24",
+  "milestoneId": "m7-project-atlas-pr-a",
+  "type": "feature",
+  "status": "in_progress",
+  "affectedNodes": [
+    "rsi-bwrap-isolation",
+    "rsi-program-reflect",
+    "rsi-sandbox-runner",
+    "triage-router"
+  ],
+  "decisionRefs": [],
+  "easy": {
+    "oneLine": "무자격증명 UDS Egress 게이트웨이, 3계층 플러그형 샌드박스, RSI egress-gateway 통합 및 트리아지 실행 신뢰 분류 도입",
+    "why": "워커 내부 시크릿 0바이트와 커널 네트워크 격리를 유지하면서 비신뢰 외부 작업·RSI 변이·향후 K8s Substrate 전환을 외부 npm 0으로 달성하기 위함",
+    "impact": "관련 구성 요소의 동작 및 아틀라스 진화 이력에 반영됩니다."
+  },
+  "before": "",
+  "after": ""
+}
