@@ -1038,3 +1038,80 @@ test("23. [1R Major 1 회귀] citationsRequired 생략·false 및 인용 증명 
     assert.equal(gateRes.gate.runBlindPanel, true);
   }
 });
+
+test("24. [R2 신규 Minor N1 회귀] trackAPolicy.requireEvidenceCitation=false 정책 면제 시 인용 증명 생략은 citationVerified=false/citationRequired=false로 구분한다", () => {
+  const fixedSha = "89a4510d9ff346580a9e677d9a685fe602772c34";
+  const entries = [{ prNumber: 42, headSha: fixedSha, patchId: "" }];
+
+  for (const reviewerFamily of ["openai", "anthropic"]) {
+    // 1) 정책 면제 + 인용 증명 생략 -> eligible=true이지만 citationVerified=false, citationRequired=false, status=waived_by_policy
+    const waived = evaluateAdvisoryFastTrackEligibility({
+      independentHeteroAuditPassed: true,
+      sameFamilyFallback: false,
+      destructiveMigration: false,
+      multiPrStackConflict: false,
+      auditDisagreement: false,
+      riskClass: "backend_general",
+      entries,
+      trackAPolicy: { requireEvidenceCitation: false },
+      heteroAudit: {
+        reviewerFamily,
+        verdict: "PASS",
+        blocker: 0,
+        major: 0,
+        auditedHeadSha: fixedSha,
+      },
+    });
+    assert.equal(waived.eligible, true, `${reviewerFamily}: 정책 면제 시 eligible=true`);
+    assert.equal(waived.citationVerified, false, `${reviewerFamily}: 증명 생략 시 citationVerified=false 필수`);
+    assert.equal(waived.citationRequired, false, `${reviewerFamily}: citationRequired=false 필수`);
+    assert.equal(waived.citationStatus, "waived_by_policy");
+
+    // 2) 정책 면제 + 명시적 인용 증명 포함 -> eligible=true, citationVerified=true, citationRequired=false, status=verified
+    const verified = evaluateAdvisoryFastTrackEligibility({
+      independentHeteroAuditPassed: true,
+      sameFamilyFallback: false,
+      destructiveMigration: false,
+      multiPrStackConflict: false,
+      auditDisagreement: false,
+      riskClass: "backend_general",
+      entries,
+      trackAPolicy: { requireEvidenceCitation: false },
+      heteroAudit: {
+        reviewerFamily,
+        verdict: "PASS",
+        blocker: 0,
+        major: 0,
+        auditedHeadSha: fixedSha,
+        citationVerified: true,
+      },
+    });
+    assert.equal(verified.eligible, true);
+    assert.equal(verified.citationVerified, true);
+    assert.equal(verified.citationRequired, false);
+    assert.equal(verified.citationStatus, "verified");
+
+    // 3) 정책 면제여도 모순된 값(citationVerified:false 또는 downgradedCount>0)은 Fail-Closed 거부
+    const contradicted = evaluateAdvisoryFastTrackEligibility({
+      independentHeteroAuditPassed: true,
+      sameFamilyFallback: false,
+      destructiveMigration: false,
+      multiPrStackConflict: false,
+      auditDisagreement: false,
+      riskClass: "backend_general",
+      entries,
+      trackAPolicy: { requireEvidenceCitation: false },
+      heteroAudit: {
+        reviewerFamily,
+        verdict: "PASS",
+        blocker: 0,
+        major: 0,
+        auditedHeadSha: fixedSha,
+        downgradedCount: 1,
+      },
+    });
+    assert.equal(contradicted.eligible, false);
+    assert.equal(contradicted.citationVerified, false);
+    assert.equal(contradicted.citationStatus, "contradictory");
+  }
+});

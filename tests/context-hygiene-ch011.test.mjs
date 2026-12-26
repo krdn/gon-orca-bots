@@ -456,3 +456,96 @@ test("ch011-4. [1R Major 8 & Minor 12 회귀] useG1Credits 문서 전역 면제 
     await rm(tmp, { recursive: true, force: true });
   }
 });
+
+test("ch011-5. [R2 Major 8 & Minor 12 회귀] 개행·백틱 복수 명령 경계 격리, 따옴표·=·순서 무관 3P 플래그 판독 및 정수 0 임계치 드리프트 탐지를 검증한다", async () => {
+  const policy = loadModelPolicySsot(path.join(REPO_ROOT, "src/model-policy.json"));
+  const C = "orca orchestration worker-start --agent antigravity --model claude-opus-5-5-high --effort high";
+  const S = `--settings '{"useG1Credits":false}'`;
+
+  // 1) 개행 복수 명령: 1줄 정상 + 2줄 누락 -> 반드시 탐지
+  const multiLineMissing = detectModelPolicyDriftUnit(`${C} ${S}\n${C}`, policy);
+  assert.ok(
+    multiLineMissing.some((h) => h.messageKey === "POLICY_DRIFT_MISSING_USE_G1_CREDITS_FALSE"),
+    "C S\\nC 패턴은 2줄 누락을 탐지해야 함"
+  );
+
+  // 2) 백틱으로 감싼 체인 명령: `C S && C` -> 반드시 탐지
+  const backtickChainMissing = detectModelPolicyDriftUnit(`\`${C} ${S} && ${C}\``, policy);
+  assert.ok(
+    backtickChainMissing.some((h) => h.messageKey === "POLICY_DRIFT_MISSING_USE_G1_CREDITS_FALSE"),
+    "`C S && C` 패턴은 두 번째 명령 누락을 탐지해야 함"
+  );
+
+  // 3) 작은따옴표·큰따옴표·백틱·`=`·인자 순서 역전 변형 누락 모두 탐지
+  const quotedVariants = [
+    "orca orchestration worker-start --agent 'antigravity' --model 'claude-opus-5-5-high' --effort 'high'",
+    'orca orchestration worker-start --agent "antigravity" --model "claude-opus-5-5-high" --effort "high"',
+    "orca orchestration worker-start --agent=antigravity --model=claude-opus-5-5-high --effort=high",
+    "orca orchestration worker-start --model='claude-opus-5-5-high' --agent='antigravity'",
+    "orca orchestration worker-start --agent `antigravity` --model `claude-opus-5-5-high`",
+  ];
+  for (const variant of quotedVariants) {
+    const res = detectModelPolicyDriftUnit(variant, policy);
+    assert.ok(
+      res.some((h) => h.messageKey === "POLICY_DRIFT_MISSING_USE_G1_CREDITS_FALSE"),
+      `변형 구문 누락 탐지 필수: ${variant}`
+    );
+  }
+
+  // 4) 정상 대조군: 모든 명령에 유효한 useG1Credits:false JSON 존재 시 위반 0건
+  const validControls = [
+    `${C} ${S}\n${C} ${S}`,
+    `\`${C} ${S} && ${C} ${S}\``,
+    `orca orchestration worker-start --settings '{"useG1Credits":false}' --model 'claude-opus-5-5-high' --agent 'antigravity'`,
+    `orca orchestration worker-start --agent="antigravity" --model="claude-opus-5-5-high" --settings='{"useG1Credits":false}'`,
+  ];
+  for (const okCmd of validControls) {
+    assert.deepEqual(
+      detectModelPolicyDriftUnit(okCmd, policy),
+      [],
+      `정상 명령 대조군 위반 0건 필수: ${okCmd}`
+    );
+  }
+
+  // 5) scanDocuments 경로에서도 단일 문단 내 `C S\nC` 개행 경계 보존 검증
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "gon-ch011-r2-"));
+  try {
+    const { homeDir, repoRoot } = await createCh011Fixture(tmp, {
+      bots: {
+        "dev-reviewer": {
+          soul: ["# dev-reviewer", "", `${C} ${S}`, `${C}`, ""].join("\n"),
+        },
+      },
+    });
+    const collected = collectSources({ homeDir, repoRoot, layers: ["docs"] });
+    const scanned = scanDocuments({ documents: collected.documents, asOfMs: AS_OF_MS, repoRoot });
+    const soulHits = scanned.findings.filter(
+      (f) =>
+        f.ruleId === "CH011" &&
+        f.layer === "soul" &&
+        f.messageKey === "POLICY_DRIFT_MISSING_USE_G1_CREDITS_FALSE"
+    );
+    assert.ok(soulHits.length >= 1, "scanDocuments에서도 단일 문단 내 2줄째 누락을 탐지해야 함");
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+
+  // 6) Minor 12 회귀: 4개 임계치 키 각각 정수 `: 0` 입력 시 모두 POLICY_DRIFT_THRESHOLD_MISMATCH 탐지
+  for (const [key, field] of [
+    ["minCodex5hFraction", "guardrails.minCodex5hFraction"],
+    ["minCodexWeeklyFraction", "guardrails.minCodexWeeklyFraction"],
+    ["min3pWeeklyOpusFraction", "guardrails.min3pWeeklyOpusFraction"],
+    ["min3p5hFraction", "guardrails.min3p5hFraction"],
+  ]) {
+    const hitColon = detectModelPolicyDriftUnit(`- 정책 하한: ${key}: 0`, policy);
+    assert.ok(
+      hitColon.some((h) => h.messageKey === "POLICY_DRIFT_THRESHOLD_MISMATCH" && h.field === field),
+      `${key}: 0 드리프트 탐지 필수`
+    );
+    const hitEq = detectModelPolicyDriftUnit(`const cfg = { ${key} = 0 };`, policy);
+    assert.ok(
+      hitEq.some((h) => h.messageKey === "POLICY_DRIFT_THRESHOLD_MISMATCH" && h.field === field),
+      `${key} = 0 드리프트 탐지 필수`
+    );
+  }
+});

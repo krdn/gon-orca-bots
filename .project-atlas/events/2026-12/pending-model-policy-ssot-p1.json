@@ -9,12 +9,14 @@
   "affectedNodes": [
     "bootstrap-installer",
     "context-hygiene-linter",
-    "model-advisor"
+    "decision-committee",
+    "model-advisor",
+    "triage-router"
   ],
   "decisionRefs": [],
   "easy": {
-    "oneLine": "Phase 1 (P0) model-policy.json SSOT, audit-dispatch 안전 래퍼, Track A openai/anthropic 정합 및 CH011 정책 드리프트 룰 도입",
-    "why": "구독 모델 정책을 단일 JSON SSOT로 통합하고 Codex Plus/Pro Astra high 1순위·무료 3P Opus 2순위·Carbon High 3순위 사다리, CLI 경계(botSet vs workerStart), Citation-or-Downgrade 및 0-토큰 드리프트 감사를 코드 레벨에서 강제하기 위함",
+    "oneLine": "Phase 1 (P0) model-policy.json SSOT, audit-dispatch 안전 래퍼, Track A 인용·면제 분리 및 CH011 드리프트 룰 보완",
+    "why": "구독 모델 정책을 단일 JSON SSOT로 통합하고 Codex·3P·Gemini 두 창 원시 검증·프로필 하한 보호·퇴출 Sonnet 3슬롯 차단·명령 단위 CH011 경계 격리·설치 사전 검증 원자성을 코드 레벨에서 강제하기 위함",
     "impact": "관련 구성 요소의 동작 및 아틀라스 진화 이력에 반영됩니다."
   },
   "before": "",

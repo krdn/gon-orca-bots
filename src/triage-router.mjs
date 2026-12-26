@@ -1213,8 +1213,56 @@ export function buildWorkerModelCliArgs(worker) {
 }
 
 /**
+ * 3P 워커의 기존 `cliArgs`에 포함된 모든 `--settings` / `--settings=...` 인자를 파싱·검증하여
+ * `useG1Credits: false`가 강제된 단일 `--settings` 인자만 남도록 재구성한다(기존 `useG1Credits: true` 또는 손상 JSON 제거).
+ * @param {unknown} cliArgs
+ * @returns {string[]}
+ */
+function enforceUseG1CreditsFalseCliArgs(cliArgs) {
+  const args = Array.isArray(cliArgs) ? cliArgs.map((x) => String(x)) : [];
+  /** @type {string[]} */
+  const cleaned = [];
+  /** @type {Record<string, any>} */
+  let mergedSettings = {};
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i];
+    if (token === "--settings") {
+      const nextVal = i + 1 < args.length ? args[i + 1] : null;
+      if (nextVal !== null && !nextVal.startsWith("--")) {
+        i += 1;
+        try {
+          const parsed = JSON.parse(nextVal);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            mergedSettings = { ...mergedSettings, ...parsed };
+          }
+        } catch {
+          // 깨진 JSON은 폐기하고 useG1Credits:false로 재구성
+        }
+      }
+      continue;
+    }
+    if (token.startsWith("--settings=")) {
+      const rawVal = token.slice("--settings=".length);
+      try {
+        const parsed = JSON.parse(rawVal);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          mergedSettings = { ...mergedSettings, ...parsed };
+        }
+      } catch {
+        // 깨진 JSON은 폐기하고 useG1Credits:false로 재구성
+      }
+      continue;
+    }
+    cleaned.push(token);
+  }
+  mergedSettings.useG1Credits = false;
+  cleaned.push("--settings", JSON.stringify(mergedSettings));
+  return cleaned;
+}
+
+/**
  * SSOT 퇴출 모델(`claude-sonnet-5-5*`) 여부 및 Antigravity 3P `useG1Credits: false` 규약을
- * 정적·동적 모든 리뷰 워커 후보에 일괄 강제한다.
+ * 정적·동적 모든 리뷰 워커 후보(1·2·3순위 전 슬롯)에 일괄 강제한다.
  * @param {Record<string, any> | null | undefined} worker
  * @returns {Record<string, any> | null}
  */
@@ -1231,6 +1279,7 @@ function enforceSsotReviewWorkerPolicy(worker) {
     (worker.quotaBucket === "3p-weekly" ||
       Boolean(worker.max3pModel) ||
       worker.useG1Credits === false ||
+      worker.useG1Credits === true ||
       /^claude-/i.test(modelRaw));
   if (!isAntigravity3p) {
     return worker;
@@ -1238,10 +1287,12 @@ function enforceSsotReviewWorkerPolicy(worker) {
   const baseCliArgs = Array.isArray(worker.cliArgs)
     ? [...worker.cliArgs]
     : buildWorkerModelCliArgs({ agent: worker.agent, model: worker.model, effort: worker.effort });
-  const hasSettings = baseCliArgs.includes("--settings");
-  const normalizedCliArgs = hasSettings
-    ? baseCliArgs
-    : [...baseCliArgs, "--settings", JSON.stringify({ useG1Credits: false })];
+  const normalizedCliArgs = enforceUseG1CreditsFalseCliArgs(baseCliArgs);
+  const existingSettings =
+    worker.settings && typeof worker.settings === "object" && !Array.isArray(worker.settings)
+      ? { ...worker.settings }
+      : {};
+  existingSettings.useG1Credits = false;
   const nextMax3p =
     typeof worker.max3pModel === "string" && !/claude-sonnet-5-5/i.test(worker.max3pModel)
       ? worker.max3pModel
@@ -1250,7 +1301,7 @@ function enforceSsotReviewWorkerPolicy(worker) {
     ...worker,
     allow3pSonnet: false,
     useG1Credits: false,
-    settings: { useG1Credits: false },
+    settings: existingSettings,
     max3pModel: nextMax3p,
     blockOnSubscriptionError: worker.blockOnSubscriptionError !== false,
     cliArgs: normalizedCliArgs,
@@ -2572,11 +2623,17 @@ export function applyModelAdvisorReviewOverlay(decision, inputState, options = {
   const buildStaticFallbackResult = (reason) => {
     const safeReview = enforceSsotReviewWorkerPolicy(decision.reviewWorker);
     const safeSecondary = enforceSsotReviewWorkerPolicy(decision.secondaryReviewWorker);
-    const retiredBlocked = Boolean(decision.reviewWorker && !safeReview);
+    const safeFallback = enforceSsotReviewWorkerPolicy(decision.fallbackReviewWorker);
+    const retiredBlocked = Boolean(
+      (decision.reviewWorker && !safeReview) ||
+        (decision.secondaryReviewWorker && !safeSecondary) ||
+        (decision.fallbackReviewWorker && !safeFallback)
+    );
     return {
       ...decision,
       reviewWorker: safeReview,
       secondaryReviewWorker: safeSecondary,
+      fallbackReviewWorker: safeFallback,
       reviewAdvisor: {
         source: "static_fallback",
         reason,
@@ -2731,15 +2788,16 @@ export function applyModelAdvisorReviewOverlay(decision, inputState, options = {
   const inversionReferenceModel = detectGeminiSubmodel(authorAgent)
     ? authorAgent
     : (decision.primaryWorker?.model ?? null);
-  const calibratedReviewWorker = enforceInvertedSameFamilyFallback(
-    nextReviewWorker,
-    inversionReferenceModel,
-    highRisk
+  const calibratedReviewWorker = enforceSsotReviewWorkerPolicy(
+    enforceInvertedSameFamilyFallback(nextReviewWorker, inversionReferenceModel, highRisk)
   );
-  const nextFallbackReviewWorker = enforceInvertedSameFamilyFallback(
-    formatAdvisorFallbackWorker(rec.fallback, decision.fallbackReviewWorker, highRisk),
-    inversionReferenceModel,
-    highRisk
+  const safeSecondaryReviewWorker = enforceSsotReviewWorkerPolicy(nextSecondaryReviewWorker);
+  const nextFallbackReviewWorker = enforceSsotReviewWorkerPolicy(
+    enforceInvertedSameFamilyFallback(
+      formatAdvisorFallbackWorker(rec.fallback, decision.fallbackReviewWorker, highRisk),
+      inversionReferenceModel,
+      highRisk
+    )
   );
 
   const independentCrossFamilyFailClosed = Boolean(
@@ -2766,7 +2824,7 @@ export function applyModelAdvisorReviewOverlay(decision, inputState, options = {
         }
       : {}),
     reviewWorker: calibratedReviewWorker,
-    secondaryReviewWorker: nextSecondaryReviewWorker,
+    secondaryReviewWorker: safeSecondaryReviewWorker,
     fallbackReviewWorker: nextFallbackReviewWorker,
     reviewAdvisor: {
       source: "profile",

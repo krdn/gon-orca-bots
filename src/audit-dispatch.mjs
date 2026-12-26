@@ -763,7 +763,15 @@ export function verifyAuditFindings(payload, options = {}) {
     !reviewerLower ||
     targetModels.some((t) => reviewerLower === t || reviewerLower.includes("astra") || reviewerLower.includes("opus"));
 
-  // 1) findings 배열 엄격 검증 (손상 입력 {} / null / 문자열의 빈 PASS 오판 원천 차단)
+  // 1) findings 배열 및 각 항목의 필수 severity 엄격 검증
+  //    (비배열 손상 입력 또는 누락·비문자열·오타 severity의 빈 PASS/Nit 강하 원천 차단)
+  const ALLOWED_AUDIT_SEVERITIES = new Map([
+    ["BLOCKER", "Blocker"],
+    ["MAJOR", "Major"],
+    ["MINOR", "Minor"],
+    ["NIT", "Nit"],
+    ["UNVERIFIED_NIT", "UNVERIFIED_NIT"],
+  ]);
   if (!Array.isArray(rec.findings)) {
     return buildInvalid(
       "INVALID_FINDINGS_ARRAY",
@@ -777,6 +785,14 @@ export function verifyAuditFindings(payload, options = {}) {
       return buildInvalid(
         "INVALID_FINDING_ENTRY",
         `findings[${i}] 항목이 유효한 객체가 아닙니다.`,
+        { reviewerModel: reviewerModel || null, appliesCitationGuard }
+      );
+    }
+    const rawSev = typeof item.severity === "string" ? item.severity.trim() : "";
+    if (!rawSev || !ALLOWED_AUDIT_SEVERITIES.has(rawSev.toUpperCase())) {
+      return buildInvalid(
+        "INVALID_FINDING_SEVERITY",
+        `findings[${i}].severity가 허용된 심각도(Blocker|Major|Minor|Nit|UNVERIFIED_NIT)가 아닙니다: ${String(item.severity)}`,
         { reviewerModel: reviewerModel || null, appliesCitationGuard }
       );
     }
@@ -811,8 +827,8 @@ export function verifyAuditFindings(payload, options = {}) {
 
   for (let i = 0; i < rawFindings.length; i += 1) {
     const f = rawFindings[i];
-    const origSeverityRaw = typeof f.severity === "string" ? f.severity.trim() : "Nit";
-    const origUpper = origSeverityRaw.toUpperCase();
+    const origUpper = f.severity.trim().toUpperCase();
+    const origSeverityRaw = ALLOWED_AUDIT_SEVERITIES.get(origUpper) || f.severity.trim();
     const isBlockingSeverity = origUpper === "BLOCKER" || origUpper === "MAJOR";
 
     const findingOid = typeof f.headRefOid === "string" ? f.headRefOid.trim().toLowerCase() : "";
@@ -879,7 +895,8 @@ export function verifyAuditFindings(payload, options = {}) {
   }
 
   const verdict = blockerCount === 0 && majorCount === 0 ? "PASS" : "REQUEST_CHANGES";
-  const citationVerified = Boolean(expectedOid) && downgradedCount === 0 && unverifiedBlockingCount === 0;
+  const citationVerified =
+    Boolean(expectedOid) && downgradedCount === 0 && unverifiedBlockingCount === 0 && unverifiedNitCount === 0;
   return redactDeep({
     ok: true,
     schema: AUDIT_FINDINGS_VERIFICATION_SCHEMA,

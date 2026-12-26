@@ -1618,21 +1618,43 @@ test("install-15. [Phase 1 SSOT] model-policy.json·audit-dispatch.mjs 배포·�
     await cp(path.join(DEFAULT_REPO_ROOT, "templates"), path.join(fakeRepo, "templates"), { recursive: true });
     await rm(path.join(fakeRepo, "src/model-policy.json"));
 
+    // Minor 10 회귀(R2 원자성 보강): 원본 src/model-policy.json 누락 시
+    // 첫 복사 전 사전 검증에서 즉시 실패해 기존 대상 런타임에 신규 모듈이 복사되거나 기존 파일이 변조되지 않음(무변경)
+    const atomicHome = path.join(tmpBase, "home-atomic-existing");
+    const existingRuntimeDir = path.join(atomicHome, ".local/opt/gon-stock03-bot");
+    await mkdir(existingRuntimeDir, { recursive: true });
+    const sentinelPath = path.join(existingRuntimeDir, "triage-router.mjs");
+    await writeFile(sentinelPath, "// OLD_SENTINEL_UNTOUCHED\n", "utf8");
+    await writeFile(path.join(fakeRepo, "src/r2-atomic-probe-new.mjs"), "// should not be copied\n", "utf8");
+
     assert.throws(
-      () => installSystem({ homeDir: path.join(tmpBase, "home-missing-src"), repoRoot: fakeRepo }),
+      () => installSystem({ homeDir: atomicHome, repoRoot: fakeRepo }),
       (err) => err?.code === "ENOENT"
     );
+    assert.equal(readFileSync(sentinelPath, "utf8"), "// OLD_SENTINEL_UNTOUCHED\n");
+    assert.equal(existsSync(path.join(existingRuntimeDir, "r2-atomic-probe-new.mjs")), false);
+
+    // 신규 대상 홈에서도 사전 검증 실패 시 런타임 디렉터리 자체가 생성되지 않음
+    const freshMissingHome = path.join(tmpBase, "home-missing-src");
+    assert.throws(
+      () => installSystem({ homeDir: freshMissingHome, repoRoot: fakeRepo }),
+      (err) => err?.code === "ENOENT"
+    );
+    assert.equal(existsSync(path.join(freshMissingHome, ".local/opt/gon-stock03-bot")), false);
+
     const missingSrcDoc = runDoctor({ homeDir: fakeHome, repoRoot: fakeRepo });
     assert.equal(missingSrcDoc.ok, false);
     assert.ok(missingSrcDoc.missingSourceDataFiles.includes("model-policy.json"));
     assert.ok(missingSrcDoc.issues.some((msg) => msg.includes("원본 데이터 파일 누락")));
 
-    // 원본 src/model-policy.json이 스키마 손상/심볼릭 링크여도 fail-closed 거부
+    // 원본 src/model-policy.json이 스키마 손상/심볼릭 링크여도 fail-closed 거부 및 무변경 유지
     await writeFile(path.join(fakeRepo, "src/model-policy.json"), JSON.stringify({ schema: "wrong" }), "utf8");
     assert.throws(
-      () => installSystem({ homeDir: path.join(tmpBase, "home-bad-schema"), repoRoot: fakeRepo }),
+      () => installSystem({ homeDir: atomicHome, repoRoot: fakeRepo }),
       (err) => err?.code === "INVALID_MODEL_POLICY_SCHEMA"
     );
+    assert.equal(readFileSync(sentinelPath, "utf8"), "// OLD_SENTINEL_UNTOUCHED\n");
+    assert.equal(existsSync(path.join(existingRuntimeDir, "r2-atomic-probe-new.mjs")), false);
   } finally {
     await rm(tmpBase, { recursive: true, force: true });
   }

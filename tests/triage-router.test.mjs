@@ -2545,4 +2545,58 @@ test("37. [1R Major 7 회귀] 정적 경로·static_fallback 전 구간에서 cl
   );
   assert.equal(legacyInjected.reviewWorker, null);
   assert.equal(legacyInjected.reviewAdvisor.retiredModelBlocked, true);
+
+  // 4) [R2 Major 7 회귀] static_fallback 시 Opus 기존 CLI의 useG1Credits:true 재구성 + 3순위 fallbackReviewWorker Sonnet 제거
+  const r2LegacyOverlay = applyModelAdvisorReviewOverlay(
+    {
+      action: "DISPATCH_ISOLATED_WORKER",
+      reviewWorker: {
+        agent: "antigravity",
+        model: "claude-opus-5-5-high",
+        effort: "high",
+        useG1Credits: true,
+        cliArgs: ["--model", "claude-opus-5-5-high", "--settings", '{"useG1Credits":true}'],
+      },
+      secondaryReviewWorker: {
+        agent: "antigravity",
+        model: "claude-opus-5-5-high",
+        effort: "high",
+        cliArgs: ["--model", "claude-opus-5-5-high", '--settings={"useG1Credits":true,"custom":1}'],
+      },
+      fallbackReviewWorker: {
+        agent: "antigravity",
+        model: "claude-sonnet-5-5-high",
+        effort: "high",
+      },
+    },
+    { project: "krdn/gon-orca-bots", event: "pr_opened", files: ["src/x.mjs"] },
+    { advisorHome: "/nonexistent/advisor-home-major7-r2", advisorOffline: true }
+  );
+  assert.equal(r2LegacyOverlay.reviewAdvisor.source, "static_fallback");
+  assert.equal(r2LegacyOverlay.reviewAdvisor.retiredModelBlocked, true);
+  assert.equal(r2LegacyOverlay.reviewWorker.useG1Credits, false);
+  assert.equal(r2LegacyOverlay.reviewWorker.settings.useG1Credits, false);
+  assert.equal(
+    r2LegacyOverlay.reviewWorker.cliArgs.some((a) => String(a).includes('"useG1Credits":true')),
+    false,
+    "기존 CLI의 useG1Credits:true는 반드시 제거돼야 함"
+  );
+  assert.ok(r2LegacyOverlay.reviewWorker.cliArgs.includes('{"useG1Credits":false}'));
+
+  // --settings=... 형태도 useG1Credits:false로 강제 덮어쓰고 안전 키는 보존
+  const secSettingsIdx = r2LegacyOverlay.secondaryReviewWorker.cliArgs.indexOf("--settings");
+  assert.ok(secSettingsIdx >= 0);
+  const parsedSecSettings = JSON.parse(r2LegacyOverlay.secondaryReviewWorker.cliArgs[secSettingsIdx + 1]);
+  assert.equal(parsedSecSettings.useG1Credits, false);
+  assert.equal(parsedSecSettings.custom, 1);
+
+  // 3순위 fallbackReviewWorker를 포함한 3슬롯 모두 퇴출 Sonnet 0건
+  assert.equal(r2LegacyOverlay.fallbackReviewWorker, null);
+  for (const slot of [
+    r2LegacyOverlay.reviewWorker,
+    r2LegacyOverlay.secondaryReviewWorker,
+    r2LegacyOverlay.fallbackReviewWorker,
+  ]) {
+    assert.equal(Boolean(slot && /claude-sonnet-5-5/i.test(String(slot.model || ""))), false);
+  }
 });

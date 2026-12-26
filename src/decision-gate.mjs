@@ -424,26 +424,47 @@ const FAST_TRACK_BLOCKED_RISK_CLASSES = Object.freeze(
 );
 
 /**
- * `heteroAudit` 객체가 근거 인용 검증(`Citation-or-Downgrade`) 요건을 충족하는지 Fail-Closed 판별한다.
- * - 정책(`requireEvidenceCitation`, SSOT 기본 `true`)을 기준으로 인용 필수 여부를 결정하므로,
- *   호출자가 `citationsRequired`를 생략하거나 `false`로 넘겨도 우회할 수 없다.
- * - 명시적 검증 성공(`citationVerified === true` 등 긍정 증명)이 없거나 모순된 값
- *   (`citationVerified === false`, `downgradedCount > 0`, `unverifiedFindings > 0` 등)이 있으면 즉시 거부한다.
- * - `evidenceCitation` 구조화 객체가 제공된 경우 `verified === true` 및 누락 필드 0건을 확인한다.
+ * `heteroAudit` 객체의 근거 인용 검증(`Citation-or-Downgrade`) 상태를 구조화하여 평가한다.
+ * - 정책 면제(`requireEvidenceCitation: false`)와 실제 인용 증명 성공(`citationVerified: true`)을 엄격히 분리한다.
+ * - 모순된 값(`citationVerified === false`, `downgradedCount > 0`, `unverifiedFindings > 0` 등)은 정책 면제 여부와 무관하게 거부한다.
+ *
  * @param {Record<string, any>} auditRec
  * @param {{ requireEvidenceCitation?: boolean }} [policyOptions]
- * @returns {boolean}
+ * @returns {{
+ *   satisfied: boolean,
+ *   citationVerified: boolean,
+ *   citationRequired: boolean,
+ *   citationStatus: "verified" | "waived_by_policy" | "missing" | "contradictory" | "invalid",
+ * }}
  */
-export function isHeteroAuditCitationSatisfied(auditRec, policyOptions = {}) {
+export function evaluateHeteroAuditCitation(auditRec, policyOptions = {}) {
+  const policyRequiresCitation =
+    policyOptions?.requireEvidenceCitation !== undefined
+      ? policyOptions.requireEvidenceCitation !== false
+      : DEFAULT_TRACK_A_POLICY.requireEvidenceCitation !== false;
+
   if (!auditRec || typeof auditRec !== "object" || Array.isArray(auditRec)) {
-    return false;
+    return {
+      satisfied: false,
+      citationVerified: false,
+      citationRequired: policyRequiresCitation,
+      citationStatus: "invalid",
+    };
   }
+
+  const citationRequired = policyRequiresCitation || auditRec.citationsRequired === true;
+
   if (
     auditRec.citationVerified === false ||
     auditRec.evidenceCitationVerified === false ||
     auditRec.evidenceCitationsSatisfied === false
   ) {
-    return false;
+    return {
+      satisfied: false,
+      citationVerified: false,
+      citationRequired,
+      citationStatus: "contradictory",
+    };
   }
   const numericZeroFields = [
     "downgradedCount",
@@ -455,41 +476,109 @@ export function isHeteroAuditCitationSatisfied(auditRec, policyOptions = {}) {
   for (const field of numericZeroFields) {
     if (auditRec[field] !== undefined) {
       if (typeof auditRec[field] !== "number" || !Number.isFinite(auditRec[field]) || auditRec[field] !== 0) {
-        return false;
+        return {
+          satisfied: false,
+          citationVerified: false,
+          citationRequired,
+          citationStatus: "contradictory",
+        };
       }
     }
   }
   if (auditRec.unverifiedFindings !== undefined) {
     if (Array.isArray(auditRec.unverifiedFindings)) {
-      if (auditRec.unverifiedFindings.length > 0) return false;
+      if (auditRec.unverifiedFindings.length > 0) {
+        return {
+          satisfied: false,
+          citationVerified: false,
+          citationRequired,
+          citationStatus: "contradictory",
+        };
+      }
     } else if (
       typeof auditRec.unverifiedFindings !== "number" ||
       !Number.isFinite(auditRec.unverifiedFindings) ||
       auditRec.unverifiedFindings !== 0
     ) {
-      return false;
+      return {
+        satisfied: false,
+        citationVerified: false,
+        citationRequired,
+        citationStatus: "contradictory",
+      };
     }
   }
   if (auditRec.evidenceCitation !== undefined) {
     const ec = auditRec.evidenceCitation;
-    if (!ec || typeof ec !== "object" || Array.isArray(ec)) return false;
-    if (ec.verified !== true) return false;
-    if (Array.isArray(ec.missingFields) && ec.missingFields.length > 0) return false;
+    if (!ec || typeof ec !== "object" || Array.isArray(ec)) {
+      return {
+        satisfied: false,
+        citationVerified: false,
+        citationRequired,
+        citationStatus: "contradictory",
+      };
+    }
+    if (ec.verified !== true) {
+      return {
+        satisfied: false,
+        citationVerified: false,
+        citationRequired,
+        citationStatus: "contradictory",
+      };
+    }
+    if (Array.isArray(ec.missingFields) && ec.missingFields.length > 0) {
+      return {
+        satisfied: false,
+        citationVerified: false,
+        citationRequired,
+        citationStatus: "contradictory",
+      };
+    }
   }
-  const policyRequiresCitation =
-    policyOptions?.requireEvidenceCitation !== undefined
-      ? policyOptions.requireEvidenceCitation !== false
-      : DEFAULT_TRACK_A_POLICY.requireEvidenceCitation !== false;
-  const mustRequireCitation = policyRequiresCitation || auditRec.citationsRequired === true;
-  if (mustRequireCitation) {
-    const explicitlyVerified =
-      auditRec.citationVerified === true ||
-      auditRec.evidenceCitationVerified === true ||
-      auditRec.evidenceCitationsSatisfied === true ||
-      auditRec.evidenceCitation?.verified === true;
-    if (!explicitlyVerified) return false;
+
+  const explicitlyVerified =
+    auditRec.citationVerified === true ||
+    auditRec.evidenceCitationVerified === true ||
+    auditRec.evidenceCitationsSatisfied === true ||
+    auditRec.evidenceCitation?.verified === true;
+
+  if (explicitlyVerified) {
+    return {
+      satisfied: true,
+      citationVerified: true,
+      citationRequired,
+      citationStatus: "verified",
+    };
   }
-  return true;
+  if (!citationRequired) {
+    return {
+      satisfied: true,
+      citationVerified: false,
+      citationRequired: false,
+      citationStatus: "waived_by_policy",
+    };
+  }
+  return {
+    satisfied: false,
+    citationVerified: false,
+    citationRequired: true,
+    citationStatus: "missing",
+  };
+}
+
+/**
+ * `heteroAudit` 객체가 근거 인용 검증(`Citation-or-Downgrade`) 요건을 충족하는지 Fail-Closed 판별한다.
+ * - 정책(`requireEvidenceCitation`, SSOT 기본 `true`)을 기준으로 인용 필수 여부를 결정하므로,
+ *   호출자가 `citationsRequired`를 생략하거나 `false`로 넘겨도 우회할 수 없다.
+ * - 명시적 검증 성공(`citationVerified === true` 등 긍정 증명)이 없거나 모순된 값
+ *   (`citationVerified === false`, `downgradedCount > 0`, `unverifiedFindings > 0` 등)이 있으면 즉시 거부한다.
+ * - `evidenceCitation` 구조화 객체가 제공된 경우 `verified === true` 및 누락 필드 0건을 확인한다.
+ * @param {Record<string, any>} auditRec
+ * @param {{ requireEvidenceCitation?: boolean }} [policyOptions]
+ * @returns {boolean}
+ */
+export function isHeteroAuditCitationSatisfied(auditRec, policyOptions = {}) {
+  return evaluateHeteroAuditCitation(auditRec, policyOptions).satisfied;
 }
 
 /**
@@ -514,11 +603,31 @@ export function isHeteroAuditCitationSatisfied(auditRec, policyOptions = {}) {
  *   entries?: Array<{ prNumber: number, headSha: string, patchId: string }>,
  *   trackAPolicy?: { requireEvidenceCitation?: boolean },
  * }} params
- * @returns {{ eligible: boolean, prCount: number, riskClass: string | null, reviewerFamily?: string | null, citationVerified: boolean }}
+ * @returns {{
+ *   eligible: boolean,
+ *   prCount: number,
+ *   riskClass: string | null,
+ *   reviewerFamily?: string | null,
+ *   citationVerified: boolean,
+ *   citationRequired: boolean,
+ *   citationStatus: "verified" | "waived_by_policy" | "missing" | "contradictory" | "invalid",
+ * }}
  */
 export function evaluateAdvisoryFastTrackEligibility(params) {
+  const defaultCitationRequired =
+    params?.trackAPolicy?.requireEvidenceCitation !== undefined
+      ? params.trackAPolicy.requireEvidenceCitation !== false
+      : DEFAULT_TRACK_A_POLICY.requireEvidenceCitation !== false;
+
   if (!params || typeof params !== "object") {
-    return { eligible: false, prCount: 0, riskClass: null, citationVerified: false };
+    return {
+      eligible: false,
+      prCount: 0,
+      riskClass: null,
+      citationVerified: false,
+      citationRequired: defaultCitationRequired,
+      citationStatus: "invalid",
+    };
   }
 
   // 1) 이종 독립 감사 통과 명시 및 4종 안전 플래그 엄격한 명시적 false 확인 (Fail-Closed)
@@ -529,43 +638,85 @@ export function evaluateAdvisoryFastTrackEligibility(params) {
     params.multiPrStackConflict !== false ||
     params.auditDisagreement !== false
   ) {
-    return { eligible: false, prCount: 0, riskClass: null, citationVerified: false };
+    return {
+      eligible: false,
+      prCount: 0,
+      riskClass: null,
+      citationVerified: false,
+      citationRequired: defaultCitationRequired,
+      citationStatus: defaultCitationRequired ? "missing" : "waived_by_policy",
+    };
   }
 
   // 2) 금융·보안 도메인 가드: riskClass 문자열 필수 및 kis_order_ledger / security_infra_db 단락 금지
   if (typeof params.riskClass !== "string" || !params.riskClass.trim()) {
-    return { eligible: false, prCount: 0, riskClass: null, citationVerified: false };
+    return {
+      eligible: false,
+      prCount: 0,
+      riskClass: null,
+      citationVerified: false,
+      citationRequired: defaultCitationRequired,
+      citationStatus: defaultCitationRequired ? "missing" : "waived_by_policy",
+    };
   }
   const normalizedRiskClass = params.riskClass.trim().toLowerCase();
   if (FAST_TRACK_BLOCKED_RISK_CLASSES.has(normalizedRiskClass)) {
-    return { eligible: false, prCount: 0, riskClass: normalizedRiskClass, citationVerified: false };
+    return {
+      eligible: false,
+      prCount: 0,
+      riskClass: normalizedRiskClass,
+      citationVerified: false,
+      citationRequired: defaultCitationRequired,
+      citationStatus: defaultCitationRequired ? "missing" : "waived_by_policy",
+    };
   }
 
   // 3) 정규화 PR 목록(1 <= entries.length < 3) 및 각 PR 7자 이상 유효 지문 검증
   const entries = Array.isArray(params.entries) ? params.entries : [];
   if (entries.length < 1 || entries.length >= 3) {
-    return { eligible: false, prCount: entries.length, riskClass: normalizedRiskClass, citationVerified: false };
+    return {
+      eligible: false,
+      prCount: entries.length,
+      riskClass: normalizedRiskClass,
+      citationVerified: false,
+      citationRequired: defaultCitationRequired,
+      citationStatus: defaultCitationRequired ? "missing" : "waived_by_policy",
+    };
   }
   if (entries.some((e) => e.patchId.length < 7 && e.headSha.length < 7)) {
-    return { eligible: false, prCount: entries.length, riskClass: normalizedRiskClass, citationVerified: false };
+    return {
+      eligible: false,
+      prCount: entries.length,
+      riskClass: normalizedRiskClass,
+      citationVerified: false,
+      citationRequired: defaultCitationRequired,
+      citationStatus: defaultCitationRequired ? "missing" : "waived_by_policy",
+    };
   }
 
   // 4) heteroAudit 감사 증거 객체 검증(openai / anthropic 공식 허용 + 정책 기반 근거 인용 필수 검증) 및 모든 PR 번호·지문 일치 확인
   const audit = params.heteroAudit;
   if (!audit || typeof audit !== "object" || Array.isArray(audit)) {
-    return { eligible: false, prCount: entries.length, riskClass: normalizedRiskClass, citationVerified: false };
+    return {
+      eligible: false,
+      prCount: entries.length,
+      riskClass: normalizedRiskClass,
+      citationVerified: false,
+      citationRequired: defaultCitationRequired,
+      citationStatus: "invalid",
+    };
   }
   const auditRec = /** @type {Record<string, any>} */ (audit);
   const reviewerFamily =
     typeof auditRec.reviewerFamily === "string" ? auditRec.reviewerFamily.trim().toLowerCase() : "";
   const verdict = typeof auditRec.verdict === "string" ? auditRec.verdict.trim().toUpperCase() : "";
-  const citationSatisfied = isHeteroAuditCitationSatisfied(auditRec, params.trackAPolicy);
+  const citationEval = evaluateHeteroAuditCitation(auditRec, params.trackAPolicy);
   if (
     !ALLOWED_HETERO_REVIEWER_FAMILIES.has(reviewerFamily) ||
     verdict !== "PASS" ||
     auditRec.blocker !== 0 ||
     auditRec.major !== 0 ||
-    !citationSatisfied
+    !citationEval.satisfied
   ) {
     return {
       eligible: false,
@@ -573,6 +724,8 @@ export function evaluateAdvisoryFastTrackEligibility(params) {
       riskClass: normalizedRiskClass,
       reviewerFamily: reviewerFamily || null,
       citationVerified: false,
+      citationRequired: citationEval.citationRequired,
+      citationStatus: citationEval.citationStatus,
     };
   }
 
@@ -592,6 +745,8 @@ export function evaluateAdvisoryFastTrackEligibility(params) {
         riskClass: normalizedRiskClass,
         reviewerFamily,
         citationVerified: false,
+        citationRequired: citationEval.citationRequired,
+        citationStatus: citationEval.citationStatus,
       };
     }
     auditedEntries = normalizeAdvisoryPrRefs({
@@ -606,6 +761,8 @@ export function evaluateAdvisoryFastTrackEligibility(params) {
       riskClass: normalizedRiskClass,
       reviewerFamily,
       citationVerified: false,
+      citationRequired: citationEval.citationRequired,
+      citationStatus: citationEval.citationStatus,
     };
   }
 
@@ -616,6 +773,8 @@ export function evaluateAdvisoryFastTrackEligibility(params) {
       riskClass: normalizedRiskClass,
       reviewerFamily,
       citationVerified: false,
+      citationRequired: citationEval.citationRequired,
+      citationStatus: citationEval.citationStatus,
     };
   }
 
@@ -624,7 +783,9 @@ export function evaluateAdvisoryFastTrackEligibility(params) {
     prCount: entries.length,
     riskClass: normalizedRiskClass,
     reviewerFamily,
-    citationVerified: true,
+    citationVerified: citationEval.citationVerified,
+    citationRequired: citationEval.citationRequired,
+    citationStatus: citationEval.citationStatus,
   };
 }
 
@@ -695,12 +856,15 @@ export function decideGate(answers, options = {}) {
       entries,
     });
     if (fastTrackCheck.eligible) {
+      const citationNote = fastTrackCheck.citationVerified
+        ? "지문·근거 인용 일치"
+        : "지문 일치·정책상 인용 면제";
       return {
         route: "FAST_TRACK_OWNER_APPROVAL_LOCKED",
         tier: "TIER_2",
         gateTier: "TIER_2",
         category,
-        reason: `비금융·비보안(${fastTrackCheck.riskClass}) PR ${fastTrackCheck.prCount}건의 ${fastTrackCheck.reviewerFamily} 이종 모델 독립 감사 PASS(Blocker 0·Major 0·지문·근거 인용 일치) 및 Fail-Closed 안전 조건 충족 — Track A 2인 블라인드 패널 중복 가동 생략, 소유자 최종 승인(TIER_2) 잠금 유지`,
+        reason: `비금융·비보안(${fastTrackCheck.riskClass}) PR ${fastTrackCheck.prCount}건의 ${fastTrackCheck.reviewerFamily} 이종 모델 독립 감사 PASS(Blocker 0·Major 0·${citationNote}) 및 Fail-Closed 안전 조건 충족 — Track A 2인 블라인드 패널 중복 가동 생략, 소유자 최종 승인(TIER_2) 잠금 유지`,
         requiresUserApproval: true,
         autoApproved: false,
         runBlindPanel: false,

@@ -1003,29 +1003,13 @@ export function installSystem(options = {}) {
   const arbiterOptDir = path.join(optRoot, "decision-arbiter");
   const globalSkillDir = path.join(homeDir, ".agents/skills/gon-orca-bots");
 
-  mkdirSync(path.join(runtimeDir, "profiles"), { recursive: true });
-  mkdirSync(arbiterOptDir, { recursive: true });
-  mkdirSync(globalSkillDir, { recursive: true });
-
-  // 1. 실행 모듈(.mjs) · SSOT 데이터 파일(model-policy.json) 및 프로파일 배포
-  const srcModules = readdirSync(srcDir)
-    .filter((f) => f.endsWith(".mjs"))
-    .sort();
-  for (const file of srcModules) {
-    const dest = path.join(runtimeDir, file);
-    copyFileSync(path.join(srcDir, file), dest);
-    chmodSync(dest, 0o755);
-  }
-
-  const deployedDataFiles = [];
-  for (const file of RUNTIME_DATA_FILES) {
-    const srcPath = path.join(srcDir, file);
-    const { buffer } = readAndValidateRuntimeDataFile(srcPath, file);
-    const dest = path.join(runtimeDir, file);
+  // 0. 원자성 사전 검증(Pre-flight): 단 1건의 디렉터리 생성·복사도 수행하기 전에
+  //    모든 필수 모듈·SSOT 데이터 파일·프로파일·템플릿 원본 및 배포 대상 심링크 여부를 전수 검증한다.
+  const assertNotSymlinkIfExists = (targetPath, label) => {
     try {
-      const destStat = lstatSync(dest);
-      if (destStat.isSymbolicLink()) {
-        const err = new Error(`보안 차단: 배포 대상 데이터 경로가 심볼릭 링크입니다: ${dest}`);
+      const st = lstatSync(targetPath);
+      if (st.isSymbolicLink()) {
+        const err = new Error(`보안 차단: ${label} 경로가 심볼릭 링크입니다: ${targetPath}`);
         err.code = "SYMLINK_FORBIDDEN";
         throw err;
       }
@@ -1034,14 +1018,85 @@ export function installSystem(options = {}) {
         throw err;
       }
     }
-    writeFileSync(dest, buffer);
-    chmodSync(dest, 0o644);
-    deployedDataFiles.push(file);
+  };
+
+  const assertRegularSourceFile = (sourcePath, label) => {
+    const st = lstatSync(sourcePath);
+    if (st.isSymbolicLink()) {
+      const err = new Error(`보안 차단: ${label} 원본 경로가 심볼릭 링크입니다: ${sourcePath}`);
+      err.code = "SYMLINK_FORBIDDEN";
+      throw err;
+    }
+    if (!st.isFile()) {
+      const err = new Error(`${label} 원본이 정규 파일이 아닙니다: ${sourcePath}`);
+      err.code = "NOT_A_FILE";
+      throw err;
+    }
+  };
+
+  const srcModules = readdirSync(srcDir)
+    .filter((f) => f.endsWith(".mjs"))
+    .sort();
+  for (const file of srcModules) {
+    assertRegularSourceFile(path.join(srcDir, file), `런타임 모듈(${file})`);
+    assertNotSymlinkIfExists(path.join(runtimeDir, file), `배포 대상 모듈(${file})`);
+  }
+
+  for (const file of ARBITER_RUNTIME_MODULES) {
+    assertRegularSourceFile(path.join(srcDir, file), `decision-arbiter 모듈(${file})`);
+    assertNotSymlinkIfExists(path.join(arbiterOptDir, file), `decision-arbiter 배포 대상(${file})`);
+  }
+
+  /** @type {Array<{ file: string, buffer: Buffer }>} */
+  const validatedDataFiles = [];
+  for (const file of RUNTIME_DATA_FILES) {
+    const srcPath = path.join(srcDir, file);
+    const { buffer } = readAndValidateRuntimeDataFile(srcPath, file);
+    assertNotSymlinkIfExists(path.join(runtimeDir, file), `배포 대상 데이터(${file})`);
+    validatedDataFiles.push({ file, buffer });
   }
 
   const profileFiles = readdirSync(profilesSrcDir)
     .filter((f) => f.endsWith(".json"))
     .sort();
+  for (const file of profileFiles) {
+    assertRegularSourceFile(path.join(profilesSrcDir, file), `프로파일(${file})`);
+    assertNotSymlinkIfExists(path.join(runtimeDir, "profiles", file), `배포 대상 프로파일(${file})`);
+  }
+
+  const arbiterSoulTplPath = path.join(templatesDir, "decision-arbiter.SOUL.md");
+  const globalSkillTplPath = path.join(templatesDir, "gon-orca-bots.SKILL.md");
+  assertRegularSourceFile(arbiterSoulTplPath, "decision-arbiter SOUL 템플릿");
+  assertRegularSourceFile(globalSkillTplPath, "전역 스킬 템플릿");
+  const arbiterSoulTpl = renderTemplateForHome(readFileSync(arbiterSoulTplPath, "utf8"), homeDir);
+  const renderedGlobalSkill = renderTemplateForHome(readFileSync(globalSkillTplPath, "utf8"), homeDir);
+  const globalSkillPath = path.join(globalSkillDir, "SKILL.md");
+  assertNotSymlinkIfExists(path.join(arbiterOptDir, "SOUL.template.md"), "decision-arbiter SOUL 대상");
+  assertNotSymlinkIfExists(globalSkillPath, "전역 스킬 대상");
+  assertNotSymlinkIfExists(runtimeDir, "런타임 디렉터리");
+  assertNotSymlinkIfExists(path.join(runtimeDir, "profiles"), "런타임 프로파일 디렉터리");
+  assertNotSymlinkIfExists(arbiterOptDir, "decision-arbiter 디렉터리");
+  assertNotSymlinkIfExists(globalSkillDir, "전역 스킬 디렉터리");
+
+  // 1. 사전 검증 전수 통과 후 디렉터리 생성 및 실행 모듈·SSOT 데이터·프로파일 배포
+  mkdirSync(path.join(runtimeDir, "profiles"), { recursive: true });
+  mkdirSync(arbiterOptDir, { recursive: true });
+  mkdirSync(globalSkillDir, { recursive: true });
+
+  for (const file of srcModules) {
+    const dest = path.join(runtimeDir, file);
+    copyFileSync(path.join(srcDir, file), dest);
+    chmodSync(dest, 0o755);
+  }
+
+  const deployedDataFiles = [];
+  for (const { file, buffer } of validatedDataFiles) {
+    const dest = path.join(runtimeDir, file);
+    writeFileSync(dest, buffer);
+    chmodSync(dest, 0o644);
+    deployedDataFiles.push(file);
+  }
+
   for (const file of profileFiles) {
     copyFileSync(path.join(profilesSrcDir, file), path.join(runtimeDir, "profiles", file));
   }
@@ -1055,18 +1110,9 @@ export function installSystem(options = {}) {
     copyFileSync(path.join(srcDir, file), dest);
     chmodSync(dest, 0o755);
   }
-  const arbiterSoulTpl = renderTemplateForHome(
-    readFileSync(path.join(templatesDir, "decision-arbiter.SOUL.md"), "utf8"),
-    homeDir
-  );
   writeFileSync(path.join(arbiterOptDir, "SOUL.template.md"), arbiterSoulTpl, "utf8");
 
   // 3. 전역 스킬 (~/.agents/skills/gon-orca-bots/SKILL.md) 동적 치환 배포
-  const renderedGlobalSkill = renderTemplateForHome(
-    readFileSync(path.join(templatesDir, "gon-orca-bots.SKILL.md"), "utf8"),
-    homeDir
-  );
-  const globalSkillPath = path.join(globalSkillDir, "SKILL.md");
   writeFileSync(globalSkillPath, renderedGlobalSkill, "utf8");
 
   // 3b. Claude Code 전역 스킬 상대 심볼릭 링크 (~/.claude/skills/gon-orca-bots -> ../../.agents/skills/gon-orca-bots)

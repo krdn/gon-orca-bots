@@ -12,12 +12,17 @@ import {
   applyLiveOverlay,
   buildBotSetCliArgs,
   buildCliSyntax,
+  buildCodexPrimaryCandidate,
+  buildGeminiInvertedCandidate,
   buildWorkerCliArgs,
   collectOAuthProfile,
   evaluateAntigravityTier,
   evaluateAvailability,
   evaluateCodexEffortGuard,
   loadModelPolicy,
+  normalizeCodexQuotaWindow,
+  normalizePolicyConfig,
+  parseAgyUsageJson,
   parseOrcaAccountList,
   recommendModels,
 } from "../src/model-advisor.mjs";
@@ -626,5 +631,231 @@ test("p1-7. [1R Major 5·6 회귀] 3P·Codex 두 창 실측 필수·만료 차�
     assert.equal(res.autoInvokeBlocked, true);
     assert.equal(res.quotaInvalid, true);
     assert.equal(res.roleModel, null);
+  }
+});
+
+test("p1-8. [R2 Major 4 회귀] 신규 Codex 관측의 planType이 null이면 과거 Pro(quota/detected/effective/수동) 승계를 차단하고 xhigh·Astra를 거부한다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "p1-r2-major4-"));
+  try {
+    const home = path.join(tmp, "home");
+    mkdirSync(path.join(home, ".codex/sessions/2026/12/26"), { recursive: true });
+    writeFileSync(
+      path.join(home, ".codex/config.toml"),
+      'model = "gpt-6.3-astra"\nmodel_reasoning_effort = "high"\n',
+      "utf8"
+    );
+    const futureReset = Math.floor(Date.parse("2027-01-01T00:00:00Z") / 1000);
+    // 신규 세션 관측: 잔여 0.7(used_percent 30)이나 plan_type이 null
+    writeFileSync(
+      path.join(home, ".codex/sessions/2026/12/26/rollout-null-plan.jsonl"),
+      `${JSON.stringify({
+        timestamp: "2026-12-26T05:50:00Z",
+        type: "event_msg",
+        payload: {
+          type: "token_count",
+          rate_limits: {
+            limit_id: "codex",
+            plan_type: null,
+            primary: { used_percent: 30, window_minutes: 300, resets_at: futureReset },
+            secondary: { used_percent: 30, window_minutes: 10080, resets_at: futureReset },
+          },
+        },
+      })}\n`,
+      "utf8"
+    );
+
+    const staleProProfile = {
+      schema: "model-advisor-profile/1",
+      collectedAt: AS_OF,
+      policies: { antigravity: "enabled", claude: "disabled", codex: "enabled", opencode: "disabled" },
+      manualPlanOverrides: { codex: "pro" },
+      guardrails: structuredClone(DEFAULT_MODEL_POLICY.guardrails),
+      providers: {
+        codex: {
+          oauthEligible: true,
+          detectedPlanTier: "pro",
+          effectivePlanTier: "pro",
+          planTierSource: "live_quota_observed",
+          quota: {
+            planType: "pro",
+            primary: { remainingFraction: 0.7, resetTime: "2027-01-01T00:00:00Z" },
+            secondary: { remainingFraction: 0.7, resetTime: "2027-01-01T00:00:00Z" },
+          },
+        },
+      },
+    };
+
+    const runner = makeRunner();
+    const overlaid = applyLiveOverlay(staleProProfile, { home, asOf: AS_OF, runner });
+    const codexProv = overlaid.profile.providers.codex;
+    assert.notEqual(codexProv.planTierSource, "live_quota_observed");
+    assert.equal(codexProv.quota.planType, null);
+    assert.equal(codexProv.detectedPlanTier, null);
+    assert.equal(codexProv.effectivePlanTier, null);
+
+    const asOfMs = Date.parse(AS_OF);
+    const avail = evaluateAvailability(overlaid.profile, overlaid.activeCooldowns, asOfMs);
+    assert.notEqual(avail.codex.planType, "pro");
+    assert.equal(avail.codex.planType, null);
+    assert.equal(avail.codex.availableNow, false);
+
+    const cand = buildCodexPrimaryCandidate(overlaid.profile, avail, "pr_review", "high", {
+      requestedCodexEffort: "xhigh",
+    });
+    assert.equal(cand.availableNow, false);
+    assert.notEqual(cand.planType, "pro");
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("p1-9. [R2 Major 5·6 회귀] 원시 수집기 범위 검증(무클램프)·반올림 전 판정·프로필 하한 약화 차단 및 Gemini 범위 밖 차단 전수 검증", async () => {
+  const asOfMs = Date.parse("2026-12-26T00:00:00Z");
+
+  // 1) normalizeCodexQuotaWindow: null / -10 / 101 / "" / false -> remainingFraction: null, invalid: true & availableNow: false
+  for (const badUsed of [null, undefined, -10, 101, "", false, Number.NaN]) {
+    const win = normalizeCodexQuotaWindow({ used_percent: badUsed, resets_at: 1798761600, window_minutes: 300 });
+    assert.equal(win.remainingFraction, null, `used_percent=${String(badUsed)}은 null이어야 함`);
+    assert.equal(win.invalid, true, `used_percent=${String(badUsed)}은 invalid=true여야 함`);
+
+    const avail = evaluateAvailability(
+      {
+        policies: { antigravity: "enabled", claude: "disabled", codex: "enabled", opencode: "disabled" },
+        guardrails: DEFAULT_MODEL_POLICY.guardrails,
+        providers: {
+          codex: {
+            oauthEligible: true,
+            quota: {
+              planType: "plus",
+              primary: win,
+              secondary: { remainingFraction: 0.7, resetTime: "2027-01-01T00:00:00Z" },
+            },
+          },
+        },
+      },
+      [],
+      asOfMs
+    );
+    assert.equal(avail.codex.availableNow, false, `used_percent=${String(badUsed)} 결합 시 codex 차단 필수`);
+  }
+
+  // 2) parseAgyUsageJson: 3P 주간 0.24999는 0.25로 반올림하지 않고 정확히 유지해 Opus 차단
+  const agyBorderline = parseAgyUsageJson(
+    JSON.stringify({
+      command: {
+        data: {
+          groups: [
+            {
+              name: "3P",
+              buckets: [
+                { id: "3p-weekly", window: "weekly", remaining_fraction: 0.24999, reset_time: "2027-01-01T00:00:00Z", disabled: false },
+                { id: "3p-5h", window: "5h", remaining_fraction: 0.2, reset_time: "2027-01-01T00:00:00Z", disabled: false },
+              ],
+            },
+          ],
+        },
+      },
+    })
+  );
+  assert.equal(agyBorderline.ok, true);
+  assert.equal(agyBorderline.buckets["3p-weekly"].remainingFraction, 0.24999);
+  const availBorderline = evaluateAvailability(
+    {
+      policies: { antigravity: "enabled", claude: "disabled", codex: "enabled", opencode: "disabled" },
+      guardrails: DEFAULT_MODEL_POLICY.guardrails,
+      providers: { antigravity: { oauthEligible: true, quota: agyBorderline.buckets } },
+    },
+    [],
+    asOfMs
+  );
+  assert.equal(availBorderline.antigravity3p.opusAvailable, false);
+  assert.equal(availBorderline.antigravity3p.availableNow, false);
+
+  // 3) normalizePolicyConfig + evaluateAvailability: 프로필 guardrails로 SSOT 하한 약화(0.1) 시도 차단
+  const weakenedCfg = normalizePolicyConfig({
+    policies: { antigravity: "enabled", claude: "disabled", codex: "enabled", opencode: "disabled" },
+    guardrails: {
+      minCodexWeeklyFraction: 0.1,
+      minCodex5hFraction: 0.05,
+      min3pWeeklyOpusFraction: 0.1,
+      min3p5hFraction: 0.05,
+      min3pWeeklyFraction: 0.01,
+    },
+  });
+  assert.equal(weakenedCfg.guardrails.minCodexWeeklyFraction, 0.2);
+  assert.equal(weakenedCfg.guardrails.minCodex5hFraction, 0.2);
+  assert.equal(weakenedCfg.guardrails.min3pWeeklyOpusFraction, 0.25);
+  assert.equal(weakenedCfg.guardrails.min3p5hFraction, 0.2);
+  assert.equal(weakenedCfg.guardrails.min3pWeeklyFraction, 0.05);
+
+  const availWeakened = evaluateAvailability(
+    {
+      policies: weakenedCfg.policies,
+      guardrails: {
+        // 직접 약화 객체를 넘겨도 evaluateAvailability가 SSOT 하한 미만 완화를 거부해야 함
+        ...DEFAULT_MODEL_POLICY.guardrails,
+        minCodexWeeklyFraction: 0.1,
+        min3pWeeklyOpusFraction: 0.1,
+      },
+      providers: {
+        codex: {
+          oauthEligible: true,
+          quota: {
+            planType: "plus",
+            primary: { remainingFraction: 0.7, resetTime: "2027-01-01T00:00:00Z" },
+            secondary: { remainingFraction: 0.15, resetTime: "2027-01-01T00:00:00Z" },
+          },
+        },
+        antigravity: {
+          oauthEligible: true,
+          quota: {
+            "3p-weekly": { remainingFraction: 0.15, resetTime: "2027-01-01T00:00:00Z", disabled: false },
+            "3p-5h": { remainingFraction: 0.7, resetTime: "2027-01-01T00:00:00Z", disabled: false },
+          },
+        },
+      },
+    },
+    [],
+    asOfMs
+  );
+  assert.equal(availWeakened.codex.availableNow, false);
+  assert.equal(availWeakened.antigravity3p.opusAvailable, false);
+  assert.equal(availWeakened.antigravity3p.availableNow, false);
+
+  // 4) Major 6: parseAgyUsageJson -> applyLiveOverlay -> evaluateAvailability -> buildGeminiInvertedCandidate
+  //    Gemini 범위 밖(2, 5 및 음수 -0.2)을 1/0으로 클램프하지 않고 무효 유지·자동 배정 차단
+  for (const [wVal, hVal] of [
+    [2, 5],
+    [-0.2, 0.8],
+    [0.8, -0.1],
+  ]) {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "p1-r2-major6-"));
+    try {
+      const home = makeHomeWithCodex(tmp, { skipCodexSession: true });
+      const badGemRunner = makeRunner({ gemWeekly: wVal, gem5h: hVal, w3p: 0.0, h3p: 0.0 });
+      const baseProfile = {
+        schema: "model-advisor-profile/1",
+        collectedAt: AS_OF,
+        policies: { antigravity: "enabled", claude: "disabled", codex: "disabled", opencode: "disabled" },
+        guardrails: structuredClone(DEFAULT_MODEL_POLICY.guardrails),
+        providers: {
+          antigravity: { oauthEligible: true, quota: null },
+        },
+      };
+      const overlaid = applyLiveOverlay(baseProfile, { home, asOf: AS_OF, runner: badGemRunner });
+      const avail = evaluateAvailability(overlaid.profile, overlaid.activeCooldowns, Date.parse(AS_OF));
+      assert.equal(avail.antigravityGemini.availableNow, false, `Gemini (${wVal},${hVal}) availableNow=false 필수`);
+      assert.equal(avail.antigravityTier.autoInvokeBlocked, true, `Gemini (${wVal},${hVal}) autoInvokeBlocked=true 필수`);
+      if (wVal < 0 || wVal > 1) {
+        assert.equal(avail.antigravityGemini.weeklyFraction, null);
+      }
+      if (hVal < 0 || hVal > 1) {
+        assert.equal(avail.antigravityGemini.burst5hFraction, null);
+      }
+      const invertedCand = buildGeminiInvertedCandidate("google", "high", avail, true, overlaid.profile, "pr_review");
+      assert.equal(invertedCand.availableNow, false);
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
   }
 });

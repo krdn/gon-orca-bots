@@ -110,8 +110,7 @@ const MAX_CODEX_SESSION_SCAN_FILES = 15;
 const ORCA_USAGE_CODEX_SESSION_KEY = "local|codex|default|session";
 const ORCA_USAGE_CODEX_WEEKLY_KEY = "local|codex|default|weekly";
 
-/** Antigravity 3P Claude 모델 기준선 */
-const DEFAULT_3P_SONNET_MODEL = "claude-sonnet-5-5-high";
+/** Antigravity 3P Claude 모델 기준선 (Claude Sonnet 5.5 영구 퇴출, Opus 단독) */
 const DEFAULT_3P_OPUS_MODEL = "claude-opus-5-5-high";
 
 /** 타임존 오프셋(`Z` 또는 `±HH:MM`) 필수 ISO-8601 검증 정규식 */
@@ -332,15 +331,17 @@ function makeError(code, message) {
 }
 
 /**
- * 숫자 값을 `[0, 1]` 범위의 소수점 4자리로 정규화한다.
+ * 원시 `[0, 1]` 범위 할당량 숫자를 변환·클램프·반올림 없이 엄격 검증한다.
+ * 비숫자(`null`, `undefined`, 문자열, 불리언, `NaN`, `Infinity`) 및 `[0, 1]` 범위 밖 값은
+ * 절대 `0`/`1`로 클램프하지 않고 무효(`{ ok: false, value: null }`)로 반환한다(Fail-Closed).
  * @param {unknown} raw
- * @returns {number | null}
+ * @returns {{ ok: boolean, value: number | null }}
  */
-function clampFraction(raw) {
-  const num = Number(raw);
-  if (!Number.isFinite(num)) return null;
-  const clamped = Math.max(0, Math.min(1, num));
-  return Math.round(clamped * 10000) / 10000;
+function parseStrictQuotaFraction(raw) {
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0 || raw > 1) {
+    return { ok: false, value: null };
+  }
+  return { ok: true, value: raw };
 }
 
 /** ANSI 터미널 제어/색상 이스케이프 시퀀스 제거용 정규식 */
@@ -839,24 +840,34 @@ function runWhitelistedProbe(probeKey, customRunner) {
 
 /**
  * 0..1 범위의 가드레일 비율 값을 안전하게 정규화한다(누락·null·빈 문자열·불리언·범위 이탈 시 기본값 반환).
+ * `minFloor`가 지정되면 SSOT 정책 하한보다 약한(작은) 값은 허용하지 않고 `Math.max(minFloor, value)`로 강제 고정한다.
  * @param {unknown} raw
  * @param {number} fallback
+ * @param {number | null} [minFloor]
  * @returns {number}
  */
-function normalizeFractionGuardrail(raw, fallback) {
+function normalizeFractionGuardrail(raw, fallback, minFloor = null) {
+  const floor =
+    typeof minFloor === "number" && Number.isFinite(minFloor) && minFloor >= 0 && minFloor <= 1
+      ? minFloor
+      : null;
+  const safeFallback = floor !== null ? Math.max(floor, fallback) : fallback;
   if (raw === undefined || raw === null || raw === "" || typeof raw === "boolean") {
-    return fallback;
+    return safeFallback;
   }
   const num = Number(raw);
-  return Number.isFinite(num) && num >= 0 && num <= 1 ? num : fallback;
+  if (!Number.isFinite(num) || num < 0 || num > 1) {
+    return safeFallback;
+  }
+  return floor !== null ? Math.max(floor, num) : num;
 }
 
 /**
  * 기본 정책과 가드레일 객체를 안전하게 정규화·병합한다.
  * @param {any} existingProfile
- * @returns {{ policies: Record<string, string>, manualPlanOverrides: Record<string, string>, guardrails: { allow3pOpus: boolean, max3pModel: string, min3pWeeklyFraction: number, min3pWeeklyOpusFraction: number, blockOnSubscriptionError: boolean, allowCodexAstra: boolean, maxCodexModel: string, minCodex5hFraction: number } }}
+ * @returns {{ policies: Record<string, string>, manualPlanOverrides: Record<string, string>, guardrails: Record<string, any> }}
  */
-function normalizePolicyConfig(existingProfile) {
+export function normalizePolicyConfig(existingProfile) {
   const policies = { ...DEFAULT_ADVISOR_POLICY.providers };
   const rawPolicies = existingProfile?.policies;
   if (rawPolicies && typeof rawPolicies === "object" && !Array.isArray(rawPolicies)) {
@@ -889,10 +900,12 @@ function normalizePolicyConfig(existingProfile) {
     typeof rawGuardrails?.allowCodexAstra === "boolean"
       ? rawGuardrails.allowCodexAstra
       : DEFAULT_ADVISOR_POLICY.guardrails.allowCodexAstra;
+  const ssotAllowedPlanSet = new Set(DEFAULT_ADVISOR_POLICY.guardrails.codexAllowedPlanTypes);
   const rawAllowedPlans = Array.isArray(rawGuardrails?.codexAllowedPlanTypes)
     ? rawGuardrails.codexAllowedPlanTypes
         .filter((x) => typeof x === "string" && x.trim())
         .map((x) => x.trim().toLowerCase())
+        .filter((x) => ssotAllowedPlanSet.has(x))
     : null;
   const codexAllowedPlanTypes =
     rawAllowedPlans && rawAllowedPlans.length > 0
@@ -910,14 +923,17 @@ function normalizePolicyConfig(existingProfile) {
     max3pModel: allow3pOpus ? sanitizedMax3p || DEFAULT_3P_OPUS_MODEL : null,
     min3pWeeklyFraction: normalizeFractionGuardrail(
       rawGuardrails?.min3pWeeklyFraction,
+      DEFAULT_ADVISOR_POLICY.guardrails.min3pWeeklyFraction,
       DEFAULT_ADVISOR_POLICY.guardrails.min3pWeeklyFraction
     ),
     min3pWeeklyOpusFraction: normalizeFractionGuardrail(
       rawGuardrails?.min3pWeeklyOpusFraction,
+      DEFAULT_ADVISOR_POLICY.guardrails.min3pWeeklyOpusFraction,
       DEFAULT_ADVISOR_POLICY.guardrails.min3pWeeklyOpusFraction
     ),
     min3p5hFraction: normalizeFractionGuardrail(
       rawGuardrails?.min3p5hFraction,
+      DEFAULT_ADVISOR_POLICY.guardrails.min3p5hFraction,
       DEFAULT_ADVISOR_POLICY.guardrails.min3p5hFraction
     ),
     useG1Credits: false,
@@ -935,18 +951,22 @@ function normalizePolicyConfig(existingProfile) {
     codexAllowedPlanTypes,
     minCodexWeeklyFraction: normalizeFractionGuardrail(
       rawGuardrails?.minCodexWeeklyFraction,
+      DEFAULT_ADVISOR_POLICY.guardrails.minCodexWeeklyFraction,
       DEFAULT_ADVISOR_POLICY.guardrails.minCodexWeeklyFraction
     ),
     minCodex5hFraction: normalizeFractionGuardrail(
       rawGuardrails?.minCodex5hFraction,
+      DEFAULT_ADVISOR_POLICY.guardrails.minCodex5hFraction,
       DEFAULT_ADVISOR_POLICY.guardrails.minCodex5hFraction
     ),
     burst5hBrakeThreshold: normalizeFractionGuardrail(
       rawGuardrails?.burst5hBrakeThreshold,
+      DEFAULT_ADVISOR_POLICY.guardrails.burst5hBrakeThreshold,
       DEFAULT_ADVISOR_POLICY.guardrails.burst5hBrakeThreshold
     ),
     hysteresisPoints: normalizeFractionGuardrail(
       rawGuardrails?.hysteresisPoints,
+      DEFAULT_ADVISOR_POLICY.guardrails.hysteresisPoints,
       DEFAULT_ADVISOR_POLICY.guardrails.hysteresisPoints
     ),
     codexNonProMaxEffort: DEFAULT_ADVISOR_POLICY.guardrails.codexNonProMaxEffort,
@@ -954,7 +974,7 @@ function normalizePolicyConfig(existingProfile) {
     codexBlockedEfforts: [...DEFAULT_ADVISOR_POLICY.guardrails.codexBlockedEfforts],
   };
   if (!guardrails.allow3pOpus) {
-    guardrails.max3pModel = DEFAULT_3P_SONNET_MODEL;
+    guardrails.max3pModel = null;
   }
   if (!guardrails.allowCodexAstra) {
     guardrails.maxCodexModel = "gpt-6.2-sol";
@@ -1108,7 +1128,7 @@ function parseAgyModels(stdout) {
  * `agy usage --json` 출력에서 4대 버킷(`gemini-weekly`, `gemini-5h`, `3p-weekly`, `3p-5h`)을 파싱한다.
  * @param {string} stdout
  */
-function parseAgyUsageJson(stdout) {
+export function parseAgyUsageJson(stdout) {
   let parsed;
   try {
     parsed = JSON.parse(String(stdout ?? ""));
@@ -1123,17 +1143,20 @@ function parseAgyUsageJson(stdout) {
   if (!Array.isArray(groups)) {
     return { ok: false, buckets: null, warning: "agy usage --json 응답에 groups 배열이 없습니다." };
   }
-  /** @type {Record<string, { id: string, window: string | null, remainingFraction: number | null, resetTime: string | null, disabled: boolean }>} */
+  /** @type {Record<string, { id: string, window: string | null, remainingFraction: number | null, invalid?: boolean, resetTime: string | null, disabled: boolean }>} */
   const buckets = {};
   for (const grp of groups) {
     if (!grp || !Array.isArray(grp.buckets)) continue;
     for (const b of grp.buckets) {
       if (!b || typeof b.id !== "string") continue;
       const id = b.id.trim();
+      const rawFrac = b.remaining_fraction !== undefined ? b.remaining_fraction : b.remainingFraction;
+      const parsedFrac = parseStrictQuotaFraction(rawFrac);
       buckets[id] = {
         id,
         window: typeof b.window === "string" ? b.window : null,
-        remainingFraction: clampFraction(b.remaining_fraction ?? b.remainingFraction),
+        remainingFraction: parsedFrac.value,
+        ...(parsedFrac.ok ? {} : { invalid: true }),
         resetTime: sanitizeIsoOrNull(b.reset_time ?? b.resetTime),
         disabled: Boolean(b.disabled),
       };
@@ -1330,23 +1353,36 @@ function parseCodexConfigTomlSafe(tomlText) {
 
 /**
  * Codex `rate_limits` 한 개 윈도우를 정규화한다.
+ * `used_percent`는 변환 전 `typeof === "number" && Number.isFinite && [0, 100]`를 엄격 검증하며,
+ * `null`·비숫자·범위 밖 값은 절대 `0`/`1`로 클램프하지 않고 `remainingFraction: null, invalid: true`로 차단한다.
  * @param {any} win
  */
-function normalizeCodexQuotaWindow(win) {
+export function normalizeCodexQuotaWindow(win) {
   if (!win || typeof win !== "object") return null;
-  const usedPercent = Number(win.used_percent);
-  const remainingFraction = Number.isFinite(usedPercent)
-    ? clampFraction((100 - usedPercent) / 100)
+  const rawUsed = win.used_percent;
+  const validUsed =
+    typeof rawUsed === "number" &&
+    Number.isFinite(rawUsed) &&
+    rawUsed >= 0 &&
+    rawUsed <= 100;
+  const usedPercent = validUsed ? rawUsed : null;
+  const remainingFraction = validUsed ? (100 - rawUsed) / 100 : null;
+  const rawReset = win.resets_at;
+  const validReset =
+    typeof rawReset === "number" && Number.isFinite(rawReset) && rawReset > 0;
+  const resetTime = validReset
+    ? new Date(rawReset < 1e12 ? rawReset * 1000 : rawReset).toISOString()
     : null;
-  const resetNum = Number(win.resets_at);
-  const resetTime =
-    Number.isFinite(resetNum) && resetNum > 0
-      ? new Date(resetNum < 1e12 ? resetNum * 1000 : resetNum).toISOString()
+  const rawWinMin = win.window_minutes;
+  const windowMinutes =
+    typeof rawWinMin === "number" && Number.isFinite(rawWinMin) && rawWinMin > 0
+      ? rawWinMin
       : null;
   return {
-    usedPercent: Number.isFinite(usedPercent) ? usedPercent : null,
+    usedPercent,
     remainingFraction,
-    windowMinutes: Number.isFinite(Number(win.window_minutes)) ? Number(win.window_minutes) : null,
+    ...(validUsed ? {} : { invalid: true }),
+    windowMinutes,
     resetTime,
   };
 }
@@ -1503,12 +1539,10 @@ function extractLatestOrcaSeriesPoint(seriesObj, key, defaultWindowMinutes) {
     if (!Array.isArray(pt) || pt.length < 2) continue;
     const tsRaw = pt[0];
     const usedRaw = pt[1];
-    if (tsRaw === null || tsRaw === "" || typeof tsRaw === "boolean") continue;
-    if (usedRaw === null || usedRaw === "" || typeof usedRaw === "boolean") continue;
-    const tsNum = Number(tsRaw);
-    const usedNum = Number(usedRaw);
-    if (!Number.isFinite(tsNum) || tsNum <= 0) continue;
-    if (!Number.isFinite(usedNum) || usedNum < 0) continue;
+    if (typeof tsRaw !== "number" || !Number.isFinite(tsRaw) || tsRaw <= 0) continue;
+    if (typeof usedRaw !== "number" || !Number.isFinite(usedRaw) || usedRaw < 0 || usedRaw > 100) continue;
+    const tsNum = tsRaw;
+    const usedNum = usedRaw;
     const observedAtMs = tsNum < 1e12 ? Math.round(tsNum * 1000) : Math.round(tsNum);
     const obsDate = new Date(observedAtMs);
     if (!Number.isFinite(obsDate.getTime())) continue;
@@ -1526,7 +1560,7 @@ function extractLatestOrcaSeriesPoint(seriesObj, key, defaultWindowMinutes) {
     }
 
     if (!best || observedAtMs >= best.observedAtMs) {
-      best = { observedAtMs, usedPercent: Math.min(100, usedNum), resetTime };
+      best = { observedAtMs, usedPercent: usedNum, resetTime };
     }
   }
 
@@ -1535,7 +1569,7 @@ function extractLatestOrcaSeriesPoint(seriesObj, key, defaultWindowMinutes) {
     observedAtMs: best.observedAtMs,
     window: {
       usedPercent: best.usedPercent,
-      remainingFraction: clampFraction((100 - best.usedPercent) / 100),
+      remainingFraction: (100 - best.usedPercent) / 100,
       windowMinutes,
       resetTime: best.resetTime,
       observedAt: new Date(best.observedAtMs).toISOString(),
@@ -2122,6 +2156,10 @@ function computeEffectivePlansAndMissing(providers, manualPlanOverrides) {
       // Codex는 실시간 관측된 quota.planType이 수동 설정·구 캐시보다 항상 최우선이다(권한 상향 차단).
       effective = liveQuotaPlan;
       planTierSource = "live_quota_observed";
+    } else if (name === "codex" && p.livePlanObservedMissing === true) {
+      // 신규 관측에 plan_type이 null/미확인인 경우 과거 detectedPlanTier·수동 오버라이드 승계를 금지한다(Fail-Closed).
+      effective = null;
+      planTierSource = "live_quota_plan_unknown";
     } else if (name === "codex" && detected) {
       effective = detected.toLowerCase();
       planTierSource = "cli_detected";
@@ -3821,14 +3859,24 @@ export function applyLiveOverlay(profile, options = {}) {
         (typeof codexLive.quota.planType === "string" && codexLive.quota.planType.trim()
           ? codexLive.quota.planType.trim().toLowerCase()
           : null);
+      // 신규 관측에서 planType이 미확인(null)일 때 과거 prevQuota.planType(구 Pro 등)을 절대 승계하지 않는다.
       cloned.providers.codex.quota = {
         ...codexLive.quota,
-        planType: livePlanType ?? prevQuota.planType ?? null,
+        planType: livePlanType ?? null,
         limitId: codexLive.quota.limitId ?? prevQuota.limitId ?? null,
       };
       if (livePlanType) {
         // 최신 실측 plan_type으로 기존 detectedPlanTier를 덮어써 과거 Pro 잔존 오염을 차단한다.
         cloned.providers.codex.detectedPlanTier = livePlanType;
+        cloned.providers.codex.livePlanObservedMissing = false;
+      } else {
+        // 신규 관측에 등급이 없으면 과거 detectedPlanTier·effectivePlanTier 승계를 차단(Fail-Closed)한다.
+        cloned.providers.codex.detectedPlanTier = null;
+        cloned.providers.codex.effectivePlanTier = null;
+        cloned.providers.codex.livePlanObservedMissing = true;
+        liveOverlayWarnings.push(
+          "실시간 codex 할당량 관측에 plan_type이 없어 과거 저장 요금제(quota/detected/effective) 승계를 차단했습니다(Fail-Closed)."
+        );
       }
       liveOverlayApplied = true;
     }
@@ -4637,14 +4685,17 @@ export function evaluateAvailability(profile, activeCooldowns, asOfMs = Date.now
   const allow3pSonnet = false;
   const min3pWeeklyHard = normalizeFractionGuardrail(
     guardrails.min3pWeeklyFraction,
+    DEFAULT_ADVISOR_POLICY.guardrails.min3pWeeklyFraction,
     DEFAULT_ADVISOR_POLICY.guardrails.min3pWeeklyFraction
   );
   const min3pWeeklyOpus = normalizeFractionGuardrail(
     guardrails.min3pWeeklyOpusFraction,
+    DEFAULT_ADVISOR_POLICY.guardrails.min3pWeeklyOpusFraction,
     DEFAULT_ADVISOR_POLICY.guardrails.min3pWeeklyOpusFraction
   );
   const min3p5h = normalizeFractionGuardrail(
     guardrails.min3p5hFraction,
+    DEFAULT_ADVISOR_POLICY.guardrails.min3p5hFraction,
     DEFAULT_ADVISOR_POLICY.guardrails.min3p5hFraction
   );
   let threePAvailable = true;
@@ -4834,6 +4885,16 @@ export function evaluateAvailability(profile, activeCooldowns, asOfMs = Date.now
         `Codex 저장 effectivePlanTier(${storedEffectivePlan})보다 최신 실측 quota.planType(${liveQuotaPlan})을 최우선 적용했습니다.`
       );
     }
+  } else if (
+    codexP.livePlanObservedMissing === true ||
+    codexP.planTierSource === "live_quota_plan_unknown" ||
+    (codexP.planTierSource === "live_quota_observed" && !liveQuotaPlan)
+  ) {
+    // 최신 실시간 관측에 plan_type이 누락된 경우 이전 detected/effective/수동 설정으로 승계하지 않는다(Fail-Closed).
+    codexPlanType = null;
+    warnings.push(
+      "Codex 최신 할당량 관측에 plan_type이 누락되어 이전 요금제 승계를 차단했습니다(Fail-Closed)."
+    );
   } else if (detectedCodexPlan) {
     codexPlanType = detectedCodexPlan;
     if (storedEffectivePlan && storedEffectivePlan !== detectedCodexPlan) {
@@ -4854,17 +4915,27 @@ export function evaluateAvailability(profile, activeCooldowns, asOfMs = Date.now
     }
   }
 
+  const ssotAllowedPlanSet = new Set(DEFAULT_ADVISOR_POLICY.guardrails.codexAllowedPlanTypes);
   const allowedCodexPlans = new Set(
     Array.isArray(guardrails.codexAllowedPlanTypes) && guardrails.codexAllowedPlanTypes.length > 0
-      ? guardrails.codexAllowedPlanTypes.map((p) => String(p).trim().toLowerCase())
+      ? guardrails.codexAllowedPlanTypes
+          .map((p) => String(p).trim().toLowerCase())
+          .filter((p) => ssotAllowedPlanSet.has(p))
       : DEFAULT_ADVISOR_POLICY.guardrails.codexAllowedPlanTypes
   );
+  if (allowedCodexPlans.size === 0) {
+    for (const p of DEFAULT_ADVISOR_POLICY.guardrails.codexAllowedPlanTypes) {
+      allowedCodexPlans.add(p);
+    }
+  }
   const minCodexWeekly = normalizeFractionGuardrail(
     guardrails.minCodexWeeklyFraction,
+    DEFAULT_ADVISOR_POLICY.guardrails.minCodexWeeklyFraction,
     DEFAULT_ADVISOR_POLICY.guardrails.minCodexWeeklyFraction
   );
   const minCodex5h = normalizeFractionGuardrail(
     guardrails.minCodex5hFraction,
+    DEFAULT_ADVISOR_POLICY.guardrails.minCodex5hFraction,
     DEFAULT_ADVISOR_POLICY.guardrails.minCodex5hFraction
   );
   const strictCodexGate = policies.codex === "enabled" && guardrails.allowCodexAstra !== false;
@@ -4909,7 +4980,7 @@ export function evaluateAvailability(profile, activeCooldowns, asOfMs = Date.now
         weekly: cs,
         fiveHour: cp,
         asOfMs,
-        minWeekly: strictCodexGate ? minCodexWeekly : 0,
+        minWeekly: minCodexWeekly,
         min5h: minCodex5h,
         inclusive: false,
         prefix: "codex",
@@ -5591,6 +5662,7 @@ function evaluateCodexEmergencyBoundary(params) {
   const thresholdPct = Math.round(
     normalizeFractionGuardrail(
       guardrails?.min3pWeeklyFraction,
+      DEFAULT_ADVISOR_POLICY.guardrails.min3pWeeklyFraction,
       DEFAULT_ADVISOR_POLICY.guardrails.min3pWeeklyFraction
     ) * 100
   );
@@ -5813,7 +5885,7 @@ function pickAllowedCrossFamilyExtra(
  * @param {"standard" | "high"} effectiveRisk
  * @param {{ requestedCodexEffort?: string | null }} [opts]
  */
-function buildCodexPrimaryCandidate(profile, avail, task, effectiveRisk, opts = {}) {
+export function buildCodexPrimaryCandidate(profile, avail, task, effectiveRisk, opts = {}) {
   const guardrails = profile?.guardrails || DEFAULT_ADVISOR_POLICY.guardrails;
   const effortGuard = evaluateCodexEffortGuard({
     planType: avail.codex?.planType,
@@ -5868,7 +5940,7 @@ function buildCodexPrimaryCandidate(profile, avail, task, effectiveRisk, opts = 
  * @param {any} [profile]
  * @param {"pr_review" | "decision_panel" | "design_consult"} [task]
  */
-function buildGeminiInvertedCandidate(
+export function buildGeminiInvertedCandidate(
   authorAgentRaw,
   effectiveRisk,
   avail,
@@ -6908,13 +6980,28 @@ export function updateProviderPolicy(options = {}) {
     );
   }
   if (hasMinWeekly) {
-    normalized.guardrails.min3pWeeklyFraction = Number(options.min3pWeekly);
+    const reqVal = Number(options.min3pWeekly);
+    const floor = DEFAULT_ADVISOR_POLICY.guardrails.min3pWeeklyFraction;
+    normalized.guardrails.min3pWeeklyFraction = Math.max(floor, reqVal);
+    if (reqVal < floor) {
+      policyWarnings.push(`SSOT 하한 보호: min3pWeeklyFraction(${reqVal})을 하한(${floor})으로 강제 고정했습니다.`);
+    }
   }
   if (hasMinWeeklyOpus) {
-    normalized.guardrails.min3pWeeklyOpusFraction = Number(options.min3pWeeklyOpus);
+    const reqVal = Number(options.min3pWeeklyOpus);
+    const floor = DEFAULT_ADVISOR_POLICY.guardrails.min3pWeeklyOpusFraction;
+    normalized.guardrails.min3pWeeklyOpusFraction = Math.max(floor, reqVal);
+    if (reqVal < floor) {
+      policyWarnings.push(`SSOT 하한 보호: min3pWeeklyOpusFraction(${reqVal})을 하한(${floor})으로 강제 고정했습니다.`);
+    }
   }
   if (hasMin3p5h) {
-    normalized.guardrails.min3p5hFraction = Number(options.min3p5h);
+    const reqVal = Number(options.min3p5h);
+    const floor = DEFAULT_ADVISOR_POLICY.guardrails.min3p5hFraction;
+    normalized.guardrails.min3p5hFraction = Math.max(floor, reqVal);
+    if (reqVal < floor) {
+      policyWarnings.push(`SSOT 하한 보호: min3p5hFraction(${reqVal})을 하한(${floor})으로 강제 고정했습니다.`);
+    }
   }
   if (hasCodexAstra) {
     normalized.guardrails.allowCodexAstra = options.allowCodexAstra;
@@ -6923,10 +7010,20 @@ export function updateProviderPolicy(options = {}) {
       : "gpt-6.2-sol";
   }
   if (hasMinCodexWeekly) {
-    normalized.guardrails.minCodexWeeklyFraction = Number(options.minCodexWeekly);
+    const reqVal = Number(options.minCodexWeekly);
+    const floor = DEFAULT_ADVISOR_POLICY.guardrails.minCodexWeeklyFraction;
+    normalized.guardrails.minCodexWeeklyFraction = Math.max(floor, reqVal);
+    if (reqVal < floor) {
+      policyWarnings.push(`SSOT 하한 보호: minCodexWeeklyFraction(${reqVal})을 하한(${floor})으로 강제 고정했습니다.`);
+    }
   }
   if (hasMinCodex5h) {
-    normalized.guardrails.minCodex5hFraction = Number(options.minCodex5h);
+    const reqVal = Number(options.minCodex5h);
+    const floor = DEFAULT_ADVISOR_POLICY.guardrails.minCodex5hFraction;
+    normalized.guardrails.minCodex5hFraction = Math.max(floor, reqVal);
+    if (reqVal < floor) {
+      policyWarnings.push(`SSOT 하한 보호: minCodex5hFraction(${reqVal})을 하한(${floor})으로 강제 고정했습니다.`);
+    }
   }
 
   profile.schema = PROFILE_SCHEMA;

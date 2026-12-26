@@ -24,6 +24,7 @@ import {
   loadProfileSafe,
   main,
   matchArtificialAnalysisModel,
+  normalizePolicyConfig,
   parseArtificialAnalysisLeaderboardHtml,
   recommendModels,
   redactDeep,
@@ -4006,4 +4007,17 @@ test("ma-32. [표준 패널·설계 협의 Neon 하한 회귀] $6 vs $3 AA 효�
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }
+});
+
+test("ma-31. [R2 Major 7 회귀] normalizePolicyConfig에서 Opus 비활성·구 Sonnet 활성 구형 설정 정규화 시 max3pModel=null 및 allow3pSonnet=false 유지", () => {
+  const normalized = normalizePolicyConfig({
+    guardrails: {
+      allow3pOpus: false,
+      allow3pSonnet: true,
+      max3pModel: "claude-sonnet-5-5-high",
+    },
+  });
+  assert.equal(normalized.guardrails.allow3pOpus, false);
+  assert.equal(normalized.guardrails.allow3pSonnet, false);
+  assert.equal(normalized.guardrails.max3pModel, null);
 });

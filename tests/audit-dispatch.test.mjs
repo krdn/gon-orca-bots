@@ -547,3 +547,41 @@ test("ad-6. [1R Major 2·3·5·6 & Minor 9 회귀] 손상 findings/무효 SHA·�
   assert.equal(previewJudge.mode, "preview");
   assert.equal(previewJudge.executable, false);
 });
+
+test("ad-7. [R2 Major 2 회귀] verifyAuditFindings는 누락·비문자열·빈 문자열·오타 severity를 Nit/PASS로 통과시키지 않고 INVALID_INPUT으로 차단한다", () => {
+  const VALID_OID = "89a4510d9ff346580a9e677d9a685fe602772c34";
+  const malformedCases = [
+    { label: "오타 MAJRO", findings: [{ severity: "MAJRO", title: "bad" }] },
+    { label: "빈 객체 {}", findings: [{}] },
+    { label: "숫자 42", findings: [{ severity: 42, title: "num" }] },
+    { label: "빈 문자열", findings: [{ severity: "", title: "empty" }] },
+    { label: "공백 문자열", findings: [{ severity: "   ", title: "spaces" }] },
+    { label: "null severity", findings: [{ severity: null, title: "null" }] },
+    { label: "미허용 라벨 CRITICAL", findings: [{ severity: "CRITICAL", title: "unknown" }] },
+  ];
+
+  for (const tc of malformedCases) {
+    const res = verifyAuditFindings({
+      reviewerModel: "gpt-6.3-astra",
+      expectedHeadRefOid: VALID_OID,
+      findings: tc.findings,
+    });
+    assert.equal(res.ok, false, `${tc.label}: ok=false 필수`);
+    assert.equal(res.verdict, "INVALID_INPUT", `${tc.label}: verdict=INVALID_INPUT 필수`);
+    assert.equal(res.citationVerified, false, `${tc.label}: citationVerified=false 필수`);
+    assert.equal(res.errorCode, "INVALID_FINDING_SEVERITY", `${tc.label}: errorCode=INVALID_FINDING_SEVERITY 필수`);
+  }
+
+  // 정상 허용 등급(Minor/Nit)은 유효 expectedHeadRefOid와 함께 정상 PASS 유지
+  const validNonBlocking = verifyAuditFindings({
+    reviewerModel: "gpt-6.3-astra",
+    expectedHeadRefOid: VALID_OID,
+    findings: [
+      { severity: "Minor", title: "minor note" },
+      { severity: "Nit", title: "nit note" },
+    ],
+  });
+  assert.equal(validNonBlocking.ok, true);
+  assert.equal(validNonBlocking.verdict, "PASS");
+  assert.equal(validNonBlocking.citationVerified, true);
+});

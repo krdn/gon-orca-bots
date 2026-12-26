@@ -7238,7 +7238,7 @@ export function detectModelPolicyDriftUnit(unitText, modelPolicy = DEFAULT_MODEL
     for (const { key, field } of thresholdChecks) {
       const expected = g[key];
       if (typeof expected !== "number" || !Number.isFinite(expected)) continue;
-      const thresholdRe = new RegExp(`\\b${key}\\s*[:=]\\s*(0?\\.\\d+|1(?:\\.0+)?)\\b`, "gi");
+      const thresholdRe = new RegExp(`\\b${key}["'\`]?\\s*[:=]\\s*(0(?:\\.\\d+)?|\\.\\d+|1(?:\\.0+)?)\\b`, "gi");
       while ((m = thresholdRe.exec(cl)) !== null) {
         const val = Number(m[1]);
         if (
@@ -7281,104 +7281,9 @@ export function detectModelPolicyDriftUnit(unitText, modelPolicy = DEFAULT_MODEL
   }
 
   // 5) 3P 호출 useG1Credits:false 누락 또는 useG1Credits:true 위반
-  //    (문서 전역 면제 금지 — 각 개별 3P 호출 명령절/멀티라인 연속 명령의 --settings JSON만 직접 파싱·검증)
+  //    (문서 전역 면제 금지 — 원문 명령 경계(\n, &&, ||, ;, |)를 보존해 각 개별 명령의
+  //     --agent/--model/--settings 플래그를 따옴표·`=`·순서와 무관하게 직접 판독)
   if (g.useG1Credits === false) {
-    /**
-     * 주어진 명령 문자열 내부의 `--settings <JSON>` 인자를 직접 파싱해 `useG1Credits === false` 여부를 검증한다.
-     * @param {string} commandSpan
-     * @returns {boolean}
-     */
-    const commandHasUseG1CreditsFalseJson = (commandSpan) => {
-      const settingsFlagRe = /--settings(?:=|\s+)/gi;
-      let sm;
-      while ((sm = settingsFlagRe.exec(commandSpan)) !== null) {
-        const after = commandSpan.slice(sm.index + sm[0].length).trimStart();
-        if (!after) continue;
-        let jsonCandidate = null;
-        if (after[0] === "'") {
-          const endIdx = after.indexOf("'", 1);
-          if (endIdx > 1) jsonCandidate = after.slice(1, endIdx);
-        } else if (after[0] === '"') {
-          let rawInner = "";
-          let closed = false;
-          for (let i = 1; i < after.length; i += 1) {
-            const ch = after[i];
-            if (ch === "\\" && i + 1 < after.length) {
-              rawInner += after[i + 1];
-              i += 1;
-            } else if (ch === '"') {
-              closed = true;
-              break;
-            } else {
-              rawInner += ch;
-            }
-          }
-          if (closed) jsonCandidate = rawInner;
-        } else if (after[0] === "{") {
-          let depth = 0;
-          let inStr = false;
-          let esc = false;
-          for (let i = 0; i < after.length; i += 1) {
-            const ch = after[i];
-            if (inStr) {
-              if (esc) esc = false;
-              else if (ch === "\\") esc = true;
-              else if (ch === '"') inStr = false;
-            } else {
-              if (ch === '"') inStr = true;
-              else if (ch === "{") depth += 1;
-              else if (ch === "}") {
-                depth -= 1;
-                if (depth === 0) {
-                  jsonCandidate = after.slice(0, i + 1);
-                  break;
-                }
-              }
-            }
-          }
-        }
-        if (!jsonCandidate) continue;
-        try {
-          const parsed = JSON.parse(jsonCandidate);
-          if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && parsed.useG1Credits === false) {
-            return true;
-          }
-        } catch {
-          // 무효 JSON은 통과시키지 않음
-        }
-      }
-      return false;
-    };
-
-    /**
-     * 매치 위치가 속한 단일 3P 명령절만 격리 추출한다(다른 명령·설명문 혼입 차단).
-     * @param {string} text
-     * @param {number} matchStart
-     * @param {number} matchEnd
-     * @returns {string}
-     */
-    const extractCommandSpan = (text, matchStart, matchEnd) => {
-      // 1) 인라인 백틱(`...`) 내부이면 해당 단일 코드 스팬만 격리
-      let prevTick = text.lastIndexOf("`", matchStart - 1);
-      let nextTick = text.indexOf("`", matchEnd);
-      if (prevTick >= 0 && nextTick > matchEnd) {
-        const beforeTicks = (text.slice(0, prevTick + 1).match(/`/g) || []).length;
-        const inner = text.slice(prevTick + 1, nextTick);
-        if (beforeTicks % 2 === 1 && !inner.includes("\n")) {
-          return inner.replace(/\\\s+/g, " ");
-        }
-      }
-      // 2) 일반 텍스트 / 펜스 코드 줄: 세미콜론·논리연산자·줄바꿈·인접 --agent 경계까지 격리
-      const leftRaw = text.slice(0, matchStart);
-      const rightRaw = text.slice(matchEnd);
-      const leftCutMatch = /(?:[\n;`]|&&|\|\|)(?!.*(?:[\n;`]|&&|\|\|))/.exec(leftRaw);
-      const leftStart = leftCutMatch ? leftCutMatch.index + leftCutMatch[0].length : 0;
-      const rightCutMatch = /(?:[\n;`]|&&|\|\||--agent\s+)/i.exec(rightRaw);
-      const rightEnd = rightCutMatch ? matchEnd + rightCutMatch.index : text.length;
-      return text.slice(leftStart, rightEnd).replace(/\\\s+/g, " ");
-    };
-
-    const joinedNorm = norm.replace(/\\\s+/g, " ");
     for (const clObj of clauses) {
       const cl = clObj.text;
       let m;
@@ -7390,14 +7295,348 @@ export function detectModelPolicyDriftUnit(unitText, modelPolicy = DEFAULT_MODEL
         }
       }
     }
-    const threePInvokeRe = /--agent\s+antigravity\b[^`\n;]{0,120}?--model\s+claude-(?:opus|sonnet)-5-5(?:-high)?/gi;
-    let tm;
-    while ((tm = threePInvokeRe.exec(joinedNorm)) !== null) {
-      if (isLocalProhibited(joinedNorm, tm.index, tm.index + tm[0].length)) continue;
-      const cmdSpan = extractCommandSpan(joinedNorm, tm.index, tm.index + tm[0].length);
-      if (!commandHasUseG1CreditsFalseJson(cmdSpan)) {
-        pushHit("POLICY_DRIFT_MISSING_USE_G1_CREDITS_FALSE", "guardrails.useG1Credits");
-        break;
+
+    /**
+     * 셸 따옴표(`'...'`, `"..."`) 내부를 보존하면서 `\n`, `&&`, `||`, `;`, `|` 경계로 명령열을 분할한다.
+     * @param {string} line
+     * @returns {string[]}
+     */
+    const splitShellOperators = (line) => {
+      /** @type {string[]} */
+      const out = [];
+      let cur = "";
+      let inSingle = false;
+      let inDouble = false;
+      for (let i = 0; i < line.length; i += 1) {
+        const ch = line[i];
+        const next = i + 1 < line.length ? line[i + 1] : "";
+        if (inSingle) {
+          cur += ch;
+          if (ch === "'") inSingle = false;
+          continue;
+        }
+        if (inDouble) {
+          cur += ch;
+          if (ch === "\\" && i + 1 < line.length) {
+            cur += next;
+            i += 1;
+          } else if (ch === '"') {
+            inDouble = false;
+          }
+          continue;
+        }
+        if (ch === "'") {
+          inSingle = true;
+          cur += ch;
+          continue;
+        }
+        if (ch === '"') {
+          inDouble = true;
+          cur += ch;
+          continue;
+        }
+        if ((ch === "&" && next === "&") || (ch === "|" && next === "|")) {
+          if (cur.trim()) out.push(cur.trim());
+          cur = "";
+          i += 1;
+          continue;
+        }
+        if (ch === ";" || ch === "|") {
+          if (cur.trim()) out.push(cur.trim());
+          cur = "";
+          continue;
+        }
+        cur += ch;
+      }
+      if (cur.trim()) out.push(cur.trim());
+      return out;
+    };
+
+    /**
+     * 한 줄에서 인라인 백틱 코드 스팬(공백 또는 `--` 플래그가 포함된 명령 스팬)을 독립 세그먼트로 분리한다.
+     * 단일 토큰 값 백틱(예: `--agent \`antigravity\``)은 분할하지 않고 보존한다.
+     * @param {string} rawLine
+     * @returns {Array<{ text: string, contextText: string, start: number, end: number }>}
+     */
+    const extractInlineCommandChunks = (rawLine) => {
+      /** @type {Array<{ start: number, end: number, inner: string }>} */
+      const multiTokenBackticks = [];
+      let idx = 0;
+      while (idx < rawLine.length) {
+        const open = rawLine.indexOf("`", idx);
+        if (open < 0) break;
+        const close = rawLine.indexOf("`", open + 1);
+        if (close < 0) break;
+        const inner = rawLine.slice(open + 1, close);
+        if (/[\s]|--/.test(inner)) {
+          multiTokenBackticks.push({ start: open, end: close + 1, inner });
+        }
+        idx = close + 1;
+      }
+      if (multiTokenBackticks.length === 0) {
+        return [{ text: rawLine, contextText: rawLine, start: 0, end: rawLine.length }];
+      }
+      /** @type {Array<{ text: string, contextText: string, start: number, end: number }>} */
+      const chunks = [];
+      let cursor = 0;
+      for (const span of multiTokenBackticks) {
+        if (span.start > cursor) {
+          const outside = rawLine.slice(cursor, span.start);
+          if (outside.trim()) {
+            chunks.push({ text: outside, contextText: rawLine, start: cursor, end: span.start });
+          }
+        }
+        if (span.inner.trim()) {
+          chunks.push({ text: span.inner, contextText: rawLine, start: span.start, end: span.end });
+        }
+        cursor = span.end;
+      }
+      if (cursor < rawLine.length) {
+        const tail = rawLine.slice(cursor);
+        if (tail.trim()) {
+          chunks.push({ text: tail, contextText: rawLine, start: cursor, end: rawLine.length });
+        }
+      }
+      return chunks;
+    };
+
+    /**
+     * 단일 명령 세그먼트를 셸 토큰으로 분해한다(작은따옴표·큰따옴표·백틱·`=` 구문 지원).
+     * @param {string} seg
+     * @returns {string[]}
+     */
+    const tokenizeCommandSegment = (seg) => {
+      /** @type {string[]} */
+      const tokens = [];
+      let cur = "";
+      let hasContent = false;
+      let inSingle = false;
+      let inDouble = false;
+      let inBacktick = false;
+      for (let i = 0; i < seg.length; i += 1) {
+        const ch = seg[i];
+        if (inSingle) {
+          if (ch === "'") {
+            inSingle = false;
+          } else {
+            cur += ch;
+          }
+          continue;
+        }
+        if (inDouble) {
+          if (ch === "\\" && i + 1 < seg.length) {
+            cur += seg[i + 1];
+            i += 1;
+          } else if (ch === '"') {
+            inDouble = false;
+          } else {
+            cur += ch;
+          }
+          continue;
+        }
+        if (inBacktick) {
+          if (ch === "`") {
+            inBacktick = false;
+          } else {
+            cur += ch;
+          }
+          continue;
+        }
+        if (ch === "'") {
+          inSingle = true;
+          hasContent = true;
+          continue;
+        }
+        if (ch === '"') {
+          inDouble = true;
+          hasContent = true;
+          continue;
+        }
+        if (ch === "`") {
+          inBacktick = true;
+          hasContent = true;
+          continue;
+        }
+        if (/\s/.test(ch)) {
+          if (hasContent) {
+            tokens.push(cur);
+            cur = "";
+            hasContent = false;
+          }
+          continue;
+        }
+        cur += ch;
+        hasContent = true;
+      }
+      if (hasContent) {
+        tokens.push(cur);
+      }
+      return tokens;
+    };
+
+    /**
+     * 토큰 배열에서 `--agent`, `--model`, `--settings` 플래그를 순서·따옴표·`=`와 무관하게 추출한다.
+     * @param {string[]} tokens
+     * @returns {{ agents: string[], models: string[], settingsRaw: string[] }}
+     */
+    const extractCliFlags = (tokens) => {
+      /** @type {string[]} */
+      const agents = [];
+      /** @type {string[]} */
+      const models = [];
+      /** @type {string[]} */
+      const settingsRaw = [];
+      const stripEdgePunct = (val) => val.replace(/^[`'"([{]+/, "").replace(/[`'".,;:)\]}]+$/, "");
+
+      for (let i = 0; i < tokens.length; i += 1) {
+        const rawTok = tokens[i];
+        const cleanFlagPrefix = rawTok.replace(/^[`'"([{]+/, "");
+        const eqIdx = cleanFlagPrefix.indexOf("=");
+        let flag = "";
+        let value = null;
+        if (eqIdx > 0 && cleanFlagPrefix.startsWith("--")) {
+          flag = cleanFlagPrefix.slice(0, eqIdx).toLowerCase();
+          value = cleanFlagPrefix.slice(eqIdx + 1);
+        } else if (cleanFlagPrefix.startsWith("--")) {
+          flag = cleanFlagPrefix.replace(/[`'".,;:)\]}]+$/, "").toLowerCase();
+          if (i + 1 < tokens.length && !tokens[i + 1].startsWith("--")) {
+            value = tokens[i + 1];
+            i += 1;
+          }
+        }
+        if (!flag || value === null) continue;
+        if (flag === "--agent") {
+          agents.push(stripEdgePunct(value).toLowerCase());
+        } else if (flag === "--model") {
+          models.push(stripEdgePunct(value).toLowerCase());
+        } else if (flag === "--settings") {
+          settingsRaw.push(value.trim());
+        }
+      }
+      return { agents, models, settingsRaw };
+    };
+
+    /**
+     * 단일 명령의 `--settings` 값 목록을 파싱해 최종 `useG1Credits === false` 여부를 검증한다.
+     * @param {string[]} settingsRaw
+     * @returns {boolean}
+     */
+    const hasValidUseG1CreditsFalseSetting = (settingsRaw) => {
+      if (!Array.isArray(settingsRaw) || settingsRaw.length === 0) return false;
+      let parsedAny = false;
+      /** @type {Record<string, any>} */
+      let merged = {};
+      for (const raw of settingsRaw) {
+        let candidate = raw;
+        if (candidate.startsWith("{")) {
+          // JSON 객체 뒤 구두점 제거(예: `{"useG1Credits":false},`)
+          const lastBrace = candidate.lastIndexOf("}");
+          if (lastBrace > 0) candidate = candidate.slice(0, lastBrace + 1);
+        }
+        try {
+          const obj = JSON.parse(candidate);
+          if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+            parsedAny = true;
+            merged = { ...merged, ...obj };
+          }
+        } catch {
+          // 무효 JSON은 통과시키지 않음
+        }
+      }
+      return parsedAny && merged.useG1Credits === false;
+    };
+
+    /**
+     * 단일 세그먼트 안에 구분자 없이 복수 명령(`--agent` 또는 `--model` 2회 이상)이 연달아 적힌 경우
+     * 토큰 단위로 개별 명령을 추가 분리한다.
+     * @param {string[]} tokens
+     * @returns {string[][]}
+     */
+    const splitRepeatedCommandTokens = (tokens) => {
+      /** @type {string[][]} */
+      const groups = [];
+      /** @type {string[]} */
+      let cur = [];
+      let seenAgent = false;
+      let seenModel = false;
+      for (const tok of tokens) {
+        const clean = tok.replace(/^[`'"([{]+/, "").toLowerCase();
+        const isAgentFlag = clean === "--agent" || clean.startsWith("--agent=");
+        const isModelFlag = clean === "--model" || clean.startsWith("--model=");
+        const isOrcaBin = clean === "orca" || clean === "orca-ide";
+        if (
+          cur.length > 0 &&
+          ((isAgentFlag && seenAgent) ||
+            (isModelFlag && seenModel) ||
+            (isOrcaBin && (seenAgent || seenModel)))
+        ) {
+          groups.push(cur);
+          cur = [];
+          seenAgent = false;
+          seenModel = false;
+        }
+        cur.push(tok);
+        if (isAgentFlag) seenAgent = true;
+        if (isModelFlag) seenModel = true;
+      }
+      if (cur.length > 0) groups.push(cur);
+      return groups;
+    };
+
+    const isCommandProhibited = (text, start, end) => {
+      const left = text.slice(Math.max(0, start - 44), start);
+      const right = text.slice(end, Math.min(text.length, end + 52));
+      const localLeft = left.split(/[.;!?。\n(（]|→|->|=>/).pop() ?? left;
+      const localRight = right.split(/[.;!?。\n(（]|→|->|=>/)[0];
+      return (
+        DRIFT_PROHIBIT_RE.test(localLeft) ||
+        DRIFT_PROHIBIT_RE.test(localRight) ||
+        DRIFT_LEGACY_LABEL_RE.test(localLeft)
+      );
+    };
+
+    // 원문에서 백슬래시 줄 연속(`\ \n`)만 합치고 일반 개행은 명령 경계로 보존한다.
+    const rawLinePreserved = String(unitText ?? "")
+      .replace(/\r\n?/g, "\n")
+      .normalize("NFC")
+      .replace(/\\[ \t]*\n[ \t]*/g, " ");
+    const rawLines = rawLinePreserved.split("\n");
+
+    let missingUseG1Detected = false;
+    for (const rawLine of rawLines) {
+      if (missingUseG1Detected) break;
+      const trimmedLine = rawLine.trim();
+      if (!trimmedLine || /^```|^~~~/.test(trimmedLine)) continue;
+
+      const chunks = extractInlineCommandChunks(rawLine);
+      for (const chunk of chunks) {
+        if (missingUseG1Detected) break;
+        const segments = splitShellOperators(chunk.text);
+        for (const seg of segments) {
+          if (missingUseG1Detected) break;
+          if (!seg.includes("--")) continue;
+          const tokenGroups = splitRepeatedCommandTokens(tokenizeCommandSegment(seg));
+          for (const tokens of tokenGroups) {
+            const { agents, models, settingsRaw } = extractCliFlags(tokens);
+            const isAntigravityAgent = agents.includes("antigravity");
+            const is3pClaudeModel = models.some((mod) => /^claude-(?:opus|sonnet)-5-5(?:-high)?$/i.test(mod));
+            if (!isAntigravityAgent || !is3pClaudeModel) continue;
+
+            // 단일 세그먼트가 복수 명령이 아니라면 해당 줄의 직접 금지 문맥(예: "금지: ...")만 확인
+            const isSingleCommand = segments.length === 1 && tokenGroups.length === 1;
+            const segStart = isSingleCommand ? chunk.start : chunk.text.indexOf(seg);
+            const segEnd = isSingleCommand ? chunk.end : segStart + seg.length;
+            const ctxText = isSingleCommand ? chunk.contextText : seg;
+            if (isSingleCommand && segStart >= 0 && isCommandProhibited(ctxText, segStart, segEnd)) {
+              continue;
+            }
+            if (!hasValidUseG1CreditsFalseSetting(settingsRaw)) {
+              pushHit("POLICY_DRIFT_MISSING_USE_G1_CREDITS_FALSE", "guardrails.useG1Credits");
+              missingUseG1Detected = true;
+              break;
+            }
+          }
+        }
       }
     }
   }
@@ -8533,8 +8772,9 @@ export function scanDocuments(input) {
       }
 
       // --- CH011 (0-토큰 SSOT 모델 정책 드리프트 탐지): SOUL.md · MEMORY.md · 템플릿 · 스킬 · 자동화 프롬프트 vs model-policy.json ---
+      // 원문 개행 경계를 보존한 rawBounded를 전달해 복수 명령 줄 사이 설정 공유를 차단한다.
       if (ch011TargetLayers.has(doc.layer) && !isG4 && !isG5) {
-        const driftHits = detectModelPolicyDriftUnit(normBounded, modelPolicy, {
+        const driftHits = detectModelPolicyDriftUnit(rawBounded, modelPolicy, {
           layer: doc.layer,
         });
         for (const hit of driftHits) {
