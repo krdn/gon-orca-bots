@@ -122,6 +122,30 @@ export const ARBITER_RUNTIME_MODULES = Object.freeze([
   "token-audit.mjs",
 ]);
 
+/** 시스템 설치 시 원본 `src/`에 반드시 정규 파일로 존재해야 하는 필수 런타임 모듈 목록(상호 import 무결성 보장) */
+export const REQUIRED_RUNTIME_MODULES = Object.freeze([
+  ...ARBITER_RUNTIME_MODULES,
+  "model-advisor.mjs",
+  "audit-dispatch.mjs",
+  "context-hygiene.mjs",
+  "triage-router.mjs",
+  "rsi-guard.mjs",
+  "rsi-runner.mjs",
+  "rsi-reflect.mjs",
+  "rsi-exec.mjs",
+  "rsi-program.mjs",
+  "project-atlas.mjs",
+  "project-atlas-core.mjs",
+  "project-atlas-viewer.mjs",
+  "automation-precheck.mjs",
+  "sandbox-exec.mjs",
+  "sandbox-runtime.mjs",
+  "egress-gateway.mjs",
+  "egress-uds-bridge.mjs",
+  "gon-stock03-eval.mjs",
+  "post-close-sync.mjs",
+]);
+
 /** 신규 시스템 기본 설치 대상인 8개 핵심 봇 명세 (범용 4봇 + 공용 4봇) */
 export const STANDARD_CORE_BOTS = Object.freeze([
   Object.freeze({
@@ -1002,15 +1026,34 @@ export function installSystem(options = {}) {
   const neutralLink = path.join(optRoot, "gon-orca-bots");
   const arbiterOptDir = path.join(optRoot, "decision-arbiter");
   const globalSkillDir = path.join(homeDir, ".agents/skills/gon-orca-bots");
+  const claudeSkillsDir = path.join(homeDir, ".claude/skills");
+  const claudeSkillLink = path.join(claudeSkillsDir, "gon-orca-bots");
 
   // 0. 원자성 사전 검증(Pre-flight): 단 1건의 디렉터리 생성·복사도 수행하기 전에
-  //    모든 필수 모듈·SSOT 데이터 파일·프로파일·템플릿 원본 및 배포 대상 심링크 여부를 전수 검증한다.
+  //    모든 필수 모듈·SSOT 데이터 파일·프로파일·템플릿 원본, 배포 대상 심링크, 및 중립/스킬 링크 경로 충돌을 전수 검증한다.
   const assertNotSymlinkIfExists = (targetPath, label) => {
     try {
       const st = lstatSync(targetPath);
       if (st.isSymbolicLink()) {
         const err = new Error(`보안 차단: ${label} 경로가 심볼릭 링크입니다: ${targetPath}`);
         err.code = "SYMLINK_FORBIDDEN";
+        throw err;
+      }
+    } catch (err) {
+      if (err && typeof err === "object" && err.code !== "ENOENT") {
+        throw err;
+      }
+    }
+  };
+
+  const assertSafeSymlinkTarget = (linkPath, label) => {
+    try {
+      const st = lstatSync(linkPath);
+      if (!st.isSymbolicLink()) {
+        const err = new Error(
+          `심볼릭 링크 생성 거부: ${label}(${linkPath}) 경로에 이미 일반 파일/디렉터리가 존재합니다.`
+        );
+        err.code = "SYMLINK_TARGET_CONFLICT";
         throw err;
       }
     } catch (err) {
@@ -1033,6 +1076,12 @@ export function installSystem(options = {}) {
       throw err;
     }
   };
+
+  // 필수 런타임 모듈 목록(상호 import 코어 모듈 포함) 원본 존재·정규 파일 사전 검증
+  for (const file of REQUIRED_RUNTIME_MODULES) {
+    assertRegularSourceFile(path.join(srcDir, file), `필수 런타임 모듈(${file})`);
+    assertNotSymlinkIfExists(path.join(runtimeDir, file), `배포 대상 필수 모듈(${file})`);
+  }
 
   const srcModules = readdirSync(srcDir)
     .filter((f) => f.endsWith(".mjs"))
@@ -1077,6 +1126,8 @@ export function installSystem(options = {}) {
   assertNotSymlinkIfExists(path.join(runtimeDir, "profiles"), "런타임 프로파일 디렉터리");
   assertNotSymlinkIfExists(arbiterOptDir, "decision-arbiter 디렉터리");
   assertNotSymlinkIfExists(globalSkillDir, "전역 스킬 디렉터리");
+  assertSafeSymlinkTarget(neutralLink, "중립 런타임 심볼릭 링크");
+  assertSafeSymlinkTarget(claudeSkillLink, "Claude 전역 스킬 심볼릭 링크");
 
   // 1. 사전 검증 전수 통과 후 디렉터리 생성 및 실행 모듈·SSOT 데이터·프로파일 배포
   mkdirSync(path.join(runtimeDir, "profiles"), { recursive: true });
@@ -1116,8 +1167,6 @@ export function installSystem(options = {}) {
   writeFileSync(globalSkillPath, renderedGlobalSkill, "utf8");
 
   // 3b. Claude Code 전역 스킬 상대 심볼릭 링크 (~/.claude/skills/gon-orca-bots -> ../../.agents/skills/gon-orca-bots)
-  const claudeSkillsDir = path.join(homeDir, ".claude/skills");
-  const claudeSkillLink = path.join(claudeSkillsDir, "gon-orca-bots");
   mkdirSync(claudeSkillsDir, { recursive: true });
   ensureSafeSymlink("../../.agents/skills/gon-orca-bots", claudeSkillLink);
 
@@ -1406,6 +1455,22 @@ export function runDoctor(options = {}) {
   }
 
   // 2. 배포 모듈(.mjs) 및 SSOT 데이터 파일(model-policy.json) 해시 일치 점검
+  const missingRequiredModules = [];
+  for (const file of REQUIRED_RUNTIME_MODULES) {
+    const srcPath = path.join(srcDir, file);
+    try {
+      const st = lstatSync(srcPath);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        missingRequiredModules.push(file);
+      }
+    } catch {
+      missingRequiredModules.push(file);
+    }
+  }
+  if (missingRequiredModules.length > 0) {
+    issues.push(`필수 원본 런타임 모듈 누락/비정규(${missingRequiredModules.length}종): ${missingRequiredModules.join(", ")}`);
+  }
+
   const srcModules = readdirSync(srcDir)
     .filter((f) => f.endsWith(".mjs"))
     .sort();

@@ -1115,3 +1115,73 @@ test("24. [R2 신규 Minor N1 회귀] trackAPolicy.requireEvidenceCitation=false
     assert.equal(contradicted.citationStatus, "contradictory");
   }
 });
+
+test("25. [R3 Major R3-1 & Minor N3 회귀] 손상된 evidenceCitation.missingFields(비배열) 차단 및 적격성 거절 시 인용 상태 일치를 검증한다", () => {
+  const fixedSha = "7133ba71f7c2662bb4174c3bad292584fa1ddfe7";
+  const otherSha = "0000000000000000000000000000000000000000";
+  const entries = [{ prNumber: 42, headSha: fixedSha, patchId: "" }];
+  const baseAnswers = makeGateAnswers();
+
+  for (const reviewerFamily of ["openai", "anthropic"]) {
+    // 1) Major R3-1: evidenceCitation.missingFields가 비배열(문자열·숫자·객체·불리언·null)이면 Track A 단락 거부 -> 2인 패널 유지
+    for (const badMissingFields of ["headRefOid", 1, {}, true, null]) {
+      const heteroAudit = {
+        reviewerFamily,
+        verdict: "PASS",
+        blocker: 0,
+        major: 0,
+        auditedHeadSha: fixedSha,
+        evidenceCitation: { verified: true, missingFields: badMissingFields },
+      };
+      const elig = evaluateAdvisoryFastTrackEligibility({
+        independentHeteroAuditPassed: true,
+        sameFamilyFallback: false,
+        destructiveMigration: false,
+        multiPrStackConflict: false,
+        auditDisagreement: false,
+        riskClass: "backend_general",
+        entries,
+        heteroAudit,
+      });
+      assert.equal(elig.eligible, false, `${reviewerFamily} missingFields=${JSON.stringify(badMissingFields)} 차단 필수`);
+      assert.equal(elig.citationVerified, false);
+      assert.equal(elig.citationStatus, "contradictory");
+
+      const gate = decideGate(baseAnswers, {
+        advisoryOnly: true,
+        independentHeteroAuditPassed: true,
+        sameFamilyFallback: false,
+        destructiveMigration: false,
+        multiPrStackConflict: false,
+        auditDisagreement: false,
+        riskClass: "backend_general",
+        entries,
+        heteroAudit,
+      });
+      assert.equal(gate.route, "RUN_ADVISORY_PANEL_LOCKED");
+      assert.equal(gate.runBlindPanel, true);
+    }
+
+    // 2) Minor N3: 실제 인용 증명이 성공했으나 적격성(verdict/major/auditedHeadSha) 거절 시 citationVerified=true & citationStatus="verified" 일치
+    const rejectionCases = [
+      { verdict: "REQUEST_CHANGES", blocker: 0, major: 1, auditedHeadSha: fixedSha, citationVerified: true },
+      { verdict: "PASS", blocker: 0, major: 1, auditedHeadSha: fixedSha, citationVerified: true },
+      { verdict: "PASS", blocker: 0, major: 0, auditedHeadSha: otherSha, citationVerified: true },
+    ];
+    for (const badAudit of rejectionCases) {
+      const res = evaluateAdvisoryFastTrackEligibility({
+        independentHeteroAuditPassed: true,
+        sameFamilyFallback: false,
+        destructiveMigration: false,
+        multiPrStackConflict: false,
+        auditDisagreement: false,
+        riskClass: "backend_general",
+        entries,
+        heteroAudit: { reviewerFamily, ...badAudit },
+      });
+      assert.equal(res.eligible, false);
+      assert.equal(res.citationVerified, true);
+      assert.equal(res.citationStatus, "verified");
+    }
+  }
+});

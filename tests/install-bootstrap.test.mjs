@@ -1655,6 +1655,43 @@ test("install-15. [Phase 1 SSOT] model-policy.json·audit-dispatch.mjs 배포·�
     );
     assert.equal(readFileSync(sentinelPath, "utf8"), "// OLD_SENTINEL_UNTOUCHED\n");
     assert.equal(existsSync(path.join(existingRuntimeDir, "r2-atomic-probe-new.mjs")), false);
+
+    // Minor 10 R3 회귀 1: 필수 런타임 모듈(src/model-advisor.mjs) 원본 누락 시 첫 복사 전 즉시 실패 및 무변경
+    const fakeRepoMissingMod = path.join(tmpBase, "repo-missing-model-advisor");
+    await cp(path.join(DEFAULT_REPO_ROOT, "src"), path.join(fakeRepoMissingMod, "src"), { recursive: true });
+    await cp(path.join(DEFAULT_REPO_ROOT, "profiles"), path.join(fakeRepoMissingMod, "profiles"), { recursive: true });
+    await cp(path.join(DEFAULT_REPO_ROOT, "templates"), path.join(fakeRepoMissingMod, "templates"), { recursive: true });
+    await rm(path.join(fakeRepoMissingMod, "src/model-advisor.mjs"));
+    await writeFile(path.join(fakeRepoMissingMod, "src/r3-atomic-probe-new.mjs"), "// should not be copied\n", "utf8");
+
+    assert.throws(
+      () => installSystem({ homeDir: atomicHome, repoRoot: fakeRepoMissingMod }),
+      (err) => err?.code === "ENOENT"
+    );
+    assert.equal(readFileSync(sentinelPath, "utf8"), "// OLD_SENTINEL_UNTOUCHED\n");
+    assert.equal(existsSync(path.join(existingRuntimeDir, "r3-atomic-probe-new.mjs")), false);
+    const missingModDoc = runDoctor({ homeDir: fakeHome, repoRoot: fakeRepoMissingMod });
+    assert.equal(missingModDoc.ok, false);
+    assert.ok(missingModDoc.issues.some((msg) => msg.includes("필수 원본 런타임 모듈 누락")));
+
+    // Minor 10 R3 회귀 2: 중립 링크 위치(~/.local/opt/gon-orca-bots)에 일반 파일 사전 배치 시 첫 쓰기 전 실패 및 무변경
+    const conflictHome = path.join(tmpBase, "home-neutral-link-file-conflict");
+    const conflictOptRoot = path.join(conflictHome, ".local/opt");
+    const conflictRuntimeDir = path.join(conflictOptRoot, "gon-stock03-bot");
+    await mkdir(conflictRuntimeDir, { recursive: true });
+    const conflictSentinel = path.join(conflictRuntimeDir, "triage-router.mjs");
+    await writeFile(conflictSentinel, "// CONFLICT_SENTINEL_UNTOUCHED\n", "utf8");
+    const conflictNeutralFile = path.join(conflictOptRoot, "gon-orca-bots");
+    await writeFile(conflictNeutralFile, "regular-file-conflict\n", "utf8");
+
+    assert.throws(
+      () => installSystem({ homeDir: conflictHome, repoRoot: DEFAULT_REPO_ROOT }),
+      (err) => err?.code === "SYMLINK_TARGET_CONFLICT" && /심볼릭 링크 생성 거부/.test(err.message)
+    );
+    assert.equal(readFileSync(conflictSentinel, "utf8"), "// CONFLICT_SENTINEL_UNTOUCHED\n");
+    assert.equal(existsSync(path.join(conflictRuntimeDir, "model-policy.json")), false);
+    assert.equal(existsSync(path.join(conflictRuntimeDir, "model-advisor.mjs")), false);
+    assert.equal(readFileSync(conflictNeutralFile, "utf8"), "regular-file-conflict\n");
   } finally {
     await rm(tmpBase, { recursive: true, force: true });
   }

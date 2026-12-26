@@ -549,3 +549,41 @@ test("ch011-5. [R2 Major 8 & Minor 12 회귀] 개행·백틱 복수 명령 경�
     );
   }
 });
+
+test("ch011-6. [R3 Major 8 & Minor N4 회귀] 셸 따옴표 내부 백틱 보호, 줄 끝 주석 절단 및 비백틱 명령 앞 금지 문맥 오탐 차단을 검증한다", () => {
+  const policy = loadModelPolicySsot(path.join(REPO_ROOT, "src/model-policy.json"));
+
+  // 1) Major 8-A: 작은따옴표 --spec 내부 백틱(`foo bar`)이 명령을 분리하지 않아 설정 누락 탐지
+  const quotedBacktickMissing = detectModelPolicyDriftUnit(
+    "orca orchestration worker-start --agent antigravity --spec 'see `foo bar`' --model claude-opus-5-5-high --effort high",
+    policy
+  );
+  assert.ok(
+    quotedBacktickMissing.some((h) => h.messageKey === "POLICY_DRIFT_MISSING_USE_G1_CREDITS_FALSE"),
+    "작은따옴표 내부 백틱 포함 명령의 useG1Credits:false 누락 탐지 필수"
+  );
+
+  // 2) Major 8-B: 줄 끝 셸 주석(# --settings '{"useG1Credits":false}')을 실제 설정으로 오인하지 않고 탐지
+  const commentedSettingsMissing = detectModelPolicyDriftUnit(
+    `orca orchestration worker-start --agent antigravity --model claude-opus-5-5-high --effort high # --settings '{"useG1Credits":false}'`,
+    policy
+  );
+  assert.ok(
+    commentedSettingsMissing.some((h) => h.messageKey === "POLICY_DRIFT_MISSING_USE_G1_CREDITS_FALSE"),
+    "주석 내부 --settings는 무효 처리하여 누락 탐지 필수"
+  );
+
+  // 3) 정상 대조군: 큰따옴표 내부 # 및 백틱을 포함하면서 실제 --settings '{"useG1Credits":false}' 존재 -> 위반 0건
+  const validQuotedHashAndTick = detectModelPolicyDriftUnit(
+    `orca orchestration worker-start --agent antigravity --model claude-opus-5-5-high --spec "note #1 \`ok\`" --settings '{"useG1Credits":false}'`,
+    policy
+  );
+  assert.deepEqual(validQuotedHashAndTick, []);
+
+  // 4) Minor N4 회귀: 백틱 없는 단일 줄 앞쪽 금지 문맥("금지: orca ...")은 오탐 없이 [] 반환
+  const prohibitedUnbackticked = detectModelPolicyDriftUnit(
+    "금지: orca orchestration worker-start --agent antigravity --model claude-opus-5-5-high --effort high",
+    policy
+  );
+  assert.deepEqual(prohibitedUnbackticked, []);
+});

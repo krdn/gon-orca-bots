@@ -558,6 +558,8 @@ test("ad-7. [R2 Major 2 회귀] verifyAuditFindings는 누락·비문자열·빈
     { label: "공백 문자열", findings: [{ severity: "   ", title: "spaces" }] },
     { label: "null severity", findings: [{ severity: null, title: "null" }] },
     { label: "미허용 라벨 CRITICAL", findings: [{ severity: "CRITICAL", title: "unknown" }] },
+    { label: "R3 N2 손상 객체 {toString:0}", findings: [{ severity: "Nit", title: "ok" }, { severity: { toString: 0 } }] },
+    { label: "R3 N2 null-prototype 객체", findings: [{ severity: Object.create(null) }] },
   ];
 
   for (const tc of malformedCases) {
@@ -570,6 +572,19 @@ test("ad-7. [R2 Major 2 회귀] verifyAuditFindings는 누락·비문자열·빈
     assert.equal(res.verdict, "INVALID_INPUT", `${tc.label}: verdict=INVALID_INPUT 필수`);
     assert.equal(res.citationVerified, false, `${tc.label}: citationVerified=false 필수`);
     assert.equal(res.errorCode, "INVALID_FINDING_SEVERITY", `${tc.label}: errorCode=INVALID_FINDING_SEVERITY 필수`);
+  }
+
+  // R3 N2: expectedHeadRefOid에 { toString: 0 } / Object.create(null) 전달 시에도 TypeError 없이 INVALID_INPUT 반환
+  for (const badOid of [{ toString: 0 }, Object.create(null)]) {
+    const badOidRes = verifyAuditFindings({
+      reviewerModel: "gpt-6.3-astra",
+      expectedHeadRefOid: badOid,
+      findings: [],
+    });
+    assert.equal(badOidRes.ok, false);
+    assert.equal(badOidRes.verdict, "INVALID_INPUT");
+    assert.equal(badOidRes.citationVerified, false);
+    assert.equal(badOidRes.errorCode, "INVALID_EXPECTED_HEAD_REF_OID");
   }
 
   // 정상 허용 등급(Minor/Nit)은 유효 expectedHeadRefOid와 함께 정상 PASS 유지

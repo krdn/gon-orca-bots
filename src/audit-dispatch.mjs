@@ -779,6 +779,15 @@ export function verifyAuditFindings(payload, options = {}) {
       { reviewerModel: reviewerModel || null, appliesCitationGuard }
     );
   }
+  const describeUntrustedValue = (val) => {
+    if (val === null) return "null";
+    if (val === undefined) return "undefined";
+    if (typeof val === "string") return val.length > 80 ? `${val.slice(0, 80)}...` : val;
+    if (typeof val === "number" || typeof val === "boolean") return `${val}`;
+    if (Array.isArray(val)) return `array(length=${val.length})`;
+    return `type:${typeof val}`;
+  };
+
   for (let i = 0; i < rec.findings.length; i += 1) {
     const item = rec.findings[i];
     if (!item || typeof item !== "object" || Array.isArray(item)) {
@@ -792,7 +801,7 @@ export function verifyAuditFindings(payload, options = {}) {
     if (!rawSev || !ALLOWED_AUDIT_SEVERITIES.has(rawSev.toUpperCase())) {
       return buildInvalid(
         "INVALID_FINDING_SEVERITY",
-        `findings[${i}].severity가 허용된 심각도(Blocker|Major|Minor|Nit|UNVERIFIED_NIT)가 아닙니다: ${String(item.severity)}`,
+        `findings[${i}].severity가 허용된 심각도(Blocker|Major|Minor|Nit|UNVERIFIED_NIT)가 아닙니다: ${describeUntrustedValue(item.severity)}`,
         { reviewerModel: reviewerModel || null, appliesCitationGuard }
       );
     }
@@ -804,7 +813,7 @@ export function verifyAuditFindings(payload, options = {}) {
     if (typeof rec.expectedHeadRefOid !== "string" || !HEX_OID_RE.test(rec.expectedHeadRefOid.trim())) {
       return buildInvalid(
         "INVALID_EXPECTED_HEAD_REF_OID",
-        `expectedHeadRefOid가 유효한 7~40자 16진수 SHA 형식이 아닙니다: ${String(rec.expectedHeadRefOid)}`,
+        `expectedHeadRefOid가 유효한 7~40자 16진수 SHA 형식이 아닙니다: ${describeUntrustedValue(rec.expectedHeadRefOid)}`,
         { reviewerModel: reviewerModel || null, appliesCitationGuard }
       );
     }

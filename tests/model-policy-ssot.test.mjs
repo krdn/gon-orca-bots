@@ -19,11 +19,13 @@ import {
   evaluateAntigravityTier,
   evaluateAvailability,
   evaluateCodexEffortGuard,
+  extractLatestOrcaSeriesPoint,
   loadModelPolicy,
   normalizeCodexQuotaWindow,
   normalizePolicyConfig,
   parseAgyUsageJson,
   parseOrcaAccountList,
+  readCodexLatestRateLimits,
   recommendModels,
 } from "../src/model-advisor.mjs";
 
@@ -858,4 +860,269 @@ test("p1-9. [R2 Major 5·6 회귀] 원시 수집기 범위 검증(무클램프)�
       await rm(tmp, { recursive: true, force: true });
     }
   }
+});
+
+test("p1-10. [R3 Major 4 회귀] 최신 소스 planType=null 시 오래된 타 소스 Pro 승계 차단(양방향 대칭·시각 미확인 충돌 포함)", async () => {
+  const T_ISO = "2026-12-26T00:00:00Z";
+  const T_MS = Date.parse(T_ISO);
+  const T_SEC = Math.floor(T_MS / 1000);
+  const T_MINUS_1H_ISO = "2026-12-25T23:00:00Z";
+  const T_MINUS_1H_SEC = Math.floor(Date.parse(T_MINUS_1H_ISO) / 1000);
+  const RESET_SEC = Math.floor(Date.parse("2027-01-01T00:00:00Z") / 1000);
+
+  const makeBaseProfile = () => ({
+    schema: "model-advisor-profile/1",
+    collectedAt: T_ISO,
+    policies: { antigravity: "enabled", claude: "disabled", codex: "enabled", opencode: "disabled" },
+    manualPlanOverrides: { codex: "pro" },
+    guardrails: structuredClone(DEFAULT_MODEL_POLICY.guardrails),
+    providers: {
+      codex: {
+        oauthEligible: true,
+        detectedPlanTier: "pro",
+        effectivePlanTier: "pro",
+        planTierSource: "live_quota_observed",
+        quota: {
+          planType: "pro",
+          primary: { remainingFraction: 0.7, resetTime: "2027-01-01T00:00:00Z" },
+          secondary: { remainingFraction: 0.7, resetTime: "2027-01-01T00:00:00Z" },
+        },
+      },
+    },
+  });
+
+  const runner = makeRunner();
+
+  // 1) T 시점 Codex 세션(plan_type: null) + T-1h 오래된 Orca 기록(plan_type: "pro") -> Pro 승계·xhigh 차단
+  {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "p1-r3-m4-a-"));
+    try {
+      const home = path.join(tmp, "home");
+      mkdirSync(path.join(home, ".codex/sessions/2026/12/26"), { recursive: true });
+      mkdirSync(path.join(home, ".config/orca"), { recursive: true });
+      writeFileSync(
+        path.join(home, ".codex/sessions/2026/12/26/rollout-latest.jsonl"),
+        `${JSON.stringify({
+          timestamp: T_ISO,
+          type: "event_msg",
+          payload: {
+            type: "token_count",
+            rate_limits: {
+              limit_id: "codex",
+              plan_type: null,
+              primary: { used_percent: 30, window_minutes: 300, resets_at: RESET_SEC },
+              secondary: { used_percent: 30, window_minutes: 10080, resets_at: RESET_SEC },
+            },
+          },
+        })}\n`,
+        "utf8"
+      );
+      writeFileSync(
+        path.join(home, ".config/orca/orca-usage-readings.json"),
+        JSON.stringify({
+          version: 1,
+          plan_type: "pro",
+          series: {
+            "local|codex|default|session": { windowMinutes: 300, points: [[T_MINUS_1H_SEC, 30, RESET_SEC]] },
+            "local|codex|default|weekly": { windowMinutes: 10080, points: [[T_MINUS_1H_SEC, 30, RESET_SEC]] },
+          },
+        }),
+        "utf8"
+      );
+
+      const merged = readCodexLatestRateLimits(home, T_MS);
+      assert.equal(merged.planType, null);
+      assert.equal(merged.planTypeSource, "latest_source_plan_unknown");
+
+      const overlaid = applyLiveOverlay(makeBaseProfile(), { home, asOf: T_ISO, runner });
+      assert.equal(overlaid.profile.providers.codex.quota.planType, null);
+      assert.notEqual(overlaid.profile.providers.codex.planTierSource, "live_quota_observed");
+      assert.equal(overlaid.profile.providers.codex.effectivePlanTier, null);
+
+      const avail = evaluateAvailability(overlaid.profile, overlaid.activeCooldowns, T_MS);
+      assert.equal(avail.codex.planType, null);
+      assert.equal(avail.codex.availableNow, false);
+
+      const cand = buildCodexPrimaryCandidate(overlaid.profile, avail, "pr_review", "high", {
+        requestedCodexEffort: "xhigh",
+      });
+      assert.equal(cand.availableNow, false);
+      assert.notEqual(cand.effort, "xhigh");
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  }
+
+  // 2) 대칭 케이스: T 시점 Orca 기록(plan_type: null 또는 키 생략) + T-1h 오래된 세션(plan_type: "pro") -> 동일 차단
+  for (const explicitNull of [true, false]) {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "p1-r3-m4-sym-"));
+    try {
+      const home = path.join(tmp, "home");
+      mkdirSync(path.join(home, ".codex/sessions/2026/12/25"), { recursive: true });
+      mkdirSync(path.join(home, ".config/orca"), { recursive: true });
+      writeFileSync(
+        path.join(home, ".codex/sessions/2026/12/25/rollout-old-pro.jsonl"),
+        `${JSON.stringify({
+          timestamp: T_MINUS_1H_ISO,
+          type: "event_msg",
+          payload: {
+            type: "token_count",
+            rate_limits: {
+              limit_id: "codex",
+              plan_type: "pro",
+              primary: { used_percent: 30, window_minutes: 300, resets_at: RESET_SEC },
+              secondary: { used_percent: 30, window_minutes: 10080, resets_at: RESET_SEC },
+            },
+          },
+        })}\n`,
+        "utf8"
+      );
+      const orcaPayload = {
+        version: 1,
+        ...(explicitNull ? { plan_type: null } : {}),
+        series: {
+          "local|codex|default|session": { windowMinutes: 300, points: [[T_SEC, 30, RESET_SEC]] },
+          "local|codex|default|weekly": { windowMinutes: 10080, points: [[T_SEC, 30, RESET_SEC]] },
+        },
+      };
+      writeFileSync(
+        path.join(home, ".config/orca/orca-usage-readings.json"),
+        JSON.stringify(orcaPayload),
+        "utf8"
+      );
+
+      const overlaid = applyLiveOverlay(makeBaseProfile(), { home, asOf: T_ISO, runner });
+      assert.equal(overlaid.profile.providers.codex.quota.planType, null);
+      assert.notEqual(overlaid.profile.providers.codex.planTierSource, "live_quota_observed");
+      assert.equal(overlaid.profile.providers.codex.effectivePlanTier, null);
+
+      const avail = evaluateAvailability(overlaid.profile, overlaid.activeCooldowns, T_MS);
+      assert.equal(avail.codex.availableNow, false);
+
+      const cand = buildCodexPrimaryCandidate(overlaid.profile, avail, "pr_review", "high", {
+        requestedCodexEffort: "xhigh",
+      });
+      assert.equal(cand.availableNow, false);
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  }
+
+  // 3) 관측 시각 비교 불가(세션 timestamp 누락) + 등급 충돌(plus vs pro) -> Fail-Closed 차단
+  {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "p1-r3-m4-conflict-"));
+    try {
+      const home = path.join(tmp, "home");
+      mkdirSync(path.join(home, ".codex/sessions/2026/12/26"), { recursive: true });
+      mkdirSync(path.join(home, ".config/orca"), { recursive: true });
+      writeFileSync(
+        path.join(home, ".codex/sessions/2026/12/26/rollout-notime.jsonl"),
+        `${JSON.stringify({
+          type: "event_msg",
+          payload: {
+            type: "token_count",
+            rate_limits: {
+              limit_id: "codex",
+              plan_type: "plus",
+              primary: { used_percent: 30, window_minutes: 300, resets_at: RESET_SEC },
+              secondary: { used_percent: 30, window_minutes: 10080, resets_at: RESET_SEC },
+            },
+          },
+        })}\n`,
+        "utf8"
+      );
+      writeFileSync(
+        path.join(home, ".config/orca/orca-usage-readings.json"),
+        JSON.stringify({
+          version: 1,
+          plan_type: "pro",
+          series: {
+            "local|codex|default|session": { windowMinutes: 300, points: [[T_SEC, 30, RESET_SEC]] },
+            "local|codex|default|weekly": { windowMinutes: 10080, points: [[T_SEC, 30, RESET_SEC]] },
+          },
+        }),
+        "utf8"
+      );
+
+      const merged = readCodexLatestRateLimits(home, T_MS);
+      assert.equal(merged.planType, null);
+      assert.equal(merged.planTypeSource, "plan_type_conflict");
+
+      const overlaid = applyLiveOverlay(makeBaseProfile(), { home, asOf: T_ISO, runner });
+      const avail = evaluateAvailability(overlaid.profile, overlaid.activeCooldowns, T_MS);
+      assert.equal(avail.codex.planType, null);
+      assert.equal(avail.codex.availableNow, false);
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  }
+});
+
+test("p1-11. [R3 Major 5 회귀] extractLatestOrcaSeriesPoint 최신 표본 오류(101/-5/null) 시 과거 정상 표본 부활 차단 및 최신 정상 대조군 검증", async () => {
+  const T_ISO = "2026-12-26T00:00:00Z";
+  const T_MS = Date.parse(T_ISO);
+  const RESET_SEC = 1798761600; // 2027-01-01T00:00:00Z
+  const KEY_5H = "local|codex|default|session";
+  const KEY_WK = "local|codex|default|weekly";
+
+  // 1) 최신 표본이 101 / -5 / null 이면 과거 정상(30)으로 부활 금지 -> remainingFraction: null, invalid: true, availableNow: false
+  for (const badLatest of [101, -5, null, Number.NaN, "30"]) {
+    const series = {
+      [KEY_5H]: {
+        windowMinutes: 300,
+        points: [
+          [1798243140, 30, RESET_SEC],
+          [1798243200, badLatest, RESET_SEC],
+        ],
+      },
+      [KEY_WK]: {
+        windowMinutes: 10080,
+        points: [[1798243200, 30, RESET_SEC]],
+      },
+    };
+    const pt = extractLatestOrcaSeriesPoint(series, KEY_5H, 300);
+    assert.ok(pt, `최신 무효 표본(${String(badLatest)})도 객체로 반환되어야 함`);
+    assert.equal(pt.observedAtMs, 1798243200000);
+    assert.equal(pt.window.remainingFraction, null);
+    assert.equal(pt.window.invalid, true);
+
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "p1-r3-m5-"));
+    try {
+      const home = path.join(tmp, "home");
+      mkdirSync(path.join(home, ".config/orca"), { recursive: true });
+      writeFileSync(
+        path.join(home, ".config/orca/orca-usage-readings.json"),
+        JSON.stringify({ version: 1, plan_type: "plus", series }),
+        "utf8"
+      );
+      const baseProfile = {
+        schema: "model-advisor-profile/1",
+        collectedAt: T_ISO,
+        policies: { antigravity: "enabled", claude: "disabled", codex: "enabled", opencode: "disabled" },
+        guardrails: structuredClone(DEFAULT_MODEL_POLICY.guardrails),
+        providers: { codex: { oauthEligible: true, detectedPlanTier: "plus", effectivePlanTier: "plus", quota: null } },
+      };
+      const overlaid = applyLiveOverlay(baseProfile, { home, asOf: T_ISO, runner: makeRunner() });
+      const avail = evaluateAvailability(overlaid.profile, overlaid.activeCooldowns, T_MS);
+      assert.equal(avail.codex.availableNow, false, `최신 표본 ${String(badLatest)} 시 codex 차단 필수`);
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  }
+
+  // 2) 대조군: 이전 표본이 101이고 최신 표본이 정상 30이면 remainingFraction=0.7, invalid=false
+  const validLatestSeries = {
+    [KEY_5H]: {
+      windowMinutes: 300,
+      points: [
+        [1798243140, 101, RESET_SEC],
+        [1798243200, 30, RESET_SEC],
+      ],
+    },
+  };
+  const validPt = extractLatestOrcaSeriesPoint(validLatestSeries, KEY_5H, 300);
+  assert.ok(validPt);
+  assert.equal(validPt.observedAtMs, 1798243200000);
+  assert.equal(validPt.window.remainingFraction, 0.7);
+  assert.equal(validPt.window.invalid, false);
 });

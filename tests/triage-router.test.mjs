@@ -2600,3 +2600,75 @@ test("37. [1R Major 7 회귀] 정적 경로·static_fallback 전 구간에서 cl
     assert.equal(Boolean(slot && /claude-sonnet-5-5/i.test(String(slot.model || ""))), false);
   }
 });
+
+test("38. [R3 Major 7 회귀] static_fallback 3슬롯의 worker.model↔cliArgs 불일치·CLI 내 Sonnet 및 비-3P 유료 G1 설정을 완전 차단한다", () => {
+  const mismatchOverlay = applyModelAdvisorReviewOverlay(
+    {
+      action: "DISPATCH_ISOLATED_WORKER",
+      reviewWorker: {
+        agent: "antigravity",
+        model: "claude-opus-5-5-high",
+        effort: "high",
+        cliArgs: ["--model", "claude-sonnet-5-5-high"],
+      },
+      secondaryReviewWorker: {
+        agent: "antigravity",
+        model: "gemini-4-neon-high",
+        effort: "high",
+        cliArgs: ["--model", "claude-opus-5-5-high", "--settings", '{"useG1Credits":true}'],
+      },
+      fallbackReviewWorker: {
+        agent: "antigravity",
+        model: "claude-opus-5-5-high",
+        effort: "high",
+        cliArgs: ["--model=claude-sonnet-5-5-high"],
+      },
+    },
+    { project: "krdn/gon-orca-bots", event: "pr_opened", files: ["src/x.mjs"] },
+    { advisorHome: "/nonexistent/advisor-home-major7-r3", advisorOffline: true }
+  );
+
+  assert.equal(mismatchOverlay.reviewAdvisor.source, "static_fallback");
+
+  const slots = [
+    mismatchOverlay.reviewWorker,
+    mismatchOverlay.secondaryReviewWorker,
+    mismatchOverlay.fallbackReviewWorker,
+  ];
+  for (const slot of slots) {
+    assert.ok(slot, "유효한 SSOT 모델 슬롯은 정규화되어 유지되어야 함");
+    const args = slot.cliArgs || [];
+    // 1) 퇴출 Sonnet 토큰 0건
+    assert.equal(
+      args.some((t) => /claude-sonnet-5-5/i.test(String(t))),
+      false,
+      `CLI에 Sonnet 잔존 금지: ${JSON.stringify(args)}`
+    );
+    // 2) useG1Credits:true 0건
+    assert.equal(
+      args.some((t) => /"useG1Credits"\s*:\s*true/i.test(String(t))),
+      false,
+      `CLI에 useG1Credits:true 잔존 금지: ${JSON.stringify(args)}`
+    );
+    // 3) --model 인자가 정확히 1회이며 worker.model과 일치
+    const modelFlags = args.filter((t) => t === "--model" || String(t).startsWith("--model="));
+    assert.equal(modelFlags.length, 1);
+    const modelIdx = args.indexOf("--model");
+    assert.ok(modelIdx >= 0);
+    assert.equal(args[modelIdx + 1], slot.model);
+  }
+
+  // 1·3순위 3P Opus 슬롯은 단일 useG1Credits:false 강제
+  for (const opusSlot of [mismatchOverlay.reviewWorker, mismatchOverlay.fallbackReviewWorker]) {
+    assert.equal(opusSlot.model, "claude-opus-5-5-high");
+    assert.equal(opusSlot.useG1Credits, false);
+    const sIdx = opusSlot.cliArgs.indexOf("--settings");
+    assert.ok(sIdx >= 0);
+    assert.deepEqual(JSON.parse(opusSlot.cliArgs[sIdx + 1]), { useG1Credits: false });
+  }
+
+  // 2순위 Gemini 슬롯은 --model gemini-4-neon-high로 정규화되고 유료 G1 --settings 완전 제거
+  assert.equal(mismatchOverlay.secondaryReviewWorker.model, "gemini-4-neon-high");
+  assert.equal(mismatchOverlay.secondaryReviewWorker.cliArgs.includes("--settings"), false);
+  assert.equal(mismatchOverlay.secondaryReviewWorker.cliArgs.includes("claude-opus-5-5-high"), false);
+});

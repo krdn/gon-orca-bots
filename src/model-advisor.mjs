@@ -1515,14 +1515,16 @@ function readCodexSessionRateLimits(homeReal) {
 
 /**
  * `orca-usage-readings.json`의 단일 시리즈(`{ windowMinutes, points: [[tsSec, usedPct, resetSec|null], ...] }`)에서
- * 유효한 최신 포인트를 추출한다.
+ * 가장 최신 시점 표본을 먼저 선택한 뒤 수치 유효성(`[0, 100]`)을 검증한다.
+ * - 최신 시점 표본의 `usedPct`가 범위 밖(`101`, `-5`)·`null`·비수치이면 과거 정상 표본을 절대 복원하지 않고
+ *   `{ remainingFraction: null, invalid: true }`로 Fail-Closed 반환한다.
  *
  * @param {Record<string, any>} seriesObj
  * @param {string} key
  * @param {number} defaultWindowMinutes
- * @returns {{ window: { usedPercent: number, remainingFraction: number, windowMinutes: number, resetTime: string | null, observedAt: string, source: "orca_usage_readings" }, observedAtMs: number } | null}
+ * @returns {{ window: { usedPercent: number | null, remainingFraction: number | null, invalid: boolean, reason?: string, windowMinutes: number, resetTime: string | null, observedAt: string, source: "orca_usage_readings" }, observedAtMs: number } | null}
  */
-function extractLatestOrcaSeriesPoint(seriesObj, key, defaultWindowMinutes) {
+export function extractLatestOrcaSeriesPoint(seriesObj, key, defaultWindowMinutes) {
   if (!seriesObj || typeof seriesObj !== "object" || !Object.prototype.hasOwnProperty.call(seriesObj, key)) {
     return null;
   }
@@ -1533,46 +1535,77 @@ function extractLatestOrcaSeriesPoint(seriesObj, key, defaultWindowMinutes) {
   const wmNum = Number(entry.windowMinutes);
   const windowMinutes = Number.isFinite(wmNum) && wmNum > 0 ? wmNum : defaultWindowMinutes;
 
-  /** @type {{ observedAtMs: number, usedPercent: number, resetTime: string | null } | null} */
-  let best = null;
+  // 1단계: 유효한 타임스탬프(ts)를 가진 표본 중 가장 최신 시각(동률 시 마지막 요소)의 표본을 먼저 선택한다.
+  /** @type {{ observedAtMs: number, usedRaw: unknown, resetRaw: unknown } | null} */
+  let latest = null;
   for (const pt of entry.points) {
     if (!Array.isArray(pt) || pt.length < 2) continue;
     const tsRaw = pt[0];
-    const usedRaw = pt[1];
     if (typeof tsRaw !== "number" || !Number.isFinite(tsRaw) || tsRaw <= 0) continue;
-    if (typeof usedRaw !== "number" || !Number.isFinite(usedRaw) || usedRaw < 0 || usedRaw > 100) continue;
-    const tsNum = tsRaw;
-    const usedNum = usedRaw;
-    const observedAtMs = tsNum < 1e12 ? Math.round(tsNum * 1000) : Math.round(tsNum);
+    const observedAtMs = tsRaw < 1e12 ? Math.round(tsRaw * 1000) : Math.round(tsRaw);
     const obsDate = new Date(observedAtMs);
     if (!Number.isFinite(obsDate.getTime())) continue;
-
-    let resetTime = null;
-    if (pt.length >= 3 && pt[2] !== null && pt[2] !== undefined && pt[2] !== "" && typeof pt[2] !== "boolean") {
-      const resetNum = Number(pt[2]);
-      if (Number.isFinite(resetNum) && resetNum > 0) {
-        const resetMs = resetNum < 1e12 ? Math.round(resetNum * 1000) : Math.round(resetNum);
-        const resetDate = new Date(resetMs);
-        if (Number.isFinite(resetDate.getTime())) {
-          resetTime = resetDate.toISOString();
-        }
-      }
-    }
-
-    if (!best || observedAtMs >= best.observedAtMs) {
-      best = { observedAtMs, usedPercent: usedNum, resetTime };
+    if (!latest || observedAtMs >= latest.observedAtMs) {
+      latest = {
+        observedAtMs,
+        usedRaw: pt[1],
+        resetRaw: pt.length >= 3 ? pt[2] : null,
+      };
     }
   }
 
-  if (!best) return null;
+  if (!latest) return null;
+
+  let resetTime = null;
+  if (
+    latest.resetRaw !== null &&
+    latest.resetRaw !== undefined &&
+    latest.resetRaw !== "" &&
+    typeof latest.resetRaw !== "boolean"
+  ) {
+    const resetNum = Number(latest.resetRaw);
+    if (Number.isFinite(resetNum) && resetNum > 0) {
+      const resetMs = resetNum < 1e12 ? Math.round(resetNum * 1000) : Math.round(resetNum);
+      const resetDate = new Date(resetMs);
+      if (Number.isFinite(resetDate.getTime())) {
+        resetTime = resetDate.toISOString();
+      }
+    }
+  }
+
+  // 2단계: 선택된 최신 표본의 사용률만 검증한다(오류 시 과거 정상 표본 부활·클램프 금지).
+  const validUsed =
+    typeof latest.usedRaw === "number" &&
+    Number.isFinite(latest.usedRaw) &&
+    latest.usedRaw >= 0 &&
+    latest.usedRaw <= 100;
+
+  if (!validUsed) {
+    return {
+      observedAtMs: latest.observedAtMs,
+      window: {
+        usedPercent: null,
+        remainingFraction: null,
+        invalid: true,
+        reason: "invalid_latest_sample_used_percent",
+        windowMinutes,
+        resetTime,
+        observedAt: new Date(latest.observedAtMs).toISOString(),
+        source: "orca_usage_readings",
+      },
+    };
+  }
+
+  const usedPercent = /** @type {number} */ (latest.usedRaw);
   return {
-    observedAtMs: best.observedAtMs,
+    observedAtMs: latest.observedAtMs,
     window: {
-      usedPercent: best.usedPercent,
-      remainingFraction: (100 - best.usedPercent) / 100,
+      usedPercent,
+      remainingFraction: (100 - usedPercent) / 100,
+      invalid: false,
       windowMinutes,
-      resetTime: best.resetTime,
-      observedAt: new Date(best.observedAtMs).toISOString(),
+      resetTime,
+      observedAt: new Date(latest.observedAtMs).toISOString(),
       source: "orca_usage_readings",
     },
   };
@@ -1584,7 +1617,7 @@ function extractLatestOrcaSeriesPoint(seriesObj, key, defaultWindowMinutes) {
  * 심볼릭 링크·경로 탈출·크기 상한을 검증하며 안전하게 읽는다.
  *
  * @param {string} homeReal
- * @returns {{ found: boolean, primary: any, secondary: any, primaryObservedMs: number | null, secondaryObservedMs: number | null, warning: string | null }}
+ * @returns {{ found: boolean, primary: any, secondary: any, primaryObservedMs: number | null, secondaryObservedMs: number | null, planType: string | null, hasExplicitPlanField: boolean, warning: string | null }}
  */
 function readOrcaCodexUsageReadings(homeReal) {
   const empty = {
@@ -1594,6 +1627,7 @@ function readOrcaCodexUsageReadings(homeReal) {
     primaryObservedMs: null,
     secondaryObservedMs: null,
     planType: null,
+    hasExplicitPlanField: false,
     warning: null,
   };
   let readRes;
@@ -1623,15 +1657,28 @@ function readOrcaCodexUsageReadings(homeReal) {
     return { ...empty, warning: "orca_usage_readings_invalid_schema" };
   }
 
+  const hasKey = (obj, k) => Boolean(obj && typeof obj === "object" && Object.prototype.hasOwnProperty.call(obj, k));
+  const sessSeries = parsed.series[ORCA_USAGE_CODEX_SESSION_KEY];
+  const weekSeries = parsed.series[ORCA_USAGE_CODEX_WEEKLY_KEY];
+  const hasExplicitPlanField =
+    hasKey(parsed, "plan_type") ||
+    hasKey(parsed, "planType") ||
+    hasKey(parsed?.codex, "plan_type") ||
+    hasKey(parsed?.codex, "planType") ||
+    hasKey(sessSeries, "plan_type") ||
+    hasKey(sessSeries, "planType") ||
+    hasKey(weekSeries, "plan_type") ||
+    hasKey(weekSeries, "planType");
+
   const rawPlan =
     parsed?.plan_type ??
     parsed?.planType ??
     parsed?.codex?.plan_type ??
     parsed?.codex?.planType ??
-    parsed?.series?.[ORCA_USAGE_CODEX_SESSION_KEY]?.plan_type ??
-    parsed?.series?.[ORCA_USAGE_CODEX_SESSION_KEY]?.planType ??
-    parsed?.series?.[ORCA_USAGE_CODEX_WEEKLY_KEY]?.plan_type ??
-    parsed?.series?.[ORCA_USAGE_CODEX_WEEKLY_KEY]?.planType ??
+    sessSeries?.plan_type ??
+    sessSeries?.planType ??
+    weekSeries?.plan_type ??
+    weekSeries?.planType ??
     null;
   const planType =
     typeof rawPlan === "string" && rawPlan.trim()
@@ -1640,16 +1687,17 @@ function readOrcaCodexUsageReadings(homeReal) {
 
   const sessionPt = extractLatestOrcaSeriesPoint(parsed.series, ORCA_USAGE_CODEX_SESSION_KEY, 300);
   const weeklyPt = extractLatestOrcaSeriesPoint(parsed.series, ORCA_USAGE_CODEX_WEEKLY_KEY, 10080);
-  if (!sessionPt && !weeklyPt && !planType) {
+  if (!sessionPt && !weeklyPt && !planType && !hasExplicitPlanField) {
     return empty;
   }
   return {
-    found: Boolean(sessionPt || weeklyPt || planType),
+    found: Boolean(sessionPt || weeklyPt || planType || hasExplicitPlanField),
     primary: sessionPt?.window || null,
     secondary: weeklyPt?.window || null,
     primaryObservedMs: sessionPt?.observedAtMs ?? null,
     secondaryObservedMs: weeklyPt?.observedAtMs ?? null,
     planType,
+    hasExplicitPlanField,
     warning: null,
   };
 }
@@ -1682,6 +1730,26 @@ function pickFresherCodexWindow(sessionWin, sessionObsMs, orcaWin, orcaObsMs, as
     };
   }
 
+  const sMs = Number.isFinite(sessionObsMs) ? /** @type {number} */ (sessionObsMs) : -Infinity;
+  const oMs = Number.isFinite(orcaObsMs) ? /** @type {number} */ (orcaObsMs) : -Infinity;
+  // 최신 시점 표본 자체가 손상(invalid: true)된 경우 과거 정상 창으로 부활시키지 않는다(Fail-Closed).
+  if (orcaWin.invalid === true && oMs >= sMs) {
+    return {
+      window: orcaWin,
+      source: "orca_usage_readings",
+      observedAtMs: orcaObsMs,
+      supersededSession: oMs > sMs,
+    };
+  }
+  if (sessionWin.invalid === true && sMs > oMs) {
+    return {
+      window: { ...sessionWin, source: "codex_session" },
+      source: "codex_session",
+      observedAtMs: sessionObsMs,
+      supersededSession: false,
+    };
+  }
+
   const sessExpired = isResetTimeElapsed(sessionWin.resetTime, asOfMs);
   const orcaExpired = isResetTimeElapsed(orcaWin.resetTime, asOfMs);
   if (sessExpired && !orcaExpired) {
@@ -1696,8 +1764,6 @@ function pickFresherCodexWindow(sessionWin, sessionObsMs, orcaWin, orcaObsMs, as
     };
   }
 
-  const sMs = Number.isFinite(sessionObsMs) ? /** @type {number} */ (sessionObsMs) : -Infinity;
-  const oMs = Number.isFinite(orcaObsMs) ? /** @type {number} */ (orcaObsMs) : -Infinity;
   if (oMs >= sMs) {
     return {
       window: orcaWin,
@@ -1722,7 +1788,7 @@ function pickFresherCodexWindow(sessionWin, sessionObsMs, orcaWin, orcaObsMs, as
  * @param {number} [asOfMs]
  * @returns {{ found: boolean, quota: any, planType: string | null, warning: string | null, warnings: string[] }}
  */
-function readCodexLatestRateLimits(homeReal, asOfMs = Date.now()) {
+export function readCodexLatestRateLimits(homeReal, asOfMs = Date.now()) {
   const sessRes = readCodexSessionRateLimits(homeReal);
   const orcaRes = readOrcaCodexUsageReadings(homeReal);
 
@@ -1789,20 +1855,128 @@ function readCodexLatestRateLimits(homeReal, asOfMs = Date.now()) {
   );
   const latestObsMs = candidateObs.length > 0 ? Math.max(...candidateObs) : null;
 
-  const orcaLatestObsMs = Math.max(
-    Number.isFinite(orcaRes.primaryObservedMs) ? /** @type {number} */ (orcaRes.primaryObservedMs) : -Infinity,
-    Number.isFinite(orcaRes.secondaryObservedMs) ? /** @type {number} */ (orcaRes.secondaryObservedMs) : -Infinity
+  const orcaObsCandidates = [orcaRes.primaryObservedMs, orcaRes.secondaryObservedMs].filter(
+    (v) => typeof v === "number" && Number.isFinite(v)
   );
-  const effectivePlanType =
-    orcaRes.planType && (!sessRes.planType || orcaLatestObsMs > (sessionObsMs ?? -Infinity))
-      ? orcaRes.planType
-      : sessRes.planType || orcaRes.planType || null;
-  const planTypeSource =
-    effectivePlanType === orcaRes.planType && orcaRes.planType
-      ? "orca_usage_readings"
-      : effectivePlanType === sessRes.planType && sessRes.planType
-        ? "codex_session"
-        : null;
+  const orcaObsMs = orcaObsCandidates.length > 0 ? Math.max(...orcaObsCandidates) : null;
+  const sessPlan = typeof sessRes.planType === "string" && sessRes.planType.trim() ? sessRes.planType.trim().toLowerCase() : null;
+  const orcaPlan = typeof orcaRes.planType === "string" && orcaRes.planType.trim() ? orcaRes.planType.trim().toLowerCase() : null;
+
+  // 최신 시점 관측 소스 우선 결정 (최신 소스의 planType이 null이면 과거 소스의 Pro 등 이전 등급 승계 금지 · 시각 미비교/충돌 시 Fail-Closed)
+  /** @type {string | null} */
+  let effectivePlanType = null;
+  /** @type {string | null} */
+  let planTypeSource = null;
+
+  if (sessRes.found && !orcaRes.found) {
+    effectivePlanType = sessPlan;
+    planTypeSource = sessPlan ? "codex_session" : "latest_source_plan_unknown";
+  } else if (orcaRes.found && !sessRes.found) {
+    effectivePlanType = orcaPlan;
+    planTypeSource = orcaPlan ? "orca_usage_readings" : "latest_source_plan_unknown";
+  } else if (sessRes.found && orcaRes.found) {
+    const bothTimed =
+      typeof sessionObsMs === "number" &&
+      Number.isFinite(sessionObsMs) &&
+      typeof orcaObsMs === "number" &&
+      Number.isFinite(orcaObsMs);
+
+    if (!bothTimed) {
+      // 관측 시각 비교 불가: 두 소스가 동일한 유효 planType에 합의할 때만 인정하고, 누락·충돌 시 Fail-Closed
+      if (sessPlan && orcaPlan && sessPlan === orcaPlan) {
+        effectivePlanType = sessPlan;
+        planTypeSource = "codex_session";
+      } else if (sessPlan && orcaPlan && sessPlan !== orcaPlan) {
+        effectivePlanType = null;
+        planTypeSource = "plan_type_conflict";
+        warnings.push(
+          `codex 세션(${sessPlan})과 Orca 기록(${orcaPlan})의 관측 시각을 비교할 수 없고 요금제가 충돌해 Fail-Closed 차단했습니다.`
+        );
+      } else {
+        effectivePlanType = null;
+        planTypeSource = "plan_type_timestamp_unverified";
+        warnings.push(
+          "codex 세션과 Orca 기록의 관측 시각을 비교할 수 없고 한쪽 요금제가 미확인이어서 이전 등급 승계를 차단했습니다(Fail-Closed)."
+        );
+      }
+    } else if (sessionObsMs > orcaObsMs) {
+      // Codex 세션이 최신: 세션 planType이 null이면 오래된 Orca Pro 등으로 절대 폴백하지 않음
+      if (sessPlan) {
+        effectivePlanType = sessPlan;
+        planTypeSource = "codex_session";
+      } else {
+        effectivePlanType = null;
+        planTypeSource = "latest_source_plan_unknown";
+        if (orcaPlan) {
+          warnings.push(
+            `최신 codex 세션에 plan_type이 없어 오래된 Orca 기록(${orcaPlan}) 승계를 차단했습니다(Fail-Closed).`
+          );
+        }
+      }
+    } else if (orcaObsMs > sessionObsMs) {
+      // Orca 기록이 최신
+      if (orcaPlan) {
+        effectivePlanType = orcaPlan;
+        planTypeSource = "orca_usage_readings";
+      } else if (orcaRes.hasExplicitPlanField) {
+        // 최신 Orca 기록이 plan_type: null을 명시한 경우 오래된 세션 등급 승계 금지
+        effectivePlanType = null;
+        planTypeSource = "latest_source_plan_unknown";
+        if (sessPlan) {
+          warnings.push(
+            `최신 Orca 기록의 plan_type이 null이어서 오래된 codex 세션(${sessPlan}) 승계를 차단했습니다(Fail-Closed).`
+          );
+        }
+      } else if (sessPlan === "pro") {
+        // Orca 기록에 plan_type 필드가 없더라도 최신 확인 없이 오래된 세션의 Pro(xhigh) 권한을 승계하지 않음
+        effectivePlanType = null;
+        planTypeSource = "latest_source_plan_unknown";
+        warnings.push(
+          "최신 Orca 기록에 plan_type이 없어 오래된 codex 세션의 pro 등급 승계를 차단했습니다(Fail-Closed)."
+        );
+      } else {
+        // Orca 네이티브 스키마(plan_type 필드 미포함)에서 비-Pro(예: plus/free) 직전 세션 등급만 제한 보존
+        effectivePlanType = sessPlan;
+        planTypeSource = sessPlan ? "codex_session" : "latest_source_plan_unknown";
+      }
+    } else {
+      // 관측 시각 동률(sessionObsMs === orcaObsMs)
+      if (sessPlan && orcaPlan) {
+        if (sessPlan === orcaPlan) {
+          effectivePlanType = sessPlan;
+          planTypeSource = "codex_session";
+        } else {
+          effectivePlanType = null;
+          planTypeSource = "plan_type_conflict";
+          warnings.push(
+            `동일 시점 codex 세션(${sessPlan})과 Orca 기록(${orcaPlan})의 요금제가 충돌해 Fail-Closed 차단했습니다.`
+          );
+        }
+      } else if (!sessPlan && orcaPlan) {
+        // 세션에 plan_type이 비어 있는 상태에서 동률 Orca 등급으로 권한 상향 금지
+        effectivePlanType = null;
+        planTypeSource = "latest_source_plan_unknown";
+        warnings.push(
+          `동일 시점 codex 세션의 plan_type이 null이어서 Orca 기록(${orcaPlan}) 승계를 차단했습니다(Fail-Closed).`
+        );
+      } else if (sessPlan && orcaRes.hasExplicitPlanField && !orcaPlan) {
+        effectivePlanType = null;
+        planTypeSource = "latest_source_plan_unknown";
+        warnings.push(
+          `동일 시점 Orca 기록의 plan_type이 null이어서 codex 세션(${sessPlan}) 승계를 차단했습니다(Fail-Closed).`
+        );
+      } else if (sessPlan === "pro" && !orcaPlan) {
+        effectivePlanType = null;
+        planTypeSource = "latest_source_plan_unknown";
+        warnings.push(
+          "동일 시점 Orca 기록에 plan_type 확인이 없어 pro 등급 승계를 차단했습니다(Fail-Closed)."
+        );
+      } else {
+        effectivePlanType = sessPlan;
+        planTypeSource = sessPlan ? "codex_session" : "latest_source_plan_unknown";
+      }
+    }
+  }
 
   const mergedQuota = {
     observedAt: latestObsMs !== null ? new Date(latestObsMs).toISOString() : sq?.observedAt ?? null,
@@ -1850,7 +2024,10 @@ function collectCodexProvider(homeReal, runner, asOfMs = Date.now(), accountMeta
   }
 
   const rateResult = readCodexLatestRateLimits(homeReal, asOfMs);
-  const detectedPlanTier = rateResult.planType || accountMeta?.codexPlanType || null;
+  const detectedPlanTier =
+    rateResult.planTypeSource === "plan_type_conflict"
+      ? null
+      : rateResult.planType || accountMeta?.codexPlanType || null;
   const models = [];
   if (oauthEligible) {
     const primaryModel = configMeta.model || "gpt-6.3-astra";

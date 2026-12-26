@@ -7297,16 +7297,52 @@ export function detectModelPolicyDriftUnit(unitText, modelPolicy = DEFAULT_MODEL
     }
 
     /**
-     * 셸 따옴표(`'...'`, `"..."`) 내부를 보존하면서 `\n`, `&&`, `||`, `;`, `|` 경계로 명령열을 분할한다.
+     * 주어진 인덱스 `idx`에서 작은따옴표(`'`)가 셸 인용 시작인지(영문 축약어 아포스트로피가 아니며 닫는 `'`가 존재) 판별한다.
+     * @param {string} str
+     * @param {number} idx
+     */
+    const canOpenSingleQuote = (str, idx) => {
+      if (idx > 0 && /[A-Za-z0-9]/.test(str[idx - 1])) return false;
+      return str.indexOf("'", idx + 1) > idx;
+    };
+
+    /**
+     * 주어진 인덱스 `idx`에서 큰따옴표(`"`)가 닫는 `"`를 갖는지 판별한다.
+     * @param {string} str
+     * @param {number} idx
+     */
+    const canOpenDoubleQuote = (str, idx) => {
+      for (let j = idx + 1; j < str.length; j += 1) {
+        if (str[j] === "\\" && j + 1 < str.length) {
+          j += 1;
+          continue;
+        }
+        if (str[j] === '"') return true;
+      }
+      return false;
+    };
+
+    /**
+     * 셸 따옴표(`'...'`, `"..."`) 내부를 보존하면서 줄 끝 셸 주석(`# ...`)을 절단하고
+     * `&&`, `||`, `;`, `|` 경계로 명령 세그먼트와 시작 오프셋을 분리한다.
      * @param {string} line
-     * @returns {string[]}
+     * @returns {Array<{ text: string, offset: number }>}
      */
     const splitShellOperators = (line) => {
-      /** @type {string[]} */
+      /** @type {Array<{ text: string, offset: number }>} */
       const out = [];
       let cur = "";
+      let segStart = 0;
       let inSingle = false;
       let inDouble = false;
+      const flush = () => {
+        const leadingWs = cur.length - cur.trimStart().length;
+        const trimmed = cur.trim();
+        if (trimmed) {
+          out.push({ text: trimmed, offset: segStart + leadingWs });
+        }
+      };
+
       for (let i = 0; i < line.length; i += 1) {
         const ch = line[i];
         const next = i + 1 < line.length ? line[i + 1] : "";
@@ -7325,83 +7361,120 @@ export function detectModelPolicyDriftUnit(unitText, modelPolicy = DEFAULT_MODEL
           }
           continue;
         }
-        if (ch === "'") {
+        if (ch === "'" && canOpenSingleQuote(line, i)) {
           inSingle = true;
           cur += ch;
           continue;
         }
-        if (ch === '"') {
+        if (ch === '"' && canOpenDoubleQuote(line, i)) {
           inDouble = true;
           cur += ch;
           continue;
         }
+        // 따옴표 밖 토큰 경계에서 명령 이후 등장하는 `#`부터 줄 끝까지는 셸 주석으로 절단한다.
+        if (
+          ch === "#" &&
+          (i === 0 || /[\s;&|()]/.test(line[i - 1])) &&
+          (/\b(?:orca|orca-ide)\b|--[a-z]/i.test(cur) ||
+            (cur.trim().length === 0 && (i + 1 >= line.length || /\s/.test(next)) && !/^#{1,6}\s/.test(line.slice(i))))
+        ) {
+          break;
+        }
         if ((ch === "&" && next === "&") || (ch === "|" && next === "|")) {
-          if (cur.trim()) out.push(cur.trim());
+          flush();
           cur = "";
           i += 1;
+          segStart = i + 1;
           continue;
         }
         if (ch === ";" || ch === "|") {
-          if (cur.trim()) out.push(cur.trim());
+          flush();
           cur = "";
+          segStart = i + 1;
           continue;
         }
         cur += ch;
       }
-      if (cur.trim()) out.push(cur.trim());
+      flush();
       return out;
     };
 
     /**
-     * 한 줄에서 인라인 백틱 코드 스팬(공백 또는 `--` 플래그가 포함된 명령 스팬)을 독립 세그먼트로 분리한다.
+     * 셸 따옴표(`'...'`, `"..."`) 내부의 백틱은 리터럴 문자로 보호하면서,
+     * 따옴표 밖 인라인 백틱 코드 스팬(공백 또는 `--` 플래그 포함 명령 스팬)만 독립 세그먼트로 분리한다.
      * 단일 토큰 값 백틱(예: `--agent \`antigravity\``)은 분할하지 않고 보존한다.
      * @param {string} rawLine
-     * @returns {Array<{ text: string, contextText: string, start: number, end: number }>}
+     * @returns {Array<{ text: string, contextText: string, start: number, end: number, isBacktickSpan: boolean }>}
      */
     const extractInlineCommandChunks = (rawLine) => {
       /** @type {Array<{ start: number, end: number, inner: string }>} */
       const multiTokenBackticks = [];
-      let idx = 0;
-      while (idx < rawLine.length) {
-        const open = rawLine.indexOf("`", idx);
-        if (open < 0) break;
-        const close = rawLine.indexOf("`", open + 1);
-        if (close < 0) break;
-        const inner = rawLine.slice(open + 1, close);
-        if (/[\s]|--/.test(inner)) {
-          multiTokenBackticks.push({ start: open, end: close + 1, inner });
+      let inSingle = false;
+      let inDouble = false;
+
+      for (let i = 0; i < rawLine.length; i += 1) {
+        const ch = rawLine[i];
+        if (inSingle) {
+          if (ch === "'") inSingle = false;
+          continue;
         }
-        idx = close + 1;
+        if (inDouble) {
+          if (ch === "\\" && i + 1 < rawLine.length) {
+            i += 1;
+          } else if (ch === '"') {
+            inDouble = false;
+          }
+          continue;
+        }
+        if (ch === "'" && canOpenSingleQuote(rawLine, i)) {
+          inSingle = true;
+          continue;
+        }
+        if (ch === '"' && canOpenDoubleQuote(rawLine, i)) {
+          inDouble = true;
+          continue;
+        }
+        if (ch === "`") {
+          const close = rawLine.indexOf("`", i + 1);
+          if (close > i) {
+            const inner = rawLine.slice(i + 1, close);
+            if (/[\s]|--/.test(inner)) {
+              multiTokenBackticks.push({ start: i, end: close + 1, inner });
+            }
+            i = close;
+          }
+        }
       }
+
       if (multiTokenBackticks.length === 0) {
-        return [{ text: rawLine, contextText: rawLine, start: 0, end: rawLine.length }];
+        return [{ text: rawLine, contextText: rawLine, start: 0, end: rawLine.length, isBacktickSpan: false }];
       }
-      /** @type {Array<{ text: string, contextText: string, start: number, end: number }>} */
+      /** @type {Array<{ text: string, contextText: string, start: number, end: number, isBacktickSpan: boolean }>} */
       const chunks = [];
       let cursor = 0;
       for (const span of multiTokenBackticks) {
         if (span.start > cursor) {
           const outside = rawLine.slice(cursor, span.start);
           if (outside.trim()) {
-            chunks.push({ text: outside, contextText: rawLine, start: cursor, end: span.start });
+            chunks.push({ text: outside, contextText: rawLine, start: cursor, end: span.start, isBacktickSpan: false });
           }
         }
         if (span.inner.trim()) {
-          chunks.push({ text: span.inner, contextText: rawLine, start: span.start, end: span.end });
+          chunks.push({ text: span.inner, contextText: rawLine, start: span.start, end: span.end, isBacktickSpan: true });
         }
         cursor = span.end;
       }
       if (cursor < rawLine.length) {
         const tail = rawLine.slice(cursor);
         if (tail.trim()) {
-          chunks.push({ text: tail, contextText: rawLine, start: cursor, end: rawLine.length });
+          chunks.push({ text: tail, contextText: rawLine, start: cursor, end: rawLine.length, isBacktickSpan: false });
         }
       }
       return chunks;
     };
 
     /**
-     * 단일 명령 세그먼트를 셸 토큰으로 분해한다(작은따옴표·큰따옴표·백틱·`=` 구문 지원).
+     * 단일 명령 세그먼트를 셸 토큰으로 분해한다(작은따옴표·큰따옴표·백틱·`=` 구문 지원, 인용 내부 백틱/`#` 리터럴 보존).
      * @param {string} seg
      * @returns {string[]}
      */
@@ -7442,12 +7515,12 @@ export function detectModelPolicyDriftUnit(unitText, modelPolicy = DEFAULT_MODEL
           }
           continue;
         }
-        if (ch === "'") {
+        if (ch === "'" && canOpenSingleQuote(seg, i)) {
           inSingle = true;
           hasContent = true;
           continue;
         }
-        if (ch === '"') {
+        if (ch === '"' && canOpenDoubleQuote(seg, i)) {
           inDouble = true;
           hasContent = true;
           continue;
@@ -7583,6 +7656,26 @@ export function detectModelPolicyDriftUnit(unitText, modelPolicy = DEFAULT_MODEL
       return groups;
     };
 
+    /**
+     * 비백틱 명령 세그먼트 내부에서 실제 명령 시작 오프셋(`orca` 또는 첫 `--agent`/`--model`/`--settings`)을 찾는다.
+     * @param {string} segText
+     * @returns {number}
+     */
+    const findCommandStartOffsetInSeg = (segText) => {
+      const orcaMatch = /(?:^|[\s:(\[「『])(?:orca(?:-ide)?)\b/i.exec(segText);
+      const flagMatch = /(?:^|[\s:(\[「『])--(?:agent|model|settings)\b/i.exec(segText);
+      let best = segText.length;
+      if (orcaMatch) {
+        const idx = segText.toLowerCase().indexOf("orca", orcaMatch.index);
+        if (idx >= 0 && idx < best) best = idx;
+      }
+      if (flagMatch) {
+        const idx = segText.indexOf("--", flagMatch.index);
+        if (idx >= 0 && idx < best) best = idx;
+      }
+      return best < segText.length ? best : 0;
+    };
+
     const isCommandProhibited = (text, start, end) => {
       const left = text.slice(Math.max(0, start - 44), start);
       const right = text.slice(end, Math.min(text.length, end + 52));
@@ -7612,8 +7705,9 @@ export function detectModelPolicyDriftUnit(unitText, modelPolicy = DEFAULT_MODEL
       for (const chunk of chunks) {
         if (missingUseG1Detected) break;
         const segments = splitShellOperators(chunk.text);
-        for (const seg of segments) {
+        for (const segObj of segments) {
           if (missingUseG1Detected) break;
+          const seg = segObj.text;
           if (!seg.includes("--")) continue;
           const tokenGroups = splitRepeatedCommandTokens(tokenizeCommandSegment(seg));
           for (const tokens of tokenGroups) {
@@ -7622,13 +7716,19 @@ export function detectModelPolicyDriftUnit(unitText, modelPolicy = DEFAULT_MODEL
             const is3pClaudeModel = models.some((mod) => /^claude-(?:opus|sonnet)-5-5(?:-high)?$/i.test(mod));
             if (!isAntigravityAgent || !is3pClaudeModel) continue;
 
-            // 단일 세그먼트가 복수 명령이 아니라면 해당 줄의 직접 금지 문맥(예: "금지: ...")만 확인
+            // 단일 명령일 때만 해당 명령 시작점 앞·끝 뒤의 직접 금지 문맥(예: "금지: orca ...")을 확인한다.
             const isSingleCommand = segments.length === 1 && tokenGroups.length === 1;
-            const segStart = isSingleCommand ? chunk.start : chunk.text.indexOf(seg);
-            const segEnd = isSingleCommand ? chunk.end : segStart + seg.length;
-            const ctxText = isSingleCommand ? chunk.contextText : seg;
-            if (isSingleCommand && segStart >= 0 && isCommandProhibited(ctxText, segStart, segEnd)) {
-              continue;
+            if (isSingleCommand) {
+              const localCmdStart = chunk.isBacktickSpan ? 0 : findCommandStartOffsetInSeg(seg);
+              const cmdStart = chunk.isBacktickSpan
+                ? chunk.start
+                : chunk.start + segObj.offset + localCmdStart;
+              const cmdEnd = chunk.isBacktickSpan
+                ? chunk.end
+                : chunk.start + segObj.offset + seg.length;
+              if (cmdStart >= 0 && isCommandProhibited(chunk.contextText, cmdStart, cmdEnd)) {
+                continue;
+              }
             }
             if (!hasValidUseG1CreditsFalseSetting(settingsRaw)) {
               pushHit("POLICY_DRIFT_MISSING_USE_G1_CREDITS_FALSE", "guardrails.useG1Credits");

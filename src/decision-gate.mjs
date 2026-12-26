@@ -454,17 +454,21 @@ export function evaluateHeteroAuditCitation(auditRec, policyOptions = {}) {
 
   const citationRequired = policyRequiresCitation || auditRec.citationsRequired === true;
 
-  if (
-    auditRec.citationVerified === false ||
-    auditRec.evidenceCitationVerified === false ||
-    auditRec.evidenceCitationsSatisfied === false
-  ) {
-    return {
-      satisfied: false,
-      citationVerified: false,
-      citationRequired,
-      citationStatus: "contradictory",
-    };
+  const citationBoolFields = [
+    "citationVerified",
+    "evidenceCitationVerified",
+    "evidenceCitationsSatisfied",
+  ];
+  for (const field of citationBoolFields) {
+    if (auditRec[field] !== undefined && auditRec[field] !== true) {
+      // 명시적 false 또는 비불리언 손상 값은 모두 Fail-Closed 거부한다.
+      return {
+        satisfied: false,
+        citationVerified: false,
+        citationRequired,
+        citationStatus: "contradictory",
+      };
+    }
   }
   const numericZeroFields = [
     "downgradedCount",
@@ -526,13 +530,16 @@ export function evaluateHeteroAuditCitation(auditRec, policyOptions = {}) {
         citationStatus: "contradictory",
       };
     }
-    if (Array.isArray(ec.missingFields) && ec.missingFields.length > 0) {
-      return {
-        satisfied: false,
-        citationVerified: false,
-        citationRequired,
-        citationStatus: "contradictory",
-      };
+    // missingFields가 제공된 경우 반드시 빈 배열([])이어야 하며, 비배열(문자열·숫자·객체·불리언·null) 또는 비어 있지 않은 배열은 Fail-Closed 거부한다.
+    if (ec.missingFields !== undefined) {
+      if (!Array.isArray(ec.missingFields) || ec.missingFields.length > 0) {
+        return {
+          satisfied: false,
+          citationVerified: false,
+          citationRequired,
+          citationStatus: "contradictory",
+        };
+      }
     }
   }
 
@@ -711,6 +718,11 @@ export function evaluateAdvisoryFastTrackEligibility(params) {
     typeof auditRec.reviewerFamily === "string" ? auditRec.reviewerFamily.trim().toLowerCase() : "";
   const verdict = typeof auditRec.verdict === "string" ? auditRec.verdict.trim().toUpperCase() : "";
   const citationEval = evaluateHeteroAuditCitation(auditRec, params.trackAPolicy);
+  const citationFields = {
+    citationVerified: citationEval.citationVerified,
+    citationRequired: citationEval.citationRequired,
+    citationStatus: citationEval.citationStatus,
+  };
   if (
     !ALLOWED_HETERO_REVIEWER_FAMILIES.has(reviewerFamily) ||
     verdict !== "PASS" ||
@@ -723,9 +735,7 @@ export function evaluateAdvisoryFastTrackEligibility(params) {
       prCount: entries.length,
       riskClass: normalizedRiskClass,
       reviewerFamily: reviewerFamily || null,
-      citationVerified: false,
-      citationRequired: citationEval.citationRequired,
-      citationStatus: citationEval.citationStatus,
+      ...citationFields,
     };
   }
 
@@ -744,9 +754,7 @@ export function evaluateAdvisoryFastTrackEligibility(params) {
         prCount: entries.length,
         riskClass: normalizedRiskClass,
         reviewerFamily,
-        citationVerified: false,
-        citationRequired: citationEval.citationRequired,
-        citationStatus: citationEval.citationStatus,
+        ...citationFields,
       };
     }
     auditedEntries = normalizeAdvisoryPrRefs({
@@ -760,9 +768,7 @@ export function evaluateAdvisoryFastTrackEligibility(params) {
       prCount: entries.length,
       riskClass: normalizedRiskClass,
       reviewerFamily,
-      citationVerified: false,
-      citationRequired: citationEval.citationRequired,
-      citationStatus: citationEval.citationStatus,
+      ...citationFields,
     };
   }
 
@@ -772,9 +778,7 @@ export function evaluateAdvisoryFastTrackEligibility(params) {
       prCount: entries.length,
       riskClass: normalizedRiskClass,
       reviewerFamily,
-      citationVerified: false,
-      citationRequired: citationEval.citationRequired,
-      citationStatus: citationEval.citationStatus,
+      ...citationFields,
     };
   }
 
@@ -783,9 +787,7 @@ export function evaluateAdvisoryFastTrackEligibility(params) {
     prCount: entries.length,
     riskClass: normalizedRiskClass,
     reviewerFamily,
-    citationVerified: citationEval.citationVerified,
-    citationRequired: citationEval.citationRequired,
-    citationStatus: citationEval.citationStatus,
+    ...citationFields,
   };
 }
 

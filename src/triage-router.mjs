@@ -1213,30 +1213,49 @@ export function buildWorkerModelCliArgs(worker) {
 }
 
 /**
- * 3P 워커의 기존 `cliArgs`에 포함된 모든 `--settings` / `--settings=...` 인자를 파싱·검증하여
- * `useG1Credits: false`가 강제된 단일 `--settings` 인자만 남도록 재구성한다(기존 `useG1Credits: true` 또는 손상 JSON 제거).
- * @param {unknown} cliArgs
+ * 리뷰 워커의 `cliArgs`를 검증된 `(worker.agent, worker.model, worker.effort)` 기준으로 완전 재구성한다.
+ * - 기존 `cliArgs`의 모든 `--model`/`--model=...`, `--effort`/`--effort=...` 및 퇴출 모델 토큰을 제거하고
+ *   검증된 `worker.model`·`worker.effort` 1벌만 재삽입해 `worker.model`↔`cliArgs` 불일치를 원천 차단한다.
+ * - 3P 워커(`isAntigravity3p === true`)는 기존 `--settings`/`--settings=...`의 안전 키를 보존하되
+ *   `useG1Credits: false`를 단일 강제하고, 비-3P 워커는 `useG1Credits: true` 및 손상 JSON `--settings`를 제거한다.
+ *
+ * @param {Record<string, any>} worker
+ * @param {boolean} isAntigravity3p
  * @returns {string[]}
  */
-function enforceUseG1CreditsFalseCliArgs(cliArgs) {
-  const args = Array.isArray(cliArgs) ? cliArgs.map((x) => String(x)) : [];
+function canonicalizeReviewWorkerCliArgs(worker, isAntigravity3p) {
+  const agentLower = typeof worker.agent === "string" ? worker.agent.trim().toLowerCase() : "";
+  const rawArgs = Array.isArray(worker.cliArgs) ? worker.cliArgs.map((x) => String(x)) : [];
   /** @type {string[]} */
-  const cleaned = [];
+  const extraSafeArgs = [];
   /** @type {Record<string, any>} */
   let mergedSettings = {};
-  for (let i = 0; i < args.length; i += 1) {
-    const token = args[i];
+  let hasExtraSettings = false;
+
+  for (let i = 0; i < rawArgs.length; i += 1) {
+    const token = rawArgs[i];
+    if (token === "--model" || token === "--effort") {
+      const nextVal = i + 1 < rawArgs.length ? rawArgs[i + 1] : null;
+      if (nextVal !== null && !nextVal.startsWith("--")) {
+        i += 1;
+      }
+      continue;
+    }
+    if (token.startsWith("--model=") || token.startsWith("--effort=")) {
+      continue;
+    }
     if (token === "--settings") {
-      const nextVal = i + 1 < args.length ? args[i + 1] : null;
+      const nextVal = i + 1 < rawArgs.length ? rawArgs[i + 1] : null;
       if (nextVal !== null && !nextVal.startsWith("--")) {
         i += 1;
         try {
           const parsed = JSON.parse(nextVal);
           if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
             mergedSettings = { ...mergedSettings, ...parsed };
+            hasExtraSettings = true;
           }
         } catch {
-          // 깨진 JSON은 폐기하고 useG1Credits:false로 재구성
+          // 손상 JSON 폐기
         }
       }
       continue;
@@ -1247,22 +1266,53 @@ function enforceUseG1CreditsFalseCliArgs(cliArgs) {
         const parsed = JSON.parse(rawVal);
         if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
           mergedSettings = { ...mergedSettings, ...parsed };
+          hasExtraSettings = true;
         }
       } catch {
-        // 깨진 JSON은 폐기하고 useG1Credits:false로 재구성
+        // 손상 JSON 폐기
       }
       continue;
     }
-    cleaned.push(token);
+    if (agentLower !== "claude" && /claude-sonnet-5-5/i.test(token)) {
+      continue;
+    }
+    extraSafeArgs.push(token);
   }
-  mergedSettings.useG1Credits = false;
-  cleaned.push("--settings", JSON.stringify(mergedSettings));
-  return cleaned;
+
+  // 검증된 메타데이터(agent/model/effort)로 정규 prefix 생성 (--settings는 아래에서 단일 병합 출력)
+  const canonicalPrefix = [];
+  const model = typeof worker.model === "string" ? worker.model.trim() : "";
+  if (model) {
+    canonicalPrefix.push("--model", model);
+    const effort = typeof worker.effort === "string" ? worker.effort.trim() : "";
+    if (
+      effort &&
+      !isOrchestratorModel(model) &&
+      !isAntigravityXHighSuffixModel(model, worker.agent)
+    ) {
+      canonicalPrefix.push("--effort", effort);
+    }
+  }
+
+  const finalArgs = [...canonicalPrefix, ...extraSafeArgs];
+  if (isAntigravity3p) {
+    mergedSettings.useG1Credits = false;
+    finalArgs.push("--settings", JSON.stringify(mergedSettings));
+  } else if (hasExtraSettings) {
+    // 비-3P 워커에서 유료 G1 설정(useG1Credits: true)은 무조건 제거한다.
+    if (mergedSettings.useG1Credits === true) {
+      delete mergedSettings.useG1Credits;
+    }
+    if (Object.keys(mergedSettings).length > 0) {
+      finalArgs.push("--settings", JSON.stringify(mergedSettings));
+    }
+  }
+  return finalArgs;
 }
 
 /**
- * SSOT 퇴출 모델(`claude-sonnet-5-5*`) 여부 및 Antigravity 3P `useG1Credits: false` 규약을
- * 정적·동적 모든 리뷰 워커 후보(1·2·3순위 전 슬롯)에 일괄 강제한다.
+ * SSOT 퇴출 모델(`claude-sonnet-5-5*`) 여부, `worker.model`↔`cliArgs` 일치성,
+ * 및 Antigravity 3P `useG1Credits: false` 규약을 정적·동적 모든 리뷰 워커 후보(1·2·3순위 전 슬롯)에 일괄 강제한다.
  * @param {Record<string, any> | null | undefined} worker
  * @returns {Record<string, any> | null}
  */
@@ -1270,24 +1320,67 @@ function enforceSsotReviewWorkerPolicy(worker) {
   if (!worker || typeof worker !== "object") return null;
   const agentLower = typeof worker.agent === "string" ? worker.agent.trim().toLowerCase() : "";
   const modelRaw = typeof worker.model === "string" ? worker.model.trim() : "";
-  // Antigravity 3P 퇴출 모델(claude-sonnet-5-5*) 영구 차단
-  if (agentLower === "antigravity" && /claude-sonnet-5-5/i.test(modelRaw)) {
+  if (!modelRaw) return null;
+  // 퇴출 모델(claude-sonnet-5-5*) 영구 차단 (로컬 claude 전용 예외 외 전 경로)
+  if (agentLower !== "claude" && /claude-sonnet-5-5/i.test(modelRaw)) {
     return null;
   }
+  const isGeminiModel = /^gemini-/i.test(modelRaw);
   const isAntigravity3p =
     agentLower === "antigravity" &&
+    !isGeminiModel &&
     (worker.quotaBucket === "3p-weekly" ||
       Boolean(worker.max3pModel) ||
-      worker.useG1Credits === false ||
-      worker.useG1Credits === true ||
       /^claude-/i.test(modelRaw));
-  if (!isAntigravity3p) {
-    return worker;
+
+  const hasExplicitCliArgs = Array.isArray(worker.cliArgs);
+  const normalizedCliArgs =
+    isAntigravity3p || hasExplicitCliArgs
+      ? canonicalizeReviewWorkerCliArgs(worker, isAntigravity3p)
+      : null;
+
+  // 최종 불변식 검증: 비-로컬-claude 경로의 재구성된 CLI에 퇴출 Sonnet 토큰이 남아 있으면 Fail-Closed 차단
+  if (
+    agentLower !== "claude" &&
+    Array.isArray(normalizedCliArgs) &&
+    normalizedCliArgs.some((tok) => /claude-sonnet-5-5/i.test(tok))
+  ) {
+    return null;
   }
-  const baseCliArgs = Array.isArray(worker.cliArgs)
-    ? [...worker.cliArgs]
-    : buildWorkerModelCliArgs({ agent: worker.agent, model: worker.model, effort: worker.effort });
-  const normalizedCliArgs = enforceUseG1CreditsFalseCliArgs(baseCliArgs);
+
+  if (!isAntigravity3p) {
+    const needsSettingsClean =
+      worker.useG1Credits === true ||
+      Boolean(
+        worker.settings &&
+          typeof worker.settings === "object" &&
+          !Array.isArray(worker.settings) &&
+          worker.settings.useG1Credits === true
+      );
+    if (!hasExplicitCliArgs && !needsSettingsClean) {
+      return worker;
+    }
+    const cleaned = { ...worker };
+    if (hasExplicitCliArgs && Array.isArray(normalizedCliArgs)) {
+      cleaned.cliArgs = normalizedCliArgs;
+    }
+    if (cleaned.useG1Credits === true) {
+      delete cleaned.useG1Credits;
+    }
+    if (cleaned.settings && typeof cleaned.settings === "object" && !Array.isArray(cleaned.settings)) {
+      if (cleaned.settings.useG1Credits === true) {
+        const nextSettings = { ...cleaned.settings };
+        delete nextSettings.useG1Credits;
+        if (Object.keys(nextSettings).length > 0) {
+          cleaned.settings = nextSettings;
+        } else {
+          delete cleaned.settings;
+        }
+      }
+    }
+    return cleaned;
+  }
+
   const existingSettings =
     worker.settings && typeof worker.settings === "object" && !Array.isArray(worker.settings)
       ? { ...worker.settings }
