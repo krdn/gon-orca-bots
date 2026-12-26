@@ -178,28 +178,35 @@ test("pilot-parity-2. train-cases.json 전수 케이스와 B1/M1/m1~m4 추가 �
       );
       assert.equal(
         triaged.decision.reviewWorker?.agent,
-        "antigravity",
-        `비-문서 경로 '${tc.path}'의 기본 reviewWorker.agent는 Antigravity 3P여야 함`
+        "codex",
+        `비-문서 경로 '${tc.path}'의 기본 reviewWorker.agent는 Codex(Phase 1 SSOT 1순위)여야 함`
       );
-      const expected3pModel =
-        triaged.decision.isCriticalDomain || triaged.decision.argonDesignAudit
-          ? "claude-opus-5-5-high"
-          : "claude-sonnet-5-5-high";
       assert.equal(
         triaged.decision.reviewWorker?.model,
-        expected3pModel,
-        `비-문서 경로 '${tc.path}'의 기본 reviewWorker.model은 ${expected3pModel}이어야 함`
+        "gpt-6.3-astra",
+        `비-문서 경로 '${tc.path}'의 기본 reviewWorker.model은 gpt-6.3-astra여야 함`
       );
       assert.deepEqual(
         triaged.decision.secondaryReviewWorker,
         {
-          agent: "codex",
-          model: "gpt-6.2-sol",
-          effort: "medium",
+          agent: "antigravity",
+          model: "claude-opus-5-5-high",
+          effort: "high",
           sameFamilyFallback: false,
-          emergencyOnly: true,
-          maxCodexModel: "gpt-6.2-sol",
-          cliArgs: ["--model", "gpt-6.2-sol", "--effort", "medium"],
+          quotaBucket: "3p-weekly",
+          max3pModel: "claude-opus-5-5-high",
+          allow3pSonnet: false,
+          useG1Credits: false,
+          settings: { useG1Credits: false },
+          blockOnSubscriptionError: true,
+          cliArgs: [
+            "--model",
+            "claude-opus-5-5-high",
+            "--effort",
+            "high",
+            "--settings",
+            '{"useG1Credits":false}',
+          ],
         },
         `비-문서 경로 '${tc.path}'의 secondaryReviewWorker 3단계 계약 정합 필수`
       );
@@ -246,20 +253,27 @@ test("pilot-parity-2. train-cases.json 전수 케이스와 B1/M1/m1~m4 추가 �
       );
       assert.equal(triaged.ok, true);
       assert.notEqual(triaged.decision.reviewBot, null, `reviewBot 누락: ${filePath}`);
-      assert.equal(triaged.decision.reviewWorker?.agent, "antigravity");
-      const expected3p =
-        triaged.decision.isCriticalDomain || triaged.decision.argonDesignAudit
-          ? "claude-opus-5-5-high"
-          : "claude-sonnet-5-5-high";
-      assert.equal(triaged.decision.reviewWorker?.model, expected3p);
+      assert.equal(triaged.decision.reviewWorker?.agent, "codex");
+      assert.equal(triaged.decision.reviewWorker?.model, "gpt-6.3-astra");
       assert.deepEqual(triaged.decision.secondaryReviewWorker, {
-        agent: "codex",
-        model: "gpt-6.2-sol",
-        effort: "medium",
+        agent: "antigravity",
+        model: "claude-opus-5-5-high",
+        effort: "high",
         sameFamilyFallback: false,
-        emergencyOnly: true,
-        maxCodexModel: "gpt-6.2-sol",
-        cliArgs: ["--model", "gpt-6.2-sol", "--effort", "medium"],
+        quotaBucket: "3p-weekly",
+        max3pModel: "claude-opus-5-5-high",
+        allow3pSonnet: false,
+        useG1Credits: false,
+        settings: { useG1Credits: false },
+        blockOnSubscriptionError: true,
+        cliArgs: [
+          "--model",
+          "claude-opus-5-5-high",
+          "--effort",
+          "high",
+          "--settings",
+          '{"useG1Credits":false}',
+        ],
       });
       assert.equal(triaged.decision.fallbackReviewWorker?.sameFamilyFallback, true);
     } else {

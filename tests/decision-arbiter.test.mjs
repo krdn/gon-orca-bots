@@ -8,6 +8,7 @@ import {
   buildDecisionPayload,
   buildPanelModelCliArgs,
   decideGate,
+  evaluateAdvisoryFastTrackEligibility,
   PANEL_PROFILES,
   QUESTIONS,
   runDecisionGate,
@@ -570,6 +571,7 @@ test("17. Track A 조건부 단락(FAST_TRACK_OWNER_APPROVAL_LOCKED): 엄격한 
       blocker: 0,
       major: 0,
       auditedHeadSha: "1111111222222233333333444444445555555566",
+      citationVerified: true,
     },
   };
   try {
@@ -609,6 +611,7 @@ test("17. Track A 조건부 단락(FAST_TRACK_OWNER_APPROVAL_LOCKED): 엄격한 
           verdict: "PASS",
           blocker: 0,
           major: 0,
+          citationVerified: true,
           auditedPrs: [
             { prNumber: 17, headSha: "aaaaaaa1111111" },
             { prNumber: 18, patchId: "patch_pr18_v2" },
@@ -757,6 +760,7 @@ test("17. Track A 조건부 단락(FAST_TRACK_OWNER_APPROVAL_LOCKED): 엄격한 
         blocker: 0,
         major: 0,
         auditedHeadSha: "11111112222222",
+        citationVerified: true,
       },
     });
     assert.equal(directFast.route, "FAST_TRACK_OWNER_APPROVAL_LOCKED");
@@ -780,6 +784,7 @@ test("17. Track A 조건부 단락(FAST_TRACK_OWNER_APPROVAL_LOCKED): 엄격한 
         blocker: 0,
         major: 0,
         auditedHeadSha: "11111112222222",
+        citationVerified: true,
       },
     });
     assert.equal(directReject.route, "RUN_ADVISORY_PANEL_LOCKED");
@@ -928,5 +933,108 @@ test("22. [Phase 1 Track A 정합화] heteroAudit.reviewerFamily는 openai·anth
     const blocked = runDecisionGate({ ...basePacket, heteroAudit }, { jevBin: "/nonexistent/jev" });
     assert.equal(blocked.gate.route, "RUN_ADVISORY_PANEL_LOCKED");
     assert.equal(blocked.gate.runBlindPanel, true);
+  }
+});
+
+test("23. [1R Major 1 회귀] citationsRequired 생략·false 및 인용 증명 생략·모순 값 시 openai·anthropic 모두 Track A 단락을 Fail-Closed 거부한다", () => {
+  const fixedSha = "cfc4ce634c2af6be035c0cd0168454ed3423ca7a";
+  const entries = [{ prNumber: 42, headSha: fixedSha, patchId: "" }];
+
+  for (const reviewerFamily of ["openai", "anthropic"]) {
+    // 1) citationsRequired 생략 + 인용 증명 생략 -> 정책(requireEvidenceCitation: true) 기준 거부
+    const omitted = evaluateAdvisoryFastTrackEligibility({
+      independentHeteroAuditPassed: true,
+      sameFamilyFallback: false,
+      destructiveMigration: false,
+      multiPrStackConflict: false,
+      auditDisagreement: false,
+      riskClass: "backend_general",
+      entries,
+      heteroAudit: {
+        reviewerFamily,
+        verdict: "PASS",
+        blocker: 0,
+        major: 0,
+        auditedHeadSha: fixedSha,
+      },
+    });
+    assert.equal(omitted.eligible, false, `${reviewerFamily}: 인용 증명 생략 시 단락 차단 필수`);
+    assert.equal(omitted.citationVerified, false);
+
+    // 2) 호출자가 임의로 citationsRequired: false 전달해도 정책 우회 불가
+    const forcedFalse = evaluateAdvisoryFastTrackEligibility({
+      independentHeteroAuditPassed: true,
+      sameFamilyFallback: false,
+      destructiveMigration: false,
+      multiPrStackConflict: false,
+      auditDisagreement: false,
+      riskClass: "backend_general",
+      entries,
+      heteroAudit: {
+        reviewerFamily,
+        verdict: "PASS",
+        blocker: 0,
+        major: 0,
+        auditedHeadSha: fixedSha,
+        citationsRequired: false,
+      },
+    });
+    assert.equal(forcedFalse.eligible, false);
+    assert.equal(forcedFalse.citationVerified, false);
+
+    // 3) 긍정 플래그와 모순 값(downgradedCount > 0, unverifiedFindings > 0 등) 동시 전달 시 거부
+    for (const contradictory of [
+      { citationVerified: true, downgradedCount: 1 },
+      { citationVerified: true, unverifiedFindings: 1 },
+      { citationVerified: true, unverifiedFindings: ["F-1"] },
+      { citationVerified: true, evidenceCitation: { verified: false, missingFields: ["headRefOid"] } },
+    ]) {
+      const res = evaluateAdvisoryFastTrackEligibility({
+        independentHeteroAuditPassed: true,
+        sameFamilyFallback: false,
+        destructiveMigration: false,
+        multiPrStackConflict: false,
+        auditDisagreement: false,
+        riskClass: "backend_general",
+        entries,
+        heteroAudit: {
+          reviewerFamily,
+          verdict: "PASS",
+          blocker: 0,
+          major: 0,
+          auditedHeadSha: fixedSha,
+          ...contradictory,
+        },
+      });
+      assert.equal(res.eligible, false);
+      assert.equal(res.citationVerified, false);
+    }
+
+    // 4) runDecisionGate 경유 시에도 패널 경로(RUN_ADVISORY_PANEL_LOCKED)로 회부
+    const gateRes = runDecisionGate(
+      {
+        caseId: `pr42-major1-${reviewerFamily}`,
+        project: "krdn/gon-orca-bots",
+        advisoryOnly: true,
+        prNumber: 42,
+        headSha: fixedSha,
+        riskClass: "backend_general",
+        independentHeteroAuditPassed: true,
+        sameFamilyFallback: false,
+        destructiveMigration: false,
+        multiPrStackConflict: false,
+        auditDisagreement: false,
+        heteroAudit: {
+          reviewerFamily,
+          verdict: "PASS",
+          blocker: 0,
+          major: 0,
+          auditedHeadSha: fixedSha,
+        },
+      },
+      { jevBin: "/nonexistent/jev" }
+    );
+    assert.equal(gateRes.gate.route, "RUN_ADVISORY_PANEL_LOCKED");
+    assert.equal(gateRes.gate.runBlindPanel, true);
   }
 });

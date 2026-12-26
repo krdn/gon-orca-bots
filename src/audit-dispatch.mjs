@@ -24,6 +24,9 @@ import {
   buildWorkerCliArgs,
   evaluateAntigravityTier,
   evaluateCodexEffortGuard,
+  evaluateDualWindowQuota,
+  isResetTimeElapsed,
+  isValidQuotaFraction,
   loadModelPolicy,
   redactDeep,
 } from "./model-advisor.mjs";
@@ -45,7 +48,23 @@ export const EXECUTABLE_REVIEW_GATE_SCHEMA = "audit-executable-review-gate/1";
 export const DEFAULT_DISPATCH_TIMEOUT_MS = 600_000;
 
 const HEX_OID_RE = /^[a-f0-9]{7,40}$/i;
+const FULL_HEX_OID_RE = /^[a-f0-9]{40}$/i;
 const FILE_LINE_REF_RE = /(?:^|[\s(`"'[])([A-Za-z0-9_./-]+\.[A-Za-z0-9_+-]+):(\d+)(?:-\d+)?(?=$|[\s)`"',;\]])/m;
+
+/**
+ * 저장소 내부 안전 상대 경로만 허용한다(절대 경로, `..` 탈출, 빈 문자열, 백슬래시, NUL 차단).
+ * @param {unknown} rawPath
+ * @returns {string | null}
+ */
+function normalizeRepoRelativePath(rawPath) {
+  if (typeof rawPath !== "string") return null;
+  const trimmed = rawPath.trim();
+  if (!trimmed || trimmed.includes("\0") || trimmed.includes("\\")) return null;
+  if (trimmed.startsWith("/") || /^[A-Za-z]:/.test(trimmed)) return null;
+  const segments = trimmed.split("/");
+  if (segments.some((seg) => !seg || seg === "." || seg === "..")) return null;
+  return segments.join("/");
+}
 
 /**
  * 저장소 식별자를 정규 소문자 `owner/repo` 형태로 변환한다.
@@ -105,10 +124,7 @@ function detectAuthorFamily(rawAuthorAgent) {
  * @returns {number | null}
  */
 function parseValidFraction(raw) {
-  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0 || raw > 1) {
-    return null;
-  }
-  return raw;
+  return isValidQuotaFraction(raw) ? /** @type {number} */ (raw) : null;
 }
 
 /**
@@ -214,17 +230,34 @@ export function prepareAuditDispatch(request, options = {}) {
     );
   }
 
-  // 4) 포크 PR(isCrossRepository) 안전 차단/가드 (Fail-Closed)
-  const isCrossRepository = request.isCrossRepository;
-  if (request.executableReview === true && isCrossRepository !== false) {
-    return buildBlockedDispatch(
-      "FORK_PR_EXECUTABLE_REVIEW_BLOCKED",
-      "고위험 Executable Review는 isCrossRepository === false인 내부 신뢰 PR에만 허용됩니다(포크·미확인 PR 차단).",
-      { repo: normalizedRepo, isCrossRepository: isCrossRepository ?? null }
-    );
+  const authorAgentRaw = typeof request.authorAgent === "string" ? request.authorAgent.trim() : "";
+  const authorFamily = detectAuthorFamily(authorAgentRaw);
+  const effectiveRisk = task === "pr_review" && authorFamily === "unknown" ? "high" : risk;
+
+  // 입력 headRefOid 검증 (전달된 경우 유효 HEX OID 필수, factJudgeHook에 전달)
+  let normalizedHeadRefOid = null;
+  if (request.headRefOid !== undefined && request.headRefOid !== null) {
+    if (typeof request.headRefOid !== "string" || !HEX_OID_RE.test(request.headRefOid.trim())) {
+      return buildBlockedDispatch(
+        "INVALID_HEAD_REF_OID",
+        "유효하지 않은 headRefOid 형식입니다(7~40자 16진수 SHA 필수).",
+        { repo: normalizedRepo, headRefOid: request.headRefOid }
+      );
+    }
+    normalizedHeadRefOid = request.headRefOid.trim().toLowerCase();
   }
-  const allowLocalExecution = Boolean(
-    request.executableReview === true && isCrossRepository === false && request.trustedAuthor === true && risk === "high"
+
+  // 4) 단일 진실 게이트(evaluateExecutableReviewGate) 기반 포크·오프라인·실행 허가 통합 검사 (Fail-Closed)
+  const isCrossRepository = request.isCrossRepository;
+  const executableReviewGate = evaluateExecutableReviewGate(
+    {
+      repo: normalizedRepo,
+      risk: effectiveRisk,
+      isCrossRepository,
+      trustedAuthor: request.trustedAuthor === true,
+      offlineEnvEnforced: request.offlineEnvEnforced,
+    },
+    { policy, allowedRepositories: options.allowedRepositories }
   );
 
   // 5) 타임아웃 강제 (항상 1..600000ms 범위, 기본 600초)
@@ -232,6 +265,10 @@ export function prepareAuditDispatch(request, options = {}) {
     Number.isInteger(request.timeoutMs) && request.timeoutMs > 0
       ? Math.min(request.timeoutMs, DEFAULT_DISPATCH_TIMEOUT_MS)
       : DEFAULT_DISPATCH_TIMEOUT_MS;
+
+  const allowLocalExecution = Boolean(
+    request.executableReview === true && executableReviewGate.allowed === true
+  );
 
   const sandbox = Object.freeze({
     readOnly: true,
@@ -242,9 +279,32 @@ export function prepareAuditDispatch(request, options = {}) {
     forbidForkExecution: true,
   });
 
-  const authorAgentRaw = typeof request.authorAgent === "string" ? request.authorAgent.trim() : "";
-  const authorFamily = detectAuthorFamily(authorAgentRaw);
-  const effectiveRisk = task === "pr_review" && authorFamily === "unknown" ? "high" : risk;
+  if (request.executableReview === true && executableReviewGate.allowed !== true) {
+    const code =
+      isCrossRepository !== false
+        ? "FORK_PR_EXECUTABLE_REVIEW_BLOCKED"
+        : "EXECUTABLE_REVIEW_GATE_DENIED";
+    const reason =
+      isCrossRepository !== false
+        ? "고위험 Executable Review는 isCrossRepository === false인 내부 신뢰 PR에만 허용됩니다(포크·미확인 PR 차단)."
+        : `고위험 Executable Review 게이트 조건을 충족하지 못해 실행을 Fail-Closed 차단했습니다: ${executableReviewGate.blockedReasons.join(", ")}`;
+    return buildBlockedDispatch(code, reason, {
+      repo: normalizedRepo,
+      isCrossRepository: isCrossRepository ?? null,
+      sandbox,
+      executableReviewGate,
+      reasons: executableReviewGate.blockedReasons,
+    });
+  }
+
+  const factJudgeHook = buildFactJudgeDispatch(
+    {
+      repo: normalizedRepo,
+      headRefOid: normalizedHeadRefOid,
+      mode: "preview",
+    },
+    { policy, allowedRepositories: options.allowedRepositories }
+  );
 
   // 6) 명시적 Codex effort 위반 사전 하드 차단 (호출자가 금지된 xhigh/max/ultra 요청 시 Fail-Closed)
   const reqEffortLower = typeof request.requestedEffort === "string" ? request.requestedEffort.trim().toLowerCase() : "";
@@ -284,32 +344,56 @@ export function prepareAuditDispatch(request, options = {}) {
     warnings.push("포크 PR(isCrossRepository: true): 로컬 코드 실행 및 Executable Review를 영구 차단하고 읽기 전용 diff 감사만 허용합니다.");
   }
 
-  // Gemini 잔여량 평가 (3순위 반전 감속 및 반대 가문 선정용)
-  const gemWeekly = parseValidFraction(request.antigravityGemini?.weeklyFraction);
-  const gem5h = parseValidFraction(request.antigravityGemini?.fiveHourFraction);
-  const gemCooldown = Boolean(request.antigravityGemini?.cooldownActive);
-  const gemOauthOk = request.antigravityGemini?.oauthEligible !== false && !request.antigravityGemini?.sourceError;
+  const asOfMs =
+    typeof options.asOfMs === "number" && Number.isFinite(options.asOfMs)
+      ? options.asOfMs
+      : typeof request.asOf === "string" && Number.isFinite(Date.parse(request.asOf))
+        ? Date.parse(request.asOf)
+        : Date.now();
+
+  // Gemini 잔여량 평가 (공통 evaluateAntigravityTier Fail-Closed 판정 사용 — 미확인/범위 초과/만료 자동 배정 차단)
+  const gemInput = request.antigravityGemini;
+  const gemOauthOk =
+    Boolean(gemInput) &&
+    typeof gemInput === "object" &&
+    gemInput.oauthEligible !== false &&
+    gemInput.sourceError !== true;
+  const gemCooldown = Boolean(gemInput?.cooldownActive);
+  const gemWeeklyElapsed = isResetTimeElapsed(gemInput?.weeklyResetTime, asOfMs);
+  const gem5hElapsed = isResetTimeElapsed(gemInput?.fiveHourResetTime, asOfMs);
+  const gemWeeklyRaw = gemInput?.weeklyDisabled === true || gemWeeklyElapsed ? null : gemInput?.weeklyFraction;
+  const gem5hRaw = gemInput?.fiveHourDisabled === true || gem5hElapsed ? null : gemInput?.fiveHourFraction;
   const gemTierInfo = evaluateAntigravityTier({
-    weeklyFraction: gemWeekly,
-    burst5hFraction: gem5h,
-    failClosedOnUnknown: false,
+    weeklyFraction: gemWeeklyRaw,
+    burst5hFraction: gem5hRaw,
+    failClosedOnUnknown: true,
   });
+  const gemWeekly = gemTierInfo.weeklyFraction;
+  const gem5h = gemTierInfo.burst5hFraction;
   const gemCriticalBlocked =
     !gemOauthOk ||
     gemCooldown ||
-    (gemWeekly !== null && gemWeekly < 0.05) ||
-    (gem5h !== null && gem5h < 0.1);
+    gemWeeklyElapsed ||
+    gem5hElapsed ||
+    gemTierInfo.autoInvokeBlocked;
 
   // 7) OpenAI / Anthropic 작성 PR → 반대 가문 Google Gemini 선정
   if (task === "pr_review" && (authorFamily === "openai" || authorFamily === "anthropic")) {
     if (gemCriticalBlocked) {
       return buildBlockedDispatch(
         "ALL_REVIEWERS_UNAVAILABLE_CRITICAL",
-        "반대 가문 Antigravity Gemini가 Critical 임계치 미만 또는 비가용 상태여서 자동 호출을 차단합니다."
+        "반대 가문 Antigravity Gemini 잔여량이 미확인·범위 밖·만료 또는 Critical 임계치 미만이어서 자동 호출을 Fail-Closed 차단합니다.",
+        {
+          repo: normalizedRepo,
+          sandbox,
+          executableReviewGate,
+          antigravityTier: gemTierInfo.effectiveTier,
+          geminiReason: gemTierInfo.reason,
+        }
       );
     }
     const isHigh = effectiveRisk === "high";
-    const gem5hBelowBrake = gem5h === null || gem5h < 0.35;
+    const gem5hBelowBrake = !isValidQuotaFraction(gem5h) || /** @type {number} */ (gem5h) < 0.35;
     const model = isHigh
       ? "gemini-4-carbon-high"
       : gem5hBelowBrake
@@ -342,19 +426,14 @@ export function prepareAuditDispatch(request, options = {}) {
         requiresOwnerConfirmationOnFallback: false,
         requiresEvidenceCitation: false,
       },
-      factJudgeHook: buildFactJudgeDispatch({ repo: normalizedRepo, headRefOid: null }),
-      executableReviewGate: evaluateExecutableReviewGate({
-        repo: normalizedRepo,
-        risk: effectiveRisk,
-        isCrossRepository,
-        trustedAuthor: request.trustedAuthor === true,
-      }),
+      factJudgeHook,
+      executableReviewGate,
       reasons: [`${authorFamily} 작성 PR이므로 반대 가문 Antigravity ${model}로 교차 감사를 배정했습니다.`],
       warnings,
     });
   }
 
-  // 8) 1순위: Codex Plus/Pro gpt-6.3-astra (weekly > 0.20 AND 5h > 0.20, 미확인 시 Fail-Closed)
+  // 8) 1순위: Codex Plus/Pro gpt-6.3-astra (weekly > 0.20 AND 5h > 0.20 두 창 실측 필수, 미확인/만료 시 Fail-Closed)
   const tier1Cfg = policy.reviewLadder.tier1Codex;
   const codexWeekly = parseValidFraction(request.codex?.weeklyFraction);
   const codex5h = parseValidFraction(request.codex?.fiveHourFraction);
@@ -371,7 +450,7 @@ export function prepareAuditDispatch(request, options = {}) {
   });
 
   let codexSkipReason = null;
-  if (!request.codex || request.codex.sourceError === true) {
+  if (!request.codex || typeof request.codex !== "object" || request.codex.sourceError === true) {
     codexSkipReason = "fail_closed:codex_source_unknown_or_error";
   } else if (request.codex.oauthEligible === false) {
     codexSkipReason = "oauth:codex_ineligible";
@@ -379,12 +458,28 @@ export function prepareAuditDispatch(request, options = {}) {
     codexSkipReason = "cooldown:codex_active";
   } else if (!codexEffortGuard.allowed) {
     codexSkipReason = codexEffortGuard.reason;
-  } else if (codexWeekly === null || codex5h === null) {
-    codexSkipReason = "fail_closed:codex_quota_unknown";
-  } else if (codexWeekly <= tier1Cfg.minWeeklyExclusive) {
-    codexSkipReason = "quota:codex_weekly_at_or_below_0.20";
-  } else if (codex5h <= tier1Cfg.min5hExclusive) {
-    codexSkipReason = "quota:codex_5h_at_or_below_0.20";
+  } else {
+    const dualCodex = evaluateDualWindowQuota({
+      weekly: {
+        remainingFraction: request.codex.weeklyFraction,
+        disabled: request.codex.weeklyDisabled === true,
+        resetTime: request.codex.weeklyResetTime ?? null,
+      },
+      fiveHour: {
+        remainingFraction: request.codex.fiveHourFraction,
+        disabled: request.codex.fiveHourDisabled === true,
+        resetTime: request.codex.fiveHourResetTime ?? null,
+      },
+      asOfMs,
+      minWeekly: tier1Cfg.minWeeklyExclusive,
+      min5h: tier1Cfg.min5hExclusive,
+      inclusive: false,
+      prefix: "codex",
+    });
+    if (dualCodex.warnings.length > 0) warnings.push(...dualCodex.warnings);
+    if (!dualCodex.ok) {
+      codexSkipReason = dualCodex.reason;
+    }
   }
 
   if (!codexSkipReason) {
@@ -430,13 +525,8 @@ export function prepareAuditDispatch(request, options = {}) {
         requiresEvidenceCitation: true,
         citationGuard: ANTI_HALLUCINATION_GUARDS.citationOrDowngrade,
       },
-      factJudgeHook: buildFactJudgeDispatch({ repo: normalizedRepo, headRefOid: null }),
-      executableReviewGate: evaluateExecutableReviewGate({
-        repo: normalizedRepo,
-        risk: effectiveRisk,
-        isCrossRepository,
-        trustedAuthor: request.trustedAuthor === true,
-      }),
+      factJudgeHook,
+      executableReviewGate,
       reasons,
       warnings,
     });
@@ -444,32 +534,43 @@ export function prepareAuditDispatch(request, options = {}) {
 
   reasons.push(`1순위 Codex 미충족(${codexSkipReason})으로 2순위 무료 3P Opus를 평가합니다.`);
 
-  // 9) 2순위: Antigravity 무료 3P claude-opus-5-5-high (3p-weekly >= 0.25 AND 3p-5h >= 0.20, useG1Credits: false 강제)
+  // 9) 2순위: Antigravity 무료 3P claude-opus-5-5-high (3p-weekly >= 0.25 AND 3p-5h >= 0.20 두 창 실측 필수, fiveHourDisabled/누락/만료 Fail-Closed)
   const tier2Cfg = policy.reviewLadder.tier2ThreePOpus;
   const threePWeekly = parseValidFraction(request.antigravity3p?.weeklyFraction);
-  const threeP5h = parseValidFraction(request.antigravity3p?.fiveHourFraction);
-  const threeP5hDisabled = request.antigravity3p?.fiveHourDisabled === true;
 
   let threePSkipReason = null;
   if (request.subscriptionErrorBlocked === true) {
     threePSkipReason = "subscription_error_blocked";
     warnings.push("구독 결제/인증 오류(blockOnSubscriptionError)로 3P 우회를 차단했습니다.");
-  } else if (!request.antigravity3p || request.antigravity3p.sourceError === true) {
+  } else if (!request.antigravity3p || typeof request.antigravity3p !== "object" || request.antigravity3p.sourceError === true) {
     threePSkipReason = "fail_closed:3p_source_unknown_or_error";
   } else if (request.antigravity3p.oauthEligible === false) {
     threePSkipReason = "oauth:3p_ineligible";
   } else if (request.antigravity3p.cooldownActive === true) {
     threePSkipReason = "cooldown:3p_active";
-  } else if (threePWeekly === null) {
-    threePSkipReason = "fail_closed:3p_weekly_unknown";
-  } else if (threePWeekly < tier2Cfg.hardCircuitBreakerBelowWeekly) {
-    threePSkipReason = "quota:3p_hard_circuit_breaker_below_0.05";
-  } else if (threePWeekly < tier2Cfg.min3pWeeklyInclusive) {
-    threePSkipReason = "quota:3p_frozen_below_0.25";
-  } else if (!threeP5hDisabled && threeP5h === null) {
-    threePSkipReason = "fail_closed:3p_5h_unknown";
-  } else if (!threeP5hDisabled && threeP5h !== null && threeP5h < tier2Cfg.min3p5hInclusive) {
-    threePSkipReason = "quota:3p_5h_below_0.20";
+  } else {
+    const dual3p = evaluateDualWindowQuota({
+      weekly: {
+        remainingFraction: request.antigravity3p.weeklyFraction,
+        disabled: request.antigravity3p.weeklyDisabled === true,
+        resetTime: request.antigravity3p.weeklyResetTime ?? null,
+      },
+      fiveHour: {
+        remainingFraction: request.antigravity3p.fiveHourFraction,
+        disabled: request.antigravity3p.fiveHourDisabled === true,
+        resetTime: request.antigravity3p.fiveHourResetTime ?? null,
+      },
+      asOfMs,
+      minWeekly: tier2Cfg.min3pWeeklyInclusive,
+      min5h: tier2Cfg.min3p5hInclusive,
+      inclusive: true,
+      hardWeeklyFloor: tier2Cfg.hardCircuitBreakerBelowWeekly,
+      prefix: "3p",
+    });
+    if (dual3p.warnings.length > 0) warnings.push(...dual3p.warnings);
+    if (!dual3p.ok) {
+      threePSkipReason = dual3p.reason;
+    }
   }
 
   if (!threePSkipReason) {
@@ -518,13 +619,8 @@ export function prepareAuditDispatch(request, options = {}) {
         requiresEvidenceCitation: true,
         citationGuard: ANTI_HALLUCINATION_GUARDS.citationOrDowngrade,
       },
-      factJudgeHook: buildFactJudgeDispatch({ repo: normalizedRepo, headRefOid: null }),
-      executableReviewGate: evaluateExecutableReviewGate({
-        repo: normalizedRepo,
-        risk: effectiveRisk,
-        isCrossRepository,
-        trustedAuthor: request.trustedAuthor === true,
-      }),
+      factJudgeHook,
+      executableReviewGate,
       reasons,
       warnings,
     });
@@ -536,8 +632,16 @@ export function prepareAuditDispatch(request, options = {}) {
   if (gemCriticalBlocked) {
     return buildBlockedDispatch(
       "ALL_REVIEWERS_UNAVAILABLE_CRITICAL",
-      "Codex·3P Opus·Antigravity Gemini가 모두 불가하거나 Critical 임계치 미만이어서 자동 호출을 차단합니다.",
-      { codexSkipReason, threePSkipReason, antigravityTier: gemTierInfo.effectiveTier }
+      "Codex·3P Opus·Antigravity Gemini가 모두 불가하거나 잔여량 미확인/Critical 상태여서 자동 호출을 Fail-Closed 차단합니다.",
+      {
+        repo: normalizedRepo,
+        sandbox,
+        executableReviewGate,
+        codexSkipReason,
+        threePSkipReason,
+        antigravityTier: gemTierInfo.effectiveTier,
+        geminiReason: gemTierInfo.reason,
+      }
     );
   }
 
@@ -545,7 +649,7 @@ export function prepareAuditDispatch(request, options = {}) {
   const authorLower = authorAgentRaw.toLowerCase();
   const isCarbonAuthor =
     authorLower.includes("carbon") || authorLower.includes("gemini-pro-orchestrator");
-  const burst5hDegraded = gem5h === null || gem5h < tier3Cfg.invertedDegradeBelow5h;
+  const burst5hDegraded = !isValidQuotaFraction(gem5h) || /** @type {number} */ (gem5h) < tier3Cfg.invertedDegradeBelow5h;
 
   let fbModel = tier3Cfg.defaultModel;
   let fbEffort = tier3Cfg.defaultEffort;
@@ -604,13 +708,8 @@ export function prepareAuditDispatch(request, options = {}) {
       requiresOwnerConfirmationOnFallback: true,
       requiresEvidenceCitation: false,
     },
-    factJudgeHook: buildFactJudgeDispatch({ repo: normalizedRepo, headRefOid: null }),
-    executableReviewGate: evaluateExecutableReviewGate({
-      repo: normalizedRepo,
-      risk: effectiveRisk,
-      isCrossRepository,
-      trustedAuthor: request.trustedAuthor === true,
-    }),
+    factJudgeHook,
+    executableReviewGate,
     reasons,
     warnings,
   });
@@ -633,28 +732,85 @@ export function prepareAuditDispatch(request, options = {}) {
  * @param {{ enforceAllModels?: boolean }} [options]
  */
 export function verifyAuditFindings(payload, options = {}) {
-  const rec = payload && typeof payload === "object" ? payload : {};
+  const buildInvalid = (code, reason, extra = {}) =>
+    redactDeep({
+      ok: false,
+      schema: AUDIT_FINDINGS_VERIFICATION_SCHEMA,
+      reviewerModel: extra.reviewerModel ?? null,
+      expectedHeadRefOid: null,
+      appliesCitationGuard: extra.appliesCitationGuard ?? true,
+      verdict: extra.verdict || "INVALID_INPUT",
+      errorCode: code,
+      error: reason,
+      blockerCount: 0,
+      majorCount: 0,
+      unverifiedNitCount: 0,
+      downgradedCount: 0,
+      citationVerified: false,
+      findings: [],
+    });
+
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return buildInvalid("INVALID_PAYLOAD", "감사 결과 페이로드는 비어 있지 않은 JSON 객체여야 합니다.");
+  }
+
+  const rec = payload;
   const reviewerModel = typeof rec.reviewerModel === "string" ? rec.reviewerModel.trim() : "";
   const reviewerLower = reviewerModel.toLowerCase();
-  const expectedOid =
-    typeof rec.expectedHeadRefOid === "string" && HEX_OID_RE.test(rec.expectedHeadRefOid.trim())
-      ? rec.expectedHeadRefOid.trim().toLowerCase()
-      : null;
   const targetModels = ANTI_HALLUCINATION_GUARDS.citationOrDowngrade.targetModels.map((m) => m.toLowerCase());
   const appliesCitationGuard =
     Boolean(options.enforceAllModels) ||
     !reviewerLower ||
     targetModels.some((t) => reviewerLower === t || reviewerLower.includes("astra") || reviewerLower.includes("opus"));
 
-  const rawFindings = Array.isArray(rec.findings) ? rec.findings : [];
+  // 1) findings 배열 엄격 검증 (손상 입력 {} / null / 문자열의 빈 PASS 오판 원천 차단)
+  if (!Array.isArray(rec.findings)) {
+    return buildInvalid(
+      "INVALID_FINDINGS_ARRAY",
+      "findings 필드는 반드시 배열이어야 합니다(비배열 손상 입력은 PASS로 허용할 수 없습니다).",
+      { reviewerModel: reviewerModel || null, appliesCitationGuard }
+    );
+  }
+  for (let i = 0; i < rec.findings.length; i += 1) {
+    const item = rec.findings[i];
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      return buildInvalid(
+        "INVALID_FINDING_ENTRY",
+        `findings[${i}] 항목이 유효한 객체가 아닙니다.`,
+        { reviewerModel: reviewerModel || null, appliesCitationGuard }
+      );
+    }
+  }
+
+  // 2) expectedHeadRefOid 유효성 검증 (전달된 무효 SHA를 null로 무시하지 않고 즉시 Fail-Closed 거부)
+  let expectedOid = null;
+  if (rec.expectedHeadRefOid !== undefined) {
+    if (typeof rec.expectedHeadRefOid !== "string" || !HEX_OID_RE.test(rec.expectedHeadRefOid.trim())) {
+      return buildInvalid(
+        "INVALID_EXPECTED_HEAD_REF_OID",
+        `expectedHeadRefOid가 유효한 7~40자 16진수 SHA 형식이 아닙니다: ${String(rec.expectedHeadRefOid)}`,
+        { reviewerModel: reviewerModel || null, appliesCitationGuard }
+      );
+    }
+    expectedOid = rec.expectedHeadRefOid.trim().toLowerCase();
+  } else if (options.requireExpectedHeadRefOid === true || rec.findings.length === 0) {
+    return buildInvalid(
+      "MISSING_EXPECTED_HEAD_REF_OID",
+      "무결함 PASS 또는 정책 필수 검증에는 유효한 expectedHeadRefOid가 반드시 필요합니다.",
+      { reviewerModel: reviewerModel || null, appliesCitationGuard, verdict: "UNVERIFIED" }
+    );
+  }
+
+  const rawFindings = rec.findings;
   const normalizedFindings = [];
   let blockerCount = 0;
   let majorCount = 0;
   let unverifiedNitCount = 0;
   let downgradedCount = 0;
+  let unverifiedBlockingCount = 0;
 
   for (let i = 0; i < rawFindings.length; i += 1) {
-    const f = rawFindings[i] && typeof rawFindings[i] === "object" ? rawFindings[i] : {};
+    const f = rawFindings[i];
     const origSeverityRaw = typeof f.severity === "string" ? f.severity.trim() : "Nit";
     const origUpper = origSeverityRaw.toUpperCase();
     const isBlockingSeverity = origUpper === "BLOCKER" || origUpper === "MAJOR";
@@ -704,6 +860,11 @@ export function verifyAuditFindings(payload, options = {}) {
       else if (origUpper === "MAJOR") majorCount += 1;
       else if (origUpper === "UNVERIFIED_NIT") unverifiedNitCount += 1;
 
+      const findingCitationOk = isBlockingSeverity ? missingEvidence.length === 0 : true;
+      if (isBlockingSeverity && !findingCitationOk) {
+        unverifiedBlockingCount += 1;
+      }
+
       normalizedFindings.push({
         id: f.id || `finding-${i + 1}`,
         title: typeof f.title === "string" ? f.title : "",
@@ -711,13 +872,14 @@ export function verifyAuditFindings(payload, options = {}) {
         originalSeverity: origSeverityRaw,
         downgraded: false,
         blocking: isBlockingSeverity,
-        citationVerified: isBlockingSeverity ? missingEvidence.length === 0 : true,
+        citationVerified: findingCitationOk,
         missingEvidence: isBlockingSeverity ? missingEvidence : [],
       });
     }
   }
 
   const verdict = blockerCount === 0 && majorCount === 0 ? "PASS" : "REQUEST_CHANGES";
+  const citationVerified = Boolean(expectedOid) && downgradedCount === 0 && unverifiedBlockingCount === 0;
   return redactDeep({
     ok: true,
     schema: AUDIT_FINDINGS_VERIFICATION_SCHEMA,
@@ -729,23 +891,38 @@ export function verifyAuditFindings(payload, options = {}) {
     majorCount,
     unverifiedNitCount,
     downgradedCount,
-    citationVerified: downgradedCount === 0,
+    citationVerified,
     findings: normalizedFindings,
   });
 }
 
 /**
  * 분쟁 블로커의 API/버전 환각 진위를 단발 대조하는 `Carbon-Medium`(95.8%) 팩트 심판 게이트 명세를 생성한다.
+ * - `mode: "preview"`는 실행 불가 템플릿 미리보기(`executable: false`)이며,
+ * - 기본 실행 모드(`mode: "executable"`)는 허용 저장소 allowlist, 40자 전체 `headRefOid`,
+ *   분쟁 ID(`disputeId`/`disputedFindingId`/`findingId`), 저장소 내부 상대 경로 `targetFiles`를 모두 검증한다.
  *
  * @param {{
  *   repo?: string,
  *   headRefOid?: string | null,
+ *   disputeId?: string | null,
  *   disputedFindingId?: string | null,
+ *   findingId?: string | null,
  *   targetFiles?: string[],
  *   lockfiles?: string[],
+ *   mode?: "preview" | "executable",
  * }} [request]
+ * @param {{ policy?: any, allowedRepositories?: string[] }} [options]
  */
-export function buildFactJudgeDispatch(request = {}) {
+export function buildFactJudgeDispatch(request = {}, options = {}) {
+  const req = request && typeof request === "object" && !Array.isArray(request) ? request : {};
+  const policy = options.policy || DEFAULT_MODEL_POLICY;
+  const allowlist = new Set(
+    (Array.isArray(options.allowedRepositories) ? options.allowedRepositories : policy.allowedRepositories || []).map(
+      normalizeRepoKey
+    )
+  );
+  const mode = req.mode === "preview" ? "preview" : "executable";
   const cfg = ANTI_HALLUCINATION_GUARDS.carbonMediumFactJudge;
   const cliArgs = buildWorkerCliArgs({
     agent: cfg.agent,
@@ -758,20 +935,146 @@ export function buildFactJudgeDispatch(request = {}) {
     model: cfg.model,
     effort: cfg.effort,
   });
+
+  const normalizedRepo = normalizeRepoKey(req.repo || "");
+  const rawOid = typeof req.headRefOid === "string" ? req.headRefOid.trim().toLowerCase() : null;
+  const rawDisputeId =
+    (typeof req.disputeId === "string" && req.disputeId.trim()) ||
+    (typeof req.disputedFindingId === "string" && req.disputedFindingId.trim()) ||
+    (typeof req.findingId === "string" && req.findingId.trim()) ||
+    null;
+
+  /** @type {string[]} */
+  const reasons = [];
+  if (!normalizedRepo || !allowlist.has(normalizedRepo)) {
+    reasons.push("repo_not_in_allowlist");
+  }
+
+  /** @type {string[]} */
+  const normalizedTargetFiles = [];
+  if (req.targetFiles !== undefined) {
+    if (!Array.isArray(req.targetFiles)) {
+      reasons.push("invalid_target_files_array");
+    } else {
+      for (const f of req.targetFiles) {
+        const clean = normalizeRepoRelativePath(f);
+        if (!clean) {
+          reasons.push("invalid_target_file_path");
+          break;
+        }
+        if (!normalizedTargetFiles.includes(clean)) normalizedTargetFiles.push(clean);
+      }
+    }
+  }
+
+  /** @type {string[]} */
+  const normalizedLockfiles = [];
+  if (req.lockfiles !== undefined) {
+    if (!Array.isArray(req.lockfiles)) {
+      reasons.push("invalid_lockfiles_array");
+    } else {
+      for (const lf of req.lockfiles) {
+        const clean = normalizeRepoRelativePath(lf);
+        if (!clean) {
+          reasons.push("invalid_lockfile_path");
+          break;
+        }
+        if (!normalizedLockfiles.includes(clean)) normalizedLockfiles.push(clean);
+      }
+    }
+  }
+
+  if (mode === "preview") {
+    if (req.headRefOid !== undefined && req.headRefOid !== null && (!rawOid || !HEX_OID_RE.test(rawOid))) {
+      reasons.push("invalid_head_ref_oid");
+    }
+    if (reasons.length > 0) {
+      return redactDeep({
+        ok: false,
+        schema: FACT_JUDGE_DISPATCH_SCHEMA,
+        mode: "preview",
+        executable: false,
+        blocked: true,
+        code: "INVALID_FACT_JUDGE_REQUEST",
+        reasons,
+        repo: normalizedRepo || null,
+        headRefOid: null,
+        disputeId: rawDisputeId,
+        disputedFindingId: rawDisputeId,
+        targetFiles: [],
+        lockfiles: [],
+      });
+    }
+    return redactDeep({
+      ok: true,
+      schema: FACT_JUDGE_DISPATCH_SCHEMA,
+      mode: "preview",
+      executable: false,
+      blocked: false,
+      repo: normalizedRepo,
+      headRefOid: rawOid || null,
+      disputeId: rawDisputeId,
+      disputedFindingId: rawDisputeId,
+      agent: cfg.agent,
+      model: cfg.model,
+      effort: cfg.effort,
+      nonHallucinationPct: cfg.nonHallucinationPct,
+      singleShotReadOnly: true,
+      consumesWatchPrRetry: false,
+      targetFiles: normalizedTargetFiles,
+      lockfiles: normalizedLockfiles,
+      cliArgs,
+      botSetCliArgs,
+    });
+  }
+
+  // mode === "executable": 실행 가능 팩트 심판 명세는 4대 경계 전수 필수
+  if (!rawOid || !FULL_HEX_OID_RE.test(rawOid)) {
+    reasons.push("invalid_or_missing_head_ref_oid");
+  }
+  if (!rawDisputeId) {
+    reasons.push("missing_dispute_id");
+  }
+  if (normalizedTargetFiles.length === 0 && !reasons.includes("invalid_target_file_path") && !reasons.includes("invalid_target_files_array")) {
+    reasons.push("missing_target_files");
+  }
+
+  if (reasons.length > 0) {
+    return redactDeep({
+      ok: false,
+      schema: FACT_JUDGE_DISPATCH_SCHEMA,
+      mode: "executable",
+      executable: false,
+      blocked: true,
+      code: "INVALID_FACT_JUDGE_REQUEST",
+      reasons,
+      repo: normalizedRepo || null,
+      headRefOid: rawOid && FULL_HEX_OID_RE.test(rawOid) ? rawOid : null,
+      disputeId: rawDisputeId,
+      disputedFindingId: rawDisputeId,
+      targetFiles: [],
+      lockfiles: [],
+    });
+  }
+
   return redactDeep({
     ok: true,
     schema: FACT_JUDGE_DISPATCH_SCHEMA,
-    repo: normalizeRepoKey(request.repo || "") || null,
-    headRefOid: typeof request.headRefOid === "string" ? request.headRefOid.trim() : null,
-    disputedFindingId: typeof request.disputedFindingId === "string" ? request.disputedFindingId.trim() : null,
+    mode: "executable",
+    executable: true,
+    blocked: false,
+    repo: normalizedRepo,
+    headRefOid: rawOid,
+    disputeId: rawDisputeId,
+    disputedFindingId: rawDisputeId,
     agent: cfg.agent,
     model: cfg.model,
     effort: cfg.effort,
     nonHallucinationPct: cfg.nonHallucinationPct,
     singleShotReadOnly: true,
     consumesWatchPrRetry: false,
-    targetFiles: Array.isArray(request.targetFiles) ? request.targetFiles.filter((x) => typeof x === "string") : [],
-    lockfiles: Array.isArray(request.lockfiles) ? request.lockfiles.filter((x) => typeof x === "string") : [],
+    targetFiles: normalizedTargetFiles,
+    lockfiles: normalizedLockfiles,
     cliArgs,
     botSetCliArgs,
   });
@@ -788,11 +1091,15 @@ export function buildFactJudgeDispatch(request = {}) {
  *   trustedAuthor?: boolean,
  *   offlineEnvEnforced?: boolean,
  * }} [request]
- * @param {{ policy?: any }} [options]
+ * @param {{ policy?: any, allowedRepositories?: string[] }} [options]
  */
 export function evaluateExecutableReviewGate(request = {}, options = {}) {
   const policy = options.policy || DEFAULT_MODEL_POLICY;
-  const allowlist = new Set((policy.allowedRepositories || []).map(normalizeRepoKey));
+  const allowlist = new Set(
+    (Array.isArray(options.allowedRepositories) ? options.allowedRepositories : policy.allowedRepositories || []).map(
+      normalizeRepoKey
+    )
+  );
   const repo = normalizeRepoKey(request.repo || "");
   /** @type {string[]} */
   const reasons = [];
@@ -811,6 +1118,7 @@ export function evaluateExecutableReviewGate(request = {}, options = {}) {
     repo: repo || null,
     isCrossRepository: request.isCrossRepository ?? null,
     trustedAuthor: request.trustedAuthor === true,
+    offlineEnvEnforced: request.offlineEnvEnforced !== false,
     risk: request.risk || "standard",
     requiredEnv: {
       SQLX_OFFLINE: "true",
@@ -889,7 +1197,7 @@ export function main(argv = process.argv.slice(2), options = {}) {
       return 2;
     }
     writeOut(compact ? `${JSON.stringify(result)}\n` : `${JSON.stringify(result, null, 2)}\n`);
-    if (sub === "prepare" && !result.ok) return 1;
+    if (!result.ok) return 1;
     return 0;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);

@@ -1199,7 +1199,62 @@ export function buildWorkerModelCliArgs(worker) {
   ) {
     args.push("--effort", effort);
   }
+  const agentLower = typeof worker.agent === "string" ? worker.agent.trim().toLowerCase() : "";
+  const isAntigravity3p =
+    agentLower === "antigravity" &&
+    (worker.is3p === true ||
+      worker.quotaBucket === "3p-weekly" ||
+      worker.useG1Credits === false ||
+      /^claude-/i.test(model));
+  if (isAntigravity3p) {
+    args.push("--settings", JSON.stringify({ useG1Credits: false }));
+  }
   return args;
+}
+
+/**
+ * SSOT 퇴출 모델(`claude-sonnet-5-5*`) 여부 및 Antigravity 3P `useG1Credits: false` 규약을
+ * 정적·동적 모든 리뷰 워커 후보에 일괄 강제한다.
+ * @param {Record<string, any> | null | undefined} worker
+ * @returns {Record<string, any> | null}
+ */
+function enforceSsotReviewWorkerPolicy(worker) {
+  if (!worker || typeof worker !== "object") return null;
+  const agentLower = typeof worker.agent === "string" ? worker.agent.trim().toLowerCase() : "";
+  const modelRaw = typeof worker.model === "string" ? worker.model.trim() : "";
+  // Antigravity 3P 퇴출 모델(claude-sonnet-5-5*) 영구 차단
+  if (agentLower === "antigravity" && /claude-sonnet-5-5/i.test(modelRaw)) {
+    return null;
+  }
+  const isAntigravity3p =
+    agentLower === "antigravity" &&
+    (worker.quotaBucket === "3p-weekly" ||
+      Boolean(worker.max3pModel) ||
+      worker.useG1Credits === false ||
+      /^claude-/i.test(modelRaw));
+  if (!isAntigravity3p) {
+    return worker;
+  }
+  const baseCliArgs = Array.isArray(worker.cliArgs)
+    ? [...worker.cliArgs]
+    : buildWorkerModelCliArgs({ agent: worker.agent, model: worker.model, effort: worker.effort });
+  const hasSettings = baseCliArgs.includes("--settings");
+  const normalizedCliArgs = hasSettings
+    ? baseCliArgs
+    : [...baseCliArgs, "--settings", JSON.stringify({ useG1Credits: false })];
+  const nextMax3p =
+    typeof worker.max3pModel === "string" && !/claude-sonnet-5-5/i.test(worker.max3pModel)
+      ? worker.max3pModel
+      : "claude-opus-5-5-high";
+  return {
+    ...worker,
+    allow3pSonnet: false,
+    useG1Credits: false,
+    settings: { useG1Credits: false },
+    max3pModel: nextMax3p,
+    blockOnSubscriptionError: worker.blockOnSubscriptionError !== false,
+    cliArgs: normalizedCliArgs,
+  };
 }
 
 /**
@@ -1483,14 +1538,24 @@ export function resolveCrossReviewer(actualModelOrFamily, options = {}) {
     };
   }
   const isHighRisk = options?.highRisk !== false || family === "unknown";
+  // 2순위: Antigravity 무료 3P Claude Opus 5.5 (`useG1Credits: false` 강제, `allow3pSonnet: false` 영구 퇴출)
   const secondaryReviewWorker = {
-    agent: "codex",
-    model: "gpt-6.2-sol",
-    effort: "medium",
+    agent: "antigravity",
+    model: "claude-opus-5-5-high",
+    effort: "high",
     sameFamilyFallback: false,
-    emergencyOnly: true,
-    maxCodexModel: "gpt-6.2-sol",
-    cliArgs: buildWorkerModelCliArgs({ agent: "codex", model: "gpt-6.2-sol", effort: "medium" }),
+    quotaBucket: "3p-weekly",
+    max3pModel: "claude-opus-5-5-high",
+    allow3pSonnet: false,
+    useG1Credits: false,
+    settings: { useG1Credits: false },
+    blockOnSubscriptionError: true,
+    cliArgs: buildWorkerModelCliArgs({
+      agent: "antigravity",
+      model: "claude-opus-5-5-high",
+      effort: "high",
+      useG1Credits: false,
+    }),
   };
   // 3순위 최후 폴백: Google 내부 Carbon / Neon / Helium 간 서브모델 반전(관점 다양화일 뿐 독립 가문 검증이 아니므로
   // sameFamilyFallback / requiresTrackAOnFallback / requiresOwnerConfirmationOnFallback 표식을 절대 완화하지 않는다).
@@ -1515,16 +1580,23 @@ export function resolveCrossReviewer(actualModelOrFamily, options = {}) {
     requiresTrackAOnFallback: true,
     requiresOwnerConfirmationOnFallback: true,
   };
-  const primary3pModel = isHighRisk ? "claude-opus-5-5-high" : "claude-sonnet-5-5-high";
+  // Phase 1 SSOT 1순위: 일반·고위험 모두 Codex Plus/Pro gpt-6.3-astra (effort: high 고정, claude-sonnet-5-5 영구 퇴출)
   return {
-    agent: "antigravity",
-    model: primary3pModel,
+    agent: "codex",
+    model: "gpt-6.3-astra",
     fallbackModel: fallbackReviewWorker.model,
     effort: "high",
     sameFamilyFallback: false,
-    quotaBucket: "3p-weekly",
-    max3pModel: primary3pModel,
-    blockOnSubscriptionError: true,
+    allowedPlanTypes: ["plus", "pro"],
+    minCodexWeeklyFraction: 0.2,
+    minCodex5hFraction: 0.2,
+    nonProMaxEffort: "high",
+    allow3pSonnet: false,
+    cliArgs: buildWorkerModelCliArgs({
+      agent: "codex",
+      model: "gpt-6.3-astra",
+      effort: "high",
+    }),
     secondaryReviewWorker,
     fallbackReviewWorker,
   };
@@ -1726,7 +1798,7 @@ export function decideRoute(answers, profileInput) {
 
   // 규칙 3: 핵심 보안·인프라·원장·DB 경계
   // - KIS 실주문·원장(`kis_order_ledger`) 및 `security_infra_db` 모두 캐시 친화적 단독 Gemini 4 Carbon High (`effort: "high"`) 배정
-  // - 감사: ① Antigravity 3P 상한 Sonnet 5.5 (`max3pModel` 고정, 3P Opus 금지) → ② Codex `gpt-6.2-sol` 비상 이종 폴백(`gpt-6.3-astra` 금지) → ③ 서브모델 반전 Gemini Neon XHigh 폴백
+  // - 감사 (Phase 1 SSOT): ① Codex `gpt-6.3-astra` (`effort: "high"`, Plus/Pro) → ② 무료 3P `claude-opus-5-5-high` (`useG1Credits: false`, Sonnet 퇴출) → ③ 서브모델 반전 Gemini Neon XHigh 폴백
   if (isCriticalDomain) {
     const primaryWorker = {
       agent: "antigravity",
@@ -1734,32 +1806,41 @@ export function decideRoute(answers, profileInput) {
       effort: "high",
       cliArgs: buildWorkerModelCliArgs({ model: "gemini-4-carbon-high", effort: "high" }),
     };
-    // 1순위: 동일 모델 가문 자기 리뷰 금지 — 고위험 Antigravity 3P Claude Opus 5.5 배정 (`3p-weekly < 0.25` 시 model-advisor가 Sonnet으로 자동 강등)
     const reviewWorker = {
+      agent: "codex",
+      model: "gpt-6.3-astra",
+      effort: "high",
+      sameFamilyFallback: false,
+      allowedPlanTypes: ["plus", "pro"],
+      minCodexWeeklyFraction: 0.2,
+      minCodex5hFraction: 0.2,
+      nonProMaxEffort: "high",
+      allow3pSonnet: false,
+      cliArgs: buildWorkerModelCliArgs({
+        agent: "codex",
+        model: "gpt-6.3-astra",
+        effort: "high",
+      }),
+    };
+    const secondaryReviewWorker = {
       agent: "antigravity",
       model: "claude-opus-5-5-high",
       effort: "high",
       sameFamilyFallback: false,
       quotaBucket: "3p-weekly",
       max3pModel: "claude-opus-5-5-high",
+      allow3pSonnet: false,
+      useG1Credits: false,
+      settings: { useG1Credits: false },
       blockOnSubscriptionError: true,
       cliArgs: buildWorkerModelCliArgs({
         agent: "antigravity",
         model: "claude-opus-5-5-high",
         effort: "high",
+        useG1Credits: false,
       }),
     };
-    // 2순위: 3P 소진 시 비상 이종 가문 Codex `gpt-6.2-sol` (`effort: "medium"`, 고비용 `gpt-6.3-astra` 금지)
-    const secondaryReviewWorker = {
-      agent: "codex",
-      model: "gpt-6.2-sol",
-      effort: "medium",
-      sameFamilyFallback: false,
-      emergencyOnly: true,
-      maxCodexModel: "gpt-6.2-sol",
-      cliArgs: buildWorkerModelCliArgs({ agent: "codex", model: "gpt-6.2-sol", effort: "medium" }),
-    };
-    // 3순위: 3P·Codex 모두 소진 시 구현 모델(Carbon)과 서브모델을 반전(Neon XHigh)하고 Track A·소유자 확인 가드를 코드 계약으로 명시
+    // 3순위: Codex·3P 모두 소진 시 구현 모델(Carbon)과 서브모델을 반전(Neon XHigh)하고 Track A·소유자 확인 가드를 코드 계약으로 명시
     const fallbackReviewWorker = {
       agent: "antigravity",
       model: "gemini-4-neon-xhigh",
@@ -1773,8 +1854,8 @@ export function decideRoute(answers, profileInput) {
       action: "DISPATCH_ISOLATED_WORKER",
       reason:
         profile.project === "gon-stock03"
-          ? "KIS 주문·원장·인증 경계 작업으로 격리 작업자와 Claude Sonnet 5.5 (3P) · Codex GPT-6.2-Sol 이종 모델 교차 감사 배정"
-          : `핵심 고위험 경계(${profile.criticalDomainKey}) 작업으로 격리 작업자와 Claude Sonnet 5.5 (3P) · Codex GPT-6.2-Sol 이종 모델 교차 감사 배정`,
+          ? "KIS 주문·원장·인증 경계 작업으로 격리 작업자와 Codex GPT-6.3-Astra · 무료 3P Claude Opus 5.5 이종 모델 교차 감사 배정"
+          : `핵심 고위험 경계(${profile.criticalDomainKey}) 작업으로 격리 작업자와 Codex GPT-6.3-Astra · 무료 3P Claude Opus 5.5 이종 모델 교차 감사 배정`,
       profile: profile.project,
       targetBot: coreBot,
       reviewBot: reviewerBot,
@@ -1793,14 +1874,13 @@ export function decideRoute(answers, profileInput) {
   }
 
   // 규칙 4: UI/UX 프론트엔드 화면·접근성 영역 (비금융·비보안)
-  // - 일반: 단독 Gemini 4 Neon High (`gemini-4-neon-high`, `effort: "high"`) ↔ ① Antigravity 3P Sonnet 5.5 → ② Codex `gpt-6.2-sol` → ③ 서브모델 반전 Gemini Hydrogen High 폴백
-  // - 비금융·비보안 대형 설계 감사: 단독 Gemini 4 Neon XHigh (`gemini-4-neon-xhigh`, `effort: "xhigh"`) ↔ ① Antigravity 3P Sonnet 5.5 → ② Codex `gpt-6.2-sol` → ③ 서브모델 반전 Gemini Carbon High 폴백
+  // - 감사 (Phase 1 SSOT): ① Codex `gpt-6.3-astra` (`effort: "high"`) → ② 무료 3P `claude-opus-5-5-high` (`useG1Credits: false`, Sonnet 퇴출) → ③ Gemini Carbon High 폴백
   if (riskDomain === "ui_ux_frontend") {
     return withMeta({
       action: "DISPATCH_ISOLATED_WORKER",
       reason: argonDesignAudit
-        ? "대형 설계 감사가 포함된 UI/UX 화면 작업으로 Gemini 4 Neon XHigh 구현·Orca 브라우저 실측과 Claude Sonnet 5.5 (3P) 이종 가문 교차 리뷰 배정"
-        : "UI/UX 화면 작업으로 Gemini 4 Neon High 구현·Orca 브라우저 실측과 Claude Sonnet 5.5 (3P) 이종 가문 교차 리뷰 배정",
+        ? "대형 설계 감사가 포함된 UI/UX 화면 작업으로 Gemini 4 Neon XHigh 구현·Orca 브라우저 실측과 Codex GPT-6.3-Astra 이종 가문 교차 리뷰 배정"
+        : "UI/UX 화면 작업으로 Gemini 4 Neon High 구현·Orca 브라우저 실측과 Codex GPT-6.3-Astra 이종 가문 교차 리뷰 배정",
       profile: profile.project,
       targetBot: uiBot,
       reviewBot: reviewerBot,
@@ -1823,43 +1903,39 @@ export function decideRoute(answers, profileInput) {
             effort: "high",
             cliArgs: buildWorkerModelCliArgs({ model: "gemini-4-neon-high", effort: "high" }),
           },
-      reviewWorker: argonDesignAudit
-        ? {
-            agent: "antigravity",
-            model: "claude-opus-5-5-high",
-            effort: "high",
-            sameFamilyFallback: false,
-            quotaBucket: "3p-weekly",
-            max3pModel: "claude-opus-5-5-high",
-            blockOnSubscriptionError: true,
-            cliArgs: buildWorkerModelCliArgs({
-              agent: "antigravity",
-              model: "claude-opus-5-5-high",
-              effort: "high",
-            }),
-          }
-        : {
-            agent: "antigravity",
-            model: "claude-sonnet-5-5-high",
-            effort: "high",
-            sameFamilyFallback: false,
-            quotaBucket: "3p-weekly",
-            max3pModel: "claude-sonnet-5-5-high",
-            blockOnSubscriptionError: true,
-            cliArgs: buildWorkerModelCliArgs({
-              agent: "antigravity",
-              model: "claude-sonnet-5-5-high",
-              effort: "high",
-            }),
-          },
-      secondaryReviewWorker: {
+      reviewWorker: {
         agent: "codex",
-        model: "gpt-6.2-sol",
-        effort: "medium",
+        model: "gpt-6.3-astra",
+        effort: "high",
         sameFamilyFallback: false,
-        emergencyOnly: true,
-        maxCodexModel: "gpt-6.2-sol",
-        cliArgs: buildWorkerModelCliArgs({ agent: "codex", model: "gpt-6.2-sol", effort: "medium" }),
+        allowedPlanTypes: ["plus", "pro"],
+        minCodexWeeklyFraction: 0.2,
+        minCodex5hFraction: 0.2,
+        nonProMaxEffort: "high",
+        allow3pSonnet: false,
+        cliArgs: buildWorkerModelCliArgs({
+          agent: "codex",
+          model: "gpt-6.3-astra",
+          effort: "high",
+        }),
+      },
+      secondaryReviewWorker: {
+        agent: "antigravity",
+        model: "claude-opus-5-5-high",
+        effort: "high",
+        sameFamilyFallback: false,
+        quotaBucket: "3p-weekly",
+        max3pModel: "claude-opus-5-5-high",
+        allow3pSonnet: false,
+        useG1Credits: false,
+        settings: { useG1Credits: false },
+        blockOnSubscriptionError: true,
+        cliArgs: buildWorkerModelCliArgs({
+          agent: "antigravity",
+          model: "claude-opus-5-5-high",
+          effort: "high",
+          useG1Credits: false,
+        }),
       },
       // 3순위 최후 폴백: 구현 워커가 Carbon이 아니므로 기본 Gemini 4 Carbon High(`effort: "high"`)로 폴백한다.
       fallbackReviewWorker: {
@@ -1879,8 +1955,6 @@ export function decideRoute(answers, profileInput) {
   }
 
   // 규칙 5: 일반 백엔드·테스트·스크립트 영역 또는 비금융·비보안 대형 설계 감사가 필요한 문서/설정
-  // - 비금융·비보안 대형 설계(`argonDesignAudit === true`): 단독 Gemini 4 Neon XHigh (`effort: "xhigh"`) ↔ ① Antigravity 3P Sonnet 5.5 → ② Codex `gpt-6.2-sol` → ③ 서브모델 반전 Gemini Carbon High 폴백
-  // - 일반 백엔드(`argonDesignAudit === false`): 단독 Gemini 4 Neon High (`effort: "high"`) ↔ ① Antigravity 3P Sonnet 5.5 → ② Codex `gpt-6.2-sol` → ③ 서브모델 반전 Gemini Hydrogen High 폴백
   if (riskDomain === "backend_general" || argonDesignAudit) {
     const primaryWorker = argonDesignAudit
       ? {
@@ -1899,43 +1973,39 @@ export function decideRoute(answers, profileInput) {
           effort: "high",
           cliArgs: buildWorkerModelCliArgs({ model: "gemini-4-neon-high", effort: "high" }),
         };
-    const reviewWorker = argonDesignAudit
-      ? {
-          agent: "antigravity",
-          model: "claude-opus-5-5-high",
-          effort: "high",
-          sameFamilyFallback: false,
-          quotaBucket: "3p-weekly",
-          max3pModel: "claude-opus-5-5-high",
-          blockOnSubscriptionError: true,
-          cliArgs: buildWorkerModelCliArgs({
-            agent: "antigravity",
-            model: "claude-opus-5-5-high",
-            effort: "high",
-          }),
-        }
-      : {
-          agent: "antigravity",
-          model: "claude-sonnet-5-5-high",
-          effort: "high",
-          sameFamilyFallback: false,
-          quotaBucket: "3p-weekly",
-          max3pModel: "claude-sonnet-5-5-high",
-          blockOnSubscriptionError: true,
-          cliArgs: buildWorkerModelCliArgs({
-            agent: "antigravity",
-            model: "claude-sonnet-5-5-high",
-            effort: "high",
-          }),
-        };
-    const secondaryReviewWorker = {
+    const reviewWorker = {
       agent: "codex",
-      model: "gpt-6.2-sol",
-      effort: "medium",
+      model: "gpt-6.3-astra",
+      effort: "high",
       sameFamilyFallback: false,
-      emergencyOnly: true,
-      maxCodexModel: "gpt-6.2-sol",
-      cliArgs: buildWorkerModelCliArgs({ agent: "codex", model: "gpt-6.2-sol", effort: "medium" }),
+      allowedPlanTypes: ["plus", "pro"],
+      minCodexWeeklyFraction: 0.2,
+      minCodex5hFraction: 0.2,
+      nonProMaxEffort: "high",
+      allow3pSonnet: false,
+      cliArgs: buildWorkerModelCliArgs({
+        agent: "codex",
+        model: "gpt-6.3-astra",
+        effort: "high",
+      }),
+    };
+    const secondaryReviewWorker = {
+      agent: "antigravity",
+      model: "claude-opus-5-5-high",
+      effort: "high",
+      sameFamilyFallback: false,
+      quotaBucket: "3p-weekly",
+      max3pModel: "claude-opus-5-5-high",
+      allow3pSonnet: false,
+      useG1Credits: false,
+      settings: { useG1Credits: false },
+      blockOnSubscriptionError: true,
+      cliArgs: buildWorkerModelCliArgs({
+        agent: "antigravity",
+        model: "claude-opus-5-5-high",
+        effort: "high",
+        useG1Credits: false,
+      }),
     };
     // 3순위 최후 폴백: 구현 워커가 Carbon이 아니므로 기본 Gemini 4 Carbon High(`effort: "high"`)로 폴백한다.
     const fallbackReviewWorker = {
@@ -1948,9 +2018,9 @@ export function decideRoute(answers, profileInput) {
     };
     const reason = argonDesignAudit
       ? riskDomain === "docs_chore"
-        ? "대형 설계 감사가 포함되어 Gemini 4 Neon XHigh 정밀 작성과 Claude Sonnet 5.5 (3P) 이종 가문 교차 리뷰로 승격 배정"
-        : "대형 설계 감사가 포함된 비금융·비보안 백엔드 작업으로 Gemini 4 Neon XHigh 구현과 Claude Sonnet 5.5 (3P) 이종 가문 교차 리뷰 배정"
-      : "일반 백엔드·테스트 작업으로 Gemini 4 Neon High 구현과 Claude Sonnet 5.5 (3P) 이종 가문 교차 리뷰 배정";
+        ? "대형 설계 감사가 포함되어 Gemini 4 Neon XHigh 정밀 작성과 Codex GPT-6.3-Astra 이종 가문 교차 리뷰로 승격 배정"
+        : "대형 설계 감사가 포함된 비금융·비보안 백엔드 작업으로 Gemini 4 Neon XHigh 구현과 Codex GPT-6.3-Astra 이종 가문 교차 리뷰 배정"
+      : "일반 백엔드·테스트 작업으로 Gemini 4 Neon High 구현과 Codex GPT-6.3-Astra 이종 가문 교차 리뷰 배정";
 
     return withMeta({
       action: "DISPATCH_ISOLATED_WORKER",
@@ -1999,6 +2069,7 @@ export function decideRoute(answers, profileInput) {
 }
 
 const REVIEWER_DISPLAY_NAMES = Object.freeze({
+  "gpt-6.3-astra": "Codex GPT-6.3-Astra",
   "claude-opus-5-5": "Claude Opus 5.5",
   "claude-sonnet-5-5": "Claude Sonnet 5.5",
   "claude-opus-5-5-high": "Claude Opus 5.5 (3P)",
@@ -2028,7 +2099,10 @@ function syncDecisionReasonWithReviewer(baseReason, prevModel, nextModel, meta) 
     return reasonText;
   }
   const displayName = REVIEWER_DISPLAY_NAMES[nextModel] ?? nextModel;
-  const updatedBase = reasonText.replace(/Claude (?:Opus|Sonnet) 5\.5(?:\s*\(3P\))?/g, displayName);
+  const updatedBase = reasonText.replace(
+    /Codex GPT-6\.3-Astra|Claude (?:Opus|Sonnet) 5\.5(?:\s*\(3P\))?/g,
+    displayName
+  );
   let detailTag = `작성 가문 미기재/미인식 승격: ${displayName} / ${nextModel}`;
   if (meta.authorModelFamily === "anthropic") {
     detailTag = `Claude 작성물 반전 감사: ${displayName} / ${nextModel}`;
@@ -2082,19 +2156,34 @@ function applyAuthorAgentCrossReview(decision, inputState, context = {}) {
   const isHighRisk = isHighRiskBase || authorModelFamily === "unknown";
 
   const cross = resolveCrossReviewer(effectiveValue, { highRisk: isHighRisk });
-  const nextReviewWorker = {
+  const nextReviewWorker = enforceSsotReviewWorkerPolicy({
     agent: cross.agent,
     model: cross.model,
     effort: cross.effort,
     ...(cross.sameFamilyFallback !== undefined ? { sameFamilyFallback: cross.sameFamilyFallback } : {}),
+    ...(cross.allowedPlanTypes !== undefined ? { allowedPlanTypes: cross.allowedPlanTypes } : {}),
+    ...(cross.minCodexWeeklyFraction !== undefined
+      ? { minCodexWeeklyFraction: cross.minCodexWeeklyFraction }
+      : {}),
+    ...(cross.minCodex5hFraction !== undefined ? { minCodex5hFraction: cross.minCodex5hFraction } : {}),
+    ...(cross.nonProMaxEffort !== undefined ? { nonProMaxEffort: cross.nonProMaxEffort } : {}),
+    ...(cross.allow3pSonnet !== undefined ? { allow3pSonnet: cross.allow3pSonnet } : {}),
     ...(cross.quotaBucket !== undefined ? { quotaBucket: cross.quotaBucket } : {}),
     ...(cross.max3pModel !== undefined ? { max3pModel: cross.max3pModel } : {}),
+    ...(cross.useG1Credits !== undefined ? { useG1Credits: cross.useG1Credits } : {}),
+    ...(cross.settings !== undefined ? { settings: cross.settings } : {}),
     ...(cross.blockOnSubscriptionError !== undefined
       ? { blockOnSubscriptionError: cross.blockOnSubscriptionError }
       : {}),
     ...(cross.timeoutMs !== undefined ? { timeoutMs: cross.timeoutMs } : {}),
-    cliArgs: buildWorkerModelCliArgs({ agent: cross.agent, model: cross.model, effort: cross.effort }),
-  };
+    cliArgs: buildWorkerModelCliArgs({
+      agent: cross.agent,
+      model: cross.model,
+      effort: cross.effort,
+      useG1Credits: cross.useG1Credits,
+    }),
+  });
+  const nextSecondaryReviewWorker = enforceSsotReviewWorkerPolicy(cross.secondaryReviewWorker);
 
   const preserveOwnerConfirmGuard = Boolean(
     cross.fallbackReviewWorker?.requiresOwnerConfirmationOnFallback ||
@@ -2130,7 +2219,7 @@ function applyAuthorAgentCrossReview(decision, inputState, context = {}) {
     authorAgent: effectiveValue || null,
     authorModelFamily,
     reviewWorker: nextReviewWorker,
-    secondaryReviewWorker: cross.secondaryReviewWorker,
+    secondaryReviewWorker: nextSecondaryReviewWorker,
     fallbackReviewWorker: nextFallbackReviewWorker,
   };
 }
@@ -2212,13 +2301,14 @@ function formatAdvisorReviewWorker(cand) {
     worker.requiresOwnerConfirmationOnFallback = true;
   }
   const baseCliArgs = buildWorkerModelCliArgs({ agent: worker.agent, model: worker.model, effort });
-  worker.cliArgs = is3p
-    ? [...baseCliArgs, "--settings", JSON.stringify({ useG1Credits: false })]
-    : baseCliArgs;
+  worker.cliArgs =
+    is3p && !baseCliArgs.includes("--settings")
+      ? [...baseCliArgs, "--settings", JSON.stringify({ useG1Credits: false })]
+      : baseCliArgs;
   if (Array.isArray(cand.botSetCliArgs)) {
     worker.botSetCliArgs = [...cand.botSetCliArgs];
   }
-  return worker;
+  return enforceSsotReviewWorkerPolicy(worker);
 }
 
 /**
@@ -2235,15 +2325,14 @@ function formatAdvisorSecondaryWorker(cand) {
     (cand.agent === "antigravity" && cand.family === "anthropic");
   const isCodex = cand.agent === "codex" || cand.provider === "codex";
   const baseCliArgs = buildWorkerModelCliArgs({ agent: cand.agent, model: cand.model, effort });
-  return {
+  return enforceSsotReviewWorkerPolicy({
     agent: cand.agent,
     model: cand.model,
     effort,
     sameFamilyFallback: Boolean(cand.sameFamilyFallback),
     ...(cand.quotaBucket || is3p ? { quotaBucket: cand.quotaBucket || "3p-weekly" } : {}),
     ...(cand.max3pModel || is3p ? { max3pModel: cand.max3pModel || "claude-opus-5-5-high" } : {}),
-    ...(is3p ? { useG1Credits: false, settings: { useG1Credits: false } } : {}),
-    ...(is3p && cand.allow3pSonnet !== undefined ? { allow3pSonnet: Boolean(cand.allow3pSonnet) } : {}),
+    ...(is3p ? { useG1Credits: false, settings: { useG1Credits: false }, allow3pSonnet: false } : {}),
     ...(cand.blockOnSubscriptionError !== undefined || is3p
       ? { blockOnSubscriptionError: cand.blockOnSubscriptionError !== false }
       : {}),
@@ -2255,9 +2344,12 @@ function formatAdvisorSecondaryWorker(cand) {
     ...(Array.isArray(cand.evidenceCitationRequirements) && cand.evidenceCitationRequirements.length > 0
       ? { evidenceCitationRequirements: [...cand.evidenceCitationRequirements] }
       : {}),
-    cliArgs: is3p ? [...baseCliArgs, "--settings", JSON.stringify({ useG1Credits: false })] : baseCliArgs,
+    cliArgs:
+      is3p && !baseCliArgs.includes("--settings")
+        ? [...baseCliArgs, "--settings", JSON.stringify({ useG1Credits: false })]
+        : baseCliArgs,
     ...(Array.isArray(cand.botSetCliArgs) ? { botSetCliArgs: [...cand.botSetCliArgs] } : {}),
-  };
+  });
 }
 
 /**
@@ -2477,14 +2569,31 @@ export function applyModelAdvisorReviewOverlay(decision, inputState, options = {
     authorAgent = `${decision.primaryWorker.agent}|${decision.primaryWorker.model}`;
   }
 
-  if (typeof recommendModelsFn !== "function") {
+  const buildStaticFallbackResult = (reason) => {
+    const safeReview = enforceSsotReviewWorkerPolicy(decision.reviewWorker);
+    const safeSecondary = enforceSsotReviewWorkerPolicy(decision.secondaryReviewWorker);
+    const retiredBlocked = Boolean(decision.reviewWorker && !safeReview);
     return {
       ...decision,
+      reviewWorker: safeReview,
+      secondaryReviewWorker: safeSecondary,
       reviewAdvisor: {
         source: "static_fallback",
-        reason: modelAdvisorLoadError || "model_advisor_unavailable",
+        reason,
+        quotaUnverifiedFailClosed: true,
+        ownerEscalationRequired: true,
+        ...(retiredBlocked ? { retiredModelBlocked: true } : {}),
+        warnings: [
+          retiredBlocked
+            ? "SSOT 퇴출 모델(claude-sonnet-5-5) 정적 폴백이 차단되었습니다(Fail-Closed 보류)."
+            : "프로파일/할당량 미확인으로 정적 SSOT 기본 사다리만 표기했으며 자동 배정 전 실시간 할당량 확인이 필요합니다(Fail-Closed).",
+        ],
       },
     };
+  };
+
+  if (typeof recommendModelsFn !== "function") {
+    return buildStaticFallbackResult(modelAdvisorLoadError || "model_advisor_unavailable");
   }
 
   const riskDomainHint =
@@ -2515,23 +2624,11 @@ export function applyModelAdvisorReviewOverlay(decision, inputState, options = {
       skipLiveOverlayOnFallback: true,
     });
   } catch (err) {
-    return {
-      ...decision,
-      reviewAdvisor: {
-        source: "static_fallback",
-        reason: sanitizeAdvisorErrorReason(err),
-      },
-    };
+    return buildStaticFallbackResult(sanitizeAdvisorErrorReason(err));
   }
 
   if (!rec || !rec.ok || rec.fallbackToStaticDefaults) {
-    return {
-      ...decision,
-      reviewAdvisor: {
-        source: "static_fallback",
-        reason: rec?.profileLoadReason || "profile_not_found",
-      },
-    };
+    return buildStaticFallbackResult(rec?.profileLoadReason || "profile_not_found");
   }
 
   const sameSlot = (a, b) =>
@@ -2547,13 +2644,7 @@ export function applyModelAdvisorReviewOverlay(decision, inputState, options = {
     rec.selected || rec.primary || rec.secondary || rec.fallback
   );
   if (!nextReviewWorker) {
-    return {
-      ...decision,
-      reviewAdvisor: {
-        source: "static_fallback",
-        reason: "empty_recommendation",
-      },
-    };
+    return buildStaticFallbackResult("empty_recommendation");
   }
 
   const isOpusModel = (model) => typeof model === "string" && model.toLowerCase().includes("opus");

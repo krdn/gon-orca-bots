@@ -3951,11 +3951,23 @@ export function collectSources(options = {}) {
             const promptParts = [];
             if (typeof auto.prompt === "string" && auto.prompt.trim()) promptParts.push(auto.prompt.trim());
             if (typeof auto.instructions === "string" && auto.instructions.trim()) promptParts.push(auto.instructions.trim());
-            if (typeof auto.agent === "string" || typeof auto.model === "string" || typeof auto.effort === "string") {
+            if (
+              typeof auto.agent === "string" ||
+              typeof auto.model === "string" ||
+              typeof auto.effort === "string" ||
+              auto.settings !== undefined
+            ) {
+              let settingsArg = "";
+              if (typeof auto.settings === "string" && auto.settings.trim()) {
+                settingsArg = `--settings '${auto.settings.trim()}'`;
+              } else if (auto.settings && typeof auto.settings === "object" && !Array.isArray(auto.settings)) {
+                settingsArg = `--settings '${JSON.stringify(auto.settings)}'`;
+              }
               const cliLine = [
                 auto.agent ? `--agent ${auto.agent}` : "",
                 auto.model ? `--model ${auto.model}` : "",
                 auto.effort ? `--effort ${auto.effort}` : "",
+                settingsArg,
               ]
                 .filter(Boolean)
                 .join(" ");
@@ -7178,7 +7190,7 @@ export function detectModelPolicyDriftUnit(unitText, modelPolicy = DEFAULT_MODEL
     }
   }
 
-  // 3) 구 plan_type === "pro" 단독 차단 게이트 잔존 (SSOT가 plus + pro 모두 허용할 때)
+  // 3) 구 plan_type === "pro" 단독 차단 게이트 잔존 (SSOT가 plus + pro 모두 허용할 때; Plus+Pro 병렬 허용 조건은 오탐 제외)
   const allowedPlans = Array.isArray(g.codexAllowedPlanTypes)
     ? g.codexAllowedPlanTypes.map((p) => String(p).toLowerCase())
     : ["plus", "pro"];
@@ -7188,11 +7200,16 @@ export function detectModelPolicyDriftUnit(unitText, modelPolicy = DEFAULT_MODEL
       let m;
       const proOnlyRe = /\bplan_type\s*===?\s*["'`]?pro["'`]?/gi;
       while ((m = proOnlyRe.exec(cl)) !== null) {
-        const ctx = cl.slice(Math.max(0, m.index - 40), Math.min(cl.length, m.index + m[0].length + 60));
-        // 유효한 Pro 고위험 xhigh effort 상한 예외 문구 및 과거/대체 문맥은 제외
+        const ctx = cl.slice(Math.max(0, m.index - 48), Math.min(cl.length, m.index + m[0].length + 64));
+        // 유효한 Pro 고위험 xhigh effort 상한 예외, 과거/대체 문맥, 또는 동일 조건식의 Plus+Pro 병렬 허용은 제외
         const isEffortCapClause = /\bxhigh\b|effort|고위험\s*`?xhigh/i.test(ctx);
         const isLegacyMention = DRIFT_LEGACY_LABEL_RE.test(ctx) || /(?:대체|폐지|제거|대신)/.test(ctx);
-        if (!isEffortCapClause && !isLegacyMention) {
+        const hasParallelPlusAllow =
+          /(?:\|\||\bor\b|또는|및|\/)\s*(?:`?plan_type`?\s*===?\s*)?["'`]?plus["'`]?/i.test(ctx) ||
+          /\bplan_type\s*===?\s*["'`]?plus["'`]?\s*(?:\|\||\bor\b|또는|및|\/)/i.test(ctx) ||
+          /\[[^\]]*["'`]plus["'`][^\]]*["'`]pro["'`][^\]]*\]\.includes\s*\(\s*plan_type\s*\)/i.test(cl) ||
+          /\[[^\]]*["'`]pro["'`][^\]]*["'`]plus["'`][^\]]*\]\.includes\s*\(\s*plan_type\s*\)/i.test(cl);
+        if (!isEffortCapClause && !isLegacyMention && !hasParallelPlusAllow) {
           pushHit("POLICY_DRIFT_PRO_ONLY_CODEX_GATE", "guardrails.codexAllowedPlanTypes");
           break;
         }
@@ -7208,35 +7225,37 @@ export function detectModelPolicyDriftUnit(unitText, modelPolicy = DEFAULT_MODEL
     }
   }
 
-  // 4) 구 임계치·공급자 모드 불일치 (minCodex5hFraction 0.30, codex: emergency_only, min3pWeeklyOpusFraction 불일치, 3p-weekly > 0.05)
+  // 4) 구 임계치·공급자 모드 불일치 (SSOT 4종 잔여량 하한 전수 대조 + emergency_only + 3p-weekly > 0.05)
+  const thresholdChecks = [
+    { key: "minCodex5hFraction", field: "guardrails.minCodex5hFraction" },
+    { key: "minCodexWeeklyFraction", field: "guardrails.minCodexWeeklyFraction" },
+    { key: "min3pWeeklyOpusFraction", field: "guardrails.min3pWeeklyOpusFraction" },
+    { key: "min3p5hFraction", field: "guardrails.min3p5hFraction" },
+  ];
   for (const clObj of clauses) {
     const cl = clObj.text;
     let m;
-    if (typeof g.minCodex5hFraction === "number") {
-      const codex5hRe = /\bminCodex5hFraction\s*[:=]\s*(0?\.\d+|1(?:\.0+)?)\b/gi;
-      while ((m = codex5hRe.exec(cl)) !== null) {
+    for (const { key, field } of thresholdChecks) {
+      const expected = g[key];
+      if (typeof expected !== "number" || !Number.isFinite(expected)) continue;
+      const thresholdRe = new RegExp(`\\b${key}\\s*[:=]\\s*(0?\\.\\d+|1(?:\\.0+)?)\\b`, "gi");
+      while ((m = thresholdRe.exec(cl)) !== null) {
         const val = Number(m[1]);
-        if (Number.isFinite(val) && Math.abs(val - g.minCodex5hFraction) > 0.001 && !isLocalProhibited(cl, m.index, m.index + m[0].length)) {
-          pushHit("POLICY_DRIFT_THRESHOLD_MISMATCH", "guardrails.minCodex5hFraction");
+        if (
+          Number.isFinite(val) &&
+          Math.abs(val - expected) > 0.001 &&
+          !isLocalProhibited(cl, m.index, m.index + m[0].length)
+        ) {
+          pushHit("POLICY_DRIFT_THRESHOLD_MISMATCH", field);
           break;
         }
       }
-      if (Math.abs(g.minCodex5hFraction - 0.2) < 0.001) {
-        const legacy30Re = /\bcodex\b[^.\n;]{0,40}\b5h\b[^.\n;]{0,20}(?:<=|≤)\s*(?:0\.30|30%)|5h\s*(?:<=|≤)\s*0\.30\b/gi;
-        while ((m = legacy30Re.exec(cl)) !== null) {
-          if (!isLocalProhibited(cl, m.index, m.index + m[0].length)) {
-            pushHit("POLICY_DRIFT_THRESHOLD_MISMATCH", "guardrails.minCodex5hFraction");
-            break;
-          }
-        }
-      }
     }
-    if (typeof g.min3pWeeklyOpusFraction === "number") {
-      const min3pOpusRe = /\bmin3pWeeklyOpusFraction\s*[:=]\s*(0?\.\d+|1(?:\.0+)?)\b/gi;
-      while ((m = min3pOpusRe.exec(cl)) !== null) {
-        const val = Number(m[1]);
-        if (Number.isFinite(val) && Math.abs(val - g.min3pWeeklyOpusFraction) > 0.001 && !isLocalProhibited(cl, m.index, m.index + m[0].length)) {
-          pushHit("POLICY_DRIFT_THRESHOLD_MISMATCH", "guardrails.min3pWeeklyOpusFraction");
+    if (typeof g.minCodex5hFraction === "number" && Math.abs(g.minCodex5hFraction - 0.2) < 0.001) {
+      const legacy30Re = /\bcodex\b[^.\n;]{0,40}\b5h\b[^.\n;]{0,20}(?:<=|≤)\s*(?:0\.30|30%)|5h\s*(?:<=|≤)\s*0\.30\b/gi;
+      while ((m = legacy30Re.exec(cl)) !== null) {
+        if (!isLocalProhibited(cl, m.index, m.index + m[0].length)) {
+          pushHit("POLICY_DRIFT_THRESHOLD_MISMATCH", "guardrails.minCodex5hFraction");
           break;
         }
       }
@@ -7262,7 +7281,104 @@ export function detectModelPolicyDriftUnit(unitText, modelPolicy = DEFAULT_MODEL
   }
 
   // 5) 3P 호출 useG1Credits:false 누락 또는 useG1Credits:true 위반
+  //    (문서 전역 면제 금지 — 각 개별 3P 호출 명령절/멀티라인 연속 명령의 --settings JSON만 직접 파싱·검증)
   if (g.useG1Credits === false) {
+    /**
+     * 주어진 명령 문자열 내부의 `--settings <JSON>` 인자를 직접 파싱해 `useG1Credits === false` 여부를 검증한다.
+     * @param {string} commandSpan
+     * @returns {boolean}
+     */
+    const commandHasUseG1CreditsFalseJson = (commandSpan) => {
+      const settingsFlagRe = /--settings(?:=|\s+)/gi;
+      let sm;
+      while ((sm = settingsFlagRe.exec(commandSpan)) !== null) {
+        const after = commandSpan.slice(sm.index + sm[0].length).trimStart();
+        if (!after) continue;
+        let jsonCandidate = null;
+        if (after[0] === "'") {
+          const endIdx = after.indexOf("'", 1);
+          if (endIdx > 1) jsonCandidate = after.slice(1, endIdx);
+        } else if (after[0] === '"') {
+          let rawInner = "";
+          let closed = false;
+          for (let i = 1; i < after.length; i += 1) {
+            const ch = after[i];
+            if (ch === "\\" && i + 1 < after.length) {
+              rawInner += after[i + 1];
+              i += 1;
+            } else if (ch === '"') {
+              closed = true;
+              break;
+            } else {
+              rawInner += ch;
+            }
+          }
+          if (closed) jsonCandidate = rawInner;
+        } else if (after[0] === "{") {
+          let depth = 0;
+          let inStr = false;
+          let esc = false;
+          for (let i = 0; i < after.length; i += 1) {
+            const ch = after[i];
+            if (inStr) {
+              if (esc) esc = false;
+              else if (ch === "\\") esc = true;
+              else if (ch === '"') inStr = false;
+            } else {
+              if (ch === '"') inStr = true;
+              else if (ch === "{") depth += 1;
+              else if (ch === "}") {
+                depth -= 1;
+                if (depth === 0) {
+                  jsonCandidate = after.slice(0, i + 1);
+                  break;
+                }
+              }
+            }
+          }
+        }
+        if (!jsonCandidate) continue;
+        try {
+          const parsed = JSON.parse(jsonCandidate);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && parsed.useG1Credits === false) {
+            return true;
+          }
+        } catch {
+          // 무효 JSON은 통과시키지 않음
+        }
+      }
+      return false;
+    };
+
+    /**
+     * 매치 위치가 속한 단일 3P 명령절만 격리 추출한다(다른 명령·설명문 혼입 차단).
+     * @param {string} text
+     * @param {number} matchStart
+     * @param {number} matchEnd
+     * @returns {string}
+     */
+    const extractCommandSpan = (text, matchStart, matchEnd) => {
+      // 1) 인라인 백틱(`...`) 내부이면 해당 단일 코드 스팬만 격리
+      let prevTick = text.lastIndexOf("`", matchStart - 1);
+      let nextTick = text.indexOf("`", matchEnd);
+      if (prevTick >= 0 && nextTick > matchEnd) {
+        const beforeTicks = (text.slice(0, prevTick + 1).match(/`/g) || []).length;
+        const inner = text.slice(prevTick + 1, nextTick);
+        if (beforeTicks % 2 === 1 && !inner.includes("\n")) {
+          return inner.replace(/\\\s+/g, " ");
+        }
+      }
+      // 2) 일반 텍스트 / 펜스 코드 줄: 세미콜론·논리연산자·줄바꿈·인접 --agent 경계까지 격리
+      const leftRaw = text.slice(0, matchStart);
+      const rightRaw = text.slice(matchEnd);
+      const leftCutMatch = /(?:[\n;`]|&&|\|\|)(?!.*(?:[\n;`]|&&|\|\|))/.exec(leftRaw);
+      const leftStart = leftCutMatch ? leftCutMatch.index + leftCutMatch[0].length : 0;
+      const rightCutMatch = /(?:[\n;`]|&&|\|\||--agent\s+)/i.exec(rightRaw);
+      const rightEnd = rightCutMatch ? matchEnd + rightCutMatch.index : text.length;
+      return text.slice(leftStart, rightEnd).replace(/\\\s+/g, " ");
+    };
+
+    const joinedNorm = norm.replace(/\\\s+/g, " ");
     for (const clObj of clauses) {
       const cl = clObj.text;
       let m;
@@ -7273,14 +7389,15 @@ export function detectModelPolicyDriftUnit(unitText, modelPolicy = DEFAULT_MODEL
           break;
         }
       }
-      const threePInvokeRe = /--agent\s+antigravity\s+--model\s+claude-(?:opus|sonnet)-5-5(?:-high)?/gi;
-      while ((m = threePInvokeRe.exec(cl)) !== null) {
-        if (isLocalProhibited(cl, m.index, m.index + m[0].length)) continue;
-        const hasFlagInClause = /useG1Credits/i.test(cl);
-        if (!hasFlagInClause && !opts.docHasUseG1CreditsFalse) {
-          pushHit("POLICY_DRIFT_MISSING_USE_G1_CREDITS_FALSE", "guardrails.useG1Credits");
-          break;
-        }
+    }
+    const threePInvokeRe = /--agent\s+antigravity\b[^`\n;]{0,120}?--model\s+claude-(?:opus|sonnet)-5-5(?:-high)?/gi;
+    let tm;
+    while ((tm = threePInvokeRe.exec(joinedNorm)) !== null) {
+      if (isLocalProhibited(joinedNorm, tm.index, tm.index + tm[0].length)) continue;
+      const cmdSpan = extractCommandSpan(joinedNorm, tm.index, tm.index + tm[0].length);
+      if (!commandHasUseG1CreditsFalseJson(cmdSpan)) {
+        pushHit("POLICY_DRIFT_MISSING_USE_G1_CREDITS_FALSE", "guardrails.useG1Credits");
+        break;
       }
     }
   }
@@ -7498,11 +7615,12 @@ export function scanDocuments(input) {
           status: analysis.reviewWorkersUnresolved ? "unavailable" : "ok",
           reason: analysis.reviewWorkersUnresolved ? "STATIC_UNRESOLVED_VALUE" : null,
         });
-        // 1순위 reviewWorker 정상 기준 (Phase 1 SSOT + 정적 라우터 전환 호환):
+        // 1순위 reviewWorker 정상 기준 (Phase 1 SSOT — claude-sonnet-5-5 영구 퇴출):
         // - Phase 1 SSOT 1순위: `codex` `gpt-6.3-astra` (`effort: "high"`, `sameFamilyFallback !== true`)
-        // - Antigravity 3P `claude-opus-5-5-high` (또는 전환기 정적 `claude-sonnet-5-5-high`) (`sameFamilyFallback !== true`)
+        // - Antigravity 무료 3P `claude-opus-5-5-high` (`sameFamilyFallback !== true`)
         // - 또는 명시적 Claude primary와 쌍을 이루는 반전 감사 `antigravity` Gemini (`pairedWithExplicitClaudePrimary === true`)
         // 드리프트 탐지:
+        // - 퇴출된 Antigravity 3P `claude-sonnet-5-5*` 1순위 배정 (`THREE_P_SONNET_FORBIDDEN`)
         // - 미가입 로컬 `--agent claude` 1순위 하드코딩 (`UNSUBSCRIBED_LOCAL_CLAUDE_PRIMARY`)
         // - `codex` `gpt-6.3-astra` 금지 effort(`xhigh`/`max`/`ultra`) 하드코딩 (`CODEX_ASTRA_EFFORT_EXCEEDED`)
         // - 3P 비정상 모델(`claude-opus-5-5-low` 등) (`THREE_P_OPUS_FORBIDDEN`)
@@ -7515,7 +7633,7 @@ export function scanDocuments(input) {
             rw.sameFamilyFallback !== true;
           const isValid3pClaude =
             rw.agent === "antigravity" &&
-            /^claude-(?:sonnet|opus)-5-5-high$/i.test(rw.model) &&
+            /^claude-opus-5-5-high$/i.test(rw.model) &&
             rw.sameFamilyFallback !== true;
           const isValidPairedReverseGemini =
             rw.agent === "antigravity" &&
@@ -7524,7 +7642,9 @@ export function scanDocuments(input) {
             Boolean(rw.pairedWithExplicitClaudePrimary);
           if (!isValidCodexAstra && !isValid3pClaude && !isValidPairedReverseGemini) {
             let messageKey = "PRIMARY_REVIEWER_USES_ANTIGRAVITY_FALLBACK";
-            if (rw.agent === "antigravity" && /claude/i.test(rw.model) && /opus/i.test(rw.model)) {
+            if (rw.agent === "antigravity" && /claude-sonnet-5-5/i.test(rw.model)) {
+              messageKey = "THREE_P_SONNET_FORBIDDEN";
+            } else if (rw.agent === "antigravity" && /claude/i.test(rw.model) && /opus/i.test(rw.model)) {
               messageKey = "THREE_P_OPUS_FORBIDDEN";
             } else if (rw.agent === "claude") {
               messageKey = "UNSUBSCRIBED_LOCAL_CLAUDE_PRIMARY";
@@ -7875,7 +7995,6 @@ export function scanDocuments(input) {
     const parsedUnits = parsedDoc.units;
     const botHist = doc.layer === "memory" && doc.botDirName ? historyByBotDir.get(doc.botDirName) : null;
     const isAdvisoryOnlyLayer = restrictedAdvisoryLayers.has(doc.layer);
-    const docHasUseG1CreditsFalse = /["']?useG1Credits["']?\s*[:=]\s*false/i.test(doc.rawText || "");
     let docUnitLimitExceeded = false;
 
     for (const unit of parsedUnits) {
@@ -8416,7 +8535,6 @@ export function scanDocuments(input) {
       // --- CH011 (0-토큰 SSOT 모델 정책 드리프트 탐지): SOUL.md · MEMORY.md · 템플릿 · 스킬 · 자동화 프롬프트 vs model-policy.json ---
       if (ch011TargetLayers.has(doc.layer) && !isG4 && !isG5) {
         const driftHits = detectModelPolicyDriftUnit(normBounded, modelPolicy, {
-          docHasUseG1CreditsFalse,
           layer: doc.layer,
         });
         for (const hit of driftHits) {

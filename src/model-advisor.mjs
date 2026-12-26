@@ -883,10 +883,8 @@ function normalizePolicyConfig(existingProfile) {
     typeof rawGuardrails?.allow3pOpus === "boolean"
       ? rawGuardrails.allow3pOpus
       : DEFAULT_ADVISOR_POLICY.guardrails.allow3pOpus;
-  const allow3pSonnet =
-    typeof rawGuardrails?.allow3pSonnet === "boolean"
-      ? rawGuardrails.allow3pSonnet
-      : DEFAULT_ADVISOR_POLICY.guardrails.allow3pSonnet;
+  // SSOT 영구 퇴출 정책: 저장 프로파일에 구 allow3pSonnet: true가 남아 있어도 항상 false로 강제 고정한다.
+  const allow3pSonnet = false;
   const allowCodexAstra =
     typeof rawGuardrails?.allowCodexAstra === "boolean"
       ? rawGuardrails.allowCodexAstra
@@ -900,15 +898,16 @@ function normalizePolicyConfig(existingProfile) {
     rawAllowedPlans && rawAllowedPlans.length > 0
       ? rawAllowedPlans
       : [...DEFAULT_ADVISOR_POLICY.guardrails.codexAllowedPlanTypes];
+  const rawMax3p =
+    typeof rawGuardrails?.max3pModel === "string" && rawGuardrails.max3pModel.trim()
+      ? rawGuardrails.max3pModel.trim()
+      : null;
+  const sanitizedMax3p =
+    rawMax3p && !/claude-sonnet-5-5|\bsonnet\b/i.test(rawMax3p) ? rawMax3p : null;
   const guardrails = {
     allow3pOpus,
     allow3pSonnet,
-    max3pModel:
-      typeof rawGuardrails?.max3pModel === "string" && rawGuardrails.max3pModel.trim()
-        ? rawGuardrails.max3pModel.trim()
-        : allow3pOpus
-          ? DEFAULT_3P_OPUS_MODEL
-          : DEFAULT_3P_SONNET_MODEL,
+    max3pModel: allow3pOpus ? sanitizedMax3p || DEFAULT_3P_OPUS_MODEL : null,
     min3pWeeklyFraction: normalizeFractionGuardrail(
       rawGuardrails?.min3pWeeklyFraction,
       DEFAULT_ADVISOR_POLICY.guardrails.min3pWeeklyFraction
@@ -1145,17 +1144,24 @@ function parseAgyUsageJson(stdout) {
 
 /**
  * `orca account list` 출력에서 Antigravity 관리 계정 메타 및 Codex 활성 요금제(`plus`/`pro`)만 비식별 추출한다.
+ * 활성(`(active)`) 계정이 존재하면 반드시 해당 활성 계정의 `plan_type`만 채택하며,
+ * 활성 계정에 등급이 없거나 다중 계정에서 활성 표기가 모호할 때 비활성 계정 등급으로 절대 폴백하지 않는다(Fail-Closed).
  * @param {string} stdout
  */
-function parseOrcaAccountList(stdout) {
+export function parseOrcaAccountList(stdout) {
   const lines = String(stdout ?? "").split(/\r?\n/);
   let section = null;
   let managedAccountCount = 0;
   let hasActiveAccount = false;
+  /** @type {number | null} */
+  let codexHeaderCount = null;
+  let codexEntryLines = 0;
+  let codexHasActiveLine = false;
+  let codexActiveConflict = false;
   /** @type {string | null} */
-  let codexPlanType = null;
+  let codexActivePlanType = null;
   /** @type {string | null} */
-  let codexFallbackPlanType = null;
+  let codexSingleEntryPlanType = null;
 
   for (const rawLine of lines) {
     const trimmed = rawLine.trim();
@@ -1170,8 +1176,15 @@ function parseOrcaAccountList(stdout) {
       managedAccountCount = 0;
       continue;
     }
-    if (/^(?:Managed Codex accounts|No managed Codex accounts)/i.test(trimmed)) {
+    const codexHeaderMatch = /^Managed Codex accounts\s*\((\d+)\)\s*:/i.exec(trimmed);
+    if (codexHeaderMatch) {
       section = "codex";
+      codexHeaderCount = Number(codexHeaderMatch[1]);
+      continue;
+    }
+    if (/^No managed Codex accounts/i.test(trimmed)) {
+      section = "codex";
+      codexHeaderCount = 0;
       continue;
     }
     if (/^(?:No managed|Managed )/i.test(trimmed)) {
@@ -1185,25 +1198,42 @@ function parseOrcaAccountList(stdout) {
         hasActiveAccount = true;
       }
     } else if (section === "codex") {
+      codexEntryLines += 1;
+      const isActiveLine = /\(active\)/i.test(trimmed);
+      if (isActiveLine) {
+        codexHasActiveLine = true;
+      }
       const planMatch =
         /\bplan(?:_type|Type)?\s*[:=]\s*(plus|pro|team|enterprise|free)\b/i.exec(trimmed) ||
         /\((plus|pro|team|enterprise|free)(?:\s*,|\s*\))/i.exec(trimmed) ||
         /\bchatgpt\s+(plus|pro)\b/i.exec(trimmed);
       if (planMatch) {
         const normalizedPlan = planMatch[1].toLowerCase();
-        if (/\(active\)/i.test(trimmed)) {
-          codexPlanType = normalizedPlan;
-        } else if (!codexFallbackPlanType) {
-          codexFallbackPlanType = normalizedPlan;
+        if (isActiveLine) {
+          if (codexActivePlanType && codexActivePlanType !== normalizedPlan) {
+            codexActiveConflict = true;
+            codexActivePlanType = null;
+          } else if (!codexActiveConflict) {
+            codexActivePlanType = normalizedPlan;
+          }
+        } else if (codexEntryLines === 1 && !codexSingleEntryPlanType) {
+          codexSingleEntryPlanType = normalizedPlan;
         }
       }
     }
   }
 
+  let resolvedCodexPlanType = null;
+  if (codexHasActiveLine) {
+    resolvedCodexPlanType = codexActiveConflict ? null : codexActivePlanType;
+  } else if (codexEntryLines === 1 && (codexHeaderCount === null || codexHeaderCount === 1)) {
+    resolvedCodexPlanType = codexSingleEntryPlanType;
+  }
+
   return {
     managedAccountCount,
     hasActiveAccount,
-    codexPlanType: codexPlanType || codexFallbackPlanType,
+    codexPlanType: resolvedCodexPlanType,
   };
 }
 
@@ -2081,10 +2111,26 @@ function computeEffectivePlansAndMissing(providers, manualPlanOverrides) {
     const p = providers[name];
     if (!p || typeof p !== "object") continue;
     const override = manualPlanOverrides[name] || null;
+    const liveQuotaPlan =
+      name === "codex" && typeof p.quota?.planType === "string" && p.quota.planType.trim()
+        ? p.quota.planType.trim().toLowerCase()
+        : null;
     const detected = typeof p.detectedPlanTier === "string" && p.detectedPlanTier.trim() ? p.detectedPlanTier.trim() : null;
-    const effective = override || detected || null;
+    let effective = null;
+    let planTierSource = "unknown";
+    if (name === "codex" && liveQuotaPlan) {
+      // Codex는 실시간 관측된 quota.planType이 수동 설정·구 캐시보다 항상 최우선이다(권한 상향 차단).
+      effective = liveQuotaPlan;
+      planTierSource = "live_quota_observed";
+    } else if (name === "codex" && detected) {
+      effective = detected.toLowerCase();
+      planTierSource = "cli_detected";
+    } else {
+      effective = override || detected || null;
+      planTierSource = override ? "manual_override" : detected ? "cli_detected" : "unknown";
+    }
     p.effectivePlanTier = effective;
-    p.planTierSource = override ? "manual_override" : detected ? "cli_detected" : "unknown";
+    p.planTierSource = planTierSource;
     if (p.oauthEligible === true && !effective) {
       missingPlanTiers.push(name);
     }
@@ -3768,13 +3814,21 @@ export function applyLiveOverlay(profile, options = {}) {
     if (codexLive.found && codexLive.quota) {
       if (!cloned.providers.codex) cloned.providers.codex = {};
       const prevQuota = cloned.providers.codex.quota || {};
+      const livePlanType =
+        (typeof codexLive.planType === "string" && codexLive.planType.trim()
+          ? codexLive.planType.trim().toLowerCase()
+          : null) ||
+        (typeof codexLive.quota.planType === "string" && codexLive.quota.planType.trim()
+          ? codexLive.quota.planType.trim().toLowerCase()
+          : null);
       cloned.providers.codex.quota = {
         ...codexLive.quota,
-        planType: codexLive.quota.planType ?? prevQuota.planType ?? null,
+        planType: livePlanType ?? prevQuota.planType ?? null,
         limitId: codexLive.quota.limitId ?? prevQuota.limitId ?? null,
       };
-      if (codexLive.planType && !cloned.providers.codex.detectedPlanTier) {
-        cloned.providers.codex.detectedPlanTier = codexLive.planType;
+      if (livePlanType) {
+        // 최신 실측 plan_type으로 기존 detectedPlanTier를 덮어써 과거 Pro 잔존 오염을 차단한다.
+        cloned.providers.codex.detectedPlanTier = livePlanType;
       }
       liveOverlayApplied = true;
     }
@@ -3836,7 +3890,6 @@ function buildStaticFallbackProfile(asOfIso) {
           { id: "gemini-helium-xhigh", family: "google", quotaGroup: "gemini", is3p: false },
           { id: "gemini-helium-high", family: "google", quotaGroup: "gemini", is3p: false },
           { id: "claude-opus-5-5-high", family: "anthropic", quotaGroup: "3p", is3p: true },
-          { id: "claude-sonnet-5-5-high", family: "anthropic", quotaGroup: "3p", is3p: true },
         ],
         catalogByFamily: {
           google: [
@@ -3846,7 +3899,7 @@ function buildStaticFallbackProfile(asOfIso) {
             "gemini-helium-xhigh",
             "gemini-helium-high",
           ],
-          anthropic: ["claude-opus-5-5-high", "claude-sonnet-5-5-high"],
+          anthropic: ["claude-opus-5-5-high"],
           openai: [],
         },
         quota: null,
@@ -3917,6 +3970,254 @@ function detectAuthorFamily(rawAuthorAgent) {
  * Antigravity Ultra 3축 티어(`green` | `yellow` | `red` | `critical`)를
  * `effectiveTier = min(weeklyTier, burst5hTier)` + 5%p 히스테리시스로 평가한다.
  *
+/**
+ * 유한한 `[0, 1]` 범위 잔여율 숫자인지 검증한다.
+ * @param {unknown} raw
+ * @returns {boolean}
+ */
+export function isValidQuotaFraction(raw) {
+  return typeof raw === "number" && Number.isFinite(raw) && raw >= 0 && raw <= 1;
+}
+
+/**
+ * 주간(weekly)·5시간(5h) 두 창 할당량의 실측값 존재, 유효 범위(`[0, 1]`), 비활성 아님(`!disabled`),
+ * 미만료(`!resetTimeElapsed`) 및 임계치 충족을 공통 순수 함수로 Fail-Closed 검증한다.
+ *
+ * @param {{
+ *   weekly?: { remainingFraction?: unknown, disabled?: unknown, resetTime?: unknown } | null,
+ *   fiveHour?: { remainingFraction?: unknown, disabled?: unknown, resetTime?: unknown } | null,
+ *   asOfMs?: number,
+ *   minWeekly: number,
+ *   min5h: number,
+ *   inclusive?: boolean,
+ *   hardWeeklyFloor?: number | null,
+ *   prefix?: string,
+ * }} params
+ */
+export function evaluateDualWindowQuota(params) {
+  const {
+    weekly = null,
+    fiveHour = null,
+    asOfMs = Date.now(),
+    minWeekly,
+    min5h,
+    inclusive = true,
+    hardWeeklyFloor = null,
+    prefix = "quota",
+  } = params || {};
+  /** @type {string[]} */
+  const warnings = [];
+
+  if (!weekly || typeof weekly !== "object") {
+    return {
+      ok: false,
+      reason: `fail_closed:${prefix}_weekly_unknown`,
+      hardBlocked: false,
+      weeklyFrozen: false,
+      weeklyFraction: null,
+      fiveHourFraction: null,
+      warnings,
+    };
+  }
+  if (weekly.disabled === true) {
+    return {
+      ok: false,
+      reason: `fail_closed:${prefix}_weekly_disabled`,
+      hardBlocked: false,
+      weeklyFrozen: false,
+      weeklyFraction: null,
+      fiveHourFraction: null,
+      warnings,
+    };
+  }
+  if (!isValidQuotaFraction(weekly.remainingFraction)) {
+    return {
+      ok: false,
+      reason: `fail_closed:${prefix}_weekly_unknown`,
+      hardBlocked: false,
+      weeklyFrozen: false,
+      weeklyFraction: null,
+      fiveHourFraction: null,
+      warnings,
+    };
+  }
+  const weeklyVal = /** @type {number} */ (weekly.remainingFraction);
+
+  if (!fiveHour || typeof fiveHour !== "object") {
+    return {
+      ok: false,
+      reason: `fail_closed:${prefix}_5h_unknown`,
+      hardBlocked: false,
+      weeklyFrozen: false,
+      weeklyFraction: weeklyVal,
+      fiveHourFraction: null,
+      warnings,
+    };
+  }
+  if (fiveHour.disabled === true) {
+    return {
+      ok: false,
+      reason: `fail_closed:${prefix}_5h_disabled`,
+      hardBlocked: false,
+      weeklyFrozen: false,
+      weeklyFraction: weeklyVal,
+      fiveHourFraction: null,
+      warnings,
+    };
+  }
+  if (!isValidQuotaFraction(fiveHour.remainingFraction)) {
+    return {
+      ok: false,
+      reason: `fail_closed:${prefix}_5h_unknown`,
+      hardBlocked: false,
+      weeklyFrozen: false,
+      weeklyFraction: weeklyVal,
+      fiveHourFraction: null,
+      warnings,
+    };
+  }
+  const fiveHourVal = /** @type {number} */ (fiveHour.remainingFraction);
+
+  // 리셋 예정 시각 경과 시: 과거 스냅샷은 만료되었고 새 잔여량을 확인하기 전이므로 자동 허용 금지(Fail-Closed)
+  if (isResetTimeElapsed(weekly.resetTime, asOfMs)) {
+    warnings.push(
+      `${prefix} weekly 스냅샷의 resetTime(${weekly.resetTime})이 기준 시각보다 경과해 만료되었습니다(실시간 재수집 전 Fail-Closed 차단).`
+    );
+    return {
+      ok: false,
+      reason: `fail_closed:${prefix}_weekly_reset_elapsed`,
+      hardBlocked: false,
+      weeklyFrozen: false,
+      weeklyFraction: weeklyVal,
+      fiveHourFraction: fiveHourVal,
+      warnings,
+    };
+  }
+  if (isResetTimeElapsed(fiveHour.resetTime, asOfMs)) {
+    warnings.push(
+      `${prefix} 5h 스냅샷의 resetTime(${fiveHour.resetTime})이 기준 시각보다 경과해 만료되었습니다(실시간 재수집 전 Fail-Closed 차단).`
+    );
+    return {
+      ok: false,
+      reason: `fail_closed:${prefix}_5h_reset_elapsed`,
+      hardBlocked: false,
+      weeklyFrozen: false,
+      weeklyFraction: weeklyVal,
+      fiveHourFraction: fiveHourVal,
+      warnings,
+    };
+  }
+
+  if (typeof hardWeeklyFloor === "number" && Number.isFinite(hardWeeklyFloor) && weeklyVal < hardWeeklyFloor) {
+    return {
+      ok: false,
+      reason: `quota:${prefix}_hard_circuit_breaker_below_${hardWeeklyFloor}`,
+      hardBlocked: true,
+      weeklyFrozen: true,
+      weeklyFraction: weeklyVal,
+      fiveHourFraction: fiveHourVal,
+      warnings,
+    };
+  }
+
+  if (inclusive) {
+    if (weeklyVal < minWeekly) {
+      return {
+        ok: false,
+        reason: `quota:${prefix}_weekly_below_threshold`,
+        hardBlocked: false,
+        weeklyFrozen: true,
+        weeklyFraction: weeklyVal,
+        fiveHourFraction: fiveHourVal,
+        warnings,
+      };
+    }
+    if (fiveHourVal <= 0) {
+      return {
+        ok: false,
+        reason: `quota:${prefix}_5h_exhausted`,
+        hardBlocked: false,
+        weeklyFrozen: false,
+        weeklyFraction: weeklyVal,
+        fiveHourFraction: fiveHourVal,
+        warnings,
+      };
+    }
+    if (fiveHourVal < min5h) {
+      return {
+        ok: false,
+        reason: `quota:${prefix}_5h_below_threshold`,
+        hardBlocked: false,
+        weeklyFrozen: false,
+        weeklyFraction: weeklyVal,
+        fiveHourFraction: fiveHourVal,
+        warnings,
+      };
+    }
+  } else {
+    if (weeklyVal <= 0) {
+      return {
+        ok: false,
+        reason: `quota:${prefix}_weekly_exhausted`,
+        hardBlocked: false,
+        weeklyFrozen: false,
+        weeklyFraction: weeklyVal,
+        fiveHourFraction: fiveHourVal,
+        warnings,
+      };
+    }
+    if (weeklyVal <= minWeekly) {
+      return {
+        ok: false,
+        reason: `quota:${prefix}_weekly_below_threshold`,
+        hardBlocked: false,
+        weeklyFrozen: false,
+        weeklyFraction: weeklyVal,
+        fiveHourFraction: fiveHourVal,
+        warnings,
+      };
+    }
+    if (fiveHourVal <= 0) {
+      return {
+        ok: false,
+        reason: `quota:${prefix}_5h_exhausted`,
+        hardBlocked: false,
+        weeklyFrozen: false,
+        weeklyFraction: weeklyVal,
+        fiveHourFraction: fiveHourVal,
+        warnings,
+      };
+    }
+    if (fiveHourVal <= min5h) {
+      return {
+        ok: false,
+        reason: `quota:${prefix}_5h_below_threshold`,
+        hardBlocked: false,
+        weeklyFrozen: false,
+        weeklyFraction: weeklyVal,
+        fiveHourFraction: fiveHourVal,
+        warnings,
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    reason: null,
+    hardBlocked: false,
+    weeklyFrozen: false,
+    weeklyFraction: weeklyVal,
+    fiveHourFraction: fiveHourVal,
+    warnings,
+  };
+}
+
+/**
+ * Antigravity Ultra 3축 잔여량 티어를 결정론적으로 계산한다.
+ * - 기본 Fail-Closed(`failClosedOnUnknown !== false`): 두 축 중 하나라도 미확인·범위 밖(`[0, 1]` 이탈)이면
+ *   `effectiveTier: "critical"`, `autoInvokeBlocked: true`로 자동 배정을 차단한다.
+ * - 범위 밖(`w < 0`, `w > 1`, `NaN`, 비숫자) 값은 `failClosedOnUnknown` 옵션과 무관하게 항상 차단한다.
+ *
  * @param {{
  *   weeklyFraction?: number | null,
  *   burst5hFraction?: number | null,
@@ -3933,25 +4234,29 @@ export function evaluateAntigravityTier(params = {}) {
 
   const rawPrev = typeof params.previousTier === "string" ? params.previousTier.trim().toLowerCase() : null;
   const prevRank = rawPrev && Object.prototype.hasOwnProperty.call(tierRank, rawPrev) ? tierRank[rawPrev] : null;
+  const failClosedOnUnknown = params.failClosedOnUnknown !== false;
 
-  const w =
-    typeof params.weeklyFraction === "number" && Number.isFinite(params.weeklyFraction)
-      ? params.weeklyFraction
-      : null;
-  const h =
-    typeof params.burst5hFraction === "number" && Number.isFinite(params.burst5hFraction)
-      ? params.burst5hFraction
-      : null;
+  const rawW = params.weeklyFraction;
+  const rawH = params.burst5hFraction;
+  const weeklyInvalid = rawW !== undefined && rawW !== null && !isValidQuotaFraction(rawW);
+  const burst5hInvalid = rawH !== undefined && rawH !== null && !isValidQuotaFraction(rawH);
+  const w = isValidQuotaFraction(rawW) ? /** @type {number} */ (rawW) : null;
+  const h = isValidQuotaFraction(rawH) ? /** @type {number} */ (rawH) : null;
+  const quotaInvalid = weeklyInvalid || burst5hInvalid;
   const quotaUnknown = w === null || h === null;
 
   /**
    * 단일 축의 티어 랭크를 5%p 상향 복귀 히스테리시스를 포함해 산출한다.
    * @param {number | null} val
+   * @param {boolean} invalid
    * @param {{ green: number, reGreen: number, yellow: number, reYellow: number, red: number, reRed: number }} bounds
    */
-  const computeAxisRank = (val, bounds) => {
+  const computeAxisRank = (val, invalid, bounds) => {
+    if (invalid) {
+      return 0;
+    }
     if (val === null) {
-      return params.failClosedOnUnknown ? 0 : 2;
+      return failClosedOnUnknown ? 0 : 2;
     }
     // 기본(하향 포함) 임계치
     let baseRank = 0;
@@ -3971,7 +4276,7 @@ export function evaluateAntigravityTier(params = {}) {
     return Math.min(baseRank, recovered);
   };
 
-  const weeklyRank = computeAxisRank(w, {
+  const weeklyRank = computeAxisRank(w, weeklyInvalid, {
     green: th.green.minWeekly,
     reGreen: th.green.reenterWeekly,
     yellow: th.yellow.minWeekly,
@@ -3979,7 +4284,7 @@ export function evaluateAntigravityTier(params = {}) {
     red: th.red.minWeekly,
     reRed: th.red.reenterWeekly,
   });
-  const burst5hRank = computeAxisRank(h, {
+  const burst5hRank = computeAxisRank(h, burst5hInvalid, {
     green: th.green.min5h,
     reGreen: th.green.reenter5h,
     yellow: th.yellow.min5h,
@@ -3994,6 +4299,11 @@ export function evaluateAntigravityTier(params = {}) {
   const effectiveTier = rankToTier[effectiveRank];
   const rsiPaused = effectiveTier === "red" || effectiveTier === "critical";
   const autoInvokeBlocked = effectiveTier === "critical";
+  const reason = autoInvokeBlocked
+    ? quotaInvalid || quotaUnknown
+      ? "gemini_quota_unknown_or_invalid"
+      : "gemini_quota_critical"
+    : null;
 
   const roleKey = typeof params.role === "string" && params.role.trim() ? params.role.trim() : "implementation";
   const roleTable = ultra.roles?.[effectiveTier] || {};
@@ -4018,6 +4328,8 @@ export function evaluateAntigravityTier(params = {}) {
     weeklyFraction: w,
     burst5hFraction: h,
     quotaUnknown,
+    quotaInvalid,
+    reason,
     previousTier: rawPrev && Object.prototype.hasOwnProperty.call(tierRank, rawPrev) ? rawPrev : null,
     lockOnceAtTaskStart: true,
     hysteresisPoints: ultra.hysteresisPoints,
@@ -4264,7 +4576,7 @@ function findMostSevereCooldown(activeCooldowns, provider) {
  * @param {number} asOfMs
  * @returns {boolean}
  */
-function isResetTimeElapsed(resetTime, asOfMs) {
+export function isResetTimeElapsed(resetTime, asOfMs) {
   if (typeof resetTime !== "string" || !resetTime.trim() || !Number.isFinite(asOfMs)) {
     return false;
   }
@@ -4277,13 +4589,16 @@ function isResetTimeElapsed(resetTime, asOfMs) {
 }
 
 /**
- * 현재 보정된 프로파일과 활성 쿨다운을 바탕으로 공급자/버킷별 가용성을 평가한다.
- * 기준 시각(`asOfMs`)보다 `resetTime`이 이미 경과한 과거 소진 스냅샷은 영구 비가용 판정을 해제하고 경고를 남긴다.
+ * 현재 보정된 프로파일과 활성 쿨다운을 바탕으로 공급자/버킷별 가용성을 Fail-Closed 평가한다.
+ * - 3P Opus(`3p-weekly >= 0.25` AND `3p-5h >= 0.20`), Codex(`weekly > 0.20` AND `5h > 0.20`),
+ *   Antigravity Gemini 모두 두 창 실측값 존재·`[0, 1]` 범위·`!disabled`·미만료(`!resetTimeElapsed`)가 필수다.
+ * - 리셋 예정 시각 경과 스냅샷은 새 잔여량 재수집 전까지 자동 허용하지 않고 Fail-Closed 차단한다.
+ * - Codex 요금제는 최신 실측 `quota.planType`을 저장 `effectivePlanTier`/수동 설정보다 최우선 적용한다.
  * @param {any} profile
  * @param {Array<any>} activeCooldowns
  * @param {number} [asOfMs]
  */
-function evaluateAvailability(profile, activeCooldowns, asOfMs = Date.now()) {
+export function evaluateAvailability(profile, activeCooldowns, asOfMs = Date.now()) {
   const policies = profile.policies || DEFAULT_ADVISOR_POLICY.providers;
   const guardrails = profile.guardrails || DEFAULT_ADVISOR_POLICY.guardrails;
   const providers = profile.providers || {};
@@ -4316,10 +4631,10 @@ function evaluateAvailability(profile, activeCooldowns, asOfMs = Date.now()) {
     claudeBlockedReason = `cooldown:${claudeCooldown.reason}`;
   }
 
-  // 2) Antigravity 3P (무료 3P Opus 중간 쿠션: 3p-weekly >= 0.25 & 3p-5h >= 0.20, <0.25 동결, <0.05 하드 차단, allow3pSonnet: false)
+  // 2) Antigravity 3P (무료 3P Opus 단독 중간 쿠션: 3p-weekly >= 0.25 & 3p-5h >= 0.20, 두 창 실측 필수, allow3pSonnet 영구 false)
   const agyP = providers.antigravity || {};
   const agyQuota = agyP.quota || null;
-  const allow3pSonnet = guardrails.allow3pSonnet === true;
+  const allow3pSonnet = false;
   const min3pWeeklyHard = normalizeFractionGuardrail(
     guardrails.min3pWeeklyFraction,
     DEFAULT_ADVISOR_POLICY.guardrails.min3pWeeklyFraction
@@ -4342,82 +4657,60 @@ function evaluateAvailability(profile, activeCooldowns, asOfMs = Date.now()) {
 
   if (policies.antigravity === "disabled") {
     threePAvailable = false;
+    threePOpusAvailable = false;
     threePBlockedReason = "policy:disabled";
   } else if (!agyP.oauthEligible) {
     threePAvailable = false;
+    threePOpusAvailable = false;
     threePBlockedReason = "oauth:ineligible";
   } else if (agyCooldown) {
     threePAvailable = false;
+    threePOpusAvailable = false;
     threePBlockedReason = `cooldown:${agyCooldown.reason}`;
   } else if (subscriptionErrorBlocked) {
     threePAvailable = false;
+    threePOpusAvailable = false;
     threePBlockedReason = `subscription_error_blocked:${claudeCooldown.reason}`;
-  } else if (agyQuota) {
+  } else if (!agyQuota || typeof agyQuota !== "object") {
+    threePAvailable = false;
+    threePOpusAvailable = false;
+    threePBlockedReason = "fail_closed:3p_quota_unknown";
+  } else {
     const w3p = agyQuota["3p-weekly"];
     const h3p = agyQuota["3p-5h"];
-    const w3pElapsed = isResetTimeElapsed(w3p?.resetTime, asOfMs);
-    const h3pElapsed = isResetTimeElapsed(h3p?.resetTime, asOfMs);
-
-    if (!w3p || w3p.remainingFraction === null || w3p.remainingFraction === undefined) {
+    const dual3p = evaluateDualWindowQuota({
+      weekly: w3p,
+      fiveHour: h3p,
+      asOfMs,
+      minWeekly: min3pWeeklyOpus,
+      min5h: min3p5h,
+      inclusive: true,
+      hardWeeklyFloor: min3pWeeklyHard,
+      prefix: "3p",
+    });
+    if (dual3p.warnings.length > 0) {
+      warnings.push(...dual3p.warnings);
+    }
+    if (!dual3p.ok) {
       threePAvailable = false;
       threePOpusAvailable = false;
-      threePBlockedReason = "fail_closed:3p-weekly_unknown";
-    } else if (w3p.remainingFraction < min3pWeeklyHard || (allow3pSonnet && w3p.remainingFraction <= min3pWeeklyHard)) {
-      if (w3pElapsed) {
-        warnings.push(
-          `Antigravity 3p-weekly 스냅샷의 resetTime(${w3p.resetTime})이 기준 시각보다 경과해 과거 소진 판정을 해제했습니다(실시간 재수집 권장).`
-        );
-      } else {
-        threePWeeklyDepleted = true;
-        threePWeeklyFrozen = true;
-        threePAvailable = false;
-        threePOpusAvailable = false;
-        threePBlockedReason = "quota:3p-weekly_below_threshold";
-      }
-    } else if (w3p.remainingFraction < min3pWeeklyOpus) {
-      if (w3pElapsed) {
-        warnings.push(
-          `Antigravity 3p-weekly 스냅샷의 resetTime(${w3p.resetTime})이 기준 시각보다 경과해 과거 동결 판정을 해제했습니다(실시간 재수집 권장).`
-        );
-      } else {
-        threePOpusAvailable = false;
-        threePOpusDowngradedReason = "quota:3p-weekly_below_opus_threshold";
-        if (!allow3pSonnet) {
-          threePWeeklyFrozen = true;
-          threePAvailable = false;
-          threePBlockedReason = "quota:3p-weekly_frozen_below_0.25";
-        }
-      }
+      threePWeeklyDepleted =
+        dual3p.hardBlocked ||
+        (dual3p.weeklyFraction !== null && dual3p.weeklyFraction <= min3pWeeklyHard);
+      threePWeeklyFrozen = dual3p.weeklyFrozen;
+      threePBlockedReason = dual3p.reason;
+      threePOpusDowngradedReason = dual3p.reason;
     }
 
-    if (threePAvailable && h3p && !h3p.disabled) {
-      if (h3p.remainingFraction === null || h3p.remainingFraction === undefined) {
-        threePAvailable = false;
-        threePOpusAvailable = false;
-        threePBlockedReason = "fail_closed:3p-5h_unknown";
-      } else if (h3p.remainingFraction <= 0 || (!allow3pSonnet && h3p.remainingFraction < min3p5h)) {
-        if (h3pElapsed) {
-          warnings.push(
-            `Antigravity 3p-5h 스냅샷의 resetTime(${h3p.resetTime})이 기준 시각보다 경과해 과거 소진 판정을 해제했습니다(실시간 재수집 권장).`
-          );
-        } else {
-          threePAvailable = false;
-          threePOpusAvailable = false;
-          threePBlockedReason =
-            h3p.remainingFraction <= 0 ? "quota:3p-5h_exhausted" : "quota:3p-5h_below_threshold";
-        }
-      }
-    }
-
-    // 리셋 48시간 이내 >= 0.50 잉여 회수 로직(동결 임계치 >= 0.25와 정합)
+    // 리셋 48시간 이내 >= 0.50 잉여 회수 로직(두 창 정상 통과 + 동결 임계치 >= 0.25 정합)
     const surplusCfg = DEFAULT_MODEL_POLICY.reviewLadder?.tier2ThreePOpus?.surplusRecovery;
     if (
       surplusCfg?.enabled &&
       threePAvailable &&
       threePOpusAvailable &&
       w3p &&
-      w3p.remainingFraction !== null &&
-      w3p.remainingFraction >= Math.max(surplusCfg.minRemainingFraction ?? 0.5, min3pWeeklyOpus) &&
+      dual3p.weeklyFraction !== null &&
+      dual3p.weeklyFraction >= Math.max(surplusCfg.minRemainingFraction ?? 0.5, min3pWeeklyOpus) &&
       typeof w3p.resetTime === "string"
     ) {
       try {
@@ -4433,12 +4726,13 @@ function evaluateAvailability(profile, activeCooldowns, asOfMs = Date.now()) {
   }
   if (!threePAvailable || (!threePOpusAvailable && !allow3pSonnet)) {
     threePAvailable = false;
+    threePOpusAvailable = false;
     if (!threePBlockedReason) {
       threePBlockedReason = threePOpusDowngradedReason || "guardrail:3p_unavailable";
     }
   }
 
-  // 3) Antigravity Gemini (Ultra 3축 이중 가드 + Critical 차단 + resetTime 경과 해제)
+  // 3) Antigravity Gemini (Ultra 3축 이중 가드 + 미확인/범위밖/만료 Fail-Closed 차단)
   let geminiAvailable = true;
   let geminiBlockedReason = null;
   let geminiWeeklyEffective = null;
@@ -4452,58 +4746,114 @@ function evaluateAvailability(profile, activeCooldowns, asOfMs = Date.now()) {
   } else if (agyCooldown) {
     geminiAvailable = false;
     geminiBlockedReason = `cooldown:${agyCooldown.reason}`;
-  } else if (agyQuota) {
+  } else if (!agyQuota || typeof agyQuota !== "object") {
+    geminiAvailable = false;
+    geminiBlockedReason = "fail_closed:gemini_quota_unknown";
+  } else {
     const gw = agyQuota["gemini-weekly"];
     const g5 = agyQuota["gemini-5h"];
     const gwElapsed = isResetTimeElapsed(gw?.resetTime, asOfMs);
     const g5Elapsed = isResetTimeElapsed(g5?.resetTime, asOfMs);
-    geminiWeeklyEffective = gw && !gwElapsed ? gw.remainingFraction : null;
-    gemini5hEffective = g5 && !g5.disabled && !g5Elapsed ? g5.remainingFraction : null;
 
-    if (gw && gw.remainingFraction !== null && gw.remainingFraction < 0.05) {
-      if (gwElapsed) {
-        warnings.push(
-          `Antigravity gemini-weekly 스냅샷의 resetTime(${gw.resetTime})이 기준 시각보다 경과해 과거 소진 판정을 해제했습니다(실시간 재수집 권장).`
-        );
-      } else {
-        geminiAvailable = false;
-        geminiBlockedReason =
-          gw.remainingFraction <= 0
-            ? "quota:gemini-weekly_exhausted"
-            : "quota:gemini_critical_auto_invoke_blocked";
-      }
+    if (gwElapsed) {
+      warnings.push(
+        `Antigravity gemini-weekly 스냅샷의 resetTime(${gw.resetTime})이 기준 시각보다 경과해 만료되었습니다(실시간 재수집 전 Fail-Closed 차단).`
+      );
     }
-    if (geminiAvailable && g5 && !g5.disabled && g5.remainingFraction !== null && g5.remainingFraction < 0.1) {
-      if (g5Elapsed) {
-        warnings.push(
-          `Antigravity gemini-5h 스냅샷의 resetTime(${g5.resetTime})이 기준 시각보다 경과해 과거 소진 판정을 해제했습니다(실시간 재수집 권장).`
-        );
-      } else {
-        geminiAvailable = false;
-        geminiBlockedReason =
-          g5.remainingFraction <= 0
-            ? "quota:gemini-5h_exhausted"
-            : "quota:gemini_critical_auto_invoke_blocked";
-      }
+    if (g5Elapsed) {
+      warnings.push(
+        `Antigravity gemini-5h 스냅샷의 resetTime(${g5.resetTime})이 기준 시각보다 경과해 만료되었습니다(실시간 재수집 전 Fail-Closed 차단).`
+      );
+    }
+
+    geminiWeeklyEffective =
+      gw && !gw.disabled && !gwElapsed && isValidQuotaFraction(gw.remainingFraction)
+        ? gw.remainingFraction
+        : null;
+    gemini5hEffective =
+      g5 && !g5.disabled && !g5Elapsed && isValidQuotaFraction(g5.remainingFraction)
+        ? g5.remainingFraction
+        : null;
+
+    if (geminiWeeklyEffective === null || gemini5hEffective === null) {
+      geminiAvailable = false;
+      geminiBlockedReason =
+        gwElapsed || g5Elapsed
+          ? "fail_closed:gemini_reset_elapsed"
+          : "fail_closed:gemini_quota_unknown";
+    } else if (geminiWeeklyEffective < 0.05) {
+      geminiAvailable = false;
+      geminiBlockedReason =
+        geminiWeeklyEffective <= 0
+          ? "quota:gemini-weekly_exhausted"
+          : "quota:gemini_critical_auto_invoke_blocked";
+    } else if (gemini5hEffective < 0.1) {
+      geminiAvailable = false;
+      geminiBlockedReason =
+        gemini5hEffective <= 0
+          ? "quota:gemini-5h_exhausted"
+          : "quota:gemini_critical_auto_invoke_blocked";
     }
   }
   const antigravityTier = evaluateAntigravityTier({
     weeklyFraction: geminiWeeklyEffective,
     burst5hFraction: gemini5hEffective,
+    failClosedOnUnknown: true,
   });
+  if (antigravityTier.autoInvokeBlocked) {
+    geminiAvailable = false;
+    if (!geminiBlockedReason) {
+      geminiBlockedReason =
+        antigravityTier.quotaInvalid || antigravityTier.quotaUnknown
+          ? "fail_closed:gemini_quota_unknown_or_invalid"
+          : "quota:gemini_critical_auto_invoke_blocked";
+    }
+  }
 
-  // 4) Codex (Plus/Pro 허용 · weekly > 0.20 & 5h > 0.20 · 미확인 소스 Fail-Closed · resetTime 경과 해제)
+  // 4) Codex (최신 실측 quota.planType 최우선 · Plus/Pro 허용 · weekly > 0.20 & 5h > 0.20 두 창 실측 필수 · 만료 Fail-Closed)
   const codexP = providers.codex || {};
-  const codexPlanType =
-    (typeof codexP.effectivePlanTier === "string" && codexP.effectivePlanTier.trim()
-      ? codexP.effectivePlanTier.trim().toLowerCase()
-      : null) ||
-    (typeof codexP.detectedPlanTier === "string" && codexP.detectedPlanTier.trim()
-      ? codexP.detectedPlanTier.trim().toLowerCase()
-      : null) ||
-    (typeof codexP.quota?.planType === "string" && codexP.quota.planType.trim()
+  const liveQuotaPlan =
+    typeof codexP.quota?.planType === "string" && codexP.quota.planType.trim()
       ? codexP.quota.planType.trim().toLowerCase()
-      : null);
+      : null;
+  const detectedCodexPlan =
+    typeof codexP.detectedPlanTier === "string" && codexP.detectedPlanTier.trim()
+      ? codexP.detectedPlanTier.trim().toLowerCase()
+      : null;
+  const storedEffectivePlan =
+    typeof codexP.effectivePlanTier === "string" && codexP.effectivePlanTier.trim()
+      ? codexP.effectivePlanTier.trim().toLowerCase()
+      : null;
+
+  let codexPlanType = null;
+  let codexPlanConflictBlocked = false;
+  if (liveQuotaPlan) {
+    codexPlanType = liveQuotaPlan;
+    if (storedEffectivePlan && storedEffectivePlan !== liveQuotaPlan) {
+      warnings.push(
+        `Codex 저장 effectivePlanTier(${storedEffectivePlan})보다 최신 실측 quota.planType(${liveQuotaPlan})을 최우선 적용했습니다.`
+      );
+    }
+  } else if (detectedCodexPlan) {
+    codexPlanType = detectedCodexPlan;
+    if (storedEffectivePlan && storedEffectivePlan !== detectedCodexPlan) {
+      warnings.push(
+        `Codex 저장 effectivePlanTier(${storedEffectivePlan})보다 실측 detectedPlanTier(${detectedCodexPlan})을 우선 적용했습니다.`
+      );
+    }
+  } else if (storedEffectivePlan) {
+    // 수동 오버라이드 단독으로는 Pro(xhigh) 권한 상향을 허용하지 않는다(Fail-Closed).
+    if (codexP.planTierSource === "manual_override" && storedEffectivePlan === "pro") {
+      codexPlanConflictBlocked = true;
+      codexPlanType = null;
+      warnings.push(
+        "Codex 실측 plan_type 없이 수동 설정(manual_override=pro)만으로 권한을 상향할 수 없어 Fail-Closed 차단했습니다."
+      );
+    } else {
+      codexPlanType = storedEffectivePlan;
+    }
+  }
+
   const allowedCodexPlans = new Set(
     Array.isArray(guardrails.codexAllowedPlanTypes) && guardrails.codexAllowedPlanTypes.length > 0
       ? guardrails.codexAllowedPlanTypes.map((p) => String(p).trim().toLowerCase())
@@ -4530,111 +4880,46 @@ function evaluateAvailability(profile, activeCooldowns, asOfMs = Date.now()) {
   } else if (codexCooldown) {
     codexAvailable = false;
     codexBlockedReason = `cooldown:${codexCooldown.reason}`;
-  } else if (strictCodexGate && (!codexPlanType || !allowedCodexPlans.has(codexPlanType))) {
-    // 실측 plan_type 미확인/오류/미지원 시 Fail-Closed (임의로 pro나 plus 가정 금지)
+  } else if (codexPlanConflictBlocked) {
     codexAvailable = false;
-    codexBlockedReason = "fail_closed:codex_plan_type_unknown";
-  } else if (strictCodexGate && !codexP.quota) {
+    codexBlockedReason = "fail_closed:codex_manual_pro_escalation_blocked";
+  } else if (strictCodexGate && (!codexPlanType || !allowedCodexPlans.has(codexPlanType))) {
+    // 실측 plan_type 미확인/오류/미지원(예: free) 시 Fail-Closed
+    codexAvailable = false;
+    codexBlockedReason = codexPlanType
+      ? `fail_closed:codex_plan_type_disallowed:${codexPlanType}`
+      : "fail_closed:codex_plan_type_unknown";
+  } else if (!codexP.quota || typeof codexP.quota !== "object") {
     // 할당량 소스 미확인 시 Fail-Closed
     codexAvailable = false;
     codexBlockedReason = "fail_closed:codex_quota_unknown";
-  } else if (codexP.quota) {
+  } else {
     const cp = codexP.quota.primary;
     const cs = codexP.quota.secondary;
-    const cpElapsed = isResetTimeElapsed(cp?.resetTime, asOfMs);
-    const csElapsed = isResetTimeElapsed(cs?.resetTime, asOfMs);
-    const reachedLower = String(codexP.quota.rateLimitReachedType || "").toLowerCase();
-    const mentionsPrimary = /(?:^|[_-])(primary|5h|hourly|short)(?:$|[_-])/.test(reachedLower);
-    const mentionsSecondary = /(?:^|[_-])(secondary|weekly|7d|week)(?:$|[_-])/.test(reachedLower);
-    /** @type {Array<any>} */
-    const requiredCodexWindows = [];
-    if (mentionsPrimary) requiredCodexWindows.push(cp);
-    if (mentionsSecondary) requiredCodexWindows.push(cs);
-    if (!mentionsPrimary && !mentionsSecondary) {
-      if (!requiredCodexWindows.includes(cp)) requiredCodexWindows.push(cp);
-      if (!requiredCodexWindows.includes(cs)) requiredCodexWindows.push(cs);
-    }
-    if (cp && !requiredCodexWindows.includes(cp)) requiredCodexWindows.push(cp);
-    if (cs && !requiredCodexWindows.includes(cs)) requiredCodexWindows.push(cs);
-    // 확인 필요한 모든 창(한도 도달 창 + 존재하는 primary/secondary 창)의 resetTime이 유효하고 경과했을 때만 해제 (Fail-Closed)
-    const allCodexResetsElapsed =
-      requiredCodexWindows.length > 0 &&
-      requiredCodexWindows.every((win) => Boolean(win) && isResetTimeElapsed(win.resetTime, asOfMs));
-    let codexResetWarned = false;
-
     if (codexP.quota.rateLimitReachedType) {
-      if (allCodexResetsElapsed) {
+      codexAvailable = false;
+      codexBlockedReason = `quota:${codexP.quota.rateLimitReachedType}`;
+      if (isResetTimeElapsed(cp?.resetTime, asOfMs) || isResetTimeElapsed(cs?.resetTime, asOfMs)) {
         warnings.push(
-          `Codex 세션 스냅샷의 primary/secondary resetTime이 기준 시각보다 모두 경과해 과거 소진 상태(${codexP.quota.rateLimitReachedType})를 해제했습니다(새 세션 리셋 반영 권장).`
+          `Codex 세션 스냅샷의 resetTime이 경과했으나 새 잔여량 재수집 전까지 소진 상태(${codexP.quota.rateLimitReachedType})를 Fail-Closed 유지합니다.`
         );
-        codexResetWarned = true;
-      } else {
+      }
+    } else {
+      const dualCodex = evaluateDualWindowQuota({
+        weekly: cs,
+        fiveHour: cp,
+        asOfMs,
+        minWeekly: strictCodexGate ? minCodexWeekly : 0,
+        min5h: minCodex5h,
+        inclusive: false,
+        prefix: "codex",
+      });
+      if (dualCodex.warnings.length > 0) {
+        warnings.push(...dualCodex.warnings);
+      }
+      if (!dualCodex.ok) {
         codexAvailable = false;
-        codexBlockedReason = `quota:${codexP.quota.rateLimitReachedType}`;
-      }
-    }
-    if (
-      codexAvailable &&
-      strictCodexGate &&
-      (!cs || cs.remainingFraction === null || cs.remainingFraction === undefined)
-    ) {
-      codexAvailable = false;
-      codexBlockedReason = "fail_closed:codex_weekly_unknown";
-    } else if (codexAvailable && cs && cs.remainingFraction !== null) {
-      if (cs.remainingFraction <= 0) {
-        if (csElapsed) {
-          if (!codexResetWarned) {
-            warnings.push(
-              `Codex secondary 스냅샷의 resetTime(${cs.resetTime})이 기준 시각보다 경과해 과거 주간 소진 판정을 해제했습니다(리셋 반영 권장).`
-            );
-          }
-        } else {
-          codexAvailable = false;
-          codexBlockedReason = "quota:codex_weekly_exhausted";
-        }
-      } else if (strictCodexGate && cs.remainingFraction <= minCodexWeekly) {
-        if (csElapsed) {
-          if (!codexResetWarned) {
-            warnings.push(
-              `Codex secondary 스냅샷의 resetTime(${cs.resetTime})이 기준 시각보다 경과해 과거 주간 유보 임계치 차단 판정을 해제했습니다(리셋 반영 권장).`
-            );
-          }
-        } else {
-          codexAvailable = false;
-          codexBlockedReason = "quota:codex_weekly_below_threshold";
-        }
-      }
-    }
-    if (
-      codexAvailable &&
-      strictCodexGate &&
-      (!cp || cp.remainingFraction === null || cp.remainingFraction === undefined)
-    ) {
-      codexAvailable = false;
-      codexBlockedReason = "fail_closed:codex_5h_unknown";
-    } else if (codexAvailable && cp && cp.remainingFraction !== null) {
-      if (cp.remainingFraction <= 0) {
-        if (cpElapsed) {
-          if (!codexResetWarned) {
-            warnings.push(
-              `Codex primary 스냅샷의 resetTime(${cp.resetTime})이 기준 시각보다 경과해 과거 5h 소진 판정을 해제했습니다(리셋 반영 권장).`
-            );
-          }
-        } else {
-          codexAvailable = false;
-          codexBlockedReason = "quota:codex_5h_exhausted";
-        }
-      } else if (cp.remainingFraction <= minCodex5h) {
-        if (cpElapsed) {
-          if (!codexResetWarned) {
-            warnings.push(
-              `Codex primary 스냅샷의 resetTime(${cp.resetTime})이 기준 시각보다 경과해 과거 5h 유보 임계치 차단 판정을 해제했습니다(리셋 반영 권장).`
-            );
-          }
-        } else {
-          codexAvailable = false;
-          codexBlockedReason = "quota:codex_5h_below_threshold";
-        }
+        codexBlockedReason = dualCodex.reason;
       }
     }
   }
@@ -5128,26 +5413,32 @@ function build3pClaudePoolCandidates(profile, guardrails, effectiveRisk, avail, 
     return [];
   }
   const allow3pOpus = guardrails.allow3pOpus === true;
-  const allow3pSonnet = guardrails.allow3pSonnet === true;
-  const canUseOpus = allow3pSonnet
-    ? allow3pOpus && effectiveRisk === "high" && avail.antigravity3p?.opusAvailable !== false
-    : allow3pOpus && avail.antigravity3p?.opusAvailable !== false;
+  // SSOT 퇴출 정책: allow3pSonnet은 어떤 경로에서도 항상 false로 고정한다.
+  const allow3pSonnet = false;
+  const canUseOpus = allow3pOpus && avail.antigravity3p?.opusAvailable === true;
 
-  if (!canUseOpus && !allow3pSonnet) {
+  if (!canUseOpus) {
     // Sonnet 5.5 퇴출(allow3pSonnet: false) 상태에서 Opus 미충족/동결 시 빈 풀 대신 비가용 Opus 메타 1건 반환
     if (!allow3pOpus) return [];
+    const blockedOpusModel =
+      typeof guardrails.max3pModel === "string" && !/sonnet/i.test(guardrails.max3pModel)
+        ? guardrails.max3pModel
+        : DEFAULT_3P_OPUS_MODEL;
     const blockedOpus = makeCandidate({
       provider: "antigravity",
       agent: "antigravity",
-      model: guardrails.max3pModel || DEFAULT_3P_OPUS_MODEL,
+      model: blockedOpusModel,
       effort: "high",
       timeoutMs: 600000,
       family: "anthropic",
       availableNow: false,
-      blockedReason: avail.antigravity3p?.blockedReason || avail.antigravity3p?.opusDowngradedReason || "quota:3p-weekly_frozen_below_0.25",
+      blockedReason:
+        avail.antigravity3p?.blockedReason ||
+        avail.antigravity3p?.opusDowngradedReason ||
+        "quota:3p-weekly_frozen_below_0.25",
       sameFamilyFallback: false,
       quotaBucket: "3p-weekly",
-      max3pModel: guardrails.max3pModel || DEFAULT_3P_OPUS_MODEL,
+      max3pModel: blockedOpusModel,
       allow3pSonnet: false,
       surplusRecoveryEligible: false,
       blockOnSubscriptionError: guardrails.blockOnSubscriptionError !== false,
@@ -5157,9 +5448,10 @@ function build3pClaudePoolCandidates(profile, guardrails, effectiveRisk, avail, 
     return [attachAaFields(blockedOpus, lookupModelAaMetrics(profile, "antigravity", blockedOpus.model), task, effectiveRisk)];
   }
 
-  const effectiveMax3pModel = canUseOpus
-    ? guardrails.max3pModel || DEFAULT_3P_OPUS_MODEL
-    : DEFAULT_3P_SONNET_MODEL;
+  const effectiveMax3pModel =
+    typeof guardrails.max3pModel === "string" && !/sonnet/i.test(guardrails.max3pModel)
+      ? guardrails.max3pModel
+      : DEFAULT_3P_OPUS_MODEL;
   const agyP = profile?.providers?.antigravity || {};
   const rawModels = Array.isArray(agyP.models) ? agyP.models : [];
 
@@ -5173,12 +5465,12 @@ function build3pClaudePoolCandidates(profile, guardrails, effectiveRisk, avail, 
         ? m.is3p === true && m.family === "anthropic"
         : id.toLowerCase().startsWith("claude-");
     if (!is3pAnthropic) continue;
-    if (!allow3pSonnet && id.toLowerCase().includes("sonnet")) continue;
-    if (!canUseOpus && id.toLowerCase().includes("opus")) continue;
+    // 퇴출 모델 claude-sonnet-5-5* 영구 배제
+    if (/claude-sonnet-5-5|\bsonnet\b/i.test(id)) continue;
     if (!candidateIds.includes(id)) candidateIds.push(id);
   }
   if (candidateIds.length === 0) {
-    candidateIds.push(canUseOpus ? DEFAULT_3P_OPUS_MODEL : effectiveMax3pModel);
+    candidateIds.push(DEFAULT_3P_OPUS_MODEL);
   }
 
   const items = candidateIds.map((modelId) => {
@@ -5589,7 +5881,7 @@ function buildGeminiInvertedCandidate(
   const modelPart = (pipeIdx >= 0 ? s.slice(pipeIdx + 1) : s).trim();
   const isCarbon = modelPart === "gemini-pro-orchestrator" || s.includes("carbon");
   const burst5h = avail?.antigravityGemini?.burst5hFraction ?? null;
-  const burst5hDegraded = typeof burst5h === "number" && Number.isFinite(burst5h) && burst5h < 0.35;
+  const burst5hDegraded = !isValidQuotaFraction(burst5h) || /** @type {number} */ (burst5h) < 0.35;
 
   let model;
   let effort;
@@ -6599,14 +6891,21 @@ export function updateProviderPolicy(options = {}) {
   if (hasPlan) {
     normalized.manualPlanOverrides[provider] = redactText(options.plan.trim());
   }
+  /** @type {string[]} */
+  const policyWarnings = [];
+  /** @type {string[]} */
+  const retiredOptionsIgnored = [];
   if (hasOpus) {
     normalized.guardrails.allow3pOpus = options.allow3pOpus;
-    normalized.guardrails.max3pModel = options.allow3pOpus
-      ? DEFAULT_3P_OPUS_MODEL
-      : DEFAULT_3P_SONNET_MODEL;
+    normalized.guardrails.max3pModel = options.allow3pOpus ? DEFAULT_3P_OPUS_MODEL : null;
   }
-  if (hasSonnet) {
-    normalized.guardrails.allow3pSonnet = options.allow3pSonnet;
+  // SSOT 퇴출 정책: 호환 옵션 allow3pSonnet을 파싱하더라도 항상 false로 강제 고정한다.
+  normalized.guardrails.allow3pSonnet = false;
+  if (hasSonnet && options.allow3pSonnet === true) {
+    retiredOptionsIgnored.push("allow3pSonnet");
+    policyWarnings.push(
+      "SSOT 퇴출 정책(allow3pSonnet: false)에 따라 allow3pSonnet=true 호환 요청을 무시하고 false로 강제 고정했습니다."
+    );
   }
   if (hasMinWeekly) {
     normalized.guardrails.min3pWeeklyFraction = Number(options.min3pWeekly);
@@ -6651,6 +6950,8 @@ export function updateProviderPolicy(options = {}) {
     manualPlanOverrides: sanitized.manualPlanOverrides,
     guardrails: sanitized.guardrails,
     missingPlanTiers: sanitized.missingPlanTiers,
+    ...(retiredOptionsIgnored.length > 0 ? { retiredOptionsIgnored } : {}),
+    ...(policyWarnings.length > 0 ? { warnings: policyWarnings } : {}),
     profilePath: "~/.local/state/gon-orca-bots/model-advisor/profile.json",
   });
 }

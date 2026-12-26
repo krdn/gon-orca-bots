@@ -248,7 +248,7 @@ test("p6-4. Item #591 & Phase 1: SOUL 템플릿 4종·decideRoute의 단독 Gemi
   assert.match(rev, /gpt-6\.3-astra --effort high/);
   assert.match(rev, /claude-opus-5-5-high/);
   assert.match(rev, /useG1Credits/);
-  assert.match(rev, /claude-sonnet-5-5.*금지|퇴출/);
+  assert.match(rev, /claude-sonnet-5-5[^\n]*(?:금지|퇴출)/);
   assert.match(rev, /0\.25/);
   assert.match(rev, /0\.20/);
   assert.match(rev, /prev_head/);
@@ -269,7 +269,9 @@ test("p6-5. [Phase 1 템플릿 SOUL 가드] decision-arbiter Codex Astra→무�
   assert.match(arbiter, /useG1Credits/);
   assert.match(arbiter, /0\.25/);
   assert.match(arbiter, /0\.20/);
-  assert.match(arbiter, /claude-sonnet-5-5.*금지/);
+  assert.match(arbiter, /claude-sonnet-5-5[^\n]*(?:금지|퇴출)/);
+  assert.match(arbiter, /조건부 3차 자문[^\n]*3p-weekly >= 0\.25[^\n]*3p-5h >= 0\.20/);
+  assert.match(arbiter, /3p-weekly < 0\.25[^\n]*3p-5h < 0\.20[^\n]*needs-you/);
   assert.match(arbiter, /reviewerFamily: "openai"/);
   assert.match(arbiter, /--agent antigravity --model gemini-4-carbon-high --effort high/);
   assert.match(arbiter, /gemini-4-neon-high --effort high/);

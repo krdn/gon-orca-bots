@@ -9,11 +9,11 @@
  */
 
 import { spawnSync } from "node:child_process";
-import {existsSync, readdirSync, readFileSync, statSync, realpathSync} from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync, realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 /** 기본 Jev CLI 경로 (`JEV_BIN` 환경변수 우선, 미지정 시 `~/.local/bin/jev`) */
 export const DEFAULT_JEV_BIN = process.env.JEV_BIN || path.join(os.homedir(), ".local/bin/jev");
@@ -367,8 +367,56 @@ function readChoice(answers, key, validSet) {
   return value;
 }
 
+/**
+ * `model-policy.json` SSOT의 `trackA` 섹션을 안전하게 로드한다(단독 런타임 배포 시 Fail-Closed 기본값 유지).
+ * @returns {{ allowedReviewerFamilies: ReadonlyArray<string>, requireEvidenceCitation: boolean }}
+ */
+function loadTrackAPolicy() {
+  const fallback = Object.freeze({
+    allowedReviewerFamilies: Object.freeze(["openai", "anthropic"]),
+    requireEvidenceCitation: true,
+  });
+  try {
+    const dir = path.dirname(fileURLToPath(import.meta.url));
+    const candidates = [
+      path.join(dir, "model-policy.json"),
+      path.resolve(dir, "../gon-stock03-bot/model-policy.json"),
+    ];
+    for (const candidate of candidates) {
+      if (!existsSync(candidate)) continue;
+      const st = lstatSync(candidate);
+      if (st.isSymbolicLink() || !st.isFile() || st.size > 2 * 1024 * 1024) continue;
+      const parsed = JSON.parse(readFileSync(candidate, "utf8"));
+      const trackA = parsed && typeof parsed === "object" ? parsed.trackA : null;
+      if (!trackA || typeof trackA !== "object") continue;
+      const families =
+        Array.isArray(trackA.allowedReviewerFamilies) && trackA.allowedReviewerFamilies.length > 0
+          ? Object.freeze(
+              trackA.allowedReviewerFamilies
+                .filter((x) => typeof x === "string" && x.trim())
+                .map((x) => x.trim().toLowerCase())
+            )
+          : fallback.allowedReviewerFamilies;
+      // Fail-Closed: 명시적 false가 아닌 모든 경우(true·누락·비불리언) 인용 필수 유지
+      const requireEvidenceCitation = trackA.requireEvidenceCitation !== false;
+      return Object.freeze({
+        allowedReviewerFamilies: families.length > 0 ? families : fallback.allowedReviewerFamilies,
+        requireEvidenceCitation,
+      });
+    }
+  } catch {
+    // 정책 로드 실패 시 Fail-Closed 기본값 유지
+  }
+  return fallback;
+}
+
+/** SSOT(`model-policy.json`) 기반 Track A 정책 기본값 */
+export const DEFAULT_TRACK_A_POLICY = loadTrackAPolicy();
+
 /** Track A 조건부 단락에서 공식 허용되는 이종 감사 가문 목록 */
-export const ALLOWED_HETERO_REVIEWER_FAMILIES = Object.freeze(new Set(["openai", "anthropic"]));
+export const ALLOWED_HETERO_REVIEWER_FAMILIES = Object.freeze(
+  new Set(DEFAULT_TRACK_A_POLICY.allowedReviewerFamilies)
+);
 
 /** Track A 조건부 단락을 영구 금지하는 금융·보안 핵심 도메인 위험 등급 */
 const FAST_TRACK_BLOCKED_RISK_CLASSES = Object.freeze(
@@ -377,13 +425,19 @@ const FAST_TRACK_BLOCKED_RISK_CLASSES = Object.freeze(
 
 /**
  * `heteroAudit` 객체가 근거 인용 검증(`Citation-or-Downgrade`) 요건을 충족하는지 Fail-Closed 판별한다.
- * - 명시적 불충족 플래그(`citationVerified === false`, `evidenceCitationVerified === false`, `evidenceCitationsSatisfied === false`) 또는
- *   미검증 블로커/메이저 잔존 시 거부한다.
+ * - 정책(`requireEvidenceCitation`, SSOT 기본 `true`)을 기준으로 인용 필수 여부를 결정하므로,
+ *   호출자가 `citationsRequired`를 생략하거나 `false`로 넘겨도 우회할 수 없다.
+ * - 명시적 검증 성공(`citationVerified === true` 등 긍정 증명)이 없거나 모순된 값
+ *   (`citationVerified === false`, `downgradedCount > 0`, `unverifiedFindings > 0` 등)이 있으면 즉시 거부한다.
  * - `evidenceCitation` 구조화 객체가 제공된 경우 `verified === true` 및 누락 필드 0건을 확인한다.
  * @param {Record<string, any>} auditRec
+ * @param {{ requireEvidenceCitation?: boolean }} [policyOptions]
  * @returns {boolean}
  */
-function isHeteroAuditCitationSatisfied(auditRec) {
+export function isHeteroAuditCitationSatisfied(auditRec, policyOptions = {}) {
+  if (!auditRec || typeof auditRec !== "object" || Array.isArray(auditRec)) {
+    return false;
+  }
   if (
     auditRec.citationVerified === false ||
     auditRec.evidenceCitationVerified === false ||
@@ -391,12 +445,30 @@ function isHeteroAuditCitationSatisfied(auditRec) {
   ) {
     return false;
   }
-  if (
-    (typeof auditRec.unverifiedFindingsCount === "number" && auditRec.unverifiedFindingsCount > 0) ||
-    (typeof auditRec.unverifiedBlockerCount === "number" && auditRec.unverifiedBlockerCount > 0) ||
-    (typeof auditRec.unverifiedMajorCount === "number" && auditRec.unverifiedMajorCount > 0)
-  ) {
-    return false;
+  const numericZeroFields = [
+    "downgradedCount",
+    "unverifiedFindingsCount",
+    "unverifiedBlockerCount",
+    "unverifiedMajorCount",
+    "unverifiedNitCount",
+  ];
+  for (const field of numericZeroFields) {
+    if (auditRec[field] !== undefined) {
+      if (typeof auditRec[field] !== "number" || !Number.isFinite(auditRec[field]) || auditRec[field] !== 0) {
+        return false;
+      }
+    }
+  }
+  if (auditRec.unverifiedFindings !== undefined) {
+    if (Array.isArray(auditRec.unverifiedFindings)) {
+      if (auditRec.unverifiedFindings.length > 0) return false;
+    } else if (
+      typeof auditRec.unverifiedFindings !== "number" ||
+      !Number.isFinite(auditRec.unverifiedFindings) ||
+      auditRec.unverifiedFindings !== 0
+    ) {
+      return false;
+    }
   }
   if (auditRec.evidenceCitation !== undefined) {
     const ec = auditRec.evidenceCitation;
@@ -404,7 +476,12 @@ function isHeteroAuditCitationSatisfied(auditRec) {
     if (ec.verified !== true) return false;
     if (Array.isArray(ec.missingFields) && ec.missingFields.length > 0) return false;
   }
-  if (auditRec.citationsRequired === true) {
+  const policyRequiresCitation =
+    policyOptions?.requireEvidenceCitation !== undefined
+      ? policyOptions.requireEvidenceCitation !== false
+      : DEFAULT_TRACK_A_POLICY.requireEvidenceCitation !== false;
+  const mustRequireCitation = policyRequiresCitation || auditRec.citationsRequired === true;
+  if (mustRequireCitation) {
     const explicitlyVerified =
       auditRec.citationVerified === true ||
       auditRec.evidenceCitationVerified === true ||
@@ -435,12 +512,13 @@ function isHeteroAuditCitationSatisfied(auditRec) {
  *   riskClass?: unknown,
  *   heteroAudit?: unknown,
  *   entries?: Array<{ prNumber: number, headSha: string, patchId: string }>,
+ *   trackAPolicy?: { requireEvidenceCitation?: boolean },
  * }} params
- * @returns {{ eligible: boolean, prCount: number, riskClass: string | null, reviewerFamily?: string | null, citationVerified?: boolean }}
+ * @returns {{ eligible: boolean, prCount: number, riskClass: string | null, reviewerFamily?: string | null, citationVerified: boolean }}
  */
-function evaluateAdvisoryFastTrackEligibility(params) {
+export function evaluateAdvisoryFastTrackEligibility(params) {
   if (!params || typeof params !== "object") {
-    return { eligible: false, prCount: 0, riskClass: null };
+    return { eligible: false, prCount: 0, riskClass: null, citationVerified: false };
   }
 
   // 1) 이종 독립 감사 통과 명시 및 4종 안전 플래그 엄격한 명시적 false 확인 (Fail-Closed)
@@ -451,44 +529,51 @@ function evaluateAdvisoryFastTrackEligibility(params) {
     params.multiPrStackConflict !== false ||
     params.auditDisagreement !== false
   ) {
-    return { eligible: false, prCount: 0, riskClass: null };
+    return { eligible: false, prCount: 0, riskClass: null, citationVerified: false };
   }
 
   // 2) 금융·보안 도메인 가드: riskClass 문자열 필수 및 kis_order_ledger / security_infra_db 단락 금지
   if (typeof params.riskClass !== "string" || !params.riskClass.trim()) {
-    return { eligible: false, prCount: 0, riskClass: null };
+    return { eligible: false, prCount: 0, riskClass: null, citationVerified: false };
   }
   const normalizedRiskClass = params.riskClass.trim().toLowerCase();
   if (FAST_TRACK_BLOCKED_RISK_CLASSES.has(normalizedRiskClass)) {
-    return { eligible: false, prCount: 0, riskClass: normalizedRiskClass };
+    return { eligible: false, prCount: 0, riskClass: normalizedRiskClass, citationVerified: false };
   }
 
   // 3) 정규화 PR 목록(1 <= entries.length < 3) 및 각 PR 7자 이상 유효 지문 검증
   const entries = Array.isArray(params.entries) ? params.entries : [];
   if (entries.length < 1 || entries.length >= 3) {
-    return { eligible: false, prCount: entries.length, riskClass: normalizedRiskClass };
+    return { eligible: false, prCount: entries.length, riskClass: normalizedRiskClass, citationVerified: false };
   }
   if (entries.some((e) => e.patchId.length < 7 && e.headSha.length < 7)) {
-    return { eligible: false, prCount: entries.length, riskClass: normalizedRiskClass };
+    return { eligible: false, prCount: entries.length, riskClass: normalizedRiskClass, citationVerified: false };
   }
 
-  // 4) heteroAudit 감사 증거 객체 검증(openai / anthropic 공식 허용 + 근거 인용 검증) 및 모든 PR 번호·지문 일치 확인
+  // 4) heteroAudit 감사 증거 객체 검증(openai / anthropic 공식 허용 + 정책 기반 근거 인용 필수 검증) 및 모든 PR 번호·지문 일치 확인
   const audit = params.heteroAudit;
   if (!audit || typeof audit !== "object" || Array.isArray(audit)) {
-    return { eligible: false, prCount: entries.length, riskClass: normalizedRiskClass };
+    return { eligible: false, prCount: entries.length, riskClass: normalizedRiskClass, citationVerified: false };
   }
   const auditRec = /** @type {Record<string, any>} */ (audit);
   const reviewerFamily =
     typeof auditRec.reviewerFamily === "string" ? auditRec.reviewerFamily.trim().toLowerCase() : "";
   const verdict = typeof auditRec.verdict === "string" ? auditRec.verdict.trim().toUpperCase() : "";
+  const citationSatisfied = isHeteroAuditCitationSatisfied(auditRec, params.trackAPolicy);
   if (
     !ALLOWED_HETERO_REVIEWER_FAMILIES.has(reviewerFamily) ||
     verdict !== "PASS" ||
     auditRec.blocker !== 0 ||
     auditRec.major !== 0 ||
-    !isHeteroAuditCitationSatisfied(auditRec)
+    !citationSatisfied
   ) {
-    return { eligible: false, prCount: entries.length, riskClass: normalizedRiskClass, reviewerFamily: reviewerFamily || null };
+    return {
+      eligible: false,
+      prCount: entries.length,
+      riskClass: normalizedRiskClass,
+      reviewerFamily: reviewerFamily || null,
+      citationVerified: false,
+    };
   }
 
   /** @type {Array<{ prNumber: number, headSha: string, patchId: string }>} */
@@ -501,7 +586,13 @@ function evaluateAdvisoryFastTrackEligibility(params) {
   ) {
     const targetPrNum = entries[0].prNumber;
     if (auditRec.prNumber !== undefined && Number(auditRec.prNumber) !== targetPrNum) {
-      return { eligible: false, prCount: entries.length, riskClass: normalizedRiskClass };
+      return {
+        eligible: false,
+        prCount: entries.length,
+        riskClass: normalizedRiskClass,
+        reviewerFamily,
+        citationVerified: false,
+      };
     }
     auditedEntries = normalizeAdvisoryPrRefs({
       prNumber: targetPrNum,
@@ -509,11 +600,23 @@ function evaluateAdvisoryFastTrackEligibility(params) {
       patchId: typeof auditRec.auditedPatchId === "string" ? auditRec.auditedPatchId : "",
     }).entries;
   } else {
-    return { eligible: false, prCount: entries.length, riskClass: normalizedRiskClass };
+    return {
+      eligible: false,
+      prCount: entries.length,
+      riskClass: normalizedRiskClass,
+      reviewerFamily,
+      citationVerified: false,
+    };
   }
 
   if (!matchesExactPrEntries(entries, auditedEntries)) {
-    return { eligible: false, prCount: entries.length, riskClass: normalizedRiskClass };
+    return {
+      eligible: false,
+      prCount: entries.length,
+      riskClass: normalizedRiskClass,
+      reviewerFamily,
+      citationVerified: false,
+    };
   }
 
   return {
@@ -597,7 +700,7 @@ export function decideGate(answers, options = {}) {
         tier: "TIER_2",
         gateTier: "TIER_2",
         category,
-        reason: `비금융·비보안(${fastTrackCheck.riskClass}) PR ${fastTrackCheck.prCount}건의 Anthropic 이종 모델 독립 감사 PASS(Blocker 0·Major 0·지문 일치) 및 Fail-Closed 안전 조건 충족 — Track A 2인 블라인드 패널 중복 가동 생략, 소유자 최종 승인(TIER_2) 잠금 유지`,
+        reason: `비금융·비보안(${fastTrackCheck.riskClass}) PR ${fastTrackCheck.prCount}건의 ${fastTrackCheck.reviewerFamily} 이종 모델 독립 감사 PASS(Blocker 0·Major 0·지문·근거 인용 일치) 및 Fail-Closed 안전 조건 충족 — Track A 2인 블라인드 패널 중복 가동 생략, 소유자 최종 승인(TIER_2) 잠금 유지`,
         requiresUserApproval: true,
         autoApproved: false,
         runBlindPanel: false,
@@ -610,7 +713,7 @@ export function decideGate(answers, options = {}) {
       tier: "TIER_2",
       category,
       reason:
-        "Track A 사전 심사(Hard Gate 잠금 유지) — 자동 승인 영구 금지, Gemini 4 (Carbon/Neon) + Claude Sonnet 5.5 (3P) · 비상 Codex GPT-6.2-Sol 블라인드 권장안과 반대 논거를 요약해 소유자 최종 승인에 회부",
+        "Track A 사전 심사(Hard Gate 잠금 유지) — 자동 승인 영구 금지, Gemini 4 (Carbon/Neon) + Codex GPT-6.3-Astra · 무료 3P Claude Opus 5.5 블라인드 권장안과 반대 논거를 요약해 소유자 최종 승인에 회부",
       requiresUserApproval: true,
       runBlindPanel: true,
       devilAdvocateOnly: true,

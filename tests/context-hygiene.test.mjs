@@ -5687,15 +5687,15 @@ test("ch-44. PR-B CH002: 3P Sonnet 1순위 + Codex gpt-6.2-sol 2순위 + 반전 
         "  const withMeta = (base) => ({ ...base, ok: true });",
         "  if (answers.critical) {",
         '    const primaryWorker = { agent: "antigravity", model: "gemini-4-carbon-high", effort: "high" };',
-        '    const reviewWorker = { agent: "antigravity", model: "claude-sonnet-5-5-high", effort: "high", sameFamilyFallback: false };',
-        '    const secondaryReviewWorker = { agent: "codex", model: "gpt-6.2-sol", effort: "medium", sameFamilyFallback: false };',
+        '    const reviewWorker = { agent: "codex", model: "gpt-6.3-astra", effort: "high", sameFamilyFallback: false };',
+        '    const secondaryReviewWorker = { agent: "antigravity", model: "claude-opus-5-5-high", effort: "high", sameFamilyFallback: false };',
         '    const fallbackReviewWorker = { agent: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh", sameFamilyFallback: true, requiresTrackAOnFallback: true };',
         "    return withMeta({ primaryWorker, reviewWorker, secondaryReviewWorker, fallbackReviewWorker });",
         "  }",
         "  return withMeta({",
         '    primaryWorker: { agent: "antigravity", model: "gemini-4-neon-high", effort: "high" },',
-        '    reviewWorker: { agent: "antigravity", model: "claude-sonnet-5-5-high", effort: "high", sameFamilyFallback: false },',
-        '    secondaryReviewWorker: { agent: "codex", model: "gpt-6.2-sol", effort: "medium", sameFamilyFallback: false },',
+        '    reviewWorker: { agent: "codex", model: "gpt-6.3-astra", effort: "high", sameFamilyFallback: false },',
+        '    secondaryReviewWorker: { agent: "antigravity", model: "claude-opus-5-5-high", effort: "high", sameFamilyFallback: false },',
         '    fallbackReviewWorker: { agent: "antigravity", model: "gemini-4-hydrogen-high", effort: "high", sameFamilyFallback: true, requiresTrackAOnFallback: true },',
         "  });",
         "}",
@@ -5766,7 +5766,7 @@ test("ch-44. PR-B CH002: 3P Sonnet 1순위 + Codex gpt-6.2-sol 2순위 + 반전 
         '    const reviewWorker = { agent: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh" };',
         "    return { primaryWorker, reviewWorker };",
         "  }",
-        '  return { reviewWorker: { agent: "antigravity", model: "claude-sonnet-5-5-high", effort: "high", sameFamilyFallback: false } };',
+        '  return { reviewWorker: { agent: "codex", model: "gpt-6.3-astra", effort: "high", sameFamilyFallback: false } };',
         "}",
         "",
       ].join("\n"),
@@ -5822,7 +5822,7 @@ test("ch-44. PR-B CH002: 3P Sonnet 1순위 + Codex gpt-6.2-sol 2순위 + 반전 
       triageRouterText: [
         "export const BUILTIN_PROFILES = { 'gon-stock03': { bots: { orchestrator: 'bot:dev-orchestrator', core: 'bot:dev-core', ui: 'bot:dev-ui', reviewer: 'bot:dev-reviewer', ops: 'bot:dev-core' } } };",
         "export function decideRoute(a) {",
-        "  const reviewWorker = { agent: 'antigravity', model: 'claude-sonnet-5-5-high', effort: 'high', sameFamilyFallback: false };",
+        "  const reviewWorker = { agent: 'codex', model: 'gpt-6.3-astra', effort: 'high', sameFamilyFallback: false };",
         "  const fallbackReviewWorker = getDynamicFallback(a);",
         "  return { reviewWorker, fallbackReviewWorker };",
         "}",
@@ -5958,7 +5958,7 @@ test("ch-46. PR-B M-2 라우터·폴백·CH003 ops 보강: 우회 패턴 5종(R1
           Q4_HEADER,
           "export function decideRoute(answers) {",
           '  const primaryWorker = { agent: "antigravity", model: "gemini-4-carbon-high", effort: "high" };',
-          '  let reviewWorker = { agent: "antigravity", model: "claude-sonnet-5-5-high", effort: "high", sameFamilyFallback: false };',
+          '  let reviewWorker = { agent: "codex", model: "gpt-6.3-astra", effort: "high", sameFamilyFallback: false };',
           '  if (answers.x) { reviewWorker = { agent: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh" }; }',
           "  return { primaryWorker, reviewWorker };",
           "}",
@@ -5997,7 +5997,7 @@ test("ch-46. PR-B M-2 라우터·폴백·CH003 ops 보강: 우회 패턴 5종(R1
           '      return { primaryWorker, reviewWorker: { agent: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh" } };',
           "    }",
           "  }",
-          '  return { primaryWorker, reviewWorker: { agent: "antigravity", model: "claude-sonnet-5-5-high", effort: "high", sameFamilyFallback: false } };',
+          '  return { primaryWorker, reviewWorker: { agent: "codex", model: "gpt-6.3-astra", effort: "high", sameFamilyFallback: false } };',
           "}",
         ].join("\n"),
         "PRIMARY_REVIEWER_USES_ANTIGRAVITY_FALLBACK",
@@ -6057,7 +6057,7 @@ test("ch-46. PR-B M-2 라우터·폴백·CH003 ops 보강: 우회 패턴 5종(R1
         triageRouterText: [
           Q4_HEADER,
           "export function decideRoute(answers) {",
-          '  const reviewWorker = { agent: "antigravity", model: "claude-sonnet-5-5-high", effort: "high", sameFamilyFallback: false };',
+          '  const reviewWorker = { agent: "codex", model: "gpt-6.3-astra", effort: "high", sameFamilyFallback: false };',
           fbLine,
           "  return { reviewWorker, fallbackReviewWorker };",
           "}",
@@ -6076,7 +6076,7 @@ test("ch-46. PR-B M-2 라우터·폴백·CH003 ops 보강: 우회 패턴 5종(R1
         [
           'const FB = { agent: "antigravity", model: "claude-opus-5-5-high" };',
           "export function decideRoute(answers) {",
-          '  const reviewWorker = { agent: "antigravity", model: "claude-sonnet-5-5-high", effort: "high", sameFamilyFallback: false };',
+          '  const reviewWorker = { agent: "codex", model: "gpt-6.3-astra", effort: "high", sameFamilyFallback: false };',
           "  const fallbackReviewWorker = FB;",
           "  return { reviewWorker, fallbackReviewWorker };",
           "}",
@@ -6381,15 +6381,15 @@ test("ch-48. 3단계 리뷰 체인(secondaryReviewWorker 정상 1·위반 3·미
         Q4_HEADER,
         "export function decideRoute(answers) {",
         "  if (answers.critical) {",
-        '    const reviewWorker = { agent: "antigravity", model: "claude-sonnet-5-5-high", effort: "high", sameFamilyFallback: false, quotaBucket: "3p-weekly" };',
-        '    const secondaryReviewWorker = { agent: "codex", model: "gpt-6.2-sol", effort: "medium", sameFamilyFallback: false, emergencyOnly: true };',
+        '    const reviewWorker = { agent: "codex", model: "gpt-6.3-astra", effort: "high", sameFamilyFallback: false };',
+        '    const secondaryReviewWorker = { agent: "antigravity", model: "claude-opus-5-5-high", effort: "high", sameFamilyFallback: false, quotaBucket: "3p-weekly" };',
         '    const fallbackReviewWorker = { agent: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh", sameFamilyFallback: true, requiresTrackAOnFallback: true };',
         "    return { reviewWorker, secondaryReviewWorker, fallbackReviewWorker };",
         "  }",
         "  if (answers.ui) {",
         "    return {",
-        '      reviewWorker: { agent: "antigravity", model: "claude-sonnet-5-5-high", effort: "high", sameFamilyFallback: false, quotaBucket: "3p-weekly" },',
-        '      secondaryReviewWorker: { agent: "codex", model: "gpt-6.2-sol", effort: "medium", sameFamilyFallback: false, emergencyOnly: true },',
+        '      reviewWorker: { agent: "codex", model: "gpt-6.3-astra", effort: "high", sameFamilyFallback: false },',
+        '      secondaryReviewWorker: { agent: "antigravity", model: "claude-opus-5-5-high", effort: "high", sameFamilyFallback: false, quotaBucket: "3p-weekly" },',
         '      fallbackReviewWorker: { agent: "antigravity", model: "gemini-4-hydrogen-high", effort: "high", sameFamilyFallback: true, requiresTrackAOnFallback: true },',
         "    };",
         "  }",
@@ -6454,7 +6454,7 @@ test("ch-48. 3단계 리뷰 체인(secondaryReviewWorker 정상 1·위반 3·미
         triageRouterText: [
           Q4_HEADER,
           "export function decideRoute(answers) {",
-          '  const reviewWorker = { agent: "antigravity", model: "claude-sonnet-5-5-high", effort: "high", sameFamilyFallback: false };',
+          '  const reviewWorker = { agent: "codex", model: "gpt-6.3-astra", effort: "high", sameFamilyFallback: false };',
           secLine,
           '  const fallbackReviewWorker = { agent: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh", sameFamilyFallback: true, requiresTrackAOnFallback: true };',
           "  return { reviewWorker, secondaryReviewWorker, fallbackReviewWorker };",
@@ -6474,7 +6474,7 @@ test("ch-48. 3단계 리뷰 체인(secondaryReviewWorker 정상 1·위반 3·미
       triageRouterText: [
         Q4_HEADER,
         "export function decideRoute(answers) {",
-        '  const reviewWorker = { agent: "antigravity", model: "claude-sonnet-5-5-high", effort: "high", sameFamilyFallback: false };',
+        '  const reviewWorker = { agent: "codex", model: "gpt-6.3-astra", effort: "high", sameFamilyFallback: false };',
         "  const secondaryReviewWorker = resolveDynamicSecondary(answers);",
         '  const fallbackReviewWorker = { agent: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh", sameFamilyFallback: true };',
         "  return { reviewWorker, secondaryReviewWorker, fallbackReviewWorker };",
@@ -6627,7 +6627,7 @@ test("ch-50. [#11 Minor-2 CH002 동일 서브모델 폴백] 위반 6종·미해�
     );
 
     // 2) 동일 모델·동일 서브모델 폴백 위반 6종 -> 모두 CH002 high (FALLBACK_REVIEWER_SAME_SUBMODEL_AS_PRIMARY)
-    const PRIMARY_3P = '{ agent: "antigravity", model: "claude-sonnet-5-5-high", effort: "high", sameFamilyFallback: false }';
+    const PRIMARY_3P = '{ agent: "codex", model: "gpt-6.3-astra", effort: "high", sameFamilyFallback: false }';
     const sameSubmodelViolations = [
       [
         "exact-var-carbon",
@@ -6789,7 +6789,7 @@ test("ch-51. [PR #25 R1 Major-1 회귀] 복합 ! 조건·중간 객체 변수·�
   const tmp = await mkdtemp(path.join(os.tmpdir(), "gon-ch-51-"));
   const Q4_HEADER =
     "export const BUILTIN_PROFILES = Object.freeze({ 'gon-stock03': Object.freeze({ bots: Object.freeze({ orchestrator: 'bot:dev-orchestrator', core: 'bot:dev-core', ui: 'bot:dev-ui', reviewer: 'bot:dev-reviewer', ops: 'bot:dev-core' }) }) });";
-  const CLAUDE_OPUS = '{ agent: "antigravity", model: "claude-sonnet-5-5-high", effort: "high", sameFamilyFallback: false }';
+  const CLAUDE_OPUS = '{ agent: "codex", model: "gpt-6.3-astra", effort: "high", sameFamilyFallback: false }';
   const CARBON = '{ agent: "antigravity", model: "gemini-4-carbon-high", effort: "high" }';
   const NEON = '{ agent: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh" }';
   const FB_CARBON =
@@ -7091,11 +7091,22 @@ test("ch-52. 로컬 Claude 미가입 정렬(3P Sonnet→Codex gpt-6.2-sol→Gemi
         "THREE_P_OPUS_FORBIDDEN",
       ],
       [
-        "drift-codex-astra-secondary",
+        "drift-retired-sonnet-primary",
         [
           "export function decideRoute() {",
           '  const primaryWorker = { agent: "antigravity", model: "gemini-4-carbon-high", effort: "high" };',
           '  const reviewWorker = { agent: "antigravity", model: "claude-sonnet-5-5-high", effort: "high", sameFamilyFallback: false };',
+          "  return { primaryWorker, reviewWorker };",
+          "}",
+        ],
+        "THREE_P_SONNET_FORBIDDEN",
+      ],
+      [
+        "drift-codex-astra-secondary",
+        [
+          "export function decideRoute() {",
+          '  const primaryWorker = { agent: "antigravity", model: "gemini-4-carbon-high", effort: "high" };',
+          '  const reviewWorker = { agent: "codex", model: "gpt-6.3-astra", effort: "high", sameFamilyFallback: false };',
           '  const secondaryReviewWorker = { agent: "codex", model: "gpt-6.3-astra", effort: "high", sameFamilyFallback: false };',
           "  return { primaryWorker, reviewWorker, secondaryReviewWorker };",
           "}",
@@ -7327,12 +7338,12 @@ test("ch-48. [Gemini Helium 1-A 회귀] extractGeminiSubmodel helium 분기(-4- 
         "export function decideRoute(answers) {",
         "  return {",
         '    primaryWorker: { agent: "antigravity", model: "gemini-helium-high", effort: "high" },',
-        '    reviewWorker: { agent: "antigravity", model: "claude-sonnet-5-5-high", effort: "high", sameFamilyFallback: false },',
-        '    secondaryReviewWorker: { agent: "codex", model: "gpt-6.2-sol", effort: "medium", sameFamilyFallback: false },',
+        '    reviewWorker: { agent: "codex", model: "gpt-6.3-astra", effort: "high", sameFamilyFallback: false },',
+        '    secondaryReviewWorker: { agent: "antigravity", model: "claude-opus-5-5-high", effort: "high", sameFamilyFallback: false },',
         '    fallbackReviewWorker: { agent: "antigravity", model: "gemini-helium-xhigh", effort: "xhigh", sameFamilyFallback: true, requiresTrackAOnFallback: true },',
-        "  };",
-        "}",
-      ].join("\n"),
+      "  };",
+      "}",
+    ].join("\n"),
     });
     const cBad = collectSources({ homeDir: wsBad.homeDir, repoRoot: wsBad.repoRoot, layers: ["docs"] });
     const sBad = scanDocuments({ documents: cBad.documents, asOfMs: AS_OF_MS });
@@ -7346,8 +7357,8 @@ test("ch-48. [Gemini Helium 1-A 회귀] extractGeminiSubmodel helium 분기(-4- 
         "export function decideRoute(answers) {",
         "  return {",
         '    primaryWorker: { agent: "antigravity", model: "gemini-helium-high", effort: "high" },',
-        '    reviewWorker: { agent: "antigravity", model: "claude-sonnet-5-5-high", effort: "high", sameFamilyFallback: false },',
-        '    secondaryReviewWorker: { agent: "codex", model: "gpt-6.2-sol", effort: "medium", sameFamilyFallback: false },',
+        '    reviewWorker: { agent: "codex", model: "gpt-6.3-astra", effort: "high", sameFamilyFallback: false },',
+        '    secondaryReviewWorker: { agent: "antigravity", model: "claude-opus-5-5-high", effort: "high", sameFamilyFallback: false },',
         '    fallbackReviewWorker: { agent: "antigravity", model: "gemini-4-carbon-high", effort: "high", sameFamilyFallback: true, requiresTrackAOnFallback: true },',
         "  };",
         "}",

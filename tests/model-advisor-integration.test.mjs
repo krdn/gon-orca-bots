@@ -222,10 +222,10 @@ test("mai-3. 유효 프로파일 존재 시 정상·usage_limit(3P 전환)·bill
   try {
     const { home, runner } = setupAdvisorHomeAndRunner(tmp);
     await collectOAuthProfile({ home, asOf: AS_OF, skipBenchmarks: true, runner });
-    // 로컬 Claude 재가입(enabled) + codex disabled + 명시적 Option A Sonnet 상한(allow3pSonnet: true) 하위 호환 검증
+    // 로컬 Claude 재가입(enabled) + codex disabled + SSOT 3P Opus 쿠션(allow3pSonnet: true 요청해도 영구 false 퇴출)
     updateProviderPolicy({ home, asOf: AS_OF, provider: "claude", mode: "enabled" });
     updateProviderPolicy({ home, asOf: AS_OF, provider: "codex", mode: "disabled", allowCodexAstra: false });
-    updateProviderPolicy({ home, asOf: AS_OF, provider: "antigravity", allow3pOpus: false, allow3pSonnet: true, min3pWeekly: 0.05 });
+    updateProviderPolicy({ home, asOf: AS_OF, provider: "antigravity", allow3pOpus: true, allow3pSonnet: true, min3pWeekly: 0.05 });
 
     const stdPrState = {
       project: "krdn/gon-orca-bots",
@@ -236,7 +236,7 @@ test("mai-3. 유효 프로파일 존재 시 정상·usage_limit(3P 전환)·bill
       isExternalAuthor: false,
     };
 
-    // 1) 정상 상태: 로컬 Claude 1순위 + timeoutMs 600000 + 3P secondary + 동일 가문 fallback 가드 보존
+    // 1) 정상 상태: 로컬 Claude 1순위 + timeoutMs 600000 + 3P Opus secondary(useG1Credits:false) + 동일 가문 fallback 가드 보존
     const healthy = runTriage(stdPrState, {
       profile: "standard-web-docker",
       advisorHome: home,
@@ -256,14 +256,15 @@ test("mai-3. 유효 프로파일 존재 시 정상·usage_limit(3P 전환)·bill
       "high",
     ]);
     assert.equal(healthy.decision.secondaryReviewWorker.agent, "antigravity");
-    assert.equal(healthy.decision.secondaryReviewWorker.model, "claude-sonnet-5-5-high");
-    assert.equal(healthy.decision.secondaryReviewWorker.max3pModel, "claude-sonnet-5-5-high");
+    assert.equal(healthy.decision.secondaryReviewWorker.model, "claude-opus-5-5-high");
+    assert.equal(healthy.decision.secondaryReviewWorker.max3pModel, "claude-opus-5-5-high");
+    assert.equal(healthy.decision.secondaryReviewWorker.useG1Credits, false);
     assert.equal(healthy.decision.secondaryReviewWorker.blockOnSubscriptionError, true);
     assert.equal(healthy.decision.fallbackReviewWorker.sameFamilyFallback, true);
     assert.equal(healthy.decision.fallbackReviewWorker.requiresTrackAOnFallback, true);
     assert.equal(healthy.decision.fallbackReviewWorker.requiresOwnerConfirmationOnFallback, true);
 
-    // 2) usage_limit 쿨다운 -> 2순위 3P Sonnet으로 자동 전환
+    // 2) usage_limit 쿨다운 -> 2순위 무료 3P Opus로 자동 전환(Sonnet 5.5 영구 퇴출)
     updateCooldown({
       home,
       asOf: AS_OF,
@@ -282,8 +283,9 @@ test("mai-3. 유효 프로파일 존재 시 정상·usage_limit(3P 전환)·bill
     assert.equal(onUsageLimit.decision.reviewAdvisor.selectedSlot, "secondary");
     assert.equal(onUsageLimit.decision.reviewAdvisor.sameFamilyFallback, false);
     assert.equal(onUsageLimit.decision.reviewWorker.agent, "antigravity");
-    assert.equal(onUsageLimit.decision.reviewWorker.model, "claude-sonnet-5-5-high");
-    assert.equal(onUsageLimit.decision.reviewWorker.max3pModel, "claude-sonnet-5-5-high");
+    assert.equal(onUsageLimit.decision.reviewWorker.model, "claude-opus-5-5-high");
+    assert.equal(onUsageLimit.decision.reviewWorker.max3pModel, "claude-opus-5-5-high");
+    assert.equal(onUsageLimit.decision.reviewWorker.useG1Credits, false);
     assert.equal(onUsageLimit.decision.reviewWorker.blockOnSubscriptionError, true);
     assert.equal(onUsageLimit.decision.secondaryReviewWorker, null);
 
@@ -312,7 +314,27 @@ test("mai-3. 유효 프로파일 존재 시 정상·usage_limit(3P 전환)·bill
     assert.equal(onBillingErr.decision.reviewWorker.requiresTrackAOnFallback, true);
     assert.equal(onBillingErr.decision.secondaryReviewWorker, null);
 
-    // 4) codex 정책 해금(enabled) -> billing_error 상태에서도 이종 가문 codex로 전환 (기본 allowCodexAstra: false -> gpt-6.2-sol / medium)
+    // 4) codex 정책 해금(enabled) + 유효 Codex 세션 할당량 존재 시 -> billing_error 상태에서도 이종 가문 codex로 전환 (allowCodexAstra: false -> gpt-6.2-sol / medium)
+    const codexSessDir = path.join(home, ".codex/sessions/2026/12/12");
+    mkdirSync(codexSessDir, { recursive: true });
+    const futureReset = Math.floor(Date.parse("2026-12-13T15:00:00+09:00") / 1000);
+    writeFileSync(
+      path.join(codexSessDir, "rollout-mai3.jsonl"),
+      `${JSON.stringify({
+        type: "event_msg",
+        payload: {
+          type: "token_count",
+          rate_limits: {
+            limit_id: "codex",
+            plan_type: "plus",
+            primary: { used_percent: 10, window_minutes: 300, resets_at: futureReset },
+            secondary: { used_percent: 10, window_minutes: 10080, resets_at: futureReset + 400000 },
+          },
+        },
+      })}\n`,
+      "utf8"
+    );
+    await collectOAuthProfile({ home, asOf: AS_OF, skipBenchmarks: true, runner });
     updateProviderPolicy({ home, asOf: AS_OF, provider: "codex", mode: "enabled" });
     const withCodex = runTriage(stdPrState, {
       profile: "standard-web-docker",
@@ -536,7 +558,7 @@ test("mai-5. [M-1] 고위험 PR에서 AA 미매칭·점수 역전·프로파일 
       assert.equal(resNoOpusInProfile.decision.reviewAdvisor.opusFloorPreserved, true);
       assert.ok(resNoOpusInProfile.decision.reviewAdvisor.warnings.includes("high_risk_opus_floor_preserved"));
 
-      // ④ 정상 usage_limit + allow3pOpus: false, allow3pSonnet: true 시 Option A 3P Sonnet 상한 규칙 유지 + opusFloorPreserved/warnings 맥락 명시
+      // ④ 정상 usage_limit + allow3pSonnet: true 호환 호출 시에도 퇴출 Sonnet은 차단되고 allow3pOpus: true 시 무료 3P Opus로 전환
       updateProviderPolicy({ home, asOf: AS_OF, provider: "antigravity", allow3pOpus: false, allow3pSonnet: true, min3pWeekly: 0.05 });
       updateCooldown({
         home,
@@ -546,6 +568,16 @@ test("mai-5. [M-1] 고위험 PR에서 AA 미매칭·점수 역전·프로파일 
         reason: "usage_limit",
         until: "2026-12-12T20:00:00+09:00",
       });
+      const resUsageLimitBlockedSonnet = runTriage(highRiskPr, {
+        profile: "standard-web-docker",
+        advisorHome: home,
+        advisorOffline: true,
+        advisorAsOf: AS_OF,
+      });
+      assert.notEqual(resUsageLimitBlockedSonnet.decision.reviewWorker.model, "claude-sonnet-5-5-high");
+      assert.equal(resUsageLimitBlockedSonnet.decision.reviewAdvisor.selectedSlot, "fallback");
+
+      updateProviderPolicy({ home, asOf: AS_OF, provider: "antigravity", allow3pOpus: true, allow3pSonnet: true, min3pWeekly: 0.05 });
       const resUsageLimit = runTriage(highRiskPr, {
         profile: "standard-web-docker",
         advisorHome: home,
@@ -554,12 +586,11 @@ test("mai-5. [M-1] 고위험 PR에서 AA 미매칭·점수 역전·프로파일 
       });
       assert.equal(resUsageLimit.decision.reviewAdvisor.selectedSlot, "secondary");
       assert.equal(resUsageLimit.decision.reviewWorker.agent, "antigravity");
-      assert.equal(resUsageLimit.decision.reviewWorker.model, "claude-sonnet-5-5-high");
-      assert.equal(resUsageLimit.decision.reviewWorker.max3pModel, "claude-sonnet-5-5-high");
+      assert.equal(resUsageLimit.decision.reviewWorker.model, "claude-opus-5-5-high");
+      assert.equal(resUsageLimit.decision.reviewWorker.max3pModel, "claude-opus-5-5-high");
+      assert.equal(resUsageLimit.decision.reviewWorker.useG1Credits, false);
       assert.equal(resUsageLimit.decision.secondaryReviewWorker, null);
-      assert.equal(resUsageLimit.decision.reviewAdvisor.opusFloorPreserved, false);
       assert.equal(resUsageLimit.decision.reviewAdvisor.availableNow, true);
-      assert.ok(resUsageLimit.decision.reviewAdvisor.warnings.includes("high_risk_3p_sonnet_cap_applied"));
     }
   } finally {
     await rm(tmp, { recursive: true, force: true });

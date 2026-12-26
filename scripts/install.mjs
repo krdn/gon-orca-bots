@@ -32,6 +32,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+import { readRegularFileNoFollow, sha256Hex } from "../src/rsi-guard.mjs";
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -50,6 +52,63 @@ const VALID_TTS_ANNOUNCE_MODES = new Set(["on-change", "always", "off"]);
 
 /** `gon-stock03-bot` 런타임에 함께 배포·무결성 검증할 정적 SSOT 데이터 파일 */
 export const RUNTIME_DATA_FILES = Object.freeze(["model-policy.json"]);
+
+/** 런타임 SSOT 데이터 파일 허용 최대 크기 (2 MiB) */
+const MAX_RUNTIME_DATA_FILE_BYTES = 2 * 1024 * 1024;
+
+/**
+ * 필수 런타임 데이터 파일(`model-policy.json` 등)의 정규 파일 존재(`O_NOFOLLOW`),
+ * 크기 상한, JSON 파싱 및 핵심 SSOT 스키마 유효성을 Fail-Closed 검증한다.
+ * @param {string} filePath
+ * @param {string} fileName
+ * @returns {{ buffer: Buffer, sha256: string, parsed: Record<string, any> }}
+ */
+function readAndValidateRuntimeDataFile(filePath, fileName) {
+  const { buffer } = readRegularFileNoFollow(filePath, { maxBytes: MAX_RUNTIME_DATA_FILE_BYTES });
+  let parsed;
+  try {
+    parsed = JSON.parse(buffer.toString("utf8"));
+  } catch (err) {
+    const parseErr = new Error(
+      `필수 런타임 데이터 파일(${fileName}) JSON 파싱 실패: ${err instanceof Error ? err.message : String(err)}`
+    );
+    parseErr.code = "INVALID_DATA_JSON";
+    throw parseErr;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    const schemaErr = new Error(`필수 런타임 데이터 파일(${fileName}) 루트가 JSON 객체가 아닙니다.`);
+    schemaErr.code = "INVALID_DATA_SCHEMA";
+    throw schemaErr;
+  }
+  if (fileName === "model-policy.json") {
+    const valid =
+      parsed.schema === "model-policy-ssot/1" &&
+      typeof parsed.version === "string" &&
+      parsed.version.trim().length > 0 &&
+      parsed.providers &&
+      typeof parsed.providers === "object" &&
+      parsed.guardrails &&
+      typeof parsed.guardrails === "object" &&
+      parsed.reviewLadder &&
+      typeof parsed.reviewLadder === "object" &&
+      parsed.trackA &&
+      typeof parsed.trackA === "object" &&
+      Array.isArray(parsed.allowedRepositories) &&
+      parsed.allowedRepositories.length > 0;
+    if (!valid) {
+      const schemaErr = new Error(
+        `필수 SSOT 정책 파일(${fileName}) 스키마가 유효하지 않습니다(schema='model-policy-ssot/1' 및 핵심 섹션 필수).`
+      );
+      schemaErr.code = "INVALID_MODEL_POLICY_SCHEMA";
+      throw schemaErr;
+    }
+  }
+  return {
+    buffer,
+    sha256: sha256Hex(buffer),
+    parsed,
+  };
+}
 
 /** `decision-arbiter` 런타임 디렉터리에 배포할 코어 모듈 8종 */
 export const ARBITER_RUNTIME_MODULES = Object.freeze([
@@ -961,12 +1020,23 @@ export function installSystem(options = {}) {
   const deployedDataFiles = [];
   for (const file of RUNTIME_DATA_FILES) {
     const srcPath = path.join(srcDir, file);
-    if (existsSync(srcPath)) {
-      const dest = path.join(runtimeDir, file);
-      copyFileSync(srcPath, dest);
-      chmodSync(dest, 0o644);
-      deployedDataFiles.push(file);
+    const { buffer } = readAndValidateRuntimeDataFile(srcPath, file);
+    const dest = path.join(runtimeDir, file);
+    try {
+      const destStat = lstatSync(dest);
+      if (destStat.isSymbolicLink()) {
+        const err = new Error(`보안 차단: 배포 대상 데이터 경로가 심볼릭 링크입니다: ${dest}`);
+        err.code = "SYMLINK_FORBIDDEN";
+        throw err;
+      }
+    } catch (err) {
+      if (err && typeof err === "object" && err.code !== "ENOENT") {
+        throw err;
+      }
     }
+    writeFileSync(dest, buffer);
+    chmodSync(dest, 0o644);
+    deployedDataFiles.push(file);
   }
 
   const profileFiles = readdirSync(profilesSrcDir)
@@ -1304,14 +1374,52 @@ export function runDoctor(options = {}) {
     issues.push(`런타임 배포 모듈 미설치/구버전(${mismatchedModules.length}종): ${mismatchedModules.join(", ")}`);
   }
 
+  const missingSourceDataFiles = [];
+  const invalidSourceDataFiles = [];
   const mismatchedDataFiles = [];
+  const symlinkDataFiles = [];
   for (const file of RUNTIME_DATA_FILES) {
     const srcPath = path.join(srcDir, file);
-    if (!existsSync(srcPath)) continue;
+    let srcValidated = null;
+    try {
+      srcValidated = readAndValidateRuntimeDataFile(srcPath, file);
+    } catch (err) {
+      const code = err && typeof err === "object" && "code" in err ? String(err.code) : "UNKNOWN";
+      if (code === "ENOENT") {
+        missingSourceDataFiles.push(file);
+      } else {
+        invalidSourceDataFiles.push(`${file}(${code})`);
+      }
+    }
+
     const deployed = path.join(runtimeDir, file);
-    if (!existsSync(deployed) || sha256File(srcPath) !== sha256File(deployed)) {
+    try {
+      const depValidated = readAndValidateRuntimeDataFile(deployed, file);
+      if (srcValidated && srcValidated.sha256 !== depValidated.sha256) {
+        mismatchedDataFiles.push(file);
+      }
+    } catch (err) {
+      const code = err && typeof err === "object" && "code" in err ? String(err.code) : "UNKNOWN";
+      if (code === "SYMLINK_FORBIDDEN") {
+        symlinkDataFiles.push(file);
+      }
       mismatchedDataFiles.push(file);
     }
+  }
+  if (missingSourceDataFiles.length > 0) {
+    issues.push(
+      `필수 정책 SSOT 원본 데이터 파일 누락(${missingSourceDataFiles.length}종): ${missingSourceDataFiles.join(", ")}`
+    );
+  }
+  if (invalidSourceDataFiles.length > 0) {
+    issues.push(
+      `필수 정책 SSOT 원본 데이터 파일 손상/심링크(${invalidSourceDataFiles.length}종): ${invalidSourceDataFiles.join(", ")}`
+    );
+  }
+  if (symlinkDataFiles.length > 0) {
+    issues.push(
+      `런타임 정책 SSOT 데이터 심볼릭 링크 차단(${symlinkDataFiles.length}종): ${symlinkDataFiles.join(", ")}`
+    );
   }
   if (mismatchedDataFiles.length > 0) {
     issues.push(`런타임 정책 SSOT 데이터 미설치/구버전(${mismatchedDataFiles.length}종): ${mismatchedDataFiles.join(", ")}`);
@@ -1393,6 +1501,8 @@ export function runDoctor(options = {}) {
     claudeSkillSymlinkOk,
     deployedModulesCount: srcModules.length - mismatchedModules.length,
     expectedModulesCount: srcModules.length,
+    missingSourceDataFiles,
+    mismatchedDataFiles,
     presentCoreBots,
     missingCoreBots,
     tts: ttsReport,

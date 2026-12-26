@@ -9,13 +9,16 @@ import {
   ANTI_HALLUCINATION_GUARDS,
   DEFAULT_MODEL_POLICY,
   MODEL_POLICY_SCHEMA,
+  applyLiveOverlay,
   buildBotSetCliArgs,
   buildCliSyntax,
   buildWorkerCliArgs,
   collectOAuthProfile,
   evaluateAntigravityTier,
+  evaluateAvailability,
   evaluateCodexEffortGuard,
   loadModelPolicy,
+  parseOrcaAccountList,
   recommendModels,
 } from "../src/model-advisor.mjs";
 
@@ -434,5 +437,194 @@ test("p1-5. 3단계 사다리 전 분기(Codex >20% → 3P Opus >=25%&>=20% → 
     assert.equal(recCrit.selected, null);
   } finally {
     await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("p1-6. [1R Major 4 회귀] 활성 계정 plan_type 최우선 적용, 비활성 Pro 폴백 차단 및 실측 Plus/Free의 저장 Pro 덮어쓰기를 검증한다", async () => {
+  // 1) parseOrcaAccountList: 활성 계정에 plan_type이 없으면 비활성 계정의 plan_type=pro로 절대 폴백 금지
+  const parsedMulti = parseOrcaAccountList("Managed Codex accounts (2):\nA (active)\nB plan_type=pro");
+  assert.equal(parsedMulti.codexPlanType, null);
+
+  const parsedActivePlus = parseOrcaAccountList(
+    "Managed Codex accounts (2):\nA (active) plan_type=plus\nB plan_type=pro"
+  );
+  assert.equal(parsedActivePlus.codexPlanType, "plus");
+
+  const parsedSingle = parseOrcaAccountList("Managed Codex accounts (1):\nA plan_type=plus");
+  assert.equal(parsedSingle.codexPlanType, "plus");
+
+  // 2) evaluateAvailability: 저장 effectivePlanTier='pro'보다 최신 실측 quota.planType='plus' 최우선 -> xhigh 차단
+  const asOfMs = Date.parse("2026-12-26T00:00:00Z");
+  const availPlus = evaluateAvailability(
+    {
+      policies: { antigravity: "enabled", claude: "disabled", codex: "enabled", opencode: "disabled" },
+      guardrails: DEFAULT_MODEL_POLICY.guardrails,
+      providers: {
+        codex: {
+          oauthEligible: true,
+          effectivePlanTier: "pro",
+          detectedPlanTier: "pro",
+          quota: {
+            planType: "plus",
+            primary: { remainingFraction: 0.6, resetTime: "2026-12-26T05:00:00Z" },
+            secondary: { remainingFraction: 0.7, resetTime: "2027-01-01T00:00:00Z" },
+          },
+        },
+      },
+    },
+    [],
+    asOfMs
+  );
+  assert.equal(availPlus.codex.planType, "plus");
+  assert.equal(availPlus.codex.availableNow, true);
+  const effortGuard = evaluateCodexEffortGuard({
+    risk: "high",
+    requestedEffort: "xhigh",
+    planType: availPlus.codex.planType,
+  });
+  assert.equal(effortGuard.allowed, false);
+
+  // 3) 저장 effectivePlanTier='pro', 실측 quota.planType='free' -> availableNow: false / Astra 차단
+  const availFree = evaluateAvailability(
+    {
+      policies: { antigravity: "enabled", claude: "disabled", codex: "enabled", opencode: "disabled" },
+      guardrails: DEFAULT_MODEL_POLICY.guardrails,
+      providers: {
+        codex: {
+          oauthEligible: true,
+          effectivePlanTier: "pro",
+          detectedPlanTier: "pro",
+          quota: {
+            planType: "free",
+            primary: { remainingFraction: 0.6, resetTime: "2026-12-26T05:00:00Z" },
+            secondary: { remainingFraction: 0.7, resetTime: "2027-01-01T00:00:00Z" },
+          },
+        },
+      },
+    },
+    [],
+    asOfMs
+  );
+  assert.equal(availFree.codex.planType, "free");
+  assert.equal(availFree.codex.availableNow, false);
+
+  // 4) applyLiveOverlay: 기존 detectedPlanTier='pro'가 있어도 최신 세션 plan_type='plus'로 덮어씀
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "p1-major4-"));
+  try {
+    const home = makeHomeWithCodex(tmp, { planType: "plus", used5h: 10, usedWeekly: 10 });
+    const runner = makeRunner();
+    const collected = await collectOAuthProfile({ home, asOf: AS_OF, skipBenchmarks: true, runner });
+    const staleProProfile = structuredClone(collected.profile);
+    staleProProfile.providers.codex.detectedPlanTier = "pro";
+    staleProProfile.providers.codex.effectivePlanTier = "pro";
+    staleProProfile.manualPlanOverrides = { codex: "pro" };
+    const overlaid = applyLiveOverlay(staleProProfile, { home, asOf: AS_OF, runner });
+    assert.equal(overlaid.profile.providers.codex.detectedPlanTier, "plus");
+    assert.equal(overlaid.profile.providers.codex.effectivePlanTier, "plus");
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("p1-7. [1R Major 5·6 회귀] 3P·Codex 두 창 실측 필수·만료 차단 및 Gemini 미확인/범위 초과 Fail-Closed 차단을 검증한다", () => {
+  const asOfMs = Date.parse("2026-12-26T00:00:00Z");
+
+  // Major 5-1) Antigravity OAuth 유효 + quota: null -> opusAvailable: false, geminiAvailable: false
+  const noQuota = evaluateAvailability(
+    {
+      policies: { antigravity: "enabled", claude: "disabled", codex: "enabled", opencode: "disabled" },
+      guardrails: DEFAULT_MODEL_POLICY.guardrails,
+      providers: {
+        antigravity: { oauthEligible: true, quota: null },
+      },
+    },
+    [],
+    asOfMs
+  );
+  assert.equal(noQuota.antigravity3p.opusAvailable, false);
+  assert.equal(noQuota.antigravity3p.availableNow, false);
+  assert.equal(noQuota.antigravityGemini.availableNow, false);
+
+  // Major 5-2) 3p-weekly 0.5만 존재(3p-5h 누락 또는 disabled) -> opusAvailable: false
+  for (const h3p of [undefined, { remainingFraction: 0, disabled: true }]) {
+    const partial3p = evaluateAvailability(
+      {
+        policies: { antigravity: "enabled", claude: "disabled", codex: "enabled", opencode: "disabled" },
+        guardrails: DEFAULT_MODEL_POLICY.guardrails,
+        providers: {
+          antigravity: {
+            oauthEligible: true,
+            quota: {
+              "3p-weekly": { remainingFraction: 0.5, resetTime: "2027-01-01T00:00:00Z", disabled: false },
+              ...(h3p ? { "3p-5h": h3p } : {}),
+            },
+          },
+        },
+      },
+      [],
+      asOfMs
+    );
+    assert.equal(partial3p.antigravity3p.opusAvailable, false);
+    assert.equal(partial3p.antigravity3p.availableNow, false);
+  }
+
+  // Major 5-3) 3p-weekly 0.04(과거 resetTime 12/24), 5h 0.7 -> 리셋 경과만으로 가용 허용 금지
+  const elapsed3p = evaluateAvailability(
+    {
+      policies: { antigravity: "enabled", claude: "disabled", codex: "enabled", opencode: "disabled" },
+      guardrails: DEFAULT_MODEL_POLICY.guardrails,
+      providers: {
+        antigravity: {
+          oauthEligible: true,
+          quota: {
+            "3p-weekly": { remainingFraction: 0.04, resetTime: "2026-12-24T01:00:00Z", disabled: false },
+            "3p-5h": { remainingFraction: 0.7, resetTime: "2026-12-26T05:00:00Z", disabled: false },
+          },
+        },
+      },
+    },
+    [],
+    asOfMs
+  );
+  assert.equal(elapsed3p.antigravity3p.opusAvailable, false);
+  assert.equal(elapsed3p.antigravity3p.availableNow, false);
+
+  // Major 5-4) Codex Plus 5h 0.6, weekly 0.1(과거 resetTime 12/25) -> availableNow: false
+  const elapsedCodex = evaluateAvailability(
+    {
+      policies: { antigravity: "enabled", claude: "disabled", codex: "enabled", opencode: "disabled" },
+      guardrails: DEFAULT_MODEL_POLICY.guardrails,
+      providers: {
+        codex: {
+          oauthEligible: true,
+          quota: {
+            planType: "plus",
+            primary: { remainingFraction: 0.6, resetTime: "2026-12-26T05:00:00Z" },
+            secondary: { remainingFraction: 0.1, resetTime: "2026-12-25T00:00:00Z" },
+          },
+        },
+      },
+    },
+    [],
+    asOfMs
+  );
+  assert.equal(elapsedCodex.codex.availableNow, false);
+
+  // Major 6) evaluateAntigravityTier 빈 입력({}) 및 [0, 1] 범위 이탈 -> autoInvokeBlocked: true
+  const emptyTier = evaluateAntigravityTier({});
+  assert.equal(emptyTier.autoInvokeBlocked, true);
+  assert.equal(emptyTier.effectiveTier, "critical");
+  assert.equal(emptyTier.roleModel, null);
+
+  for (const bad of [
+    { weeklyFraction: 2, burst5hFraction: 5 },
+    { weeklyFraction: -0.1, burst5hFraction: 0.5 },
+    { weeklyFraction: 0.8, burst5hFraction: 1.5 },
+    { weeklyFraction: Number.NaN, burst5hFraction: 0.8 },
+  ]) {
+    const res = evaluateAntigravityTier(bad);
+    assert.equal(res.autoInvokeBlocked, true);
+    assert.equal(res.quotaInvalid, true);
+    assert.equal(res.roleModel, null);
   }
 });

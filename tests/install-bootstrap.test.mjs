@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, symlinkSync } from "node:fs";
+import { chmod, cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -204,23 +204,36 @@ test("install-3. 격리된 타 계정 HOME 환경변수 하위 프로세스에�
     assert.equal(stockJson.decision.singleKisSessionLock, true);
     assert.equal(stockJson.decision.exclusiveLockPath, "/tmp/gon-stock03-kis.lock");
     assert.deepEqual(stockJson.decision.reviewWorker, {
+      agent: "codex",
+      model: "gpt-6.3-astra",
+      effort: "high",
+      sameFamilyFallback: false,
+      allowedPlanTypes: ["plus", "pro"],
+      minCodexWeeklyFraction: 0.2,
+      minCodex5hFraction: 0.2,
+      nonProMaxEffort: "high",
+      allow3pSonnet: false,
+      cliArgs: ["--model", "gpt-6.3-astra", "--effort", "high"],
+    });
+    assert.deepEqual(stockJson.decision.secondaryReviewWorker, {
       agent: "antigravity",
       model: "claude-opus-5-5-high",
       effort: "high",
       sameFamilyFallback: false,
       quotaBucket: "3p-weekly",
       max3pModel: "claude-opus-5-5-high",
+      allow3pSonnet: false,
+      useG1Credits: false,
+      settings: { useG1Credits: false },
       blockOnSubscriptionError: true,
-      cliArgs: ["--model", "claude-opus-5-5-high", "--effort", "high"],
-    });
-    assert.deepEqual(stockJson.decision.secondaryReviewWorker, {
-      agent: "codex",
-      model: "gpt-6.2-sol",
-      effort: "medium",
-      sameFamilyFallback: false,
-      emergencyOnly: true,
-      maxCodexModel: "gpt-6.2-sol",
-      cliArgs: ["--model", "gpt-6.2-sol", "--effort", "medium"],
+      cliArgs: [
+        "--model",
+        "claude-opus-5-5-high",
+        "--effort",
+        "high",
+        "--settings",
+        '{"useG1Credits":false}',
+      ],
     });
     assert.deepEqual(stockJson.decision.fallbackReviewWorker, {
       agent: "antigravity",
@@ -262,23 +275,36 @@ test("install-3. 격리된 타 계정 HOME 환경변수 하위 프로세스에�
     assert.equal(devJson.decision.reviewBot, "bot:dev-reviewer");
     assert.equal(devJson.decision.singleKisSessionLock, false);
     assert.deepEqual(devJson.decision.reviewWorker, {
+      agent: "codex",
+      model: "gpt-6.3-astra",
+      effort: "high",
+      sameFamilyFallback: false,
+      allowedPlanTypes: ["plus", "pro"],
+      minCodexWeeklyFraction: 0.2,
+      minCodex5hFraction: 0.2,
+      nonProMaxEffort: "high",
+      allow3pSonnet: false,
+      cliArgs: ["--model", "gpt-6.3-astra", "--effort", "high"],
+    });
+    assert.deepEqual(devJson.decision.secondaryReviewWorker, {
       agent: "antigravity",
-      model: "claude-sonnet-5-5-high",
+      model: "claude-opus-5-5-high",
       effort: "high",
       sameFamilyFallback: false,
       quotaBucket: "3p-weekly",
-      max3pModel: "claude-sonnet-5-5-high",
+      max3pModel: "claude-opus-5-5-high",
+      allow3pSonnet: false,
+      useG1Credits: false,
+      settings: { useG1Credits: false },
       blockOnSubscriptionError: true,
-      cliArgs: ["--model", "claude-sonnet-5-5-high", "--effort", "high"],
-    });
-    assert.deepEqual(devJson.decision.secondaryReviewWorker, {
-      agent: "codex",
-      model: "gpt-6.2-sol",
-      effort: "medium",
-      sameFamilyFallback: false,
-      emergencyOnly: true,
-      maxCodexModel: "gpt-6.2-sol",
-      cliArgs: ["--model", "gpt-6.2-sol", "--effort", "medium"],
+      cliArgs: [
+        "--model",
+        "claude-opus-5-5-high",
+        "--effort",
+        "high",
+        "--settings",
+        '{"useG1Credits":false}',
+      ],
     });
     assert.deepEqual(devJson.decision.fallbackReviewWorker, {
       agent: "antigravity",
@@ -1574,6 +1600,39 @@ test("install-15. [Phase 1 SSOT] model-policy.json·audit-dispatch.mjs 배포·�
     const tamperedDoc = runDoctor({ homeDir: fakeHome, repoRoot: DEFAULT_REPO_ROOT });
     assert.equal(tamperedDoc.ok, false);
     assert.ok(tamperedDoc.issues.some((msg) => msg.includes("model-policy.json")));
+
+    // Minor 10 회귀: 배포본 model-policy.json이 심볼릭 링크로 교체되면 doctor가 즉시 실패 판정
+    const realTarget = path.join(tmpBase, "outside-policy.json");
+    await writeFile(realTarget, readFileSync(path.join(DEFAULT_REPO_ROOT, "src/model-policy.json"), "utf8"), "utf8");
+    const deployedDataPath = path.join(fakeHome, ".local/opt/gon-stock03-bot/model-policy.json");
+    await rm(deployedDataPath, { force: true });
+    symlinkSync(realTarget, deployedDataPath);
+    const symlinkDoc = runDoctor({ homeDir: fakeHome, repoRoot: DEFAULT_REPO_ROOT });
+    assert.equal(symlinkDoc.ok, false);
+    assert.ok(symlinkDoc.issues.some((msg) => msg.includes("심볼릭 링크") && msg.includes("model-policy.json")));
+
+    // Minor 10 회귀: 원본 저장소에서 src/model-policy.json이 누락되면 installSystem은 즉시 예외, runDoctor는 ok:false + missingSourceDataFiles 보고
+    const fakeRepo = path.join(tmpBase, "repo-missing-policy");
+    await cp(path.join(DEFAULT_REPO_ROOT, "src"), path.join(fakeRepo, "src"), { recursive: true });
+    await cp(path.join(DEFAULT_REPO_ROOT, "profiles"), path.join(fakeRepo, "profiles"), { recursive: true });
+    await cp(path.join(DEFAULT_REPO_ROOT, "templates"), path.join(fakeRepo, "templates"), { recursive: true });
+    await rm(path.join(fakeRepo, "src/model-policy.json"));
+
+    assert.throws(
+      () => installSystem({ homeDir: path.join(tmpBase, "home-missing-src"), repoRoot: fakeRepo }),
+      (err) => err?.code === "ENOENT"
+    );
+    const missingSrcDoc = runDoctor({ homeDir: fakeHome, repoRoot: fakeRepo });
+    assert.equal(missingSrcDoc.ok, false);
+    assert.ok(missingSrcDoc.missingSourceDataFiles.includes("model-policy.json"));
+    assert.ok(missingSrcDoc.issues.some((msg) => msg.includes("원본 데이터 파일 누락")));
+
+    // 원본 src/model-policy.json이 스키마 손상/심볼릭 링크여도 fail-closed 거부
+    await writeFile(path.join(fakeRepo, "src/model-policy.json"), JSON.stringify({ schema: "wrong" }), "utf8");
+    assert.throws(
+      () => installSystem({ homeDir: path.join(tmpBase, "home-bad-schema"), repoRoot: fakeRepo }),
+      (err) => err?.code === "INVALID_MODEL_POLICY_SCHEMA"
+    );
   } finally {
     await rm(tmpBase, { recursive: true, force: true });
   }

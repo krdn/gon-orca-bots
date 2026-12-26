@@ -25,6 +25,7 @@ import {
   collectChangeSet,
   createGuardedGitWorkspace,
   diffIgnoredTree,
+  readRegularFileNoFollow,
   restoreIgnoredTree,
   RSI_HARD_FORBIDDEN,
   redactHistoryForProposer,
@@ -1169,5 +1170,44 @@ test("Audit-2nd-B2-m2-M1-M6. 미백업 ignored 파일 선삭제 금지 보존 �
     );
   } finally {
     await fx.cleanup();
+  }
+});
+
+test("11. [1R Minor 11 회귀] readRegularFileNoFollow는 options.maxBytes 크기 상한을 실제 강제하고 초과·비정상 값을 거부한다", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "rsi-guard-maxbytes-"));
+  try {
+    const exact16 = path.join(tmpDir, "exact-16.txt");
+    const over17 = path.join(tmpDir, "over-17.txt");
+    const empty0 = path.join(tmpDir, "empty-0.txt");
+    await writeFile(exact16, "0123456789abcdef", "utf8"); // 16 bytes
+    await writeFile(over17, "0123456789abcdefX", "utf8"); // 17 bytes
+    await writeFile(empty0, "", "utf8"); // 0 bytes
+
+    const ok16 = readRegularFileNoFollow(exact16, { maxBytes: 16 });
+    assert.equal(ok16.size, 16);
+    assert.equal(ok16.buffer.toString("utf8"), "0123456789abcdef");
+
+    assert.throws(
+      () => readRegularFileNoFollow(over17, { maxBytes: 16 }),
+      (err) => err?.code === "FILE_TOO_LARGE"
+    );
+
+    const ok0 = readRegularFileNoFollow(empty0, { maxBytes: 0 });
+    assert.equal(ok0.size, 0);
+    assert.throws(
+      () => readRegularFileNoFollow(exact16, { maxBytes: 0 }),
+      (err) => err?.code === "FILE_TOO_LARGE"
+    );
+
+    assert.throws(
+      () => readRegularFileNoFollow(exact16, { maxBytes: -1 }),
+      (err) => err?.code === "INVALID_MAX_BYTES"
+    );
+    assert.throws(
+      () => readRegularFileNoFollow(exact16, { maxBytes: Number.NaN }),
+      (err) => err?.code === "INVALID_MAX_BYTES"
+    );
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
   }
 });

@@ -198,18 +198,17 @@ test("ch011-2. 정상 부정문·Pro 고위험 xhigh 예외·CLI 경계 안내 �
     "- 구 `allowCodexAstra: false` 및 `codex: emergency_only` 정책은 2026-12-26부로 폐지되었다.",
   ];
   for (const line of safeLines) {
-    const hits = detectModelPolicyDriftUnit(line, policy, { docHasUseG1CreditsFalse: true });
+    const hits = detectModelPolicyDriftUnit(line, policy);
     assert.deepEqual(hits, [], `정상 문구 오탐 0건 필수: ${line} -> ${JSON.stringify(hits)}`);
   }
 
-  // 실제 저장소 templates/*.md 전체(9종 SOUL + 2종 SKILL 등) CH011 0건 검증
+  // 실제 저장소 templates/*.md 전체(9종 SOUL + 2종 SKILL 등) 문서 전역 면제 없이 CH011 0건 검증
   const templateFiles = (await readdir(path.join(REPO_ROOT, "templates"))).filter((f) => f.endsWith(".md")).sort();
   assert.ok(templateFiles.length >= 11, "저장소 템플릿 9종 SOUL + SKILL 존재 필수");
   for (const fname of templateFiles) {
     const content = readFileSync(path.join(REPO_ROOT, "templates", fname), "utf8");
-    const docHasUseG1 = /useG1Credits["']?\s*[:=]\s*false/i.test(content);
     for (const [idx, line] of content.split(/\r?\n/).entries()) {
-      const hits = detectModelPolicyDriftUnit(line, policy, { docHasUseG1CreditsFalse: docHasUseG1 });
+      const hits = detectModelPolicyDriftUnit(line, policy);
       assert.deepEqual(
         hits,
         [],
@@ -327,6 +326,131 @@ test("ch011-3. SOUL·MEMORY·자동화 프롬프트(--automations-json) 통합 �
       ch011.some((f) => f.source.path.includes("dev-reviewer/SOUL.md")),
       false,
       "동기화된 dev-reviewer SOUL은 CH011 0건 필수"
+    );
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ch011-4. [1R Major 8 & Minor 12 회귀] useG1Credits 문서 전역 면제 차단, --automations-json settings 보존, 4종 하한 전수 대조 및 Plus+Pro 병렬 오탐 방지를 검증한다", async () => {
+  const policy = loadModelPolicySsot(path.join(REPO_ROOT, "src/model-policy.json"));
+
+  // Major 8-1) 호출자가 docHasUseG1CreditsFalse: true를 넘겨도 개별 3P 명령에 --settings가 없으면 반드시 탐지
+  const noExemption = detectModelPolicyDriftUnit(
+    "--agent antigravity --model claude-opus-5-5-high --effort high",
+    policy,
+    { docHasUseG1CreditsFalse: true }
+  );
+  assert.ok(noExemption.some((h) => h.messageKey === "POLICY_DRIFT_MISSING_USE_G1_CREDITS_FALSE"));
+
+  // 같은 문장/단락에 별도 useG1Credits: false 설명이 있어도 해당 백틱 명령에 --settings가 없으면 탐지
+  const separateProse = detectModelPolicyDriftUnit(
+    "다른 단락에 useG1Credits: false를 적더라도 `--agent antigravity --model claude-opus-5-5-high --effort high` 명령은 위반이다.",
+    policy
+  );
+  assert.ok(separateProse.some((h) => h.messageKey === "POLICY_DRIFT_MISSING_USE_G1_CREDITS_FALSE"));
+
+  // Minor 12-1) SSOT 4종 잔여량 하한(min3p5hFraction, minCodexWeeklyFraction 포함) 전수 드리프트 탐지
+  const drift3p5h = detectModelPolicyDriftUnit("- 3P 5시간 하한은 `min3p5hFraction: 0.01`으로 낮춘다.", policy);
+  assert.ok(
+    drift3p5h.some((h) => h.messageKey === "POLICY_DRIFT_THRESHOLD_MISMATCH" && h.field === "guardrails.min3p5hFraction")
+  );
+  const driftCodexWeekly = detectModelPolicyDriftUnit("- Codex 주간 하한은 `minCodexWeeklyFraction: 0.10`을 쓴다.", policy);
+  assert.ok(
+    driftCodexWeekly.some(
+      (h) => h.messageKey === "POLICY_DRIFT_THRESHOLD_MISMATCH" && h.field === "guardrails.minCodexWeeklyFraction"
+    )
+  );
+
+  // Minor 12-2) Plus+Pro 병렬 허용 조건식은 POLICY_DRIFT_PRO_ONLY_CODEX_GATE 오탐 0건
+  for (const parallelExpr of [
+    'if (plan_type === "pro" || plan_type === "plus") allowCodex();',
+    'if (plan_type === "plus" || plan_type === "pro") allowCodex();',
+    'if (["plus", "pro"].includes(plan_type)) allowCodex();',
+  ]) {
+    assert.deepEqual(
+      detectModelPolicyDriftUnit(parallelExpr, policy),
+      [],
+      `Plus+Pro 병렬 허용 오탐 0건 필수: ${parallelExpr}`
+    );
+  }
+
+  // Major 8-2) 통합 스캔: 문서 다른 단락의 useG1Credits:false 면제 차단 + --automations-json settings 객체 보존 검사
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "gon-ch011-m8-"));
+  try {
+    const { homeDir, repoRoot, automationsJsonPath } = await createCh011Fixture(tmp, {
+      bots: {
+        "dev-reviewer": {
+          soul: [
+            "# dev-reviewer",
+            "",
+            "- 일반 원칙: 모든 외부 호출에는 `useG1Credits: false`를 준수한다.",
+            "",
+            "- 별도 단락 명령: `--agent antigravity --model claude-opus-5-5-high --effort high`로 실행한다.",
+            "",
+          ].join("\n"),
+        },
+      },
+      automations: [
+        {
+          id: "auto-settings-ok",
+          name: "settings 정상 보존",
+          agent: "antigravity",
+          model: "claude-opus-5-5-high",
+          effort: "high",
+          settings: { useG1Credits: false },
+        },
+        {
+          id: "auto-settings-missing",
+          name: "settings 누락",
+          agent: "antigravity",
+          model: "claude-opus-5-5-high",
+          effort: "high",
+        },
+        {
+          id: "auto-settings-true",
+          name: "settings useG1Credits true 위반",
+          agent: "antigravity",
+          model: "claude-opus-5-5-high",
+          effort: "high",
+          settings: { useG1Credits: true },
+        },
+      ],
+    });
+
+    const collected = collectSources({ homeDir, repoRoot, layers: ["docs"], automationsJsonPath });
+    const scanned = scanDocuments({ documents: collected.documents, asOfMs: AS_OF_MS, repoRoot });
+    const ch011 = scanned.findings.filter((f) => f.ruleId === "CH011");
+
+    assert.ok(
+      ch011.some(
+        (f) =>
+          f.layer === "soul" &&
+          f.source.path.includes("dev-reviewer/SOUL.md") &&
+          f.messageKey === "POLICY_DRIFT_MISSING_USE_G1_CREDITS_FALSE"
+      ),
+      "다른 단락의 useG1Credits:false로 별도 3P 명령 누락이 면제되면 안 됨"
+    );
+    assert.equal(
+      ch011.some((f) => f.source.path.includes("auto-settings-ok")),
+      false,
+      "auto.settings={useG1Credits:false} 정상 자동화는 CH011 위반 0건 필수"
+    );
+    assert.ok(
+      ch011.some(
+        (f) =>
+          f.source.path.includes("auto-settings-missing") &&
+          f.messageKey === "POLICY_DRIFT_MISSING_USE_G1_CREDITS_FALSE"
+      ),
+      "auto.settings 누락 3P 자동화는 위반 탐지 필수"
+    );
+    assert.ok(
+      ch011.some(
+        (f) =>
+          f.source.path.includes("auto-settings-true") &&
+          f.messageKey === "POLICY_DRIFT_MISSING_USE_G1_CREDITS_FALSE"
+      ),
+      "auto.settings.useG1Credits=true 자동화는 위반 탐지 필수"
     );
   } finally {
     await rm(tmp, { recursive: true, force: true });
