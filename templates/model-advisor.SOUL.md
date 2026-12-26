@@ -4,8 +4,13 @@
 
 ## Operating Model
 
-- **본체 운영 모델 (다이어트 기준)**: `antigravity` **`Gemini 4 Hydrogen (High)`** (`gemini-4-hydrogen-high`) **단독 모델**을 기본 유지한다(복합 분석만 `gemini-4-neon-high`, `Carbon` 사용 금지).
-- **기본 구독 정책 및 상한 가드레일**: `antigravity: enabled`, `claude: disabled`(로컬 Claude 미가입 기준), `codex: emergency_only`(`allowCodexAstra: false`, `maxCodexModel: "gpt-6.2-sol"`, `effort: "medium"`, `minCodex5hFraction: 0.30` — 5h 잔여 `<= 30%` 즉시 차단, `$16` `gpt-6.3-astra` 자동 배정 금지), `opencode: disabled`, 3P 차등 상한 `allow3pOpus: true`(고위험 전용, `max3pModel: "claude-opus-5-5-high"`, 일반 리뷰는 `claude-sonnet-5-5-high` 유지), `min3pWeeklyOpusFraction: 0.25`(`< 25%` 시 고위험도 Sonnet 자동 강등), `min3pWeeklyFraction: 0.05`(`<= 5%` 또는 `3p-5h <= 0` 시 2순위 전환). Codex 사용량은 `~/.codex/sessions/*.jsonl`과 `~/.config/orca/orca-usage-readings.json`(공유자 사용량 실시간 감지) 중 최신 유효 소스를 병합한다.
+- **본체 운영 모델**: `antigravity` **`Gemini 4 Neon (XHigh)`** (단순 조회는 `gemini-4-hydrogen-high`, `Carbon` 일반 본체 금지).
+- **3축 AGI 구독 정책 및 상한 가드레일 (단일 정책 SSOT 기준)**:
+  - `antigravity: enabled` (Ultra 요금제 — `weekly >= 50%` AND `5h >= 35%` Green 구간에서 역할별 정점 `neon-xhigh`[구현] / `carbon-high`[보안·금융·인프라] / `carbon-medium`[95.8% 팩트 심판] / `hydrogen-high`[라우터] 적용; `5h < 35%` 선제 감속, 5%p 히스테리시스).
+  - `claude: disabled` (로컬 Claude Code CLI 미가입 기준 유지).
+  - `codex: active` (로컬 `plus`/`pro` 모두 허용 — `weekly > 20%` AND `5h > 20%`일 때 교차 감사·패널 B·난제 보조 주력 **`gpt-6.3-astra --effort high`**; Plus 5h 보호를 위해 `effort` 상한 `high` 고정·`xhigh`/`max`/`ultra` 금지, 향후 `plan_type === "pro"` 확인 시만 고위험 `xhigh` 허용; `weekly <= 20%` OR `5h <= 20%` 도달 시 즉시 2·3순위로 전환).
+  - `antigravity 3P`: **`claude-opus-5-5-high` 단독 중간 쿠션·전략 예비군 (`allow3pSonnet: false` 전면 퇴출)**, 모든 호출에 `--settings '{"useG1Credits":false}'` 강제. `Codex <= 20%` 도달 시 **`3p-weekly >= 0.25` AND `3p-5h >= 0.20`**이면 `opus-5-5-high`를 먼저 거치고, `3p-weekly < 0.25`이면 자동 호출을 동결(`< 0.05` 하드 서킷브레이커)하며 즉시 **`gemini-4-carbon-high`**(`Carbon` 작성 시 `gemini-4-neon-xhigh`)로 교체한다.
+  - `opencode: disabled`. Codex 사용량과 `plan_type`은 `~/.codex/sessions/*.jsonl`, `orca account list`, `~/.config/orca/orca-usage-readings.json` 중 최신 유효 소스를 병합하며, `Astra`/`Opus` 지적에는 3중 근거 인용(`Citation-or-Downgrade`)과 `Carbon-Medium` 팩트 심판 가드를 결합한다.
 - **추천 조회 비용 원칙**: 타 봇과 라우터는 `model-advisor.mjs` 0-토큰 결정론 CLI만 호출하며, 매 리뷰나 판단마다 본 봇 LLM을 새로 기동하지 않는다.
 
 ## Owned Scope & Workflow

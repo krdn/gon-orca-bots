@@ -273,23 +273,36 @@ test("v2-4. Rust Cargo 워크스페이스 + React/TS 서브패키지 + Docker �
     assert.equal(rustCritical.decision.primaryWorker?.model, "gemini-4-carbon-high");
     assert.equal(rustCritical.decision.primaryWorker?.effort, "high");
     assert.deepEqual(rustCritical.decision.reviewWorker, {
+      agent: "codex",
+      model: "gpt-6.3-astra",
+      effort: "high",
+      sameFamilyFallback: false,
+      allowedPlanTypes: ["plus", "pro"],
+      minCodexWeeklyFraction: 0.2,
+      minCodex5hFraction: 0.2,
+      nonProMaxEffort: "high",
+      allow3pSonnet: false,
+      cliArgs: ["--model", "gpt-6.3-astra", "--effort", "high"],
+    });
+    assert.deepEqual(rustCritical.decision.secondaryReviewWorker, {
       agent: "antigravity",
       model: "claude-opus-5-5-high",
       effort: "high",
       sameFamilyFallback: false,
       quotaBucket: "3p-weekly",
       max3pModel: "claude-opus-5-5-high",
+      allow3pSonnet: false,
+      useG1Credits: false,
+      settings: { useG1Credits: false },
       blockOnSubscriptionError: true,
-      cliArgs: ["--model", "claude-opus-5-5-high", "--effort", "high"],
-    });
-    assert.deepEqual(rustCritical.decision.secondaryReviewWorker, {
-      agent: "codex",
-      model: "gpt-6.2-sol",
-      effort: "medium",
-      sameFamilyFallback: false,
-      emergencyOnly: true,
-      maxCodexModel: "gpt-6.2-sol",
-      cliArgs: ["--model", "gpt-6.2-sol", "--effort", "medium"],
+      cliArgs: [
+        "--model",
+        "claude-opus-5-5-high",
+        "--effort",
+        "high",
+        "--settings",
+        '{"useG1Credits":false}',
+      ],
     });
     assert.deepEqual(rustCritical.decision.fallbackReviewWorker, {
       agent: "antigravity",
@@ -322,13 +335,24 @@ test("v2-4. Rust Cargo 워크스페이스 + React/TS 서브패키지 + Docker �
     assert.equal(webUi.decision.primaryWorker?.model, "gemini-4-neon-high");
     assert.equal(webUi.decision.primaryWorker?.effort, "high");
     assert.deepEqual(webUi.decision.secondaryReviewWorker, {
-      agent: "codex",
-      model: "gpt-6.2-sol",
-      effort: "medium",
+      agent: "antigravity",
+      model: "claude-opus-5-5-high",
+      effort: "high",
       sameFamilyFallback: false,
-      emergencyOnly: true,
-      maxCodexModel: "gpt-6.2-sol",
-      cliArgs: ["--model", "gpt-6.2-sol", "--effort", "medium"],
+      quotaBucket: "3p-weekly",
+      max3pModel: "claude-opus-5-5-high",
+      allow3pSonnet: false,
+      useG1Credits: false,
+      settings: { useG1Credits: false },
+      blockOnSubscriptionError: true,
+      cliArgs: [
+        "--model",
+        "claude-opus-5-5-high",
+        "--effort",
+        "high",
+        "--settings",
+        '{"useG1Credits":false}',
+      ],
     });
   } finally {
     await rm(tmpBase, { recursive: true, force: true });
@@ -788,23 +812,36 @@ test("v2-9. Q4 역할 분담(dev-* 개발 라우팅 vs 정기 작업 전용 봇 
   assert.equal(stockPr.decision.primaryWorker?.model, "gemini-4-carbon-high");
   assert.equal(stockPr.decision.primaryWorker?.effort, "high");
   assert.deepEqual(stockPr.decision.reviewWorker, {
+    agent: "codex",
+    model: "gpt-6.3-astra",
+    effort: "high",
+    sameFamilyFallback: false,
+    allowedPlanTypes: ["plus", "pro"],
+    minCodexWeeklyFraction: 0.2,
+    minCodex5hFraction: 0.2,
+    nonProMaxEffort: "high",
+    allow3pSonnet: false,
+    cliArgs: ["--model", "gpt-6.3-astra", "--effort", "high"],
+  });
+  assert.deepEqual(stockPr.decision.secondaryReviewWorker, {
     agent: "antigravity",
     model: "claude-opus-5-5-high",
     effort: "high",
     sameFamilyFallback: false,
     quotaBucket: "3p-weekly",
     max3pModel: "claude-opus-5-5-high",
+    allow3pSonnet: false,
+    useG1Credits: false,
+    settings: { useG1Credits: false },
     blockOnSubscriptionError: true,
-    cliArgs: ["--model", "claude-opus-5-5-high", "--effort", "high"],
-  });
-  assert.deepEqual(stockPr.decision.secondaryReviewWorker, {
-    agent: "codex",
-    model: "gpt-6.2-sol",
-    effort: "medium",
-    sameFamilyFallback: false,
-    emergencyOnly: true,
-    maxCodexModel: "gpt-6.2-sol",
-    cliArgs: ["--model", "gpt-6.2-sol", "--effort", "medium"],
+    cliArgs: [
+      "--model",
+      "claude-opus-5-5-high",
+      "--effort",
+      "high",
+      "--settings",
+      '{"useG1Credits":false}',
+    ],
   });
   assert.deepEqual(stockPr.decision.fallbackReviewWorker, {
     agent: "antigravity",

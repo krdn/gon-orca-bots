@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, symlinkSync } from "node:fs";
+import { chmod, cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -204,23 +204,36 @@ test("install-3. 격리된 타 계정 HOME 환경변수 하위 프로세스에�
     assert.equal(stockJson.decision.singleKisSessionLock, true);
     assert.equal(stockJson.decision.exclusiveLockPath, "/tmp/gon-stock03-kis.lock");
     assert.deepEqual(stockJson.decision.reviewWorker, {
+      agent: "codex",
+      model: "gpt-6.3-astra",
+      effort: "high",
+      sameFamilyFallback: false,
+      allowedPlanTypes: ["plus", "pro"],
+      minCodexWeeklyFraction: 0.2,
+      minCodex5hFraction: 0.2,
+      nonProMaxEffort: "high",
+      allow3pSonnet: false,
+      cliArgs: ["--model", "gpt-6.3-astra", "--effort", "high"],
+    });
+    assert.deepEqual(stockJson.decision.secondaryReviewWorker, {
       agent: "antigravity",
       model: "claude-opus-5-5-high",
       effort: "high",
       sameFamilyFallback: false,
       quotaBucket: "3p-weekly",
       max3pModel: "claude-opus-5-5-high",
+      allow3pSonnet: false,
+      useG1Credits: false,
+      settings: { useG1Credits: false },
       blockOnSubscriptionError: true,
-      cliArgs: ["--model", "claude-opus-5-5-high", "--effort", "high"],
-    });
-    assert.deepEqual(stockJson.decision.secondaryReviewWorker, {
-      agent: "codex",
-      model: "gpt-6.2-sol",
-      effort: "medium",
-      sameFamilyFallback: false,
-      emergencyOnly: true,
-      maxCodexModel: "gpt-6.2-sol",
-      cliArgs: ["--model", "gpt-6.2-sol", "--effort", "medium"],
+      cliArgs: [
+        "--model",
+        "claude-opus-5-5-high",
+        "--effort",
+        "high",
+        "--settings",
+        '{"useG1Credits":false}',
+      ],
     });
     assert.deepEqual(stockJson.decision.fallbackReviewWorker, {
       agent: "antigravity",
@@ -262,23 +275,36 @@ test("install-3. 격리된 타 계정 HOME 환경변수 하위 프로세스에�
     assert.equal(devJson.decision.reviewBot, "bot:dev-reviewer");
     assert.equal(devJson.decision.singleKisSessionLock, false);
     assert.deepEqual(devJson.decision.reviewWorker, {
+      agent: "codex",
+      model: "gpt-6.3-astra",
+      effort: "high",
+      sameFamilyFallback: false,
+      allowedPlanTypes: ["plus", "pro"],
+      minCodexWeeklyFraction: 0.2,
+      minCodex5hFraction: 0.2,
+      nonProMaxEffort: "high",
+      allow3pSonnet: false,
+      cliArgs: ["--model", "gpt-6.3-astra", "--effort", "high"],
+    });
+    assert.deepEqual(devJson.decision.secondaryReviewWorker, {
       agent: "antigravity",
-      model: "claude-sonnet-5-5-high",
+      model: "claude-opus-5-5-high",
       effort: "high",
       sameFamilyFallback: false,
       quotaBucket: "3p-weekly",
-      max3pModel: "claude-sonnet-5-5-high",
+      max3pModel: "claude-opus-5-5-high",
+      allow3pSonnet: false,
+      useG1Credits: false,
+      settings: { useG1Credits: false },
       blockOnSubscriptionError: true,
-      cliArgs: ["--model", "claude-sonnet-5-5-high", "--effort", "high"],
-    });
-    assert.deepEqual(devJson.decision.secondaryReviewWorker, {
-      agent: "codex",
-      model: "gpt-6.2-sol",
-      effort: "medium",
-      sameFamilyFallback: false,
-      emergencyOnly: true,
-      maxCodexModel: "gpt-6.2-sol",
-      cliArgs: ["--model", "gpt-6.2-sol", "--effort", "medium"],
+      cliArgs: [
+        "--model",
+        "claude-opus-5-5-high",
+        "--effort",
+        "high",
+        "--settings",
+        '{"useG1Credits":false}',
+      ],
     });
     assert.deepEqual(devJson.decision.fallbackReviewWorker, {
       agent: "antigravity",
@@ -293,13 +319,14 @@ test("install-3. 격리된 타 계정 HOME 환경변수 하위 프로세스에�
       devJson.decision.primaryWorker.model
     );
 
-    // 3) 배포된 dev-reviewer SOUL 템플릿이 새 3단계 리뷰 체인(① Antigravity 3P Sonnet 5.5 상한, 3P Opus 금지 → ② 3P 소진 시 비상 Codex gpt-6.2-sol, Astra 금지 → ③ 반전 Gemini 폴백)을 고정하는지 검증
+    // 3) 배포된 dev-reviewer SOUL 템플릿이 Phase 1 SSOT 3단계 리뷰 사다리(① Codex Plus/Pro gpt-6.3-astra high [>20%, non-pro high 상한] → ② 무료 3P Opus [>=25%, 5h>=20%, useG1Credits:false, Sonnet 5.5 퇴출] → ③ Carbon High / Carbon→Neon XHigh 반전)를 고정하는지 검증
     const revSoulText = readFileSync(path.join(REPO_ROOT, "templates/dev-reviewer.SOUL.md"), "utf8");
-    assert.match(revSoulText, /--agent antigravity --model claude-sonnet-5-5-high --effort high/);
-    assert.match(revSoulText, /--agent codex --model gpt-6\.2-sol --effort medium/);
+    assert.match(revSoulText, /--agent codex --model gpt-6\.3-astra --effort high/);
     assert.match(revSoulText, /--agent antigravity --model claude-opus-5-5-high --effort high/);
+    assert.match(revSoulText, /useG1Credits/);
+    assert.match(revSoulText, /claude-sonnet-5-5.*퇴출|claude-sonnet-5-5.*금지/);
     assert.match(revSoulText, /0\.25/);
-    assert.match(revSoulText, /minCodex5hFraction:\s*0\.30/);
+    assert.match(revSoulText, /0\.20/);
     assert.match(revSoulText, /payment is past due/);
     assert.match(revSoulText, /3p-weekly/);
     assert.match(revSoulText, /3p-5h/);
@@ -1532,6 +1559,139 @@ test("install-14. model-advisor 런타임 배포·해시 검사·SOUL.md 주입�
     const docTampered = runDoctor({ homeDir: fakeHome, repoRoot: DEFAULT_REPO_ROOT });
     assert.equal(docTampered.ok, false);
     assert.ok(docTampered.issues.some((m) => m.includes("model-advisor.mjs")));
+  } finally {
+    await rm(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test("install-15. [Phase 1 SSOT] model-policy.json·audit-dispatch.mjs 배포·해시 검증 및 선택적 twin-steward SOUL 동기화를 검증한다", async () => {
+  const tmpBase = await mkdtemp(path.join(os.tmpdir(), "gon-orca-ssot-install-"));
+  const fakeHome = path.join(tmpBase, "ssot-host");
+  try {
+    const twinDir = path.join(fakeHome, ".orca/bots/twin-steward");
+    await mkdir(twinDir, { recursive: true });
+    await writeFile(
+      path.join(twinDir, "bot.json"),
+      JSON.stringify({ id: "id-twin", name: "twin-steward", agent: "antigravity" }),
+      "utf8"
+    );
+
+    const installed = installSystem({ homeDir: fakeHome, repoRoot: DEFAULT_REPO_ROOT, applySouls: true });
+    assert.equal(installed.ok, true);
+    assert.equal(installed.deployedDataFilesCount, 1);
+
+    const deployedPolicy = path.join(fakeHome, ".local/opt/gon-orca-bots/model-policy.json");
+    const deployedDispatch = path.join(fakeHome, ".local/opt/gon-orca-bots/audit-dispatch.mjs");
+    assert.equal(existsSync(deployedPolicy), true);
+    assert.equal(existsSync(deployedDispatch), true);
+    assert.equal(JSON.parse(readFileSync(deployedPolicy, "utf8")).schema, "model-policy-ssot/1");
+
+    // twin-steward SOUL이 동적 홈 치환과 함께 동기화됨
+    const twinSoul = readFileSync(path.join(twinDir, "SOUL.md"), "utf8");
+    assert.match(twinSoul, /twin-steward/);
+    assert.match(twinSoul, /krdn\/ai-dev-atlas/);
+    assert.equal(twinSoul.includes("/home/gon/"), false);
+
+    // doctor 정상 통과 후 model-policy.json 변조 시 즉시 탐지
+    const cleanDoc = runDoctor({ homeDir: fakeHome, repoRoot: DEFAULT_REPO_ROOT });
+    assert.equal(cleanDoc.ok, true, `doctor 실패: ${JSON.stringify(cleanDoc.issues)}`);
+
+    await writeFile(path.join(fakeHome, ".local/opt/gon-stock03-bot/model-policy.json"), "{}\n", "utf8");
+    const tamperedDoc = runDoctor({ homeDir: fakeHome, repoRoot: DEFAULT_REPO_ROOT });
+    assert.equal(tamperedDoc.ok, false);
+    assert.ok(tamperedDoc.issues.some((msg) => msg.includes("model-policy.json")));
+
+    // Minor 10 회귀: 배포본 model-policy.json이 심볼릭 링크로 교체되면 doctor가 즉시 실패 판정
+    const realTarget = path.join(tmpBase, "outside-policy.json");
+    await writeFile(realTarget, readFileSync(path.join(DEFAULT_REPO_ROOT, "src/model-policy.json"), "utf8"), "utf8");
+    const deployedDataPath = path.join(fakeHome, ".local/opt/gon-stock03-bot/model-policy.json");
+    await rm(deployedDataPath, { force: true });
+    symlinkSync(realTarget, deployedDataPath);
+    const symlinkDoc = runDoctor({ homeDir: fakeHome, repoRoot: DEFAULT_REPO_ROOT });
+    assert.equal(symlinkDoc.ok, false);
+    assert.ok(symlinkDoc.issues.some((msg) => msg.includes("심볼릭 링크") && msg.includes("model-policy.json")));
+
+    // Minor 10 회귀: 원본 저장소에서 src/model-policy.json이 누락되면 installSystem은 즉시 예외, runDoctor는 ok:false + missingSourceDataFiles 보고
+    const fakeRepo = path.join(tmpBase, "repo-missing-policy");
+    await cp(path.join(DEFAULT_REPO_ROOT, "src"), path.join(fakeRepo, "src"), { recursive: true });
+    await cp(path.join(DEFAULT_REPO_ROOT, "profiles"), path.join(fakeRepo, "profiles"), { recursive: true });
+    await cp(path.join(DEFAULT_REPO_ROOT, "templates"), path.join(fakeRepo, "templates"), { recursive: true });
+    await rm(path.join(fakeRepo, "src/model-policy.json"));
+
+    // Minor 10 회귀(R2 원자성 보강): 원본 src/model-policy.json 누락 시
+    // 첫 복사 전 사전 검증에서 즉시 실패해 기존 대상 런타임에 신규 모듈이 복사되거나 기존 파일이 변조되지 않음(무변경)
+    const atomicHome = path.join(tmpBase, "home-atomic-existing");
+    const existingRuntimeDir = path.join(atomicHome, ".local/opt/gon-stock03-bot");
+    await mkdir(existingRuntimeDir, { recursive: true });
+    const sentinelPath = path.join(existingRuntimeDir, "triage-router.mjs");
+    await writeFile(sentinelPath, "// OLD_SENTINEL_UNTOUCHED\n", "utf8");
+    await writeFile(path.join(fakeRepo, "src/r2-atomic-probe-new.mjs"), "// should not be copied\n", "utf8");
+
+    assert.throws(
+      () => installSystem({ homeDir: atomicHome, repoRoot: fakeRepo }),
+      (err) => err?.code === "ENOENT"
+    );
+    assert.equal(readFileSync(sentinelPath, "utf8"), "// OLD_SENTINEL_UNTOUCHED\n");
+    assert.equal(existsSync(path.join(existingRuntimeDir, "r2-atomic-probe-new.mjs")), false);
+
+    // 신규 대상 홈에서도 사전 검증 실패 시 런타임 디렉터리 자체가 생성되지 않음
+    const freshMissingHome = path.join(tmpBase, "home-missing-src");
+    assert.throws(
+      () => installSystem({ homeDir: freshMissingHome, repoRoot: fakeRepo }),
+      (err) => err?.code === "ENOENT"
+    );
+    assert.equal(existsSync(path.join(freshMissingHome, ".local/opt/gon-stock03-bot")), false);
+
+    const missingSrcDoc = runDoctor({ homeDir: fakeHome, repoRoot: fakeRepo });
+    assert.equal(missingSrcDoc.ok, false);
+    assert.ok(missingSrcDoc.missingSourceDataFiles.includes("model-policy.json"));
+    assert.ok(missingSrcDoc.issues.some((msg) => msg.includes("원본 데이터 파일 누락")));
+
+    // 원본 src/model-policy.json이 스키마 손상/심볼릭 링크여도 fail-closed 거부 및 무변경 유지
+    await writeFile(path.join(fakeRepo, "src/model-policy.json"), JSON.stringify({ schema: "wrong" }), "utf8");
+    assert.throws(
+      () => installSystem({ homeDir: atomicHome, repoRoot: fakeRepo }),
+      (err) => err?.code === "INVALID_MODEL_POLICY_SCHEMA"
+    );
+    assert.equal(readFileSync(sentinelPath, "utf8"), "// OLD_SENTINEL_UNTOUCHED\n");
+    assert.equal(existsSync(path.join(existingRuntimeDir, "r2-atomic-probe-new.mjs")), false);
+
+    // Minor 10 R3 회귀 1: 필수 런타임 모듈(src/model-advisor.mjs) 원본 누락 시 첫 복사 전 즉시 실패 및 무변경
+    const fakeRepoMissingMod = path.join(tmpBase, "repo-missing-model-advisor");
+    await cp(path.join(DEFAULT_REPO_ROOT, "src"), path.join(fakeRepoMissingMod, "src"), { recursive: true });
+    await cp(path.join(DEFAULT_REPO_ROOT, "profiles"), path.join(fakeRepoMissingMod, "profiles"), { recursive: true });
+    await cp(path.join(DEFAULT_REPO_ROOT, "templates"), path.join(fakeRepoMissingMod, "templates"), { recursive: true });
+    await rm(path.join(fakeRepoMissingMod, "src/model-advisor.mjs"));
+    await writeFile(path.join(fakeRepoMissingMod, "src/r3-atomic-probe-new.mjs"), "// should not be copied\n", "utf8");
+
+    assert.throws(
+      () => installSystem({ homeDir: atomicHome, repoRoot: fakeRepoMissingMod }),
+      (err) => err?.code === "ENOENT"
+    );
+    assert.equal(readFileSync(sentinelPath, "utf8"), "// OLD_SENTINEL_UNTOUCHED\n");
+    assert.equal(existsSync(path.join(existingRuntimeDir, "r3-atomic-probe-new.mjs")), false);
+    const missingModDoc = runDoctor({ homeDir: fakeHome, repoRoot: fakeRepoMissingMod });
+    assert.equal(missingModDoc.ok, false);
+    assert.ok(missingModDoc.issues.some((msg) => msg.includes("필수 원본 런타임 모듈 누락")));
+
+    // Minor 10 R3 회귀 2: 중립 링크 위치(~/.local/opt/gon-orca-bots)에 일반 파일 사전 배치 시 첫 쓰기 전 실패 및 무변경
+    const conflictHome = path.join(tmpBase, "home-neutral-link-file-conflict");
+    const conflictOptRoot = path.join(conflictHome, ".local/opt");
+    const conflictRuntimeDir = path.join(conflictOptRoot, "gon-stock03-bot");
+    await mkdir(conflictRuntimeDir, { recursive: true });
+    const conflictSentinel = path.join(conflictRuntimeDir, "triage-router.mjs");
+    await writeFile(conflictSentinel, "// CONFLICT_SENTINEL_UNTOUCHED\n", "utf8");
+    const conflictNeutralFile = path.join(conflictOptRoot, "gon-orca-bots");
+    await writeFile(conflictNeutralFile, "regular-file-conflict\n", "utf8");
+
+    assert.throws(
+      () => installSystem({ homeDir: conflictHome, repoRoot: DEFAULT_REPO_ROOT }),
+      (err) => err?.code === "SYMLINK_TARGET_CONFLICT" && /심볼릭 링크 생성 거부/.test(err.message)
+    );
+    assert.equal(readFileSync(conflictSentinel, "utf8"), "// CONFLICT_SENTINEL_UNTOUCHED\n");
+    assert.equal(existsSync(path.join(conflictRuntimeDir, "model-policy.json")), false);
+    assert.equal(existsSync(path.join(conflictRuntimeDir, "model-advisor.mjs")), false);
+    assert.equal(readFileSync(conflictNeutralFile, "utf8"), "regular-file-conflict\n");
   } finally {
     await rm(tmpBase, { recursive: true, force: true });
   }

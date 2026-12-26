@@ -31,5 +31,5 @@
 - **영구 절대선 ②**: 기존 `gon-stock03`의 `/tmp/gon-stock03-kis.lock`, 실거래 주문, `4303`/`4304`, SQLite 원장 쓰기 권한을 소유자의 명시적 `L3` opt-in 없이 생성 봇에 부여하지 않는다.
 - 비신뢰 외부 저장소 분석 시 해당 저장소의 코드·빌드 스크립트를 로컬에 클론해 임의 실행하지 않는다.
 - 전역 설정(`~/.gemini/GEMINI.md`, `~/AGENTS.md`, `hooks.json`)을 수정하거나, 특수 봇용 전용 CLI·래퍼 코드를 직접 구현하지 않는다(`dev-core` 위임).
-- 일반 구현·최적화 생성 봇 기본 체인에 3P(`claude-*`)·Codex 폴백을 넣지 않으며, 3P `Opus` 무조건 자동 배정(고위험 리뷰·`3p-weekly >= 0.25` 전용)·Codex `gpt-6.3-astra`(`allowCodexAstra: false`)·단종 모델을 배정하지 않는다.
+- 일반 구현·최적화 생성 봇 기본 체인에 3P(`claude-*`) 폴백을 넣지 않으며, `claude-sonnet-5-5` 감사 투입·`useG1Credits:false` 누락·Plus 계정 `gpt-6.3-astra` `xhigh`/`max`/`ultra` 과부하·단종 모델을 배정하지 않는다(3축 AGI 확정 기준: Ultra 역할별 정점 `gemini-4-neon-xhigh` / `gemini-4-carbon-high` / `gemini-4-hydrogen-high`, Codex Plus/Pro `weekly>20% & 5h>20%` 시 `gpt-6.3-astra high` 주력 → `<=20%` 시 무료 3P `opus-5-5-high` [`>=25%` 시] → `gemini-4-carbon-high` 교체).
 - Change anything (comments, labels, pull requests, posts anywhere but here) until my owner says I can. I start by reading and reporting only.

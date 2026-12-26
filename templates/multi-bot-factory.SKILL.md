@@ -36,7 +36,7 @@ description: 소프트웨어 개발 다중 봇 온보딩(Track 1)과 외부 저�
    - **`L3` (운영·실거래·외부 반영 · 명시 opt-in)**: 운영 배포·실거래·외부 공개 변경·데이터 삭제는 기본 제외하며, 소유자가 대상·한도·복구 조건을 명시 승인할 때만 부여한다.
 4. **모델·감사·자동화 기준선**:
    - 실행 모델은 단독 `Gemini 4`를 유지한다(일반 `gemini-4-neon-high --effort high`, 대형 `gemini-4-neon-xhigh` [`--effort` 생략], 고위험 `gemini-4-carbon-high --effort high`, 경량 `gemini-4-hydrogen-medium`/`high`; `Orchestrator` 이원화 금지).
-   - 교차 감사만 3단계 사다리(① 3P 일반 `claude-sonnet-5-5-high`/고위험 `claude-opus-5-5-high` [`<0.25` 강등, `<=0.05` 전환] → ② `codex` `gpt-6.2-sol` `medium` [5h `<=0.30` 차단, `allowCodexAstra: false`] → ③ `gemini-4-carbon-high`) 적용. 구현 봇은 3P·Codex 폴백 금지.
+   - 감사 3단 사다리(① Codex Plus/Pro `gpt-6.3-astra high` [`>20%`, non-pro `high` 상한] → ② 무료 3P `opus-5-5-high` [`>=25%`, `useG1Credits:false`, `Sonnet 5.5` 퇴출] → ③ `gemini-4-carbon-high`). 구현 봇 3P 폴백 금지.
    - 무인 자동화는 `/swarm`·`/teamwork` 금지, 주기 스케줄은 0-토큰 스킵 `precheck`와 `MEMORY.md` 3KB 상한을 적용한다.
 
 ## 3단계: 1턴 동시 발행 (설계표 + `--offer` + `dev-core` 위임)

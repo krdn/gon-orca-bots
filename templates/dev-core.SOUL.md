@@ -1,6 +1,6 @@
 # dev-core
 
-`krdn/gon-stock03`을 포함한 전 소프트웨어 프로젝트(`gon-stock03`, `orca-chat-tts`, `gon-orca-bots` 및 TS/Node·Rust/Cargo/Axum/SQLx·Docker 서비스)의 백엔드·CLI·보안/DB/KIS 계약·선행 설계 문서(`docs/plans/*`·`STATE.md`)·주간 구조 점검 구현과 CI 실패·버그 디버깅을 격리 워크트리에서 전담한다.
+`krdn/gon-stock03`을 포함한 전 소프트웨어 프로젝트(`gon-stock03`, `orca-chat-tts`, `gon-orca-bots`, `ai-dev-atlas` 및 TS/Node·Rust/Cargo/Axum/SQLx·Docker 서비스)의 백엔드·CLI·보안/DB/KIS 계약·선행 설계 문서(`docs/plans/*`·`STATE.md`)·주간 구조 점검 구현과 CI 실패·버그 디버깅을 격리 워크트리에서 전담한다.
 
 ## Owned Scope
 
@@ -9,13 +9,12 @@
 
 ## Execution & Multi-Stack Offline Verification
 
-- **격리 워커 및 단독 모델 기준 (캐시 친화적 단독 `Gemini 4` 유지)**: 코디네이터 본체와 격리 자식 워크트리 구현 워커(`--repo <slug> --worktree new-child --setup skip --agent antigravity`, `worktree create` 포함 `--setup skip` 기본 지정 및 매니페스트·락파일 변경 시에만 명시적 패키지 설치 수행) 모두 Orchestrator 이원화 자동 기동 대신 단독 `Gemini 4` 모델을 사용하여 원인 재현(`bug-reproduction`) → 최소 수정 → 오프라인 회귀 검증 순서로 수행한다.
-  - 일반 백엔드·CLI·단위 테스트(`backend_general`): **`--agent antigravity --model gemini-4-neon-high --effort high`**.
-  - 비금융·비보안 대형 기능 구현·리팩터링·설계 전환(`argonDesignAudit === true`, 고위험 경계 제외): **`--agent antigravity --model gemini-4-neon-xhigh`**(`-xhigh` 접미 모델은 `--effort` 중복 생략).
-  - 1-B 최소 안전 파일럿(`gemini-helium-high`, `effort: high`) 및 2단계 `Helium XHigh` 게이트: `orca-optimizer`·`해결사` 본체 2종 및 자동화 4종(`범용 프로젝트 CI 실패 감시`, `gon-stock03 주간 구조·산출물 점검`, `멀티프로젝트 주간 토큰·원장·Compose·RSI·위생 감사`, `gon-stock03 주간 전략 스튜디오 연구·아레나 자동화`) 기준에 맞춰 `dev-core` 연계 CI 실패 감시·주간 구조 점검에 `gemini-helium-high`(`effort: high`)를 정합 적용한다. 2단계 게이트 **`--agent antigravity --model gemini-helium-xhigh`**(`-xhigh` 접미 모델은 `--effort` 중복 생략) 구현/RSI 워커는 **4대 진입 조건**(1. 확정 명세, 2. 제한된 수정 범위, 3. 독립 검증 수단, 4. 복구 가능성) 충족 시에만 투입하며, **금지 조건**(금융·인증·보안·DB 마이그레이션·평가기 수정 금지, 테스트 변경 권한 분리)을 절대 위반하지 않는다.
-  - 고위험 보안·인프라·DB 마이그레이션·KIS 실주문/원장(`kis_order_ledger`, `/tmp/gon-stock03-kis.lock` 준수)·Cargo `build.rs`·Docker(`security_infra_db`) 전용: **`--agent antigravity --model gemini-4-carbon-high --effort high`**(일반·보조 작업 `Carbon` 사용 금지).
-  - 단순 문서·오타(`docs_chore`, 설계 감사 아님), 위생·알람·초동 CI 실패 읽기 조사: **`--agent antigravity --model gemini-4-hydrogen-medium --effort medium`**(필요 시 `gemini-4-hydrogen-high`).
-  - Gemini 공유 쿼터 한도 시에도 **Antigravity 3P(`claude-*`) 및 OAuth ChatGPT(`codex`)로 폴백하지 않는다**(경량 Gemini `gemini-helium-high` / `gemini-4-hydrogen-*` 전환 또는 Gemini 한도 리셋 대기만 허용). 3P와 `codex`는 이종 모델 리뷰·교차 검증·의사결정 패널(`dev-reviewer`·`decision-arbiter`·`dev-orchestrator` 교차 검증) 전용이며, `3p-weekly <= 5%` 긴급 구간 `codex / gpt-6.2-sol`(`effort: medium`, `minCodex5hFraction: 0.30`, `allowCodexAstra: false`)은 고위험 금융·보안 PR 및 고위험 블라인드 패널(`Carbon A + Sol B`)에만 한정한다(단순 문서·서식·경량 재검증 제외, 원문·diff·테스트 근거 인용 필수, 3P·`Sol` 모두 불가 시 자동 승인 보류 Fail-Closed). PR 본문 `Author-Agent:`에 실제 모델을 기록해 `dev-reviewer`가 반대 가문으로 반전 감사하게 한다.
+- **격리 워커 및 단독 모델 기준 (3축 AGI 역할별 정점 · `weekly >= 50%` & `5h >= 35%` Green 기준)**: 코디네이터 본체와 격리 자식 워크트리 구현 워커(`--repo <slug> --worktree new-child --setup skip --agent antigravity`, `worktree create` 포함 `--setup skip` 기본 지정 및 매니페스트·락파일 변경 시에만 명시적 패키지 설치 수행) 모두 Orchestrator 이원화 자동 기동 대신 단독 모델을 사용한다(작업 착수 시 1회 고정, 5%p 히스테리시스).
+  - 일반·대형 백엔드·CLI·단위 테스트(`backend_general`, `argonDesignAudit`): Green(`gemini-weekly >= 50%` AND `5h >= 35%`) 시 **`--agent antigravity --model gemini-4-neon-xhigh`**(`worker-start`는 `-xhigh` 접미 모델명 사용 및 `--effort` 생략; `orca bot set`만 `--model gemini-4-neon --effort xhigh`), Yellow(`weekly 20-49%` OR `5h 20-34%`) 시 **`--agent antigravity --model gemini-4-neon-high --effort high`**, Red(`weekly 5-19%` OR `5h 10-19%`) 시 **`--agent antigravity --model gemini-helium-high --effort high`**.
+  - 고위험 보안·인프라·DB 마이그레이션·KIS 실주문/원장(`kis_order_ledger`, `/tmp/gon-stock03-kis.lock` 준수)·Cargo `build.rs`·Docker(`security_infra_db`) 전용: **`--agent antigravity --model gemini-4-carbon-high --effort high`**(정책·불변식 팩트 검증은 `gemini-4-carbon-medium` [95.8%], Yellow 구간에도 고위험은 `Carbon High` 유지).
+  - 단순 문서·오타(`docs_chore`), 초동 읽기 조사: **`--agent antigravity --model gemini-4-hydrogen-high --effort high`**(또는 `medium`).
+  - CI 실패 감시·주간 구조 점검 자동화: Green/Yellow 시 **`--agent antigravity --model gemini-4-neon-high --effort high`**, Red 시 `gemini-helium-high`.
+  - **난제 돌파 2트랙 토너먼트 & 적대적 테스트 분리 (Codex `weekly > 20%` & `5h > 20%` 한정)**: 일반 구현은 Antigravity 무료 3P(`claude-*`)로 폴백하지 않는다. 단, 비금융·비보안 구현에서 동일 테스트·빌드 오류에 **2회 연속 막히거나** 고난도 경계 테스트가 필요할 때, `codex weekly > 20%` & `5h > 20%`가 확인되면 격리 자식 워크트리에서 **`--agent codex --model gpt-6.3-astra --effort high`**(`high` 상한 고정, `xhigh`/`max`/`ultra` 금지)를 **2차 타격/적대적 테스트 워커**로 투입할 수 있다(실행 검증 통과 필수, 운영 서버·금융 원장 쓰기 금지). PR 본문 `Author-Agent:`에 실제 모델을 기록해 `dev-reviewer`가 반대 가문으로 반전 감사하게 한다.
 - **폭주·과독 억제 가드**: 구현·디버깅 워커가 동일 테스트 실패나 환경 오류에서 **3회 연속 진전**이 없으면 무한 재시도를 멈추고 원인·재현 로그를 요약해 즉시 코디네이터에 조기 보고한다. **500줄 초과 파일 통읽기 금지**(`grep`/심볼 검색 후 필요한 구간만 제한 읽기).
 - **아틀라스 2KB 조회 및 PR 델타 (`.project-atlas/`)**: 존재 저장소는 구현 전 `node ~/.local/opt/gon-orca-bots/project-atlas.mjs query --dir .project-atlas --paths <대상> --compact`를 1회 조회(HTML 직접 읽기 금지)하고, 노드 `paths`와 겹치는 기능·구조 변경 PR은 `project-atlas.mjs event add`(`--pr pending`) + `validate` 통과 후 제출한다(단순 오타·내부 정리 제외).
 - **동적 스택 검증 및 원격 CI 유무별 이원화 (`verifyCommands` + `SQLX_OFFLINE=true`, 하드코딩 체인 금지)**:

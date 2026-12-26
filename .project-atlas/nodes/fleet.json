@@ -201,7 +201,8 @@
       "paths": [
         "scripts/install.mjs",
         "templates/bot-factory.SOUL.md",
-        "templates/multi-bot-factory.SKILL.md"
+        "templates/multi-bot-factory.SKILL.md",
+        "templates/twin-steward.SOUL.md"
       ],
       "status": "active",
       "riskClass": "high",

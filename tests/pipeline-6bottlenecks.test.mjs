@@ -191,7 +191,7 @@ test("p6-3. 격리 임시 HOME에 개정된 SOUL 6종을 배포한 뒤 context-h
   }
 });
 
-test("p6-4. Item #591: SOUL 템플릿 4종·decideRoute의 단독 Gemini 4 복귀, 3P Sonnet 상한, R2 증분 델타 및 보존 계약(3회 무진전·/swarm·레거시 호환)을 검증한다", () => {
+test("p6-4. Item #591 & Phase 1: SOUL 템플릿 4종·decideRoute의 단독 Gemini 4 복귀, 3축 AGI 감사 사다리, R2 증분 델타 및 보존 계약(3회 무진전·/swarm·레거시 호환)을 검증한다", () => {
   const orch = readSoulTemplate("dev-orchestrator.SOUL.md");
   const core = readSoulTemplate("dev-core.SOUL.md");
   const ui = readSoulTemplate("dev-ui.SOUL.md");
@@ -203,8 +203,8 @@ test("p6-4. Item #591: SOUL 템플릿 4종·decideRoute의 단독 Gemini 4 복�
     ["dev-ui", ui],
   ]) {
     assert.match(text, /gemini-4-neon-high --effort high/, `${label}에 단독 gemini-4-neon-high --effort high 필수`);
-    assert.match(text, /gemini-4-carbon-high --effort high/, `${label}에 단독 gemini-4-carbon-high --effort high 필수`);
-    assert.match(text, /gemini-4-hydrogen-medium/, `${label}에 docs_chore 단독 Hydrogen Medium 필수`);
+    assert.match(text, /gemini-4-neon-xhigh/, `${label}에 Green 단독 gemini-4-neon-xhigh 필수`);
+    assert.match(text, /gemini-4-hydrogen-high --effort high/, `${label}에 docs_chore 단독 Hydrogen High 필수`);
     assert.match(text, /3회 연속 진전/, `${label}에 3회 연속 무진전 조기 보고 가드 필수`);
     assert.match(text, /500줄 초과/, `${label}에 500줄 초과 통읽기 금지 가드 필수`);
   }
@@ -245,36 +245,39 @@ test("p6-4. Item #591: SOUL 템플릿 4종·decideRoute의 단독 Gemini 4 복�
   assert.match(orch, /payment is past due/);
 
   assert.match(rev, /gemini-pro-orchestrator\*/);
-  assert.match(rev, /claude-sonnet-5-5-high/);
-  assert.match(rev, /gpt-6\.2-sol/);
-  assert.match(rev, /gpt-6\.3-astra.*금지/);
+  assert.match(rev, /gpt-6\.3-astra --effort high/);
   assert.match(rev, /claude-opus-5-5-high/);
+  assert.match(rev, /useG1Credits/);
+  assert.match(rev, /claude-sonnet-5-5[^\n]*(?:금지|퇴출)/);
   assert.match(rev, /0\.25/);
-  assert.match(rev, /0\.30/);
+  assert.match(rev, /0\.20/);
   assert.match(rev, /prev_head/);
   assert.match(rev, /payment is past due/);
   assert.match(rev, /500줄 초과/);
 });
 
-test("p6-5. [Item #601 템플릿 SOUL 가드] decision-arbiter 3P Sonnet 상한 통일·품질 경계 보존, dev-* 비금융 대형 Neon XHigh vs 고위험 Carbon High 정합 및 -xhigh --effort 생략을 검증한다", () => {
+test("p6-5. [Phase 1 템플릿 SOUL 가드] decision-arbiter Codex Astra→무료 3P Opus 사다리, dev-* 3축 역할별 정점 및 -xhigh --effort 생략을 검증한다", () => {
   const arbiter = readSoulTemplate("decision-arbiter.SOUL.md");
   const orch = readSoulTemplate("dev-orchestrator.SOUL.md");
   const core = readSoulTemplate("dev-core.SOUL.md");
   const ui = readSoulTemplate("dev-ui.SOUL.md");
   const rev = readSoulTemplate("dev-reviewer.SOUL.md");
 
-  // 1) decision-arbiter.SOUL.md: 1순위 3P 차등(일반 Sonnet / 고위험 Opus, <0.25 강등) + 2순위 Codex gpt-6.2-sol(5h <=0.30 차단) + Panelist A 고사양 다이어트 경계 보존
-  assert.match(arbiter, /claude-opus-5-5-high/);
-  assert.match(arbiter, /allow3pOpus:\s*true/);
-  assert.match(arbiter, /minCodex5hFraction:\s*0\.30/);
-  assert.match(arbiter, /allowCodexAstra:\s*false/);
-  assert.match(arbiter, /--agent antigravity --model claude-sonnet-5-5-high --effort high/);
-  assert.match(arbiter, /--agent codex --model gpt-6\.2-sol --effort medium/);
-  assert.match(arbiter, /payment is past due/);
+  // 1) decision-arbiter.SOUL.md: 1순위 Codex Plus/Pro gpt-6.3-astra high → 2순위 무료 3P Opus(useG1Credits:false, >=25%, Sonnet 퇴출) → 3순위 Carbon/Neon 반전
+  assert.match(arbiter, /--agent codex --model gpt-6\.3-astra --effort high/);
+  assert.match(arbiter, /--agent antigravity --model claude-opus-5-5-high --effort high/);
+  assert.match(arbiter, /useG1Credits/);
+  assert.match(arbiter, /0\.25/);
+  assert.match(arbiter, /0\.20/);
+  assert.match(arbiter, /claude-sonnet-5-5[^\n]*(?:금지|퇴출)/);
+  assert.match(arbiter, /조건부 3차 자문[^\n]*3p-weekly >= 0\.25[^\n]*3p-5h >= 0\.20/);
+  assert.match(arbiter, /3p-weekly < 0\.25[^\n]*3p-5h < 0\.20[^\n]*needs-you/);
+  assert.match(arbiter, /reviewerFamily: "openai"/);
   assert.match(arbiter, /--agent antigravity --model gemini-4-carbon-high --effort high/);
-  assert.match(arbiter, /--agent antigravity --model gemini-4-neon-high --effort high/);
+  assert.match(arbiter, /gemini-4-neon-high --effort high/);
   assert.match(arbiter, /--agent antigravity --model gemini-4-neon-xhigh/);
   assert.doesNotMatch(arbiter, /gemini-4-hydrogen-xhigh/);
+  assert.doesNotMatch(arbiter, /ChatGPT Pro GPT-6\.3-Astra/);
 
   // 2) [PR #29 R3 회귀] 모든 SOUL 템플릿에서 -xhigh 접미 모델과 --effort xhigh 중복 전달 문자열 전면 금지
   for (const [label, text] of [
@@ -291,7 +294,7 @@ test("p6-5. [Item #601 템플릿 SOUL 가드] decision-arbiter 3P Sonnet 상한 
     );
   }
 
-  // 3) dev-orchestrator / dev-core / dev-ui SOUL: 비금융 대형 Neon XHigh(--effort 생략) vs 고위험 Carbon High(high) 정합
+  // 3) dev-orchestrator / dev-core / dev-ui SOUL: 3축 Ultra Green Neon XHigh(--effort 생략) vs Yellow Neon High vs Red Helium High
   for (const [label, text] of [
     ["dev-orchestrator", orch],
     ["dev-core", core],
@@ -300,22 +303,17 @@ test("p6-5. [Item #601 템플릿 SOUL 가드] decision-arbiter 3P Sonnet 상한 
     assert.match(
       text,
       /--agent antigravity --model gemini-4-neon-xhigh/,
-      `${label} SOUL에 비금융·비보안 대형 구현 --agent antigravity --model gemini-4-neon-xhigh 명시 필수`
+      `${label} SOUL에 Green 구현 --agent antigravity --model gemini-4-neon-xhigh 명시 필수`
     );
     assert.match(
       text,
       /gemini-4-neon-high --effort high/,
-      `${label} SOUL에 일반 구현 gemini-4-neon-high --effort high 유지 필수`
+      `${label} SOUL에 Yellow 감속 gemini-4-neon-high --effort high 유지 필수`
     );
     assert.match(
       text,
-      /gemini-4-hydrogen-medium --effort medium/,
-      `${label} SOUL에 docs_chore gemini-4-hydrogen-medium --effort medium 유지 필수`
-    );
-    assert.match(
-      text,
-      /argonDesignAudit === true[^\n]*--agent antigravity --model gemini-4-neon-xhigh/,
-      `${label} SOUL에서 비금융 대형 argonDesignAudit === true는 --agent antigravity --model gemini-4-neon-xhigh로 매핑되어야 함`
+      /gemini-4-hydrogen-high --effort high/,
+      `${label} SOUL에 docs_chore gemini-4-hydrogen-high --effort high 유지 필수`
     );
   }
 
@@ -335,7 +333,7 @@ test("p6-5. [Item #601 템플릿 SOUL 가드] decision-arbiter 3P Sonnet 상한 
   }
 });
 
-test("p6-6. [Gemini Helium 1-A SOUL 정합] orca-optimizer·dev-core의 1-B 최소 안전 파일럿, Helium XHigh 4대 진입·금지 조건 및 -xhigh --effort 중복 금지를 검증한다", () => {
+test("p6-6. [Phase 1 3축 AGI SOUL 정합] orca-optimizer·dev-core의 3축 티어 감속(Neon XHigh→Neon High→Helium High), Carbon Medium 팩트 검증 및 -xhigh --effort 중복 금지를 검증한다", () => {
   const opt = readSoulTemplate("orca-optimizer.SOUL.md");
   const core = readSoulTemplate("dev-core.SOUL.md");
 
@@ -343,29 +341,18 @@ test("p6-6. [Gemini Helium 1-A SOUL 정합] orca-optimizer·dev-core의 1-B 최�
     ["orca-optimizer", opt],
     ["dev-core", core],
   ]) {
-    assert.match(text, /gemini-helium-high/, `${label} SOUL에 1-B 파일럿 gemini-helium-high 명시 필수`);
-    assert.match(text, /gemini-helium-xhigh/, `${label} SOUL에 2단계 게이트 gemini-helium-xhigh 명시 필수`);
+    assert.match(text, /gemini-helium-high/, `${label} SOUL에 감속 티어 gemini-helium-high 명시 필수`);
+    assert.match(text, /gemini-4-carbon-medium/, `${label} SOUL에 팩트 검증 gemini-4-carbon-medium 명시 필수`);
+    assert.match(text, /gpt-6\.3-astra --effort high/, `${label} SOUL에 난제 Codex gpt-6.3-astra --effort high 경계 명시 필수`);
     assert.doesNotMatch(
       text,
-      /gemini-helium-xhigh\s+--effort\s+xhigh/i,
-      `${label} SOUL에 gemini-helium-xhigh --effort xhigh 중복 전달 금지`
+      /gemini-(?:4-[a-z0-9-]+|helium)-xhigh\s+--effort\s+xhigh/i,
+      `${label} SOUL에 -xhigh --effort xhigh 중복 전달 금지`
     );
-    for (const gateToken of [
-      "확정 명세",
-      "제한된 수정 범위",
-      "독립 검증 수단",
-      "복구 가능성",
-      "평가기 수정 금지",
-      "테스트 변경 권한 분리",
-      "원문·diff·테스트 근거 인용 필수",
-    ]) {
-      assert.ok(text.includes(gateToken), `${label} SOUL에 필수 게이트 문구('${gateToken}') 누락`);
-    }
   }
 
-  // 1-B 자동화 4종 정합화 확인
-  assert.ok(opt.includes("멀티프로젝트 주간 토큰·원장·Compose·RSI·위생 감사"));
-  assert.ok(opt.includes("gon-stock03 주간 전략 스튜디오 연구·아레나 자동화"));
-  assert.ok(core.includes("범용 프로젝트 CI 실패 감시"));
-  assert.ok(core.includes("gon-stock03 주간 구조·산출물 점검"));
+  // Red 구간 RSI 일시 정지 및 0-토큰 CH011 드리프트 감사 반영 확인
+  assert.match(opt, /RSI 등반을 일시 정지/);
+  assert.match(opt, /CH011/);
+  assert.match(core, /5h >= 35%/);
 });

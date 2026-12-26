@@ -8,6 +8,7 @@ import {
   buildDecisionPayload,
   buildPanelModelCliArgs,
   decideGate,
+  evaluateAdvisoryFastTrackEligibility,
   PANEL_PROFILES,
   QUESTIONS,
   runDecisionGate,
@@ -72,49 +73,68 @@ test("3. 가역적 + 저위험 chore + 정책 선호 아님 + 패널 불필요�
   assert.equal(res.requiresUserApproval, false);
 });
 
-test("4. 정책 선호·설계 트레이드오프면 RUN_BLIND_PANEL(Gemini 4 + 3P Sonnet / 비상 Codex Sol 2인 이종 패널)을 배정한다", () => {
+test("4. 정책 선호·설계 트레이드오프면 RUN_BLIND_PANEL(Phase 1 SSOT: Gemini 4 × Codex GPT-6.3-Astra / 무료 3P Opus 2인 이종 패널)을 배정한다", () => {
   const res = decideGate(makeGateAnswers());
   assert.equal(res.route, "RUN_BLIND_PANEL");
   assert.equal(res.tier, "TIER_1");
   assert.equal(res.runBlindPanel, true);
   assert.deepEqual(res.panels.panelistA, {
     id: "carbon-4",
-    standardId: "neon-4",
+    standardId: "neon-4-xhigh",
     agent: "antigravity",
     model: "gemini-4-carbon-high",
-    standardModel: "gemini-4-neon-high",
+    standardModel: "gemini-4-neon-xhigh",
+    yellowStandardModel: "gemini-4-neon-high",
+    redStandardModel: "gemini-helium-high",
     effort: "high",
-    standardEffort: "high",
+    standardEffort: "xhigh",
     cliArgs: ["--model", "gemini-4-carbon-high", "--effort", "high"],
-    standardCliArgs: ["--model", "gemini-4-neon-high", "--effort", "high"],
+    standardCliArgs: ["--model", "gemini-4-neon-xhigh"],
+    standardBotSetCliArgs: ["--model", "gemini-4-neon", "--effort", "xhigh"],
+    yellowStandardCliArgs: ["--model", "gemini-4-neon-high", "--effort", "high"],
     lens: "아키텍처·정책 일관성·시스템 리스크",
   });
   assert.deepEqual(res.panels.panelistB, {
-    id: "opus-5.5",
-    standardId: "sonnet-5.5",
-    agent: "antigravity",
-    model: "claude-opus-5-5-high",
-    standardModel: "claude-sonnet-5-5-high",
+    id: "astra-6.3",
+    standardId: "astra-6.3",
+    agent: "codex",
+    model: "gpt-6.3-astra",
+    standardModel: "gpt-6.3-astra",
     effort: "high",
-    cliArgs: ["--model", "claude-opus-5-5-high", "--effort", "high"],
-    standardCliArgs: ["--model", "claude-sonnet-5-5-high", "--effort", "high"],
+    cliArgs: ["--model", "gpt-6.3-astra", "--effort", "high"],
+    standardCliArgs: ["--model", "gpt-6.3-astra", "--effort", "high"],
+    allowedPlanTypes: ["plus", "pro"],
+    minCodexWeeklyFraction: 0.2,
+    minCodex5hFraction: 0.2,
+    nonProMaxEffort: "high",
+    proHighRiskMaxEffort: "xhigh",
+    blockedEfforts: ["max", "ultra", "persistent"],
+    allowCodexAstra: true,
     allow3pOpus: true,
+    allow3pSonnet: false,
     max3pModel: "claude-opus-5-5-high",
     min3pWeeklyOpusFraction: 0.25,
-    quotaBucket: "3p-weekly",
+    min3p5hFraction: 0.2,
+    useG1Credits: false,
     blockOnSubscriptionError: true,
     secondaryFallback: {
-      agent: "codex",
-      model: "gpt-6.2-sol",
-      effort: "medium",
-      emergencyOnly: true,
-      maxCodexModel: "gpt-6.2-sol",
-      cliArgs: ["--model", "gpt-6.2-sol", "--effort", "medium"],
+      agent: "antigravity",
+      model: "claude-opus-5-5-high",
+      effort: "high",
+      quotaBucket: "3p-weekly",
+      min3pWeeklyOpusFraction: 0.25,
+      min3p5hFraction: 0.2,
+      allow3pOpus: true,
+      allow3pSonnet: false,
+      useG1Credits: false,
+      blockOnSubscriptionError: true,
+      cliArgs: ["--model", "claude-opus-5-5-high", "--effort", "high", "--settings", '{"useG1Credits":false}'],
     },
     tertiaryFallback: {
       agent: "antigravity",
       model: "gemini-4-neon-xhigh",
       standardModel: "gemini-4-carbon-high",
+      degradedModel: "gemini-4-neon-high",
       effort: "xhigh",
       standardEffort: "high",
       cliArgs: ["--model", "gemini-4-neon-xhigh"],
@@ -123,12 +143,12 @@ test("4. 정책 선호·설계 트레이드오프면 RUN_BLIND_PANEL(Gemini 4 + 
       requiresTrackAOnFallback: true,
       requiresOwnerConfirmationOnFallback: true,
     },
-    fallbackAgent: "codex",
-    fallbackModel: "gpt-6.2-sol",
-    fallbackEffort: "medium",
-    fallbackCliArgs: ["--model", "gpt-6.2-sol", "--effort", "medium"],
+    fallbackAgent: "antigravity",
+    fallbackModel: "claude-opus-5-5-high",
+    fallbackEffort: "high",
+    fallbackCliArgs: ["--model", "claude-opus-5-5-high", "--effort", "high", "--settings", '{"useG1Credits":false}'],
     emergencyOnly: false,
-    maxCodexModel: "gpt-6.2-sol",
+    maxCodexModel: "gpt-6.3-astra",
     sameFamilyFallback: false,
     lens: "구현 타당성·보안 경계·엣지 케이스·반대 논거",
   });
@@ -257,21 +277,22 @@ test("12. Track A(advisoryOnly: true)는 Jev 상태에서 플래그를 제외하
   assert.equal(gate.runBlindPanel, true);
   assert.equal(gate.devilAdvocateOnly, true);
   assert.equal(gate.panels.panelistA.id, "carbon-4");
-  assert.equal(gate.panels.panelistA.standardId, "neon-4");
+  assert.equal(gate.panels.panelistA.standardId, "neon-4-xhigh");
   assert.equal(gate.panels.panelistA.agent, "antigravity");
   assert.equal(gate.panels.panelistA.model, "gemini-4-carbon-high");
-  assert.equal(gate.panels.panelistA.standardModel, "gemini-4-neon-high");
-  assert.equal(gate.panels.panelistB.id, "opus-5.5");
-  assert.equal(gate.panels.panelistB.agent, "antigravity");
-  assert.equal(gate.panels.panelistB.model, "claude-opus-5-5-high");
-  assert.equal(gate.panels.panelistB.standardModel, "claude-sonnet-5-5-high");
-  assert.equal(gate.panels.panelistB.fallbackAgent, "codex");
-  assert.equal(gate.panels.panelistB.fallbackModel, "gpt-6.2-sol");
-  assert.equal(gate.panels.panelistB.secondaryFallback.emergencyOnly, true);
-  assert.equal(gate.panels.panelistB.secondaryFallback.maxCodexModel, "gpt-6.2-sol");
+  assert.equal(gate.panels.panelistA.standardModel, "gemini-4-neon-xhigh");
+  assert.equal(gate.panels.panelistB.id, "astra-6.3");
+  assert.equal(gate.panels.panelistB.agent, "codex");
+  assert.equal(gate.panels.panelistB.model, "gpt-6.3-astra");
+  assert.equal(gate.panels.panelistB.effort, "high");
+  assert.equal(gate.panels.panelistB.fallbackAgent, "antigravity");
+  assert.equal(gate.panels.panelistB.fallbackModel, "claude-opus-5-5-high");
+  assert.equal(gate.panels.panelistB.secondaryFallback.allow3pSonnet, false);
+  assert.equal(gate.panels.panelistB.secondaryFallback.useG1Credits, false);
   assert.equal(gate.panels.panelistB.tertiaryFallback.sameFamilyFallback, true);
   assert.equal(gate.panels.panelistB.tertiaryFallback.requiresOwnerConfirmationOnFallback, true);
   assert.equal(gate.panels.panelistB.allow3pOpus, true);
+  assert.equal(gate.panels.panelistB.allow3pSonnet, false);
   assert.equal(gate.panels.panelistB.max3pModel, "claude-opus-5-5-high");
   assert.equal(gate.panels.panelistB.blockOnSubscriptionError, true);
 
@@ -550,6 +571,7 @@ test("17. Track A 조건부 단락(FAST_TRACK_OWNER_APPROVAL_LOCKED): 엄격한 
       blocker: 0,
       major: 0,
       auditedHeadSha: "1111111222222233333333444444445555555566",
+      citationVerified: true,
     },
   };
   try {
@@ -589,6 +611,7 @@ test("17. Track A 조건부 단락(FAST_TRACK_OWNER_APPROVAL_LOCKED): 엄격한 
           verdict: "PASS",
           blocker: 0,
           major: 0,
+          citationVerified: true,
           auditedPrs: [
             { prNumber: 17, headSha: "aaaaaaa1111111" },
             { prNumber: 18, patchId: "patch_pr18_v2" },
@@ -737,6 +760,7 @@ test("17. Track A 조건부 단락(FAST_TRACK_OWNER_APPROVAL_LOCKED): 엄격한 
         blocker: 0,
         major: 0,
         auditedHeadSha: "11111112222222",
+        citationVerified: true,
       },
     });
     assert.equal(directFast.route, "FAST_TRACK_OWNER_APPROVAL_LOCKED");
@@ -760,6 +784,7 @@ test("17. Track A 조건부 단락(FAST_TRACK_OWNER_APPROVAL_LOCKED): 엄격한 
         blocker: 0,
         major: 0,
         auditedHeadSha: "11111112222222",
+        citationVerified: true,
       },
     });
     assert.equal(directReject.route, "RUN_ADVISORY_PANEL_LOCKED");
@@ -769,53 +794,61 @@ test("17. Track A 조건부 단락(FAST_TRACK_OWNER_APPROVAL_LOCKED): 엄격한 
   }
 });
 
-test("20. [구독·다이어트 계약 정렬] PANEL_PROFILES는 3P Opus·Codex Astra를 금지하고 Panelist A(Neon/Carbon)·Panelist B(1순위 3P Sonnet → 2순위 비상 Codex Sol → 3순위 반전 Gemini 4) 3단계 사다리를 보존한다", () => {
-  // 1) 고비용 gpt-6.3-astra 하드코딩 완전 제거
+test("20. [Phase 1 SSOT 계약 정렬] PANEL_PROFILES는 Sonnet 5.5를 퇴출하고 Panelist A(Carbon/Neon XHigh) · Panelist B(1순위 Codex Astra high → 2순위 무료 3P Opus useG1Credits:false → 3순위 반전 Gemini 4) 3단계 사다리를 보존한다", () => {
+  // 1) 퇴출된 claude-sonnet-5-5 완전 제거
   const serialized = JSON.stringify(PANEL_PROFILES);
   assert.doesNotMatch(
     serialized,
-    /gpt-6\.3-astra/,
-    "PANEL_PROFILES에 고비용 gpt-6.3-astra가 포함되면 안 됨"
+    /claude-sonnet-5-5/,
+    "PANEL_PROFILES에 퇴출된 claude-sonnet-5-5가 포함되면 안 됨"
   );
 
-  // 2) Panelist B: 1순위 Antigravity 3P 차등(고위험 Opus / 일반 Sonnet, <25% 강등) → 2순위 비상 Codex gpt-6.2-sol(medium) → 3순위 최후 폴백 Carbon High(A=Carbon 시 Neon XHigh)
-  assert.equal(PANEL_PROFILES.panelistB.agent, "antigravity");
-  assert.equal(PANEL_PROFILES.panelistB.model, "claude-opus-5-5-high");
-  assert.equal(PANEL_PROFILES.panelistB.standardModel, "claude-sonnet-5-5-high");
+  // 2) Panelist B: 1순위 Codex Plus/Pro gpt-6.3-astra(high) → 2순위 무료 3P Opus(useG1Credits:false, >=25%) → 3순위 반전 Gemini
+  assert.equal(PANEL_PROFILES.panelistB.agent, "codex");
+  assert.equal(PANEL_PROFILES.panelistB.model, "gpt-6.3-astra");
   assert.equal(PANEL_PROFILES.panelistB.effort, "high");
+  assert.deepEqual(PANEL_PROFILES.panelistB.allowedPlanTypes, ["plus", "pro"]);
+  assert.equal(PANEL_PROFILES.panelistB.minCodexWeeklyFraction, 0.2);
+  assert.equal(PANEL_PROFILES.panelistB.minCodex5hFraction, 0.2);
+  assert.equal(PANEL_PROFILES.panelistB.nonProMaxEffort, "high");
   assert.equal(PANEL_PROFILES.panelistB.allow3pOpus, true);
-  assert.equal(PANEL_PROFILES.panelistB.max3pModel, "claude-opus-5-5-high");
-  assert.equal(PANEL_PROFILES.panelistB.min3pWeeklyOpusFraction, 0.25);
-  assert.equal(PANEL_PROFILES.panelistB.quotaBucket, "3p-weekly");
+  assert.equal(PANEL_PROFILES.panelistB.allow3pSonnet, false);
+  assert.equal(PANEL_PROFILES.panelistB.useG1Credits, false);
   assert.equal(PANEL_PROFILES.panelistB.blockOnSubscriptionError, true);
-  assert.equal(PANEL_PROFILES.panelistB.secondaryFallback.agent, "codex");
-  assert.equal(PANEL_PROFILES.panelistB.secondaryFallback.model, "gpt-6.2-sol");
-  assert.equal(PANEL_PROFILES.panelistB.secondaryFallback.effort, "medium");
-  assert.equal(PANEL_PROFILES.panelistB.secondaryFallback.emergencyOnly, true);
-  assert.equal(PANEL_PROFILES.panelistB.secondaryFallback.maxCodexModel, "gpt-6.2-sol");
+  assert.equal(PANEL_PROFILES.panelistB.secondaryFallback.agent, "antigravity");
+  assert.equal(PANEL_PROFILES.panelistB.secondaryFallback.model, "claude-opus-5-5-high");
+  assert.equal(PANEL_PROFILES.panelistB.secondaryFallback.effort, "high");
+  assert.equal(PANEL_PROFILES.panelistB.secondaryFallback.min3pWeeklyOpusFraction, 0.25);
+  assert.equal(PANEL_PROFILES.panelistB.secondaryFallback.min3p5hFraction, 0.2);
+  assert.equal(PANEL_PROFILES.panelistB.secondaryFallback.useG1Credits, false);
+  assert.ok(PANEL_PROFILES.panelistB.secondaryFallback.cliArgs.includes('{"useG1Credits":false}'));
   assert.equal(PANEL_PROFILES.panelistB.tertiaryFallback.agent, "antigravity");
   assert.equal(PANEL_PROFILES.panelistB.tertiaryFallback.model, "gemini-4-neon-xhigh");
   assert.equal(PANEL_PROFILES.panelistB.tertiaryFallback.standardModel, "gemini-4-carbon-high");
   assert.equal(PANEL_PROFILES.panelistB.tertiaryFallback.sameFamilyFallback, true);
+  assert.equal(PANEL_PROFILES.panelistB.tertiaryFallback.requiresTrackAOnFallback, true);
   assert.equal(PANEL_PROFILES.panelistB.tertiaryFallback.requiresOwnerConfirmationOnFallback, true);
   assert.equal(PANEL_PROFILES.panelistB.tertiaryFallback.cliArgs.includes("--effort"), false);
 
-  // 3) Panelist A 다이어트 계약: 고위험 Carbon High, 일반/표준(TIER_1) Neon High(effort: high)
+  // 3) Panelist A 계약: 고위험 Carbon High, 표준 Green Neon XHigh(worker-start --effort 생략, bot set --model gemini-4-neon --effort xhigh)
   assert.equal(PANEL_PROFILES.panelistA.agent, "antigravity");
   assert.equal(PANEL_PROFILES.panelistA.model, "gemini-4-carbon-high");
   assert.equal(PANEL_PROFILES.panelistA.effort, "high");
-  assert.equal(PANEL_PROFILES.panelistA.standardModel, "gemini-4-neon-high");
-  assert.equal(PANEL_PROFILES.panelistA.standardEffort, "high");
+  assert.equal(PANEL_PROFILES.panelistA.standardModel, "gemini-4-neon-xhigh");
   assert.deepEqual(PANEL_PROFILES.panelistA.cliArgs, ["--model", "gemini-4-carbon-high", "--effort", "high"]);
-  assert.deepEqual(PANEL_PROFILES.panelistA.standardCliArgs, ["--model", "gemini-4-neon-high", "--effort", "high"]);
+  assert.deepEqual(PANEL_PROFILES.panelistA.standardCliArgs, ["--model", "gemini-4-neon-xhigh"]);
+  assert.deepEqual(PANEL_PROFILES.panelistA.standardBotSetCliArgs, ["--model", "gemini-4-neon", "--effort", "xhigh"]);
   assert.deepEqual(
     buildPanelModelCliArgs({ agent: "antigravity", model: "gemini-4-hydrogen-xhigh", effort: "xhigh" }),
     ["--model", "gemini-4-hydrogen-xhigh"]
   );
-  assert.notEqual(PANEL_PROFILES.panelistA.standardModel, "gemini-4-hydrogen-xhigh");
+  assert.deepEqual(
+    buildPanelModelCliArgs({ agent: "antigravity", model: "gemini-4-neon", effort: "xhigh" }),
+    ["--model", "gemini-4-neon-xhigh"]
+  );
 });
 
-test("21. [Jev 질문 정합성·보정 계약] QUESTIONS는 금지된 구버전 모델(Opus/Astra) 문구를 배제하고 현행 패널(Sonnet 5.5) 및 6종 원자적 경계 기준을 보존한다", () => {
+test("21. [Jev 질문 정합성·보정 계약] QUESTIONS는 퇴출된 Sonnet 5.5 문구를 배제하고 현행 패널(Codex Astra / 무료 3P Opus) 및 6종 원자적 경계 기준을 보존한다", () => {
   const keys = Object.keys(QUESTIONS);
   assert.deepEqual(keys, [
     "touches_hard_gate",
@@ -826,10 +859,329 @@ test("21. [Jev 질문 정합성·보정 계약] QUESTIONS는 금지된 구버전
     "decision_category",
   ]);
   const serialized = JSON.stringify(QUESTIONS);
-  assert.equal(/opus|gpt-6\.3-astra/i.test(serialized), false, "QUESTIONS에 금지 모델 문구가 남아 있으면 안 됨");
+  assert.equal(/sonnet\s*5\.5/i.test(serialized), false, "QUESTIONS에 퇴출된 Sonnet 5.5 문구가 남아 있으면 안 됨");
   assert.match(QUESTIONS.needs_multi_model_panel.instructions, /Gemini 4 Neon\/Carbon/);
-  assert.match(QUESTIONS.needs_multi_model_panel.instructions, /Claude Sonnet 5\.5 3P/);
+  assert.match(QUESTIONS.needs_multi_model_panel.instructions, /GPT-6\.3-Astra/);
+  assert.match(QUESTIONS.needs_multi_model_panel.instructions, /Claude Opus 5\.5/);
   assert.match(QUESTIONS.touches_hard_gate.criteria.true, /대기·보류여도 실행 선택지가 있으면 true/);
   assert.match(QUESTIONS.missing_blocking_fact.criteria.false, /요약 문서는 사실 누락이 아님/);
   assert.match(QUESTIONS.is_policy_preference.criteria.false, /오타 수정/);
+});
+
+test("22. [Phase 1 Track A 정합화] heteroAudit.reviewerFamily는 openai·anthropic 모두 허용하되 근거 인용 미충족은 Fail-Closed 거부하며 ai-dev-atlas 별칭을 정규화한다", () => {
+  const basePacket = {
+    caseId: "phase1-track-a-openai",
+    project: "ai-dev-atlas",
+    advisoryOnly: true,
+    prNumber: 42,
+    headSha: "abcdef1234567890abcdef1234567890abcdef12",
+    riskClass: "backend_general",
+    independentHeteroAuditPassed: true,
+    sameFamilyFallback: false,
+    destructiveMigration: false,
+    multiPrStackConflict: false,
+    auditDisagreement: false,
+  };
+
+  // 1) openai 가문 + 근거 인용 충족 -> FAST_TRACK_OWNER_APPROVAL_LOCKED 허용
+  const openaiPass = runDecisionGate(
+    {
+      ...basePacket,
+      heteroAudit: {
+        reviewerFamily: "openai",
+        verdict: "PASS",
+        blocker: 0,
+        major: 0,
+        auditedHeadSha: basePacket.headSha,
+        citationVerified: true,
+        evidenceCitation: { verified: true, missingFields: [] },
+      },
+    },
+    { jevBin: "/nonexistent/jev" }
+  );
+  assert.equal(openaiPass.gate.route, "FAST_TRACK_OWNER_APPROVAL_LOCKED");
+  assert.equal(openaiPass.gate.tier, "TIER_2");
+  assert.equal(openaiPass.gate.requiresUserApproval, true);
+  assert.equal(openaiPass.gate.runBlindPanel, false);
+
+  // 2) anthropic 가문 + 근거 인용 충족 -> FAST_TRACK_OWNER_APPROVAL_LOCKED 허용
+  const anthropicPass = runDecisionGate(
+    {
+      ...basePacket,
+      heteroAudit: {
+        reviewerFamily: "anthropic",
+        verdict: "PASS",
+        blocker: 0,
+        major: 0,
+        auditedHeadSha: basePacket.headSha,
+        citationVerified: true,
+      },
+    },
+    { jevBin: "/nonexistent/jev" }
+  );
+  assert.equal(anthropicPass.gate.route, "FAST_TRACK_OWNER_APPROVAL_LOCKED");
+
+  // 3) 근거 인용 미충족(citationVerified: false / unverifiedFindingsCount > 0 / evidenceCitation.verified: false) -> Fail-Closed 거부
+  const badCitationCases = [
+    { reviewerFamily: "openai", verdict: "PASS", blocker: 0, major: 0, auditedHeadSha: basePacket.headSha, citationVerified: false },
+    { reviewerFamily: "anthropic", verdict: "PASS", blocker: 0, major: 0, auditedHeadSha: basePacket.headSha, evidenceCitationVerified: false },
+    { reviewerFamily: "openai", verdict: "PASS", blocker: 0, major: 0, auditedHeadSha: basePacket.headSha, unverifiedFindingsCount: 1 },
+    { reviewerFamily: "openai", verdict: "PASS", blocker: 0, major: 0, auditedHeadSha: basePacket.headSha, evidenceCitation: { verified: false, missingFields: ["headRefOid"] } },
+    { reviewerFamily: "openai", verdict: "PASS", blocker: 0, major: 0, auditedHeadSha: basePacket.headSha, citationsRequired: true },
+  ];
+  for (const heteroAudit of badCitationCases) {
+    const blocked = runDecisionGate({ ...basePacket, heteroAudit }, { jevBin: "/nonexistent/jev" });
+    assert.equal(blocked.gate.route, "RUN_ADVISORY_PANEL_LOCKED");
+    assert.equal(blocked.gate.runBlindPanel, true);
+  }
+});
+
+test("23. [1R Major 1 회귀] citationsRequired 생략·false 및 인용 증명 생략·모순 값 시 openai·anthropic 모두 Track A 단락을 Fail-Closed 거부한다", () => {
+  const fixedSha = "cfc4ce634c2af6be035c0cd0168454ed3423ca7a";
+  const entries = [{ prNumber: 42, headSha: fixedSha, patchId: "" }];
+
+  for (const reviewerFamily of ["openai", "anthropic"]) {
+    // 1) citationsRequired 생략 + 인용 증명 생략 -> 정책(requireEvidenceCitation: true) 기준 거부
+    const omitted = evaluateAdvisoryFastTrackEligibility({
+      independentHeteroAuditPassed: true,
+      sameFamilyFallback: false,
+      destructiveMigration: false,
+      multiPrStackConflict: false,
+      auditDisagreement: false,
+      riskClass: "backend_general",
+      entries,
+      heteroAudit: {
+        reviewerFamily,
+        verdict: "PASS",
+        blocker: 0,
+        major: 0,
+        auditedHeadSha: fixedSha,
+      },
+    });
+    assert.equal(omitted.eligible, false, `${reviewerFamily}: 인용 증명 생략 시 단락 차단 필수`);
+    assert.equal(omitted.citationVerified, false);
+
+    // 2) 호출자가 임의로 citationsRequired: false 전달해도 정책 우회 불가
+    const forcedFalse = evaluateAdvisoryFastTrackEligibility({
+      independentHeteroAuditPassed: true,
+      sameFamilyFallback: false,
+      destructiveMigration: false,
+      multiPrStackConflict: false,
+      auditDisagreement: false,
+      riskClass: "backend_general",
+      entries,
+      heteroAudit: {
+        reviewerFamily,
+        verdict: "PASS",
+        blocker: 0,
+        major: 0,
+        auditedHeadSha: fixedSha,
+        citationsRequired: false,
+      },
+    });
+    assert.equal(forcedFalse.eligible, false);
+    assert.equal(forcedFalse.citationVerified, false);
+
+    // 3) 긍정 플래그와 모순 값(downgradedCount > 0, unverifiedFindings > 0 등) 동시 전달 시 거부
+    for (const contradictory of [
+      { citationVerified: true, downgradedCount: 1 },
+      { citationVerified: true, unverifiedFindings: 1 },
+      { citationVerified: true, unverifiedFindings: ["F-1"] },
+      { citationVerified: true, evidenceCitation: { verified: false, missingFields: ["headRefOid"] } },
+    ]) {
+      const res = evaluateAdvisoryFastTrackEligibility({
+        independentHeteroAuditPassed: true,
+        sameFamilyFallback: false,
+        destructiveMigration: false,
+        multiPrStackConflict: false,
+        auditDisagreement: false,
+        riskClass: "backend_general",
+        entries,
+        heteroAudit: {
+          reviewerFamily,
+          verdict: "PASS",
+          blocker: 0,
+          major: 0,
+          auditedHeadSha: fixedSha,
+          ...contradictory,
+        },
+      });
+      assert.equal(res.eligible, false);
+      assert.equal(res.citationVerified, false);
+    }
+
+    // 4) runDecisionGate 경유 시에도 패널 경로(RUN_ADVISORY_PANEL_LOCKED)로 회부
+    const gateRes = runDecisionGate(
+      {
+        caseId: `pr42-major1-${reviewerFamily}`,
+        project: "krdn/gon-orca-bots",
+        advisoryOnly: true,
+        prNumber: 42,
+        headSha: fixedSha,
+        riskClass: "backend_general",
+        independentHeteroAuditPassed: true,
+        sameFamilyFallback: false,
+        destructiveMigration: false,
+        multiPrStackConflict: false,
+        auditDisagreement: false,
+        heteroAudit: {
+          reviewerFamily,
+          verdict: "PASS",
+          blocker: 0,
+          major: 0,
+          auditedHeadSha: fixedSha,
+        },
+      },
+      { jevBin: "/nonexistent/jev" }
+    );
+    assert.equal(gateRes.gate.route, "RUN_ADVISORY_PANEL_LOCKED");
+    assert.equal(gateRes.gate.runBlindPanel, true);
+  }
+});
+
+test("24. [R2 신규 Minor N1 회귀] trackAPolicy.requireEvidenceCitation=false 정책 면제 시 인용 증명 생략은 citationVerified=false/citationRequired=false로 구분한다", () => {
+  const fixedSha = "89a4510d9ff346580a9e677d9a685fe602772c34";
+  const entries = [{ prNumber: 42, headSha: fixedSha, patchId: "" }];
+
+  for (const reviewerFamily of ["openai", "anthropic"]) {
+    // 1) 정책 면제 + 인용 증명 생략 -> eligible=true이지만 citationVerified=false, citationRequired=false, status=waived_by_policy
+    const waived = evaluateAdvisoryFastTrackEligibility({
+      independentHeteroAuditPassed: true,
+      sameFamilyFallback: false,
+      destructiveMigration: false,
+      multiPrStackConflict: false,
+      auditDisagreement: false,
+      riskClass: "backend_general",
+      entries,
+      trackAPolicy: { requireEvidenceCitation: false },
+      heteroAudit: {
+        reviewerFamily,
+        verdict: "PASS",
+        blocker: 0,
+        major: 0,
+        auditedHeadSha: fixedSha,
+      },
+    });
+    assert.equal(waived.eligible, true, `${reviewerFamily}: 정책 면제 시 eligible=true`);
+    assert.equal(waived.citationVerified, false, `${reviewerFamily}: 증명 생략 시 citationVerified=false 필수`);
+    assert.equal(waived.citationRequired, false, `${reviewerFamily}: citationRequired=false 필수`);
+    assert.equal(waived.citationStatus, "waived_by_policy");
+
+    // 2) 정책 면제 + 명시적 인용 증명 포함 -> eligible=true, citationVerified=true, citationRequired=false, status=verified
+    const verified = evaluateAdvisoryFastTrackEligibility({
+      independentHeteroAuditPassed: true,
+      sameFamilyFallback: false,
+      destructiveMigration: false,
+      multiPrStackConflict: false,
+      auditDisagreement: false,
+      riskClass: "backend_general",
+      entries,
+      trackAPolicy: { requireEvidenceCitation: false },
+      heteroAudit: {
+        reviewerFamily,
+        verdict: "PASS",
+        blocker: 0,
+        major: 0,
+        auditedHeadSha: fixedSha,
+        citationVerified: true,
+      },
+    });
+    assert.equal(verified.eligible, true);
+    assert.equal(verified.citationVerified, true);
+    assert.equal(verified.citationRequired, false);
+    assert.equal(verified.citationStatus, "verified");
+
+    // 3) 정책 면제여도 모순된 값(citationVerified:false 또는 downgradedCount>0)은 Fail-Closed 거부
+    const contradicted = evaluateAdvisoryFastTrackEligibility({
+      independentHeteroAuditPassed: true,
+      sameFamilyFallback: false,
+      destructiveMigration: false,
+      multiPrStackConflict: false,
+      auditDisagreement: false,
+      riskClass: "backend_general",
+      entries,
+      trackAPolicy: { requireEvidenceCitation: false },
+      heteroAudit: {
+        reviewerFamily,
+        verdict: "PASS",
+        blocker: 0,
+        major: 0,
+        auditedHeadSha: fixedSha,
+        downgradedCount: 1,
+      },
+    });
+    assert.equal(contradicted.eligible, false);
+    assert.equal(contradicted.citationVerified, false);
+    assert.equal(contradicted.citationStatus, "contradictory");
+  }
+});
+
+test("25. [R3 Major R3-1 & Minor N3 회귀] 손상된 evidenceCitation.missingFields(비배열) 차단 및 적격성 거절 시 인용 상태 일치를 검증한다", () => {
+  const fixedSha = "7133ba71f7c2662bb4174c3bad292584fa1ddfe7";
+  const otherSha = "0000000000000000000000000000000000000000";
+  const entries = [{ prNumber: 42, headSha: fixedSha, patchId: "" }];
+  const baseAnswers = makeGateAnswers();
+
+  for (const reviewerFamily of ["openai", "anthropic"]) {
+    // 1) Major R3-1: evidenceCitation.missingFields가 비배열(문자열·숫자·객체·불리언·null)이면 Track A 단락 거부 -> 2인 패널 유지
+    for (const badMissingFields of ["headRefOid", 1, {}, true, null]) {
+      const heteroAudit = {
+        reviewerFamily,
+        verdict: "PASS",
+        blocker: 0,
+        major: 0,
+        auditedHeadSha: fixedSha,
+        evidenceCitation: { verified: true, missingFields: badMissingFields },
+      };
+      const elig = evaluateAdvisoryFastTrackEligibility({
+        independentHeteroAuditPassed: true,
+        sameFamilyFallback: false,
+        destructiveMigration: false,
+        multiPrStackConflict: false,
+        auditDisagreement: false,
+        riskClass: "backend_general",
+        entries,
+        heteroAudit,
+      });
+      assert.equal(elig.eligible, false, `${reviewerFamily} missingFields=${JSON.stringify(badMissingFields)} 차단 필수`);
+      assert.equal(elig.citationVerified, false);
+      assert.equal(elig.citationStatus, "contradictory");
+
+      const gate = decideGate(baseAnswers, {
+        advisoryOnly: true,
+        independentHeteroAuditPassed: true,
+        sameFamilyFallback: false,
+        destructiveMigration: false,
+        multiPrStackConflict: false,
+        auditDisagreement: false,
+        riskClass: "backend_general",
+        entries,
+        heteroAudit,
+      });
+      assert.equal(gate.route, "RUN_ADVISORY_PANEL_LOCKED");
+      assert.equal(gate.runBlindPanel, true);
+    }
+
+    // 2) Minor N3: 실제 인용 증명이 성공했으나 적격성(verdict/major/auditedHeadSha) 거절 시 citationVerified=true & citationStatus="verified" 일치
+    const rejectionCases = [
+      { verdict: "REQUEST_CHANGES", blocker: 0, major: 1, auditedHeadSha: fixedSha, citationVerified: true },
+      { verdict: "PASS", blocker: 0, major: 1, auditedHeadSha: fixedSha, citationVerified: true },
+      { verdict: "PASS", blocker: 0, major: 0, auditedHeadSha: otherSha, citationVerified: true },
+    ];
+    for (const badAudit of rejectionCases) {
+      const res = evaluateAdvisoryFastTrackEligibility({
+        independentHeteroAuditPassed: true,
+        sameFamilyFallback: false,
+        destructiveMigration: false,
+        multiPrStackConflict: false,
+        auditDisagreement: false,
+        riskClass: "backend_general",
+        entries,
+        heteroAudit: { reviewerFamily, ...badAudit },
+      });
+      assert.equal(res.eligible, false);
+      assert.equal(res.citationVerified, true);
+      assert.equal(res.citationStatus, "verified");
+    }
+  }
 });

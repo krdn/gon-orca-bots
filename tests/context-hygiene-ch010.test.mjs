@@ -60,7 +60,7 @@ async function createCh010Fixture(rootDir) {
   const reviewerSoul = [
     "# dev-reviewer",
     "",
-    "- 일반 PR: 1순위 Antigravity 3P `--agent antigravity --model claude-sonnet-5-5-high --effort high`로 감사한다(3P Opus 금지). 3P 소진 시 2순위 `--agent codex --model gpt-6.2-sol --effort medium`(`gpt-6.3-astra` 금지), 모두 소진 시 3순위 `--agent antigravity --model gemini-4-hydrogen-high --effort high`로 폴백한다.",
+    "- 일반 PR: 1순위 Codex `--agent codex --model gpt-6.3-astra --effort high`(Plus/Pro `weekly > 20%` & `5h > 20%`)로 감사한다. Codex `<= 20%` 시 2순위 무료 3P `--agent antigravity --model claude-opus-5-5-high --effort high --settings '{\"useG1Credits\":false}'`(`3p-weekly >= 0.25` & `3p-5h >= 0.20`, `claude-sonnet-5-5` 금지), 3P 미충족 시 3순위 `--agent antigravity --model gemini-4-carbon-high --effort high`로 폴백한다.",
     "- Claude 폴백 작성 PR: 반대 가문 `antigravity --model gemini-4-carbon-high --effort high`로 반전 감사한다.",
     "",
   ].join("\n");
@@ -109,7 +109,7 @@ async function createCh010Fixture(rootDir) {
       "  }),",
       "});",
       "export function decideRoute() {",
-      '  const reviewWorker = { agent: "antigravity", model: "claude-sonnet-5-5-high", effort: "high", sameFamilyFallback: false };',
+      '  const reviewWorker = { agent: "codex", model: "gpt-6.3-astra", effort: "high", sameFamilyFallback: false };',
       "  return { reviewWorker };",
       "}",
       "",

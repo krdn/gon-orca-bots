@@ -9,11 +9,11 @@
  */
 
 import { spawnSync } from "node:child_process";
-import {existsSync, readdirSync, readFileSync, statSync, realpathSync} from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync, realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 /** 기본 Jev CLI 경로 (`JEV_BIN` 환경변수 우선, 미지정 시 `~/.local/bin/jev`) */
 export const DEFAULT_JEV_BIN = process.env.JEV_BIN || path.join(os.homedir(), ".local/bin/jev");
@@ -69,7 +69,7 @@ export const QUESTIONS = Object.freeze({
   needs_multi_model_panel: {
     type: "noul",
     instructions:
-      "아키텍처·운영 정책·우선순위 트레이드오프가 걸려 있어 이종 추론 모델 가문(Gemini 4 Neon/Carbon·Claude Sonnet 5.5 3P)의 블라인드 교차검증이 실질적 가치를 더하는가?",
+      "아키텍처·운영 정책·우선순위 트레이드오프가 걸려 있어 이종 추론 모델 가문(Gemini 4 Neon/Carbon · Codex GPT-6.3-Astra / 무료 3P Claude Opus 5.5)의 블라인드 교차검증이 실질적 가치를 더하는가?",
     criteria: {
       true: "설계·정책·우선순위 트레이드오프나 숨은 리스크가 있어 독립 다관점 교차검증이 유용함",
       false: "오타 수정, 내부 이름 정리, 단순 포맷 등 명백한 저위험 정리라서 단일 경량 판정으로 충분함",
@@ -99,36 +99,69 @@ const VALID_CATEGORIES = new Set(Object.keys(QUESTIONS.decision_category.criteri
  */
 export function buildPanelModelCliArgs(worker) {
   if (!worker || typeof worker !== "object") return Object.freeze([]);
-  const model = typeof worker.model === "string" ? worker.model.trim() : "";
+  let model = typeof worker.model === "string" ? worker.model.trim() : "";
   if (!model) return Object.freeze([]);
-  const args = ["--model", model];
   const agent = typeof worker.agent === "string" ? worker.agent.trim().toLowerCase() : "";
   const effort = typeof worker.effort === "string" ? worker.effort.trim() : "";
+  // 실측 Orca worker-start CLI 제약: antigravity xhigh는 `<base>-xhigh` 모델명만 사용하고 `--effort`를 생략한다.
+  if ((!agent || agent === "antigravity") && effort.toLowerCase() === "xhigh" && !/-xhigh$/i.test(model)) {
+    model = `${model.replace(/-(?:low|medium|high)$/i, "")}-xhigh`;
+  }
+  const args = ["--model", model];
   const isAntigravityXHigh = (!agent || agent === "antigravity") && /-xhigh$/i.test(model);
   if (effort && !isAntigravityXHigh) {
     args.push("--effort", effort);
+  }
+  const isAntigravity3p =
+    (!agent || agent === "antigravity") &&
+    (worker.useG1Credits === false || worker.quotaBucket === "3p-weekly" || /^claude-/i.test(model));
+  if (isAntigravity3p) {
+    args.push("--settings", JSON.stringify({ useG1Credits: false }));
   }
   return Object.freeze(args);
 }
 
 /**
- * 고정 패널 정의 (Google Gemini 4 ↔ 이종 3단계 사다리 2인 블라인드 대결, C 타이브레이커 폐지).
- * - Panelist A (`Google` · 고사양 다이어트): 고위험(금융·보안·DB·인프라) `antigravity / gemini-4-carbon-high` (`effort: "high"`),
- *   일반/표준(`TIER_1` 등 비고위험) `antigravity / gemini-4-neon-high` (`effort: "high"`).
- * - Panelist B (이종 3단계 사다리 · 로컬 `claude: disabled`, `codex: emergency_only`, `allow3pOpus: true` [고위험 전용]):
- *   1순위 일반 `antigravity / claude-sonnet-5-5-high` / 고위험 `antigravity / claude-opus-5-5-high` (`effort: "high"`, `quotaBucket: "3p-weekly"`, `3p-weekly < 0.25` 시 Sonnet 자동 강등, `<= 0.05` 시 전환),
- *   2순위 비상 `codex / gpt-6.2-sol` (`effort: "medium"`, `emergencyOnly: true`, `maxCodexModel: "gpt-6.2-sol"`, `minCodex5hFraction: 0.30`),
- *   3순위 동일 가문 최후 폴백 `Gemini 4 Carbon High` (Panelist A가 `Carbon`인 경우 `Gemini 4 Neon XHigh` 반전, `sameFamilyFallback: true`, `requiresOwnerConfirmationOnFallback: true`).
+ * `orca bot set`용 기본 모델 + `--effort` 인자 배열을 조립한다.
+ * @param {{ agent?: unknown, model?: unknown, effort?: unknown } | null | undefined} worker
+ * @returns {readonly string[]}
+ */
+export function buildPanelBotSetCliArgs(worker) {
+  if (!worker || typeof worker !== "object") return Object.freeze([]);
+  const rawModel = typeof worker.model === "string" ? worker.model.trim() : "";
+  if (!rawModel) return Object.freeze([]);
+  const agent = typeof worker.agent === "string" ? worker.agent.trim().toLowerCase() : "";
+  const rawEffort = typeof worker.effort === "string" ? worker.effort.trim() : "";
+  if (!agent || agent === "antigravity") {
+    const suffix = /^(.+)-(xhigh|high|medium|low)$/i.exec(rawModel);
+    if (suffix) {
+      return Object.freeze(["--model", suffix[1], "--effort", rawEffort || suffix[2].toLowerCase()]);
+    }
+  }
+  return Object.freeze(rawEffort ? ["--model", rawModel, "--effort", rawEffort] : ["--model", rawModel]);
+}
+
+/**
+ * 고정 패널 정의 (Phase 1 SSOT — Google Gemini 4 × Codex Plus/Pro GPT-6.3-Astra 주력 → 무료 3P Claude Opus 5.5 → Carbon/Neon 반전).
+ * - Panelist A (`Google` · 3축 역할별 정점): 고위험(금융·보안·DB·인프라) `antigravity / gemini-4-carbon-high` (`effort: "high"`),
+ *   일반/표준 Green(`weekly >= 50% & 5h >= 35%`) `antigravity / gemini-4-neon-xhigh`(`worker-start`는 `--effort` 생략, `bot set`은 `--model gemini-4-neon --effort xhigh`),
+ *   Yellow 구간 `antigravity / gemini-4-neon-high` (`effort: "high"`), Red 구간 `gemini-helium-high`.
+ * - Panelist B (이종 3단계 우선 사다리 · 로컬 `claude: disabled`, `allow3pSonnet: false` Sonnet 5.5 퇴출):
+ *   1순위 `codex / gpt-6.3-astra` (`effort: "high"`, `plan_type` in `["plus", "pro"]`, `weekly > 0.20 & 5h > 0.20`, non-pro `high` 상한, `max`/`ultra` 차단),
+ *   2순위 무료 3P 중간 쿠션 `antigravity / claude-opus-5-5-high` (`effort: "high"`, `3p-weekly >= 0.25 & 3p-5h >= 0.20`, `--settings '{"useG1Credits":false}'` 강제, `allow3pSonnet: false`),
+ *   3순위 동일 가문 최후 폴백 `Gemini 4 Carbon High` (Panelist A가 `Carbon`인 경우 `Gemini 4 Neon XHigh` / `5h < 35%` 시 `Neon High` 반전, `sameFamilyFallback: true`, `requiresTrackAOnFallback: true`, `requiresOwnerConfirmationOnFallback: true`).
  */
 export const PANEL_PROFILES = Object.freeze({
   panelistA: Object.freeze({
     id: "carbon-4",
-    standardId: "neon-4",
+    standardId: "neon-4-xhigh",
     agent: "antigravity",
     model: "gemini-4-carbon-high",
-    standardModel: "gemini-4-neon-high",
+    standardModel: "gemini-4-neon-xhigh",
+    yellowStandardModel: "gemini-4-neon-high",
+    redStandardModel: "gemini-helium-high",
     effort: "high",
-    standardEffort: "high",
+    standardEffort: "xhigh",
     cliArgs: buildPanelModelCliArgs({
       agent: "antigravity",
       model: "gemini-4-carbon-high",
@@ -136,49 +169,75 @@ export const PANEL_PROFILES = Object.freeze({
     }),
     standardCliArgs: buildPanelModelCliArgs({
       agent: "antigravity",
+      model: "gemini-4-neon-xhigh",
+      effort: "xhigh",
+    }),
+    standardBotSetCliArgs: buildPanelBotSetCliArgs({
+      agent: "antigravity",
+      model: "gemini-4-neon-xhigh",
+      effort: "xhigh",
+    }),
+    yellowStandardCliArgs: buildPanelModelCliArgs({
+      agent: "antigravity",
       model: "gemini-4-neon-high",
       effort: "high",
     }),
     lens: "아키텍처·정책 일관성·시스템 리스크",
   }),
   panelistB: Object.freeze({
-    id: "opus-5.5",
-    standardId: "sonnet-5.5",
-    agent: "antigravity",
-    model: "claude-opus-5-5-high",
-    standardModel: "claude-sonnet-5-5-high",
+    id: "astra-6.3",
+    standardId: "astra-6.3",
+    agent: "codex",
+    model: "gpt-6.3-astra",
+    standardModel: "gpt-6.3-astra",
     effort: "high",
     cliArgs: buildPanelModelCliArgs({
-      agent: "antigravity",
-      model: "claude-opus-5-5-high",
+      agent: "codex",
+      model: "gpt-6.3-astra",
       effort: "high",
     }),
     standardCliArgs: buildPanelModelCliArgs({
-      agent: "antigravity",
-      model: "claude-sonnet-5-5-high",
+      agent: "codex",
+      model: "gpt-6.3-astra",
       effort: "high",
     }),
+    allowedPlanTypes: Object.freeze(["plus", "pro"]),
+    minCodexWeeklyFraction: 0.2,
+    minCodex5hFraction: 0.2,
+    nonProMaxEffort: "high",
+    proHighRiskMaxEffort: "xhigh",
+    blockedEfforts: Object.freeze(["max", "ultra", "persistent"]),
+    allowCodexAstra: true,
     allow3pOpus: true,
+    allow3pSonnet: false,
     max3pModel: "claude-opus-5-5-high",
     min3pWeeklyOpusFraction: 0.25,
-    quotaBucket: "3p-weekly",
+    min3p5hFraction: 0.2,
+    useG1Credits: false,
     blockOnSubscriptionError: true,
     secondaryFallback: Object.freeze({
-      agent: "codex",
-      model: "gpt-6.2-sol",
-      effort: "medium",
-      emergencyOnly: true,
-      maxCodexModel: "gpt-6.2-sol",
+      agent: "antigravity",
+      model: "claude-opus-5-5-high",
+      effort: "high",
+      quotaBucket: "3p-weekly",
+      min3pWeeklyOpusFraction: 0.25,
+      min3p5hFraction: 0.2,
+      allow3pOpus: true,
+      allow3pSonnet: false,
+      useG1Credits: false,
+      blockOnSubscriptionError: true,
       cliArgs: buildPanelModelCliArgs({
-        agent: "codex",
-        model: "gpt-6.2-sol",
-        effort: "medium",
+        agent: "antigravity",
+        model: "claude-opus-5-5-high",
+        effort: "high",
+        useG1Credits: false,
       }),
     }),
     tertiaryFallback: Object.freeze({
       agent: "antigravity",
       model: "gemini-4-neon-xhigh",
       standardModel: "gemini-4-carbon-high",
+      degradedModel: "gemini-4-neon-high",
       effort: "xhigh",
       standardEffort: "high",
       cliArgs: buildPanelModelCliArgs({
@@ -195,16 +254,17 @@ export const PANEL_PROFILES = Object.freeze({
       requiresTrackAOnFallback: true,
       requiresOwnerConfirmationOnFallback: true,
     }),
-    fallbackAgent: "codex",
-    fallbackModel: "gpt-6.2-sol",
-    fallbackEffort: "medium",
+    fallbackAgent: "antigravity",
+    fallbackModel: "claude-opus-5-5-high",
+    fallbackEffort: "high",
     fallbackCliArgs: buildPanelModelCliArgs({
-      agent: "codex",
-      model: "gpt-6.2-sol",
-      effort: "medium",
+      agent: "antigravity",
+      model: "claude-opus-5-5-high",
+      effort: "high",
+      useG1Credits: false,
     }),
     emergencyOnly: false,
-    maxCodexModel: "gpt-6.2-sol",
+    maxCodexModel: "gpt-6.3-astra",
     sameFamilyFallback: false,
     lens: "구현 타당성·보안 경계·엣지 케이스·반대 논거",
   }),
@@ -307,10 +367,226 @@ function readChoice(answers, key, validSet) {
   return value;
 }
 
+/**
+ * `model-policy.json` SSOT의 `trackA` 섹션을 안전하게 로드한다(단독 런타임 배포 시 Fail-Closed 기본값 유지).
+ * @returns {{ allowedReviewerFamilies: ReadonlyArray<string>, requireEvidenceCitation: boolean }}
+ */
+function loadTrackAPolicy() {
+  const fallback = Object.freeze({
+    allowedReviewerFamilies: Object.freeze(["openai", "anthropic"]),
+    requireEvidenceCitation: true,
+  });
+  try {
+    const dir = path.dirname(fileURLToPath(import.meta.url));
+    const candidates = [
+      path.join(dir, "model-policy.json"),
+      path.resolve(dir, "../gon-stock03-bot/model-policy.json"),
+    ];
+    for (const candidate of candidates) {
+      if (!existsSync(candidate)) continue;
+      const st = lstatSync(candidate);
+      if (st.isSymbolicLink() || !st.isFile() || st.size > 2 * 1024 * 1024) continue;
+      const parsed = JSON.parse(readFileSync(candidate, "utf8"));
+      const trackA = parsed && typeof parsed === "object" ? parsed.trackA : null;
+      if (!trackA || typeof trackA !== "object") continue;
+      const families =
+        Array.isArray(trackA.allowedReviewerFamilies) && trackA.allowedReviewerFamilies.length > 0
+          ? Object.freeze(
+              trackA.allowedReviewerFamilies
+                .filter((x) => typeof x === "string" && x.trim())
+                .map((x) => x.trim().toLowerCase())
+            )
+          : fallback.allowedReviewerFamilies;
+      // Fail-Closed: 명시적 false가 아닌 모든 경우(true·누락·비불리언) 인용 필수 유지
+      const requireEvidenceCitation = trackA.requireEvidenceCitation !== false;
+      return Object.freeze({
+        allowedReviewerFamilies: families.length > 0 ? families : fallback.allowedReviewerFamilies,
+        requireEvidenceCitation,
+      });
+    }
+  } catch {
+    // 정책 로드 실패 시 Fail-Closed 기본값 유지
+  }
+  return fallback;
+}
+
+/** SSOT(`model-policy.json`) 기반 Track A 정책 기본값 */
+export const DEFAULT_TRACK_A_POLICY = loadTrackAPolicy();
+
+/** Track A 조건부 단락에서 공식 허용되는 이종 감사 가문 목록 */
+export const ALLOWED_HETERO_REVIEWER_FAMILIES = Object.freeze(
+  new Set(DEFAULT_TRACK_A_POLICY.allowedReviewerFamilies)
+);
+
 /** Track A 조건부 단락을 영구 금지하는 금융·보안 핵심 도메인 위험 등급 */
 const FAST_TRACK_BLOCKED_RISK_CLASSES = Object.freeze(
   new Set(["kis_order_ledger", "security_infra_db", "critical_core"])
 );
+
+/**
+ * `heteroAudit` 객체의 근거 인용 검증(`Citation-or-Downgrade`) 상태를 구조화하여 평가한다.
+ * - 정책 면제(`requireEvidenceCitation: false`)와 실제 인용 증명 성공(`citationVerified: true`)을 엄격히 분리한다.
+ * - 모순된 값(`citationVerified === false`, `downgradedCount > 0`, `unverifiedFindings > 0` 등)은 정책 면제 여부와 무관하게 거부한다.
+ *
+ * @param {Record<string, any>} auditRec
+ * @param {{ requireEvidenceCitation?: boolean }} [policyOptions]
+ * @returns {{
+ *   satisfied: boolean,
+ *   citationVerified: boolean,
+ *   citationRequired: boolean,
+ *   citationStatus: "verified" | "waived_by_policy" | "missing" | "contradictory" | "invalid",
+ * }}
+ */
+export function evaluateHeteroAuditCitation(auditRec, policyOptions = {}) {
+  const policyRequiresCitation =
+    policyOptions?.requireEvidenceCitation !== undefined
+      ? policyOptions.requireEvidenceCitation !== false
+      : DEFAULT_TRACK_A_POLICY.requireEvidenceCitation !== false;
+
+  if (!auditRec || typeof auditRec !== "object" || Array.isArray(auditRec)) {
+    return {
+      satisfied: false,
+      citationVerified: false,
+      citationRequired: policyRequiresCitation,
+      citationStatus: "invalid",
+    };
+  }
+
+  const citationRequired = policyRequiresCitation || auditRec.citationsRequired === true;
+
+  const citationBoolFields = [
+    "citationVerified",
+    "evidenceCitationVerified",
+    "evidenceCitationsSatisfied",
+  ];
+  for (const field of citationBoolFields) {
+    if (auditRec[field] !== undefined && auditRec[field] !== true) {
+      // 명시적 false 또는 비불리언 손상 값은 모두 Fail-Closed 거부한다.
+      return {
+        satisfied: false,
+        citationVerified: false,
+        citationRequired,
+        citationStatus: "contradictory",
+      };
+    }
+  }
+  const numericZeroFields = [
+    "downgradedCount",
+    "unverifiedFindingsCount",
+    "unverifiedBlockerCount",
+    "unverifiedMajorCount",
+    "unverifiedNitCount",
+  ];
+  for (const field of numericZeroFields) {
+    if (auditRec[field] !== undefined) {
+      if (typeof auditRec[field] !== "number" || !Number.isFinite(auditRec[field]) || auditRec[field] !== 0) {
+        return {
+          satisfied: false,
+          citationVerified: false,
+          citationRequired,
+          citationStatus: "contradictory",
+        };
+      }
+    }
+  }
+  if (auditRec.unverifiedFindings !== undefined) {
+    if (Array.isArray(auditRec.unverifiedFindings)) {
+      if (auditRec.unverifiedFindings.length > 0) {
+        return {
+          satisfied: false,
+          citationVerified: false,
+          citationRequired,
+          citationStatus: "contradictory",
+        };
+      }
+    } else if (
+      typeof auditRec.unverifiedFindings !== "number" ||
+      !Number.isFinite(auditRec.unverifiedFindings) ||
+      auditRec.unverifiedFindings !== 0
+    ) {
+      return {
+        satisfied: false,
+        citationVerified: false,
+        citationRequired,
+        citationStatus: "contradictory",
+      };
+    }
+  }
+  if (auditRec.evidenceCitation !== undefined) {
+    const ec = auditRec.evidenceCitation;
+    if (!ec || typeof ec !== "object" || Array.isArray(ec)) {
+      return {
+        satisfied: false,
+        citationVerified: false,
+        citationRequired,
+        citationStatus: "contradictory",
+      };
+    }
+    if (ec.verified !== true) {
+      return {
+        satisfied: false,
+        citationVerified: false,
+        citationRequired,
+        citationStatus: "contradictory",
+      };
+    }
+    // missingFields가 제공된 경우 반드시 빈 배열([])이어야 하며, 비배열(문자열·숫자·객체·불리언·null) 또는 비어 있지 않은 배열은 Fail-Closed 거부한다.
+    if (ec.missingFields !== undefined) {
+      if (!Array.isArray(ec.missingFields) || ec.missingFields.length > 0) {
+        return {
+          satisfied: false,
+          citationVerified: false,
+          citationRequired,
+          citationStatus: "contradictory",
+        };
+      }
+    }
+  }
+
+  const explicitlyVerified =
+    auditRec.citationVerified === true ||
+    auditRec.evidenceCitationVerified === true ||
+    auditRec.evidenceCitationsSatisfied === true ||
+    auditRec.evidenceCitation?.verified === true;
+
+  if (explicitlyVerified) {
+    return {
+      satisfied: true,
+      citationVerified: true,
+      citationRequired,
+      citationStatus: "verified",
+    };
+  }
+  if (!citationRequired) {
+    return {
+      satisfied: true,
+      citationVerified: false,
+      citationRequired: false,
+      citationStatus: "waived_by_policy",
+    };
+  }
+  return {
+    satisfied: false,
+    citationVerified: false,
+    citationRequired: true,
+    citationStatus: "missing",
+  };
+}
+
+/**
+ * `heteroAudit` 객체가 근거 인용 검증(`Citation-or-Downgrade`) 요건을 충족하는지 Fail-Closed 판별한다.
+ * - 정책(`requireEvidenceCitation`, SSOT 기본 `true`)을 기준으로 인용 필수 여부를 결정하므로,
+ *   호출자가 `citationsRequired`를 생략하거나 `false`로 넘겨도 우회할 수 없다.
+ * - 명시적 검증 성공(`citationVerified === true` 등 긍정 증명)이 없거나 모순된 값
+ *   (`citationVerified === false`, `downgradedCount > 0`, `unverifiedFindings > 0` 등)이 있으면 즉시 거부한다.
+ * - `evidenceCitation` 구조화 객체가 제공된 경우 `verified === true` 및 누락 필드 0건을 확인한다.
+ * @param {Record<string, any>} auditRec
+ * @param {{ requireEvidenceCitation?: boolean }} [policyOptions]
+ * @returns {boolean}
+ */
+export function isHeteroAuditCitationSatisfied(auditRec, policyOptions = {}) {
+  return evaluateHeteroAuditCitation(auditRec, policyOptions).satisfied;
+}
 
 /**
  * Track A(`advisoryOnly: true`) 조건부 단락(`FAST_TRACK_OWNER_APPROVAL_LOCKED`)의 엄격한 Fail-Closed 조건을 검증한다.
@@ -320,7 +596,7 @@ const FAST_TRACK_BLOCKED_RISK_CLASSES = Object.freeze(
  * 2. 4종 안전 플래그 모두 명시적 `false`: `sameFamilyFallback`, `destructiveMigration`, `multiPrStackConflict`, `auditDisagreement`
  * 3. `riskClass`가 비어 있지 않은 문자열이며 금융·보안 도메인(`kis_order_ledger`, `security_infra_db`, `critical_core`)이 아닐 것
  * 4. 정규화 PR 목록(`entries`)이 `1 <= length < 3`이고 모든 PR에 7자 이상 지문(`patchId` 또는 `headSha`) 존재(`hasLegacyPrTextHint` 단독 금지)
- * 5. `heteroAudit` 증거 객체(`reviewerFamily: "anthropic"`, `verdict: "PASS"`, `blocker === 0`, `major === 0`)의
+ * 5. `heteroAudit` 증거 객체(`reviewerFamily` in `["openai", "anthropic"]`, `verdict: "PASS"`, `blocker === 0`, `major === 0`, 근거 인용 검증 충족)의
  *    감사 완료 PR·지문이 요청된 모든 `entries`와 정확히 일치할 것
  *
  * @param {{
@@ -332,12 +608,33 @@ const FAST_TRACK_BLOCKED_RISK_CLASSES = Object.freeze(
  *   riskClass?: unknown,
  *   heteroAudit?: unknown,
  *   entries?: Array<{ prNumber: number, headSha: string, patchId: string }>,
+ *   trackAPolicy?: { requireEvidenceCitation?: boolean },
  * }} params
- * @returns {{ eligible: boolean, prCount: number, riskClass: string | null }}
+ * @returns {{
+ *   eligible: boolean,
+ *   prCount: number,
+ *   riskClass: string | null,
+ *   reviewerFamily?: string | null,
+ *   citationVerified: boolean,
+ *   citationRequired: boolean,
+ *   citationStatus: "verified" | "waived_by_policy" | "missing" | "contradictory" | "invalid",
+ * }}
  */
-function evaluateAdvisoryFastTrackEligibility(params) {
+export function evaluateAdvisoryFastTrackEligibility(params) {
+  const defaultCitationRequired =
+    params?.trackAPolicy?.requireEvidenceCitation !== undefined
+      ? params.trackAPolicy.requireEvidenceCitation !== false
+      : DEFAULT_TRACK_A_POLICY.requireEvidenceCitation !== false;
+
   if (!params || typeof params !== "object") {
-    return { eligible: false, prCount: 0, riskClass: null };
+    return {
+      eligible: false,
+      prCount: 0,
+      riskClass: null,
+      citationVerified: false,
+      citationRequired: defaultCitationRequired,
+      citationStatus: "invalid",
+    };
   }
 
   // 1) 이종 독립 감사 통과 명시 및 4종 안전 플래그 엄격한 명시적 false 확인 (Fail-Closed)
@@ -348,43 +645,98 @@ function evaluateAdvisoryFastTrackEligibility(params) {
     params.multiPrStackConflict !== false ||
     params.auditDisagreement !== false
   ) {
-    return { eligible: false, prCount: 0, riskClass: null };
+    return {
+      eligible: false,
+      prCount: 0,
+      riskClass: null,
+      citationVerified: false,
+      citationRequired: defaultCitationRequired,
+      citationStatus: defaultCitationRequired ? "missing" : "waived_by_policy",
+    };
   }
 
   // 2) 금융·보안 도메인 가드: riskClass 문자열 필수 및 kis_order_ledger / security_infra_db 단락 금지
   if (typeof params.riskClass !== "string" || !params.riskClass.trim()) {
-    return { eligible: false, prCount: 0, riskClass: null };
+    return {
+      eligible: false,
+      prCount: 0,
+      riskClass: null,
+      citationVerified: false,
+      citationRequired: defaultCitationRequired,
+      citationStatus: defaultCitationRequired ? "missing" : "waived_by_policy",
+    };
   }
   const normalizedRiskClass = params.riskClass.trim().toLowerCase();
   if (FAST_TRACK_BLOCKED_RISK_CLASSES.has(normalizedRiskClass)) {
-    return { eligible: false, prCount: 0, riskClass: normalizedRiskClass };
+    return {
+      eligible: false,
+      prCount: 0,
+      riskClass: normalizedRiskClass,
+      citationVerified: false,
+      citationRequired: defaultCitationRequired,
+      citationStatus: defaultCitationRequired ? "missing" : "waived_by_policy",
+    };
   }
 
   // 3) 정규화 PR 목록(1 <= entries.length < 3) 및 각 PR 7자 이상 유효 지문 검증
   const entries = Array.isArray(params.entries) ? params.entries : [];
   if (entries.length < 1 || entries.length >= 3) {
-    return { eligible: false, prCount: entries.length, riskClass: normalizedRiskClass };
+    return {
+      eligible: false,
+      prCount: entries.length,
+      riskClass: normalizedRiskClass,
+      citationVerified: false,
+      citationRequired: defaultCitationRequired,
+      citationStatus: defaultCitationRequired ? "missing" : "waived_by_policy",
+    };
   }
   if (entries.some((e) => e.patchId.length < 7 && e.headSha.length < 7)) {
-    return { eligible: false, prCount: entries.length, riskClass: normalizedRiskClass };
+    return {
+      eligible: false,
+      prCount: entries.length,
+      riskClass: normalizedRiskClass,
+      citationVerified: false,
+      citationRequired: defaultCitationRequired,
+      citationStatus: defaultCitationRequired ? "missing" : "waived_by_policy",
+    };
   }
 
-  // 4) heteroAudit 감사 증거 객체 검증 및 모든 PR 번호·지문 일치 확인
+  // 4) heteroAudit 감사 증거 객체 검증(openai / anthropic 공식 허용 + 정책 기반 근거 인용 필수 검증) 및 모든 PR 번호·지문 일치 확인
   const audit = params.heteroAudit;
   if (!audit || typeof audit !== "object" || Array.isArray(audit)) {
-    return { eligible: false, prCount: entries.length, riskClass: normalizedRiskClass };
+    return {
+      eligible: false,
+      prCount: entries.length,
+      riskClass: normalizedRiskClass,
+      citationVerified: false,
+      citationRequired: defaultCitationRequired,
+      citationStatus: "invalid",
+    };
   }
   const auditRec = /** @type {Record<string, any>} */ (audit);
   const reviewerFamily =
     typeof auditRec.reviewerFamily === "string" ? auditRec.reviewerFamily.trim().toLowerCase() : "";
   const verdict = typeof auditRec.verdict === "string" ? auditRec.verdict.trim().toUpperCase() : "";
+  const citationEval = evaluateHeteroAuditCitation(auditRec, params.trackAPolicy);
+  const citationFields = {
+    citationVerified: citationEval.citationVerified,
+    citationRequired: citationEval.citationRequired,
+    citationStatus: citationEval.citationStatus,
+  };
   if (
-    reviewerFamily !== "anthropic" ||
+    !ALLOWED_HETERO_REVIEWER_FAMILIES.has(reviewerFamily) ||
     verdict !== "PASS" ||
     auditRec.blocker !== 0 ||
-    auditRec.major !== 0
+    auditRec.major !== 0 ||
+    !citationEval.satisfied
   ) {
-    return { eligible: false, prCount: entries.length, riskClass: normalizedRiskClass };
+    return {
+      eligible: false,
+      prCount: entries.length,
+      riskClass: normalizedRiskClass,
+      reviewerFamily: reviewerFamily || null,
+      ...citationFields,
+    };
   }
 
   /** @type {Array<{ prNumber: number, headSha: string, patchId: string }>} */
@@ -397,7 +749,13 @@ function evaluateAdvisoryFastTrackEligibility(params) {
   ) {
     const targetPrNum = entries[0].prNumber;
     if (auditRec.prNumber !== undefined && Number(auditRec.prNumber) !== targetPrNum) {
-      return { eligible: false, prCount: entries.length, riskClass: normalizedRiskClass };
+      return {
+        eligible: false,
+        prCount: entries.length,
+        riskClass: normalizedRiskClass,
+        reviewerFamily,
+        ...citationFields,
+      };
     }
     auditedEntries = normalizeAdvisoryPrRefs({
       prNumber: targetPrNum,
@@ -405,14 +763,32 @@ function evaluateAdvisoryFastTrackEligibility(params) {
       patchId: typeof auditRec.auditedPatchId === "string" ? auditRec.auditedPatchId : "",
     }).entries;
   } else {
-    return { eligible: false, prCount: entries.length, riskClass: normalizedRiskClass };
+    return {
+      eligible: false,
+      prCount: entries.length,
+      riskClass: normalizedRiskClass,
+      reviewerFamily,
+      ...citationFields,
+    };
   }
 
   if (!matchesExactPrEntries(entries, auditedEntries)) {
-    return { eligible: false, prCount: entries.length, riskClass: normalizedRiskClass };
+    return {
+      eligible: false,
+      prCount: entries.length,
+      riskClass: normalizedRiskClass,
+      reviewerFamily,
+      ...citationFields,
+    };
   }
 
-  return { eligible: true, prCount: entries.length, riskClass: normalizedRiskClass };
+  return {
+    eligible: true,
+    prCount: entries.length,
+    riskClass: normalizedRiskClass,
+    reviewerFamily,
+    ...citationFields,
+  };
 }
 
 /**
@@ -482,12 +858,15 @@ export function decideGate(answers, options = {}) {
       entries,
     });
     if (fastTrackCheck.eligible) {
+      const citationNote = fastTrackCheck.citationVerified
+        ? "지문·근거 인용 일치"
+        : "지문 일치·정책상 인용 면제";
       return {
         route: "FAST_TRACK_OWNER_APPROVAL_LOCKED",
         tier: "TIER_2",
         gateTier: "TIER_2",
         category,
-        reason: `비금융·비보안(${fastTrackCheck.riskClass}) PR ${fastTrackCheck.prCount}건의 Anthropic 이종 모델 독립 감사 PASS(Blocker 0·Major 0·지문 일치) 및 Fail-Closed 안전 조건 충족 — Track A 2인 블라인드 패널 중복 가동 생략, 소유자 최종 승인(TIER_2) 잠금 유지`,
+        reason: `비금융·비보안(${fastTrackCheck.riskClass}) PR ${fastTrackCheck.prCount}건의 ${fastTrackCheck.reviewerFamily} 이종 모델 독립 감사 PASS(Blocker 0·Major 0·${citationNote}) 및 Fail-Closed 안전 조건 충족 — Track A 2인 블라인드 패널 중복 가동 생략, 소유자 최종 승인(TIER_2) 잠금 유지`,
         requiresUserApproval: true,
         autoApproved: false,
         runBlindPanel: false,
@@ -500,7 +879,7 @@ export function decideGate(answers, options = {}) {
       tier: "TIER_2",
       category,
       reason:
-        "Track A 사전 심사(Hard Gate 잠금 유지) — 자동 승인 영구 금지, Gemini 4 (Carbon/Neon) + Claude Sonnet 5.5 (3P) · 비상 Codex GPT-6.2-Sol 블라인드 권장안과 반대 논거를 요약해 소유자 최종 승인에 회부",
+        "Track A 사전 심사(Hard Gate 잠금 유지) — 자동 승인 영구 금지, Gemini 4 (Carbon/Neon) + Codex GPT-6.3-Astra · 무료 3P Claude Opus 5.5 블라인드 권장안과 반대 논거를 요약해 소유자 최종 승인에 회부",
       requiresUserApproval: true,
       runBlindPanel: true,
       devilAdvocateOnly: true,
@@ -608,6 +987,8 @@ const KNOWN_PROJECT_ALIASES = Object.freeze({
   "krdn/gon-orca-bots": "krdn/gon-orca-bots",
   "orca-chat-tts": "krdn/orca-chat-tts",
   "krdn/orca-chat-tts": "krdn/orca-chat-tts",
+  "ai-dev-atlas": "krdn/ai-dev-atlas",
+  "krdn/ai-dev-atlas": "krdn/ai-dev-atlas",
 });
 
 /**

@@ -1238,6 +1238,8 @@ export function auditDecisionLedgers(decisionsDir = DEFAULT_DECISIONS_DIR) {
         "krdn/gon-orca-bots": "krdn/gon-orca-bots",
         "orca-chat-tts": "krdn/orca-chat-tts",
         "krdn/orca-chat-tts": "krdn/orca-chat-tts",
+        "ai-dev-atlas": "krdn/ai-dev-atlas",
+        "krdn/ai-dev-atlas": "krdn/ai-dev-atlas",
       };
       const projKey = rawProj ? projAliases[rawProj] || rawProj : "";
       const scopeBucket = projKey || "unscoped";

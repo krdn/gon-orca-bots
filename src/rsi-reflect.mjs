@@ -35,6 +35,8 @@ export const KNOWN_REPO_ALIASES = Object.freeze({
   "krdn/gon-orca-bots": "krdn/gon-orca-bots",
   "orca-chat-tts": "krdn/orca-chat-tts",
   "krdn/orca-chat-tts": "krdn/orca-chat-tts",
+  "ai-dev-atlas": "krdn/ai-dev-atlas",
+  "krdn/ai-dev-atlas": "krdn/ai-dev-atlas",
 });
 
 /** 일반 실패와 절대 섞지 않고 보안 클러스터로 강제 분리할 RSI 가드 위반 코드 집합 */

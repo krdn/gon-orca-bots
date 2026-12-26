@@ -32,6 +32,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+import { readRegularFileNoFollow, sha256Hex } from "../src/rsi-guard.mjs";
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -48,6 +50,66 @@ const TTS_GEMINI_BEGIN_MARKER = "<!-- orca-chat-tts:begin -->";
 const TTS_GEMINI_END_MARKER = "<!-- orca-chat-tts:end -->";
 const VALID_TTS_ANNOUNCE_MODES = new Set(["on-change", "always", "off"]);
 
+/** `gon-stock03-bot` 런타임에 함께 배포·무결성 검증할 정적 SSOT 데이터 파일 */
+export const RUNTIME_DATA_FILES = Object.freeze(["model-policy.json"]);
+
+/** 런타임 SSOT 데이터 파일 허용 최대 크기 (2 MiB) */
+const MAX_RUNTIME_DATA_FILE_BYTES = 2 * 1024 * 1024;
+
+/**
+ * 필수 런타임 데이터 파일(`model-policy.json` 등)의 정규 파일 존재(`O_NOFOLLOW`),
+ * 크기 상한, JSON 파싱 및 핵심 SSOT 스키마 유효성을 Fail-Closed 검증한다.
+ * @param {string} filePath
+ * @param {string} fileName
+ * @returns {{ buffer: Buffer, sha256: string, parsed: Record<string, any> }}
+ */
+function readAndValidateRuntimeDataFile(filePath, fileName) {
+  const { buffer } = readRegularFileNoFollow(filePath, { maxBytes: MAX_RUNTIME_DATA_FILE_BYTES });
+  let parsed;
+  try {
+    parsed = JSON.parse(buffer.toString("utf8"));
+  } catch (err) {
+    const parseErr = new Error(
+      `필수 런타임 데이터 파일(${fileName}) JSON 파싱 실패: ${err instanceof Error ? err.message : String(err)}`
+    );
+    parseErr.code = "INVALID_DATA_JSON";
+    throw parseErr;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    const schemaErr = new Error(`필수 런타임 데이터 파일(${fileName}) 루트가 JSON 객체가 아닙니다.`);
+    schemaErr.code = "INVALID_DATA_SCHEMA";
+    throw schemaErr;
+  }
+  if (fileName === "model-policy.json") {
+    const valid =
+      parsed.schema === "model-policy-ssot/1" &&
+      typeof parsed.version === "string" &&
+      parsed.version.trim().length > 0 &&
+      parsed.providers &&
+      typeof parsed.providers === "object" &&
+      parsed.guardrails &&
+      typeof parsed.guardrails === "object" &&
+      parsed.reviewLadder &&
+      typeof parsed.reviewLadder === "object" &&
+      parsed.trackA &&
+      typeof parsed.trackA === "object" &&
+      Array.isArray(parsed.allowedRepositories) &&
+      parsed.allowedRepositories.length > 0;
+    if (!valid) {
+      const schemaErr = new Error(
+        `필수 SSOT 정책 파일(${fileName}) 스키마가 유효하지 않습니다(schema='model-policy-ssot/1' 및 핵심 섹션 필수).`
+      );
+      schemaErr.code = "INVALID_MODEL_POLICY_SCHEMA";
+      throw schemaErr;
+    }
+  }
+  return {
+    buffer,
+    sha256: sha256Hex(buffer),
+    parsed,
+  };
+}
+
 /** `decision-arbiter` 런타임 디렉터리에 배포할 코어 모듈 8종 */
 export const ARBITER_RUNTIME_MODULES = Object.freeze([
   "decision-gate.mjs",
@@ -58,6 +120,30 @@ export const ARBITER_RUNTIME_MODULES = Object.freeze([
   "project-registry.mjs",
   "rsi-climber.mjs",
   "token-audit.mjs",
+]);
+
+/** 시스템 설치 시 원본 `src/`에 반드시 정규 파일로 존재해야 하는 필수 런타임 모듈 목록(상호 import 무결성 보장) */
+export const REQUIRED_RUNTIME_MODULES = Object.freeze([
+  ...ARBITER_RUNTIME_MODULES,
+  "model-advisor.mjs",
+  "audit-dispatch.mjs",
+  "context-hygiene.mjs",
+  "triage-router.mjs",
+  "rsi-guard.mjs",
+  "rsi-runner.mjs",
+  "rsi-reflect.mjs",
+  "rsi-exec.mjs",
+  "rsi-program.mjs",
+  "project-atlas.mjs",
+  "project-atlas-core.mjs",
+  "project-atlas-viewer.mjs",
+  "automation-precheck.mjs",
+  "sandbox-exec.mjs",
+  "sandbox-runtime.mjs",
+  "egress-gateway.mjs",
+  "egress-uds-bridge.mjs",
+  "gon-stock03-eval.mjs",
+  "post-close-sync.mjs",
 ]);
 
 /** 신규 시스템 기본 설치 대상인 8개 핵심 봇 명세 (범용 4봇 + 공용 4봇) */
@@ -122,6 +208,17 @@ export const STANDARD_CORE_BOTS = Object.freeze([
     offerByDefault: true,
     purpose: "로컬 OAuth AI 모델·요금제·할당량·Artificial Analysis 평가 기준을 수집·저장하고 리뷰·검증·협의용 최적 모델을 추천하는 경량 어드바이저 봇",
     soulTemplate: "model-advisor.SOUL.md",
+    skills: Object.freeze([]),
+  }),
+]);
+
+/** 선택적 Track 2 상설 전문 봇 명세 (탐지 시 SOUL.md 동기화 대상, 미존재 시 missingBots에 포함하지 않음) */
+export const OPTIONAL_SPECIALIST_BOTS = Object.freeze([
+  Object.freeze({
+    name: "twin-steward",
+    offerByDefault: false,
+    purpose: "전 프로젝트 3D/4D 라이브 디지털 트윈(/ontology*)·근거 아틀라스(krdn/ai-dev-atlas) 구축 및 주간 드리프트 점검 전문 봇",
+    soulTemplate: "twin-steward.SOUL.md",
     skills: Object.freeze([]),
   }),
 ]);
@@ -929,24 +1026,128 @@ export function installSystem(options = {}) {
   const neutralLink = path.join(optRoot, "gon-orca-bots");
   const arbiterOptDir = path.join(optRoot, "decision-arbiter");
   const globalSkillDir = path.join(homeDir, ".agents/skills/gon-orca-bots");
+  const claudeSkillsDir = path.join(homeDir, ".claude/skills");
+  const claudeSkillLink = path.join(claudeSkillsDir, "gon-orca-bots");
 
+  // 0. 원자성 사전 검증(Pre-flight): 단 1건의 디렉터리 생성·복사도 수행하기 전에
+  //    모든 필수 모듈·SSOT 데이터 파일·프로파일·템플릿 원본, 배포 대상 심링크, 및 중립/스킬 링크 경로 충돌을 전수 검증한다.
+  const assertNotSymlinkIfExists = (targetPath, label) => {
+    try {
+      const st = lstatSync(targetPath);
+      if (st.isSymbolicLink()) {
+        const err = new Error(`보안 차단: ${label} 경로가 심볼릭 링크입니다: ${targetPath}`);
+        err.code = "SYMLINK_FORBIDDEN";
+        throw err;
+      }
+    } catch (err) {
+      if (err && typeof err === "object" && err.code !== "ENOENT") {
+        throw err;
+      }
+    }
+  };
+
+  const assertSafeSymlinkTarget = (linkPath, label) => {
+    try {
+      const st = lstatSync(linkPath);
+      if (!st.isSymbolicLink()) {
+        const err = new Error(
+          `심볼릭 링크 생성 거부: ${label}(${linkPath}) 경로에 이미 일반 파일/디렉터리가 존재합니다.`
+        );
+        err.code = "SYMLINK_TARGET_CONFLICT";
+        throw err;
+      }
+    } catch (err) {
+      if (err && typeof err === "object" && err.code !== "ENOENT") {
+        throw err;
+      }
+    }
+  };
+
+  const assertRegularSourceFile = (sourcePath, label) => {
+    const st = lstatSync(sourcePath);
+    if (st.isSymbolicLink()) {
+      const err = new Error(`보안 차단: ${label} 원본 경로가 심볼릭 링크입니다: ${sourcePath}`);
+      err.code = "SYMLINK_FORBIDDEN";
+      throw err;
+    }
+    if (!st.isFile()) {
+      const err = new Error(`${label} 원본이 정규 파일이 아닙니다: ${sourcePath}`);
+      err.code = "NOT_A_FILE";
+      throw err;
+    }
+  };
+
+  // 필수 런타임 모듈 목록(상호 import 코어 모듈 포함) 원본 존재·정규 파일 사전 검증
+  for (const file of REQUIRED_RUNTIME_MODULES) {
+    assertRegularSourceFile(path.join(srcDir, file), `필수 런타임 모듈(${file})`);
+    assertNotSymlinkIfExists(path.join(runtimeDir, file), `배포 대상 필수 모듈(${file})`);
+  }
+
+  const srcModules = readdirSync(srcDir)
+    .filter((f) => f.endsWith(".mjs"))
+    .sort();
+  for (const file of srcModules) {
+    assertRegularSourceFile(path.join(srcDir, file), `런타임 모듈(${file})`);
+    assertNotSymlinkIfExists(path.join(runtimeDir, file), `배포 대상 모듈(${file})`);
+  }
+
+  for (const file of ARBITER_RUNTIME_MODULES) {
+    assertRegularSourceFile(path.join(srcDir, file), `decision-arbiter 모듈(${file})`);
+    assertNotSymlinkIfExists(path.join(arbiterOptDir, file), `decision-arbiter 배포 대상(${file})`);
+  }
+
+  /** @type {Array<{ file: string, buffer: Buffer }>} */
+  const validatedDataFiles = [];
+  for (const file of RUNTIME_DATA_FILES) {
+    const srcPath = path.join(srcDir, file);
+    const { buffer } = readAndValidateRuntimeDataFile(srcPath, file);
+    assertNotSymlinkIfExists(path.join(runtimeDir, file), `배포 대상 데이터(${file})`);
+    validatedDataFiles.push({ file, buffer });
+  }
+
+  const profileFiles = readdirSync(profilesSrcDir)
+    .filter((f) => f.endsWith(".json"))
+    .sort();
+  for (const file of profileFiles) {
+    assertRegularSourceFile(path.join(profilesSrcDir, file), `프로파일(${file})`);
+    assertNotSymlinkIfExists(path.join(runtimeDir, "profiles", file), `배포 대상 프로파일(${file})`);
+  }
+
+  const arbiterSoulTplPath = path.join(templatesDir, "decision-arbiter.SOUL.md");
+  const globalSkillTplPath = path.join(templatesDir, "gon-orca-bots.SKILL.md");
+  assertRegularSourceFile(arbiterSoulTplPath, "decision-arbiter SOUL 템플릿");
+  assertRegularSourceFile(globalSkillTplPath, "전역 스킬 템플릿");
+  const arbiterSoulTpl = renderTemplateForHome(readFileSync(arbiterSoulTplPath, "utf8"), homeDir);
+  const renderedGlobalSkill = renderTemplateForHome(readFileSync(globalSkillTplPath, "utf8"), homeDir);
+  const globalSkillPath = path.join(globalSkillDir, "SKILL.md");
+  assertNotSymlinkIfExists(path.join(arbiterOptDir, "SOUL.template.md"), "decision-arbiter SOUL 대상");
+  assertNotSymlinkIfExists(globalSkillPath, "전역 스킬 대상");
+  assertNotSymlinkIfExists(runtimeDir, "런타임 디렉터리");
+  assertNotSymlinkIfExists(path.join(runtimeDir, "profiles"), "런타임 프로파일 디렉터리");
+  assertNotSymlinkIfExists(arbiterOptDir, "decision-arbiter 디렉터리");
+  assertNotSymlinkIfExists(globalSkillDir, "전역 스킬 디렉터리");
+  assertSafeSymlinkTarget(neutralLink, "중립 런타임 심볼릭 링크");
+  assertSafeSymlinkTarget(claudeSkillLink, "Claude 전역 스킬 심볼릭 링크");
+
+  // 1. 사전 검증 전수 통과 후 디렉터리 생성 및 실행 모듈·SSOT 데이터·프로파일 배포
   mkdirSync(path.join(runtimeDir, "profiles"), { recursive: true });
   mkdirSync(arbiterOptDir, { recursive: true });
   mkdirSync(globalSkillDir, { recursive: true });
 
-  // 1. 22종 실행 모듈 및 4종 프로파일 배포
-  const srcModules = readdirSync(srcDir)
-    .filter((f) => f.endsWith(".mjs"))
-    .sort();
   for (const file of srcModules) {
     const dest = path.join(runtimeDir, file);
     copyFileSync(path.join(srcDir, file), dest);
     chmodSync(dest, 0o755);
   }
 
-  const profileFiles = readdirSync(profilesSrcDir)
-    .filter((f) => f.endsWith(".json"))
-    .sort();
+  const deployedDataFiles = [];
+  for (const { file, buffer } of validatedDataFiles) {
+    const dest = path.join(runtimeDir, file);
+    writeFileSync(dest, buffer);
+    chmodSync(dest, 0o644);
+    deployedDataFiles.push(file);
+  }
+
   for (const file of profileFiles) {
     copyFileSync(path.join(profilesSrcDir, file), path.join(runtimeDir, "profiles", file));
   }
@@ -960,23 +1161,12 @@ export function installSystem(options = {}) {
     copyFileSync(path.join(srcDir, file), dest);
     chmodSync(dest, 0o755);
   }
-  const arbiterSoulTpl = renderTemplateForHome(
-    readFileSync(path.join(templatesDir, "decision-arbiter.SOUL.md"), "utf8"),
-    homeDir
-  );
   writeFileSync(path.join(arbiterOptDir, "SOUL.template.md"), arbiterSoulTpl, "utf8");
 
   // 3. 전역 스킬 (~/.agents/skills/gon-orca-bots/SKILL.md) 동적 치환 배포
-  const renderedGlobalSkill = renderTemplateForHome(
-    readFileSync(path.join(templatesDir, "gon-orca-bots.SKILL.md"), "utf8"),
-    homeDir
-  );
-  const globalSkillPath = path.join(globalSkillDir, "SKILL.md");
   writeFileSync(globalSkillPath, renderedGlobalSkill, "utf8");
 
   // 3b. Claude Code 전역 스킬 상대 심볼릭 링크 (~/.claude/skills/gon-orca-bots -> ../../.agents/skills/gon-orca-bots)
-  const claudeSkillsDir = path.join(homeDir, ".claude/skills");
-  const claudeSkillLink = path.join(claudeSkillsDir, "gon-orca-bots");
   mkdirSync(claudeSkillsDir, { recursive: true });
   ensureSafeSymlink("../../.agents/skills/gon-orca-bots", claudeSkillLink);
 
@@ -1048,6 +1238,30 @@ export function installSystem(options = {}) {
     });
   }
 
+  // 4b. 탐지된 Track 2 전문 봇(twin-steward 등)의 SOUL.md 선택 동기화 (미존재 시 missingBots에 추가하지 않음)
+  for (const spec of OPTIONAL_SPECIALIST_BOTS) {
+    const found = botMap.get(spec.name);
+    if (!found) continue;
+    let soulUpdated = false;
+    if (spec.soulTemplate) {
+      const soulDest = path.join(found.dirPath, "SOUL.md");
+      if (applySouls || !existsSync(soulDest)) {
+        const renderedSoul = renderTemplateForHome(
+          readFileSync(path.join(templatesDir, spec.soulTemplate), "utf8"),
+          homeDir
+        );
+        writeFileSync(soulDest, renderedSoul, "utf8");
+        soulUpdated = true;
+      }
+    }
+    configuredBots.push({
+      name: spec.name,
+      dirName: found.dirName,
+      soulUpdated,
+      installedSkills: [],
+    });
+  }
+
   const ttsResult = withTts
     ? installOrcaChatTts({
         homeDir,
@@ -1071,6 +1285,7 @@ export function installSystem(options = {}) {
     globalSkillPath,
     claudeSkillLink,
     deployedModulesCount: srcModules.length,
+    deployedDataFilesCount: deployedDataFiles.length,
     deployedProfilesCount: profileFiles.length,
     configuredBots,
     missingBots,
@@ -1239,7 +1454,23 @@ export function runDoctor(options = {}) {
     issues.push(`중립 심볼릭 링크 미구성 또는 불일치: ${neutralLink} -> ${runtimeDir}`);
   }
 
-  // 2. 배포 모듈 22종 해시 일치 점검
+  // 2. 배포 모듈(.mjs) 및 SSOT 데이터 파일(model-policy.json) 해시 일치 점검
+  const missingRequiredModules = [];
+  for (const file of REQUIRED_RUNTIME_MODULES) {
+    const srcPath = path.join(srcDir, file);
+    try {
+      const st = lstatSync(srcPath);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        missingRequiredModules.push(file);
+      }
+    } catch {
+      missingRequiredModules.push(file);
+    }
+  }
+  if (missingRequiredModules.length > 0) {
+    issues.push(`필수 원본 런타임 모듈 누락/비정규(${missingRequiredModules.length}종): ${missingRequiredModules.join(", ")}`);
+  }
+
   const srcModules = readdirSync(srcDir)
     .filter((f) => f.endsWith(".mjs"))
     .sort();
@@ -1252,6 +1483,57 @@ export function runDoctor(options = {}) {
   }
   if (mismatchedModules.length > 0) {
     issues.push(`런타임 배포 모듈 미설치/구버전(${mismatchedModules.length}종): ${mismatchedModules.join(", ")}`);
+  }
+
+  const missingSourceDataFiles = [];
+  const invalidSourceDataFiles = [];
+  const mismatchedDataFiles = [];
+  const symlinkDataFiles = [];
+  for (const file of RUNTIME_DATA_FILES) {
+    const srcPath = path.join(srcDir, file);
+    let srcValidated = null;
+    try {
+      srcValidated = readAndValidateRuntimeDataFile(srcPath, file);
+    } catch (err) {
+      const code = err && typeof err === "object" && "code" in err ? String(err.code) : "UNKNOWN";
+      if (code === "ENOENT") {
+        missingSourceDataFiles.push(file);
+      } else {
+        invalidSourceDataFiles.push(`${file}(${code})`);
+      }
+    }
+
+    const deployed = path.join(runtimeDir, file);
+    try {
+      const depValidated = readAndValidateRuntimeDataFile(deployed, file);
+      if (srcValidated && srcValidated.sha256 !== depValidated.sha256) {
+        mismatchedDataFiles.push(file);
+      }
+    } catch (err) {
+      const code = err && typeof err === "object" && "code" in err ? String(err.code) : "UNKNOWN";
+      if (code === "SYMLINK_FORBIDDEN") {
+        symlinkDataFiles.push(file);
+      }
+      mismatchedDataFiles.push(file);
+    }
+  }
+  if (missingSourceDataFiles.length > 0) {
+    issues.push(
+      `필수 정책 SSOT 원본 데이터 파일 누락(${missingSourceDataFiles.length}종): ${missingSourceDataFiles.join(", ")}`
+    );
+  }
+  if (invalidSourceDataFiles.length > 0) {
+    issues.push(
+      `필수 정책 SSOT 원본 데이터 파일 손상/심링크(${invalidSourceDataFiles.length}종): ${invalidSourceDataFiles.join(", ")}`
+    );
+  }
+  if (symlinkDataFiles.length > 0) {
+    issues.push(
+      `런타임 정책 SSOT 데이터 심볼릭 링크 차단(${symlinkDataFiles.length}종): ${symlinkDataFiles.join(", ")}`
+    );
+  }
+  if (mismatchedDataFiles.length > 0) {
+    issues.push(`런타임 정책 SSOT 데이터 미설치/구버전(${mismatchedDataFiles.length}종): ${mismatchedDataFiles.join(", ")}`);
   }
 
   // 3. decision-arbiter 모듈 8종 해시 일치 점검
@@ -1330,6 +1612,8 @@ export function runDoctor(options = {}) {
     claudeSkillSymlinkOk,
     deployedModulesCount: srcModules.length - mismatchedModules.length,
     expectedModulesCount: srcModules.length,
+    missingSourceDataFiles,
+    mismatchedDataFiles,
     presentCoreBots,
     missingCoreBots,
     tts: ttsReport,

@@ -1,0 +1,24 @@
+{
+  "id": "evt-pending-model-policy-ssot-p1",
+  "pr": "pending",
+  "commitSha": null,
+  "date": "2026-12-26",
+  "milestoneId": "m7-project-atlas-pr-a",
+  "type": "feature",
+  "status": "in_progress",
+  "affectedNodes": [
+    "bootstrap-installer",
+    "context-hygiene-linter",
+    "decision-committee",
+    "model-advisor",
+    "triage-router"
+  ],
+  "decisionRefs": [],
+  "easy": {
+    "oneLine": "Phase 1 (P0) model-policy.json SSOT, audit-dispatch, Track A 인용·구조 검증 및 CH011 셸 인식 드리프트 룰 보완",
+    "why": "창별 최신 시각 기반 요금제·시계열 무효화, 오프라인 충돌 보존, 3슬롯 CLI 정규화, 셸 결합 인용·주석 배제 CH011 및 설치 사전 검증 원자성을 코드 레벨로 강제하기 위함",
+    "impact": "관련 구성 요소의 동작 및 아틀라스 진화 이력에 반영됩니다."
+  },
+  "before": "",
+  "after": ""
+}

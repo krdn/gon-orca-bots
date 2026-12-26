@@ -30,6 +30,7 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  readSync,
   readlinkSync,
   realpathSync,
   rmSync,
@@ -131,11 +132,30 @@ const WILDCARD_ALL_PREFIX_RE =
 
 /**
  * 심볼릭 링크를 따라가지 않고(`O_NOFOLLOW` + `lstatSync`) 정규 파일 바이트만 안전하게 읽는다.
+ * `options.maxBytes`가 지정되면 `fstatSync` 크기 사전 검사 및 청크 `readSync` 상한 강제로
+ * TOCTOU 확장 파일까지 메모리 초과 없이 거부(`FILE_TOO_LARGE`)한다.
  *
  * @param {string} filePath
+ * @param {{ maxBytes?: number }} [options]
  * @returns {{ buffer: Buffer, mode: number, size: number }}
  */
-export function readRegularFileNoFollow(filePath) {
+export function readRegularFileNoFollow(filePath, options = {}) {
+  const hasMaxBytes =
+    options !== null &&
+    options !== undefined &&
+    typeof options === "object" &&
+    options.maxBytes !== undefined &&
+    options.maxBytes !== null;
+  let maxBytes = null;
+  if (hasMaxBytes) {
+    if (typeof options.maxBytes !== "number" || !Number.isFinite(options.maxBytes) || options.maxBytes < 0) {
+      const err = new RangeError(`유효하지 않은 maxBytes 옵션입니다: ${String(options.maxBytes)}`);
+      err.code = "INVALID_MAX_BYTES";
+      throw err;
+    }
+    maxBytes = Math.floor(options.maxBytes);
+  }
+
   const resolved = path.resolve(filePath);
   const lst = lstatSync(resolved);
   if (lst.isSymbolicLink()) {
@@ -158,11 +178,44 @@ export function readRegularFileNoFollow(filePath) {
       err.code = "NON_REGULAR_FILE";
       throw err;
     }
-    const buffer = readFileSync(fd);
+    if (maxBytes !== null && fst.size > maxBytes) {
+      const err = new Error(
+        `보안 차단: 파일 크기(${fst.size} bytes)가 허용 상한(${maxBytes} bytes)을 초과했습니다: ${resolved}`
+      );
+      err.code = "FILE_TOO_LARGE";
+      throw err;
+    }
+
+    let buffer;
+    if (maxBytes === null) {
+      buffer = readFileSync(fd);
+    } else {
+      const chunks = [];
+      let totalRead = 0;
+      const chunkCap = 65_536;
+      while (true) {
+        const remainingAllowance = maxBytes - totalRead + 1;
+        const toRead = Math.min(chunkCap, remainingAllowance);
+        const scratch = Buffer.allocUnsafe(toRead);
+        const bytesRead = readSync(fd, scratch, 0, toRead, null);
+        if (bytesRead <= 0) break;
+        totalRead += bytesRead;
+        if (totalRead > maxBytes) {
+          const err = new Error(
+            `보안 차단: 실제 읽기 바이트(${totalRead} bytes)가 허용 상한(${maxBytes} bytes)을 초과했습니다: ${resolved}`
+          );
+          err.code = "FILE_TOO_LARGE";
+          throw err;
+        }
+        chunks.push(bytesRead === scratch.length ? scratch : scratch.subarray(0, bytesRead));
+      }
+      buffer = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, totalRead);
+    }
+
     return {
       buffer,
       mode: fst.mode & 0o7777,
-      size: fst.size,
+      size: buffer.length,
     };
   } finally {
     closeSync(fd);
