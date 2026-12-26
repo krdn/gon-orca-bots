@@ -1696,3 +1696,23 @@ test("install-15. [Phase 1 SSOT] model-policy.json·audit-dispatch.mjs 배포·�
     await rm(tmpBase, { recursive: true, force: true });
   }
 });
+
+test("install-16. [Phase 2 P1] fact-adjudication.mjs·executable-review.mjs 필수 모듈 배포·doctor 검증 및 ARBITER_RUNTIME_MODULES 8종 불변을 검증한다", async () => {
+  const tmpBase = await mkdtemp(path.join(os.tmpdir(), "gon-orca-p2-install-"));
+  const fakeHome = path.join(tmpBase, "p2-host");
+  try {
+    assert.equal(ARBITER_RUNTIME_MODULES.length, 8);
+    assert.equal(ARBITER_RUNTIME_MODULES.includes("fact-adjudication.mjs"), false);
+    assert.equal(ARBITER_RUNTIME_MODULES.includes("executable-review.mjs"), false);
+
+    const installed = installSystem({ homeDir: fakeHome, repoRoot: DEFAULT_REPO_ROOT });
+    assert.equal(installed.ok, true);
+    assert.equal(existsSync(path.join(fakeHome, ".local/opt/gon-orca-bots/fact-adjudication.mjs")), true);
+    assert.equal(existsSync(path.join(fakeHome, ".local/opt/gon-orca-bots/executable-review.mjs")), true);
+
+    const doc = runDoctor({ homeDir: fakeHome, repoRoot: DEFAULT_REPO_ROOT });
+    assert.equal(doc.ok, true, `doctor 실패: ${JSON.stringify(doc.issues)}`);
+  } finally {
+    await rm(tmpBase, { recursive: true, force: true });
+  }
+});

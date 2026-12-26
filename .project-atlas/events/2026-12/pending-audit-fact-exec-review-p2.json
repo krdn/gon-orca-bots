@@ -1,0 +1,21 @@
+{
+  "id": "evt-pending-audit-fact-exec-review-p2",
+  "pr": "pending",
+  "commitSha": null,
+  "date": "2026-12-26",
+  "milestoneId": "m7-project-atlas-pr-a",
+  "type": "feature",
+  "status": "in_progress",
+  "affectedNodes": [
+    "bootstrap-installer",
+    "model-advisor"
+  ],
+  "decisionRefs": [],
+  "easy": {
+    "oneLine": "Phase 2 P1 Carbon-Medium 단발 팩트 심판 및 고위험 Executable Review 격리 실행·불변 증거 검증 도입",
+    "why": "분쟁 블로커를 watch-pr 수정 전 인용 소스·락파일로 단발 판정하고 고위험 PR 재현 증거를 Fail-Closed 검증하기 위함",
+    "impact": "환각 블로커 낭비를 막고 headRefOid·파일:라인·출력·저장소 신뢰 검증을 강제합니다."
+  },
+  "before": "",
+  "after": ""
+}

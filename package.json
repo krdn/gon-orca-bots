@@ -23,6 +23,8 @@
     "context-hygiene": "./src/context-hygiene.mjs",
     "model-advisor": "./src/model-advisor.mjs",
     "audit-dispatch": "./src/audit-dispatch.mjs",
+    "fact-adjudication": "./src/fact-adjudication.mjs",
+    "executable-review": "./src/executable-review.mjs",
     "project-atlas": "./src/project-atlas.mjs",
     "egress-gateway": "./src/egress-gateway.mjs",
     "sandbox-exec": "./src/sandbox-exec.mjs"

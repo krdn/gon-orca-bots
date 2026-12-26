@@ -372,14 +372,62 @@
       "model": "gemini-4-carbon-medium",
       "botModel": "gemini-4-carbon",
       "effort": "medium",
-      "nonHallucinationPct": 95.8
+      "nonHallucinationPct": 95.8,
+      "oneShot": true,
+      "readOnly": true,
+      "consumesWatchPrRetry": false,
+      "maxRetries": 0,
+      "timeoutMs": 600000,
+      "allowedReviewerModels": [
+        "gpt-6.3-astra",
+        "claude-opus-5-5-high",
+        "claude-opus-5-5"
+      ],
+      "enforcedSeverities": [
+        "Blocker",
+        "Major"
+      ],
+      "downgradeTo": "UNVERIFIED_NIT",
+      "allowedDisputeCategories": [
+        "api_contradiction",
+        "version_contradiction",
+        "api_version_contradiction"
+      ],
+      "allowedLockfiles": [
+        "package.json",
+        "package-lock.json",
+        "npm-shrinkwrap.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "Cargo.toml",
+        "Cargo.lock",
+        "pyproject.toml",
+        "poetry.lock",
+        "uv.lock",
+        "go.mod",
+        "go.sum"
+      ],
+      "maxEvidenceFileBytes": 262144,
+      "maxLockfileBytes": 8388608,
+      "maxCitedFiles": 8
     },
     "highRiskExecutableReview": {
       "enabled": true,
       "requireSameRepository": true,
       "isCrossRepository": false,
+      "requireTrustedAuthor": true,
+      "requireOfflineEnv": true,
       "timeoutMs": 600000,
-      "readOnlySandbox": true
+      "readOnlySandbox": true,
+      "isolatedWorktree": true,
+      "maxOutputBytes": 262144,
+      "maxTargetFileBytes": 2097152,
+      "requiredEvidenceFields": [
+        "headRefOid",
+        "fileLine",
+        "commandOutput",
+        "repoTrust"
+      ]
     }
   },
   "trackA": {

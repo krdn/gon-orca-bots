@@ -20,6 +20,7 @@ import {
   evaluateAvailability,
   evaluateCodexEffortGuard,
   extractLatestOrcaSeriesPoint,
+  isRetiredSonnetModel,
   loadModelPolicy,
   normalizeCodexQuotaWindow,
   normalizePolicyConfig,
@@ -28,6 +29,7 @@ import {
   readCodexLatestRateLimits,
   recommendModels,
 } from "../src/model-advisor.mjs";
+import { buildFactJudgeDispatch, prepareAuditDispatch } from "../src/audit-dispatch.mjs";
 
 const AS_OF = "2026-12-26T15:00:00+09:00";
 
@@ -1339,4 +1341,164 @@ test("p1-13. [R4 Major 5 회귀] 길이 1 최신 표본([T])도 1단계 시각 �
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }
+});
+
+test("p1-14. [R1 Major 3 회귀] 퇴출 claude-sonnet-5-5 무조건 차단 및 partial/malformed policy 무예외 SSOT 기본값·Fail-Closed 구조화 반환을 검증한다", () => {
+  // 1) isRetiredSonnetModel 무조건 판별 및 손상 비문자열 안전성
+  assert.equal(isRetiredSonnetModel("claude-sonnet-5-5"), true);
+  assert.equal(isRetiredSonnetModel("claude-sonnet-5-5-high"), true);
+  assert.equal(isRetiredSonnetModel("CLAUDE-SONNET-5.5"), true);
+  assert.equal(isRetiredSonnetModel("claude-opus-5-5-high"), false);
+  assert.equal(isRetiredSonnetModel(null), false);
+  assert.equal(isRetiredSonnetModel({ toString: 0 }), false);
+
+  // 2) evaluateAntigravityTier: partial policy -> SSOT 기본값 병합(무예외)
+  const partialTier = evaluateAntigravityTier({
+    weeklyFraction: 0.75,
+    burst5hFraction: 0.65,
+    role: "fact_judge",
+    policy: {},
+  });
+  assert.equal(partialTier.effectiveTier, "green");
+  assert.equal(partialTier.autoInvokeBlocked, false);
+  assert.equal(partialTier.roleModel.model, "gemini-4-carbon-medium");
+
+  const partialCustomRole = evaluateAntigravityTier({
+    weeklyFraction: 0.75,
+    burst5hFraction: 0.65,
+    role: "fact_judge",
+    policy: {
+      antigravityUltra: {
+        roles: { green: { fact_judge: { agent: "antigravity", model: "gemini-4-carbon-low", botModel: "gemini-4-carbon", effort: "low" } } },
+      },
+    },
+  });
+  assert.equal(partialCustomRole.effectiveTier, "green");
+  assert.equal(partialCustomRole.roleModel.model, "gemini-4-carbon-low");
+
+  // 3) evaluateAntigravityTier: malformed policy / 손상 임계치 / 주입된 Sonnet -> throw 없이 Fail-Closed 구조화 반환
+  const malformedPolicies = [
+    "corrupt",
+    42,
+    [],
+    { antigravityUltra: "bad" },
+    { antigravityUltra: { thresholds: "bad" } },
+    { antigravityUltra: { thresholds: { green: { minWeekly: "oops" } } } },
+    { antigravityUltra: { thresholds: { green: { minWeekly: 2 } } } },
+    { antigravityUltra: { roles: [] } },
+    { antigravityUltra: { roles: { green: "bad" } } },
+    { antigravityUltra: { roles: { green: { fact_judge: { agent: "", model: "" } } } } },
+  ];
+  for (const badPol of malformedPolicies) {
+    const res = evaluateAntigravityTier({
+      weeklyFraction: 0.8,
+      burst5hFraction: 0.8,
+      role: "fact_judge",
+      policy: badPol,
+    });
+    assert.equal(res.effectiveTier, "critical");
+    assert.equal(res.autoInvokeBlocked, true);
+    assert.equal(res.roleModel, null);
+    assert.equal(res.policyInvalid, true);
+    assert.equal(res.reason, "malformed_model_policy");
+  }
+
+  const injectedSonnetTier = evaluateAntigravityTier({
+    weeklyFraction: 0.8,
+    burst5hFraction: 0.8,
+    role: "implementation",
+    policy: {
+      guardrails: { allow3pSonnet: true },
+      antigravityUltra: {
+        roles: { green: { implementation: { agent: "antigravity", model: "claude-sonnet-5-5-high", effort: "high" } } },
+      },
+    },
+  });
+  assert.equal(injectedSonnetTier.autoInvokeBlocked, true);
+  assert.equal(injectedSonnetTier.roleModel, null);
+  assert.equal(injectedSonnetTier.reason, "retired_sonnet_forbidden");
+
+  // 4) buildWorkerCliArgs / buildBotSetCliArgs: partial·malformed policy·손상 입력·프로토타입 키·Antigravity Sonnet 무예외 안전 동작
+  assert.deepEqual(buildWorkerCliArgs(null), []);
+  assert.deepEqual(buildWorkerCliArgs({ agent: { toString: 0 }, model: "gemini-4-neon-xhigh" }), []);
+  assert.deepEqual(
+    buildWorkerCliArgs({ agent: "antigravity", model: "gemini-4-neon", effort: "xhigh", policy: {} }),
+    ["--agent", "antigravity", "--model", "gemini-4-neon-xhigh"]
+  );
+  assert.deepEqual(
+    buildWorkerCliArgs({
+      agent: "antigravity",
+      model: "claude-opus-5-5-high",
+      effort: "high",
+      is3p: true,
+      policy: { cliSyntax: { antigravity: { workerStart: { threePInjectsSettings: ["bad-array"] } } } },
+    }),
+    ["--agent", "antigravity", "--model", "claude-opus-5-5-high", "--effort", "high", "--settings", '{"useG1Credits":false}']
+  );
+  assert.deepEqual(
+    buildWorkerCliArgs({ agent: "antigravity", model: "claude-sonnet-5-5-high", effort: "high", policy: { guardrails: { allow3pSonnet: true } } }),
+    []
+  );
+
+  assert.deepEqual(buildBotSetCliArgs(null), []);
+  assert.deepEqual(buildBotSetCliArgs({ agent: "antigravity", model: { toString: 0 } }), []);
+  assert.deepEqual(
+    buildBotSetCliArgs({ agent: "antigravity", model: "gemini-4-neon-xhigh", policy: {} }),
+    ["--agent", "antigravity", "--model", "gemini-4-neon", "--effort", "xhigh"]
+  );
+  assert.deepEqual(
+    buildBotSetCliArgs({ agent: "antigravity", model: "gemini-4-neon-xhigh", policy: "malformed" }),
+    ["--agent", "antigravity", "--model", "gemini-4-neon", "--effort", "xhigh"]
+  );
+  assert.deepEqual(
+    buildBotSetCliArgs({ agent: "antigravity", model: "toString", policy: {} }),
+    ["--agent", "antigravity", "--model", "toString"]
+  );
+  assert.deepEqual(
+    buildBotSetCliArgs({ agent: "antigravity", model: "claude-sonnet-5-5-high", policy: { guardrails: { allow3pSonnet: true } } }),
+    []
+  );
+
+  // 5) audit-dispatch: 주입 정책으로 Tier 2 / fact-judge에 Sonnet 배정 시도 -> 무조건 차단, partial/malformed 정책 무예외
+  const injectedTier2Sonnet = prepareAuditDispatch(
+    {
+      repo: "krdn/gon-orca-bots",
+      risk: "high",
+      authorAgent: "antigravity|gemini-4-neon-xhigh",
+      codex: { planType: "plus", weeklyFraction: 0.1, fiveHourFraction: 0.1 },
+      antigravity3p: { weeklyFraction: 0.5, fiveHourFraction: 0.5 },
+      antigravityGemini: { weeklyFraction: 0.8, fiveHourFraction: 0.8 },
+    },
+    {
+      policy: {
+        guardrails: { allow3pSonnet: true },
+        reviewLadder: { tier2ThreePOpus: { model: "claude-sonnet-5-5-high" } },
+      },
+    }
+  );
+  assert.equal(injectedTier2Sonnet.ok, false);
+  assert.equal(injectedTier2Sonnet.code, "THREE_P_SONNET_RETIRED");
+
+  const partialDispatch = prepareAuditDispatch(
+    {
+      repo: "krdn/gon-orca-bots",
+      risk: "high",
+      authorAgent: "antigravity|gemini-4-neon-xhigh",
+      codex: { planType: "plus", weeklyFraction: 0.8, fiveHourFraction: 0.8 },
+    },
+    { policy: {} }
+  );
+  assert.equal(partialDispatch.ok, true);
+  assert.equal(partialDispatch.dispatch.model, "gpt-6.3-astra");
+
+  const malformedDispatch = prepareAuditDispatch({ repo: "krdn/gon-orca-bots" }, { policy: "bad" });
+  assert.equal(malformedDispatch.ok, false);
+  assert.equal(malformedDispatch.code, "MALFORMED_MODEL_POLICY");
+
+  const injectedFactJudgeSonnet = buildFactJudgeDispatch(
+    { repo: "krdn/gon-orca-bots", mode: "preview" },
+    { policy: { guardrails: { allow3pSonnet: true }, antiHallucinationGuards: { carbonMediumFactJudge: { model: "claude-sonnet-5-5-high" } } } }
+  );
+  assert.equal(injectedFactJudgeSonnet.ok, false);
+  assert.equal(injectedFactJudgeSonnet.code, "THREE_P_SONNET_RETIRED");
 });

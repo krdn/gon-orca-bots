@@ -149,6 +149,8 @@
         "src/model-policy.json",
         "src/model-advisor.mjs",
         "src/audit-dispatch.mjs",
+        "src/fact-adjudication.mjs",
+        "src/executable-review.mjs",
         "templates/model-advisor.SOUL.md"
       ],
       "status": "active",
