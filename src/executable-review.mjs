@@ -1,0 +1,1545 @@
+#!/usr/bin/env node
+/**
+ * 고위험 신뢰 동일 저장소 PR(`isCrossRepository === false`) 전용 `Executable Review` 실행기·불변 증거 검증기 (`executable-review.mjs`).
+ *
+ * Phase 2 (P1) 불변식:
+ * 1. `src/model-policy.json`만을 단일 정책 원천(SSOT)으로 사용한다.
+ * 2. 신뢰 동일 저장소 고위험 PR 한정(`isCrossRepository === false`, `trustedAuthor === true`,
+ *    `risk === "high"`, 허용 저장소 allowlist, `offlineEnvEnforced !== false`) — 포크·미확인·비신뢰 PR은 즉시 Fail-Closed 차단한다.
+ * 3. 격리된 읽기 전용 detached 워크트리(`git worktree add --detach <tmp> <headRefOid>`)에서만 결함 재현 테스트를 실행한다:
+ *    - 커널 `bwrap` 가용 시 `--ro-bind` + `--unshare-net` + `.git` 은닉(`exposeGitMetadata: false`)으로 강제 격리한다.
+ *    - `bwrap` 미가용 환경(단, `requireKernelSandbox !== true`)에서는 재귀 `chmod` 읽기 전용 잠금 + 격리 `HOME`/`TMPDIR` +
+ *      `buildSafeExecEnv`(`SQLX_OFFLINE=true`, 시크릿 전수 스트리핑) + 실행 후 `git status --porcelain` 무변경 검증으로 방어한다.
+ *    - `finally`에서 임시 워크트리 권한 복구·`git worktree remove --force`·임시 디렉터리 완전 정리를 보장한다(원본 저장소 0바이트 무접촉).
+ * 4. 불변 증거 봉인(`audit-executable-review-evidence/1`): 레닥션 완료된 정규화 JSON의 SHA-256 봉인 해시(`canonicalDigestSha256`)와
+ *    서브 해시(`fileSha256`, `excerptSha256`, `stdoutSha256`, `stderrSha256`, `combinedOutputSha256`) 및 `deepFreeze`를 적용한다.
+ * 5. `validateExecutableReviewResult`: `audit-dispatch`가 결과를 수락하기 전 ① 불변 해시 무결성, ② 40자 `headRefOid` 일치,
+ *    ③ `파일:라인` 범위·발췌 정합성, ④ 격리 읽기 전용 명령 실행 출력, ⑤ 저장소 신뢰(`isCrossRepository === false`, allowlist,
+ *    `trustedAuthor`, `SQLX_OFFLINE=true`, 시크릿 제거)를 모두 Fail-Closed 검증한다.
+ */
+
+import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import {
+  chmodSync,
+  closeSync,
+  constants as fsConstants,
+  fchmodSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  writeSync,
+} from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+import {
+  DEFAULT_MODEL_POLICY,
+  loadModelPolicy,
+  redactDeep,
+  redactText,
+} from "./model-advisor.mjs";
+import { buildSafeExecEnv, DEFAULT_SAFE_ENV_POLICY } from "./project-registry.mjs";
+import {
+  HARDENED_GIT_CONFIG_ARGS,
+  createHardenedGit,
+  readRegularFileNoFollow,
+  sha256Hex,
+} from "./rsi-guard.mjs";
+import { createBwrapBackend } from "./sandbox-runtime.mjs";
+
+/** 고위험 Executable Review 불변 증거 스키마 */
+export const EXECUTABLE_REVIEW_EVIDENCE_SCHEMA = "audit-executable-review-evidence/1";
+
+/** 고위험 Executable Review 수락 검증 스키마 */
+export const EXECUTABLE_REVIEW_VALIDATION_SCHEMA = "audit-executable-review-validation/1";
+
+const FULL_HEX_OID_RE = /^[a-f0-9]{40}$/i;
+const GIT_BLOB_OID_RE = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/i;
+const SHA256_RE = /^[a-f0-9]{64}$/i;
+const FILE_LINE_EXACT_RE = /^([A-Za-z0-9_./-]+\.[A-Za-z0-9_+-]+):(\d+)(?:-(\d+))?$/;
+const SENSITIVE_PATH_RE =
+  /(?:^|\/)(?:\.env(?:\..+)?|\.secrets(?:\/|$)|\.git(?:\/|$)|id_rsa(?:\.pub)?|id_ed25519(?:\.pub)?|.*\.(?:pem|key|p12|pfx|jks))$/i;
+const VALID_SANDBOX_MODES = new Set(["bwrap-ro", "chmod-ro-worktree", "injected-ro"]);
+const VALID_REPRO_MODES = new Set(["fail_proves_defect", "pass_proves_defect"]);
+const EXTRA_CHECKOUT_HARDENING_ARGS = Object.freeze([
+  "-c",
+  "filter.lfs.smudge=",
+  "-c",
+  "filter.lfs.process=",
+  "-c",
+  "filter.lfs.clean=",
+]);
+
+/**
+ * 비신뢰 값을 `TypeError` 없이 안전 문자열로 요약한다.
+ * @param {unknown} val
+ * @returns {string}
+ */
+function describeUntrustedValue(val) {
+  if (val === null) return "null";
+  if (val === undefined) return "undefined";
+  if (typeof val === "string") return val.length > 80 ? `${val.slice(0, 80)}...` : val;
+  if (typeof val === "number" || typeof val === "boolean") return `${val}`;
+  if (Array.isArray(val)) return `array(length=${val.length})`;
+  return `type:${typeof val}`;
+}
+
+/**
+ * 안전 문자열 트림 헬퍼.
+ * @param {unknown} val
+ * @returns {string}
+ */
+function safeTrimString(val) {
+  return typeof val === "string" ? val.trim() : "";
+}
+
+/**
+ * 객체를 재귀적으로 동결한다(메모리 내 증거 변조 방지).
+ * @template T
+ * @param {T} value
+ * @returns {T}
+ */
+function deepFreeze(value) {
+  if (!value || typeof value !== "object") return value;
+  Object.freeze(value);
+  for (const val of Object.values(value)) {
+    if (val && typeof val === "object" && !Object.isFrozen(val)) {
+      deepFreeze(val);
+    }
+  }
+  return value;
+}
+
+/**
+ * 결정론적 키 정렬 정규 JSON 직렬화(불변 증거 SHA-256 봉인용).
+ * @param {unknown} value
+ * @returns {string}
+ */
+export function canonicalJsonStringify(value) {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => (item === undefined ? "null" : canonicalJsonStringify(item))).join(",")}]`;
+  }
+  const keys = Object.keys(value).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const pairs = [];
+  for (const k of keys) {
+    const v = /** @type {Record<string, unknown>} */ (value)[k];
+    if (v === undefined) continue;
+    pairs.push(`${JSON.stringify(k)}:${canonicalJsonStringify(v)}`);
+  }
+  return `{${pairs.join(",")}}`;
+}
+
+/**
+ * SSOT 정책 객체를 로드한다.
+ * @param {{ policy?: any, policyPath?: string }} [options]
+ */
+function resolvePolicy(options = {}) {
+  if (options?.policy && typeof options.policy === "object") return options.policy;
+  if (typeof options?.policyPath === "string" && options.policyPath.trim()) {
+    return loadModelPolicy(options.policyPath.trim());
+  }
+  return DEFAULT_MODEL_POLICY;
+}
+
+/**
+ * SSOT `highRiskExecutableReview` 설정을 읽는다.
+ * @param {any} policy
+ */
+function getExecutableReviewConfig(policy) {
+  const cfg = policy?.antiHallucinationGuards?.highRiskExecutableReview || {};
+  return {
+    enabled: cfg.enabled === true,
+    requireSameRepository: cfg.requireSameRepository !== false,
+    isCrossRepository: cfg.isCrossRepository === false ? false : false,
+    requireTrustedAuthor: cfg.requireTrustedAuthor !== false,
+    requireOfflineEnv: cfg.requireOfflineEnv !== false,
+    timeoutMs: Number.isInteger(cfg.timeoutMs) && cfg.timeoutMs > 0 ? cfg.timeoutMs : 600_000,
+    readOnlySandbox: cfg.readOnlySandbox !== false,
+    isolatedWorktree: cfg.isolatedWorktree !== false,
+    maxOutputBytes: Number.isInteger(cfg.maxOutputBytes) && cfg.maxOutputBytes > 0 ? cfg.maxOutputBytes : 262_144,
+    maxTargetFileBytes:
+      Number.isInteger(cfg.maxTargetFileBytes) && cfg.maxTargetFileBytes > 0 ? cfg.maxTargetFileBytes : 2 * 1024 * 1024,
+  };
+}
+
+/**
+ * 저장소 식별자를 정규 소문자 `owner/repo` 형태로 변환한다(SSOT `allowedRepositories` 기반 별칭 해석).
+ * @param {unknown} rawRepo
+ * @param {any} [policy]
+ * @returns {string}
+ */
+export function normalizeExecRepoKey(rawRepo, policy = DEFAULT_MODEL_POLICY) {
+  if (typeof rawRepo !== "string") return "";
+  const cleaned = rawRepo
+    .trim()
+    .toLowerCase()
+    .replace(/^github:/, "")
+    .replace(/^https?:\/\/github\.com\//, "")
+    .replace(/^git@github\.com:/, "")
+    .replace(/\.git$/, "")
+    .replace(/\/+$/, "");
+  if (!cleaned) return "";
+  if (cleaned.includes("/")) return cleaned;
+  const allowed = Array.isArray(policy?.allowedRepositories) ? policy.allowedRepositories : [];
+  const matches = allowed
+    .map((entry) => (typeof entry === "string" ? entry.trim().toLowerCase() : ""))
+    .filter((entry) => entry.endsWith(`/${cleaned}`));
+  return matches.length === 1 ? matches[0] : cleaned;
+}
+
+/**
+ * 저장소 내부 안전 상대 경로를 검증·정규화한다.
+ * @param {unknown} rawPath
+ * @returns {string | null}
+ */
+export function normalizeExecRepoPath(rawPath) {
+  if (typeof rawPath !== "string") return null;
+  const trimmed = rawPath.trim();
+  if (!trimmed || trimmed.includes("\0") || trimmed.includes("\\")) return null;
+  if (trimmed.startsWith("/") || /^[A-Za-z]:/.test(trimmed)) return null;
+  const segments = trimmed.split("/");
+  if (segments.some((seg) => !seg || seg === "." || seg === "..")) return null;
+  return segments.join("/");
+}
+
+/**
+ * `파일:라인` 문자열 또는 `{ file, lineStart, lineEnd }` 명세를 정규화·검증한다.
+ * @param {string | { file?: unknown, line?: unknown, lineStart?: unknown, lineEnd?: unknown } | null | undefined} spec
+ * @returns {{ ok: true, file: string, lineStart: number, lineEnd: number, fileLine: string } | { ok: false, code: string, reason: string }}
+ */
+export function parseFileLineSpec(spec) {
+  let file = null;
+  let lineStart = null;
+  let lineEnd = null;
+
+  if (typeof spec === "string") {
+    const trimmed = spec.trim();
+    const m = FILE_LINE_EXACT_RE.exec(trimmed);
+    if (!m) {
+      return {
+        ok: false,
+        code: "INVALID_FILE_LINE_SPEC",
+        reason: `유효한 파일:라인 형식(path/file.ext:line[-end])이 아닙니다: ${describeUntrustedValue(spec)}`,
+      };
+    }
+    file = normalizeExecRepoPath(m[1]);
+    lineStart = Number(m[2]);
+    lineEnd = m[3] ? Number(m[3]) : lineStart;
+  } else if (spec && typeof spec === "object" && !Array.isArray(spec)) {
+    file = normalizeExecRepoPath(spec.file);
+    lineStart = spec.lineStart !== undefined ? spec.lineStart : spec.line;
+    lineEnd = spec.lineEnd !== undefined ? spec.lineEnd : lineStart;
+  } else {
+    return {
+      ok: false,
+      code: "INVALID_FILE_LINE_SPEC",
+      reason: `파일:라인 대상 명세가 비어 있거나 유효하지 않습니다: ${describeUntrustedValue(spec)}`,
+    };
+  }
+
+  if (!file || SENSITIVE_PATH_RE.test(file)) {
+    return {
+      ok: false,
+      code: "INVALID_TARGET_FILE_PATH",
+      reason: `허용되지 않거나 민감한 대상 파일 경로입니다: ${describeUntrustedValue(file)}`,
+    };
+  }
+  if (!Number.isSafeInteger(lineStart) || !Number.isSafeInteger(lineEnd) || lineStart < 1 || lineEnd < lineStart) {
+    return {
+      ok: false,
+      code: "INVALID_LINE_RANGE",
+      reason: `유효하지 않은 줄 번호 범위입니다(${describeUntrustedValue(lineStart)}..${describeUntrustedValue(lineEnd)}).`,
+    };
+  }
+
+  const fileLine = lineStart === lineEnd ? `${file}:${lineStart}` : `${file}:${lineStart}-${lineEnd}`;
+  return { ok: true, file, lineStart, lineEnd, fileLine };
+}
+
+/**
+ * Git 커밋(`headRefOid`)의 단일 정규 파일 blob을 읽고 줄 범위·발췌·해시를 검증 추출한다.
+ * @param {ReturnType<typeof createHardenedGit>} hardenedGit
+ * @param {string} headRefOid
+ * @param {{ file: string, lineStart: number, lineEnd: number, fileLine: string }} targetSpec
+ * @param {number} maxTargetFileBytes
+ */
+function readPinnedTargetFile(hardenedGit, headRefOid, targetSpec, maxTargetFileBytes) {
+  const lsRaw = hardenedGit.execBuffer(["ls-tree", "-z", headRefOid, "--", targetSpec.file]).toString("utf8");
+  const entry = lsRaw.split("\0").find(Boolean);
+  if (!entry) {
+    return {
+      ok: false,
+      code: "TARGET_FILE_NOT_FOUND_AT_HEAD_OID",
+      reason: `${headRefOid} 커밋에 대상 파일이 존재하지 않습니다: ${targetSpec.file}`,
+    };
+  }
+  const tabIdx = entry.indexOf("\t");
+  if (tabIdx === -1) {
+    return { ok: false, code: "INVALID_GIT_TREE_ENTRY", reason: `git ls-tree 파싱 실패: ${targetSpec.file}` };
+  }
+  const metaParts = entry.slice(0, tabIdx).trim().split(/\s+/);
+  const entryPath = entry.slice(tabIdx + 1);
+  if (metaParts.length < 3 || entryPath !== targetSpec.file) {
+    return { ok: false, code: "INVALID_GIT_TREE_ENTRY", reason: `git ls-tree 경로 불일치: ${targetSpec.file}` };
+  }
+  const [mode, objType, blobOid] = metaParts;
+  if (mode === "120000") {
+    return {
+      ok: false,
+      code: "SYMLINK_FORBIDDEN",
+      reason: `심볼릭 링크는 Executable Review 대상 파일로 허용되지 않습니다: ${targetSpec.file}`,
+    };
+  }
+  if (mode === "160000" || objType !== "blob" || (mode !== "100644" && mode !== "100755")) {
+    return {
+      ok: false,
+      code: "NON_REGULAR_GIT_BLOB",
+      reason: `정규 파일(blob)만 허용됩니다(mode=${mode}, type=${objType}): ${targetSpec.file}`,
+    };
+  }
+  const sizeNum = Number(hardenedGit.execBuffer(["cat-file", "-s", blobOid]).toString("utf8").trim());
+  if (!Number.isSafeInteger(sizeNum) || sizeNum < 0 || sizeNum > maxTargetFileBytes) {
+    return {
+      ok: false,
+      code: "TARGET_FILE_TOO_LARGE",
+      reason: `대상 파일 크기(${sizeNum}B)가 허용 상한(${maxTargetFileBytes}B)을 초과했습니다: ${targetSpec.file}`,
+    };
+  }
+  const buffer = hardenedGit.execBuffer(["cat-file", "blob", blobOid], { maxBuffer: maxTargetFileBytes + 65_536 });
+  const text = buffer.toString("utf8");
+  const lines = text ? text.replace(/\r\n/g, "\n").split("\n") : [""];
+  const lineCount = Math.max(1, lines.length);
+  if (targetSpec.lineEnd > lineCount) {
+    return {
+      ok: false,
+      code: "TARGET_LINE_OUT_OF_BOUNDS",
+      reason: `지정 줄 범위(${targetSpec.fileLine})가 실제 파일 줄 수(1..${lineCount})를 초과했습니다.`,
+    };
+  }
+  const excerpt = redactText(lines.slice(targetSpec.lineStart - 1, targetSpec.lineEnd).join("\n"));
+  if (!excerpt.trim()) {
+    // 공백 줄만 지목된 경우에도 최소 1자 표시(줄 원문이 완전 공백인 경우 주변 문맥 대신 명시 마커 방지: 실제 원문 보존하되 빈 문자열 체크)
+  }
+  return {
+    ok: true,
+    file: targetSpec.file,
+    lineStart: targetSpec.lineStart,
+    lineEnd: targetSpec.lineEnd,
+    fileLine: targetSpec.fileLine,
+    blobOid,
+    fileSha256: sha256Hex(buffer),
+    lineCount,
+    excerpt: excerpt.length > 0 ? excerpt : "(empty line)",
+  };
+}
+
+/**
+ * 디렉터리 트리의 모든 파일·디렉터리를 읽기 전용으로 재귀 잠금한다(심볼릭 링크는 따라가지 않음).
+ * @param {string} rootDir
+ */
+function lockTreeReadOnly(rootDir) {
+  const dirs = [];
+  const walk = (dir) => {
+    dirs.push(dir);
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      const st = lstatSync(full);
+      if (st.isSymbolicLink()) continue;
+      if (st.isDirectory()) {
+        walk(full);
+      } else if (st.isFile()) {
+        const execBits = st.mode & 0o111;
+        chmodSync(full, 0o444 | execBits);
+      }
+    }
+  };
+  walk(rootDir);
+  // 하위 디렉터리부터 상향으로 쓰기 비트 제거
+  for (let i = dirs.length - 1; i >= 0; i -= 1) {
+    chmodSync(dirs[i], 0o555);
+  }
+}
+
+/**
+ * 읽기 전용 잠금된 임시 워크트리의 권한을 정리 가능 상태로 복구한다(심볼릭 링크는 건너뜀).
+ * @param {string} rootDir
+ */
+function unlockTreeForCleanup(rootDir) {
+  const walk = (dir) => {
+    try {
+      chmodSync(dir, 0o700);
+    } catch {
+      return;
+    }
+    let entries = [];
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      try {
+        const st = lstatSync(full);
+        if (st.isSymbolicLink()) continue;
+        if (st.isDirectory()) {
+          walk(full);
+        } else if (st.isFile()) {
+          chmodSync(full, 0o600);
+        }
+      } catch {
+        // 정리 단계 최선 복구
+      }
+    }
+  };
+  walk(rootDir);
+}
+
+/**
+ * 경계 출력·타임아웃을 강제한 비-셸(`shell: false`) 자식 프로세스 실행기.
+ * @param {{
+ *   argv: string[],
+ *   cwd: string,
+ *   env: Record<string, string>,
+ *   timeoutMs: number,
+ *   maxOutputBytes: number,
+ * }} spec
+ */
+function runBoundedCommand({ argv, cwd, env, timeoutMs, maxOutputBytes }) {
+  return new Promise((resolve) => {
+    const startMs = Date.now();
+    const child = spawn(argv[0], argv.slice(1), {
+      cwd,
+      env,
+      shell: false,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let stdoutTruncated = false;
+    let stderrTruncated = false;
+    let timedOut = false;
+    let settled = false;
+
+    const appendBounded = (chunks, currentBytes, chunk, setTruncated) => {
+      if (currentBytes >= maxOutputBytes) {
+        setTruncated();
+        return currentBytes;
+      }
+      const remaining = maxOutputBytes - currentBytes;
+      if (chunk.length > remaining) {
+        chunks.push(chunk.subarray(0, remaining));
+        setTruncated();
+        return maxOutputBytes;
+      }
+      chunks.push(chunk);
+      return currentBytes + chunk.length;
+    };
+
+    child.stdout?.on("data", (chunk) => {
+      stdoutBytes = appendBounded(stdoutChunks, stdoutBytes, chunk, () => {
+        stdoutTruncated = true;
+      });
+    });
+    child.stderr?.on("data", (chunk) => {
+      stderrBytes = appendBounded(stderrChunks, stderrBytes, chunk, () => {
+        stderrTruncated = true;
+      });
+    });
+
+    let killEscalation = null;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // ignore
+      }
+      killEscalation = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+      }, 2000);
+      killEscalation.unref?.();
+    }, timeoutMs);
+    timer.unref?.();
+
+    const finish = (exitCode, signal, spawnError = null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (killEscalation) clearTimeout(killEscalation);
+      const stdout = Buffer.concat(stdoutChunks).toString("utf8");
+      const stderr = Buffer.concat(stderrChunks).toString("utf8") + (spawnError ? `\n${spawnError}` : "");
+      resolve({
+        exitCode: typeof exitCode === "number" ? exitCode : null,
+        signal: signal || null,
+        timedOut,
+        durationMs: Math.max(0, Date.now() - startMs),
+        stdout,
+        stderr,
+        stdoutTruncated,
+        stderrTruncated,
+      });
+    };
+
+    child.on("error", (err) => {
+      finish(null, null, err instanceof Error ? err.message : String(err));
+    });
+    child.on("close", (code, signal) => {
+      finish(code, signal);
+    });
+  });
+}
+
+/**
+ * 레닥션·서브 해시·정규 JSON SHA-256 봉인 해시(`canonicalDigestSha256`) 및 `deepFreeze`가 적용된
+ * 불변 `Executable Review` 증거 봉투를 생성한다.
+ *
+ * @param {{
+ *   evidenceId?: string,
+ *   capturedAt?: string,
+ *   policyVersion?: string | null,
+ *   repo: string,
+ *   repoTrust: {
+ *     allowedRepository: boolean,
+ *     isCrossRepository: boolean,
+ *     trustedAuthor: boolean,
+ *     risk: string,
+ *     offlineEnvEnforced: boolean,
+ *     sqlxOffline: string,
+ *     secretsStripped: boolean,
+ *   },
+ *   headRefOid: string,
+ *   target: {
+ *     file: string,
+ *     lineStart: number,
+ *     lineEnd: number,
+ *     fileLine: string,
+ *     blobOid: string,
+ *     fileSha256: string,
+ *     lineCount: number,
+ *     excerpt: string,
+ *   },
+ *   execution: {
+ *     isolatedWorktree: boolean,
+ *     readOnlyWorktree: boolean,
+ *     sandboxMode: "bwrap-ro" | "chmod-ro-worktree" | "injected-ro",
+ *     worktreeCleanAfter: boolean,
+ *     argv: string[],
+ *     reproMode: "fail_proves_defect" | "pass_proves_defect",
+ *     reproScriptSha256?: string | null,
+ *     timeoutMs: number,
+ *     exitCode: number | null,
+ *     signal: string | null,
+ *     timedOut: boolean,
+ *     durationMs: number,
+ *     stdout: string,
+ *     stderr: string,
+ *     stdoutTruncated?: boolean,
+ *     stderrTruncated?: boolean,
+ *     reproducedDefect: boolean,
+ *   },
+ * }} rawPayload
+ */
+export function createImmutableExecutableEvidence(rawPayload) {
+  const safeStdout = redactText(rawPayload.execution.stdout ?? "");
+  const safeStderr = redactText(rawPayload.execution.stderr ?? "");
+  const combinedParts = [];
+  if (safeStdout.trim()) combinedParts.push(`[stdout]\n${safeStdout.trimEnd()}`);
+  if (safeStderr.trim()) combinedParts.push(`[stderr]\n${safeStderr.trimEnd()}`);
+  const combinedOutput = combinedParts.join("\n");
+  const safeExcerpt = redactText(rawPayload.target.excerpt ?? "");
+  const safeArgv = (Array.isArray(rawPayload.execution.argv) ? rawPayload.execution.argv : []).map((a) =>
+    redactText(String(a))
+  );
+
+  const body = {
+    schema: EXECUTABLE_REVIEW_EVIDENCE_SCHEMA,
+    evidenceId: safeTrimString(rawPayload.evidenceId) || `execrev-${randomBytes(8).toString("hex")}`,
+    capturedAt: safeTrimString(rawPayload.capturedAt) || new Date().toISOString(),
+    policyVersion: rawPayload.policyVersion || DEFAULT_MODEL_POLICY.version,
+    repo: safeTrimString(rawPayload.repo).toLowerCase(),
+    repoTrust: {
+      allowedRepository: rawPayload.repoTrust.allowedRepository === true,
+      isCrossRepository: rawPayload.repoTrust.isCrossRepository,
+      trustedAuthor: rawPayload.repoTrust.trustedAuthor === true,
+      risk: safeTrimString(rawPayload.repoTrust.risk),
+      offlineEnvEnforced: rawPayload.repoTrust.offlineEnvEnforced === true,
+      sqlxOffline: safeTrimString(rawPayload.repoTrust.sqlxOffline),
+      secretsStripped: rawPayload.repoTrust.secretsStripped === true,
+    },
+    headRefOid: safeTrimString(rawPayload.headRefOid).toLowerCase(),
+    target: {
+      file: safeTrimString(rawPayload.target.file),
+      lineStart: rawPayload.target.lineStart,
+      lineEnd: rawPayload.target.lineEnd,
+      fileLine: safeTrimString(rawPayload.target.fileLine),
+      blobOid: safeTrimString(rawPayload.target.blobOid).toLowerCase(),
+      fileSha256: safeTrimString(rawPayload.target.fileSha256).toLowerCase(),
+      lineCount: rawPayload.target.lineCount,
+      excerpt: safeExcerpt,
+      excerptSha256: sha256Hex(safeExcerpt),
+    },
+    execution: {
+      isolatedWorktree: rawPayload.execution.isolatedWorktree === true,
+      readOnlyWorktree: rawPayload.execution.readOnlyWorktree === true,
+      sandboxMode: rawPayload.execution.sandboxMode,
+      worktreeCleanAfter: rawPayload.execution.worktreeCleanAfter === true,
+      argv: safeArgv,
+      reproMode: rawPayload.execution.reproMode,
+      reproScriptSha256: rawPayload.execution.reproScriptSha256 || null,
+      timeoutMs: rawPayload.execution.timeoutMs,
+      exitCode: rawPayload.execution.exitCode,
+      signal: rawPayload.execution.signal || null,
+      timedOut: rawPayload.execution.timedOut === true,
+      durationMs: Math.max(0, Math.floor(Number(rawPayload.execution.durationMs) || 0)),
+      stdout: safeStdout,
+      stderr: safeStderr,
+      stdoutSha256: sha256Hex(safeStdout),
+      stderrSha256: sha256Hex(safeStderr),
+      combinedOutput,
+      combinedOutputSha256: sha256Hex(combinedOutput),
+      stdoutTruncated: rawPayload.execution.stdoutTruncated === true,
+      stderrTruncated: rawPayload.execution.stderrTruncated === true,
+      reproducedDefect: rawPayload.execution.reproducedDefect === true,
+    },
+  };
+
+  const canonicalJson = canonicalJsonStringify(body);
+  const canonicalDigestSha256 = sha256Hex(canonicalJson);
+
+  return deepFreeze({
+    ...body,
+    immutability: {
+      algorithm: "sha256",
+      canonicalDigestSha256,
+      sealed: true,
+    },
+  });
+}
+
+/**
+ * 불변 증거 봉투의 정규 JSON SHA-256 봉인 해시 및 모든 서브 해시 무결성을 검증한다.
+ * @param {unknown} evidence
+ * @returns {{ ok: boolean, code: string | null, reason: string | null, canonicalDigestSha256: string | null }}
+ */
+export function verifyImmutableExecutableEvidence(evidence) {
+  if (!evidence || typeof evidence !== "object" || Array.isArray(evidence)) {
+    return {
+      ok: false,
+      code: "INVALID_EVIDENCE_OBJECT",
+      reason: "증거 봉투는 비어 있지 않은 객체여야 합니다.",
+      canonicalDigestSha256: null,
+    };
+  }
+  const ev = /** @type {Record<string, any>} */ (evidence);
+  if (ev.schema !== EXECUTABLE_REVIEW_EVIDENCE_SCHEMA) {
+    return {
+      ok: false,
+      code: "INVALID_EVIDENCE_SCHEMA",
+      reason: `증거 스키마가 일치하지 않습니다(기대=${EXECUTABLE_REVIEW_EVIDENCE_SCHEMA}): ${describeUntrustedValue(ev.schema)}`,
+      canonicalDigestSha256: null,
+    };
+  }
+  const imm = ev.immutability;
+  if (!imm || typeof imm !== "object" || Array.isArray(imm)) {
+    return {
+      ok: false,
+      code: "MISSING_IMMUTABILITY_SEAL",
+      reason: "불변 증거 봉인(immutability) 섹션이 누락되었습니다.",
+      canonicalDigestSha256: null,
+    };
+  }
+  const claimedDigest = safeTrimString(imm.canonicalDigestSha256).toLowerCase();
+  if (imm.algorithm !== "sha256" || imm.sealed !== true || !SHA256_RE.test(claimedDigest)) {
+    return {
+      ok: false,
+      code: "INVALID_IMMUTABILITY_SEAL",
+      reason: "불변 증거 봉인 알고리즘(sha256) 또는 해시 형식이 유효하지 않습니다.",
+      canonicalDigestSha256: null,
+    };
+  }
+
+  // 서브 해시 검증
+  if (!ev.target || typeof ev.target !== "object" || !ev.execution || typeof ev.execution !== "object") {
+    return {
+      ok: false,
+      code: "MISSING_EVIDENCE_SECTIONS",
+      reason: "target 또는 execution 섹션이 누락되었습니다.",
+      canonicalDigestSha256: null,
+    };
+  }
+  if (typeof ev.target.excerpt !== "string" || sha256Hex(ev.target.excerpt) !== safeTrimString(ev.target.excerptSha256).toLowerCase()) {
+    return {
+      ok: false,
+      code: "EVIDENCE_SUBDIGEST_MISMATCH",
+      reason: "target.excerpt와 excerptSha256이 일치하지 않습니다(변조 의심).",
+      canonicalDigestSha256: null,
+    };
+  }
+  if (typeof ev.execution.stdout !== "string" || sha256Hex(ev.execution.stdout) !== safeTrimString(ev.execution.stdoutSha256).toLowerCase()) {
+    return {
+      ok: false,
+      code: "EVIDENCE_SUBDIGEST_MISMATCH",
+      reason: "execution.stdout과 stdoutSha256이 일치하지 않습니다(변조 의심).",
+      canonicalDigestSha256: null,
+    };
+  }
+  if (typeof ev.execution.stderr !== "string" || sha256Hex(ev.execution.stderr) !== safeTrimString(ev.execution.stderrSha256).toLowerCase()) {
+    return {
+      ok: false,
+      code: "EVIDENCE_SUBDIGEST_MISMATCH",
+      reason: "execution.stderr와 stderrSha256이 일치하지 않습니다(변조 의심).",
+      canonicalDigestSha256: null,
+    };
+  }
+  if (
+    typeof ev.execution.combinedOutput !== "string" ||
+    sha256Hex(ev.execution.combinedOutput) !== safeTrimString(ev.execution.combinedOutputSha256).toLowerCase()
+  ) {
+    return {
+      ok: false,
+      code: "EVIDENCE_SUBDIGEST_MISMATCH",
+      reason: "execution.combinedOutput과 combinedOutputSha256이 일치하지 않습니다(변조 의심).",
+      canonicalDigestSha256: null,
+    };
+  }
+
+  const { immutability: _omit, ...bodyWithoutSeal } = ev;
+  const recomputed = sha256Hex(canonicalJsonStringify(bodyWithoutSeal));
+  if (recomputed !== claimedDigest) {
+    return {
+      ok: false,
+      code: "EVIDENCE_DIGEST_MISMATCH",
+      reason: `불변 증거 canonicalDigestSha256 불일치(기대=${claimedDigest}, 실측=${recomputed}) — 변조된 증거를 거부합니다.`,
+      canonicalDigestSha256: recomputed,
+    };
+  }
+
+  return {
+    ok: true,
+    code: null,
+    reason: null,
+    canonicalDigestSha256: recomputed,
+  };
+}
+
+/**
+ * 봉인된 불변 증거를 새 파일에 덮어쓰기·심볼릭 링크 차단(`O_CREAT | O_EXCL | O_NOFOLLOW`) 및 `0o444` 읽기 전용 권한으로 영구 기록한다.
+ * @param {ReturnType<typeof createImmutableExecutableEvidence>} evidence
+ * @param {string} targetPath
+ */
+export function persistImmutableEvidence(evidence, targetPath) {
+  const sealCheck = verifyImmutableExecutableEvidence(evidence);
+  if (!sealCheck.ok) {
+    const err = new Error(`유효하지 않거나 변조된 증거는 기록할 수 없습니다: ${sealCheck.reason}`);
+    err.code = sealCheck.code || "INVALID_EVIDENCE";
+    throw err;
+  }
+  const resolved = path.resolve(targetPath);
+  const parentDir = path.dirname(resolved);
+  mkdirSync(parentDir, { recursive: true });
+  const parentStat = lstatSync(parentDir);
+  if (parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
+    const err = new Error(`보안 차단: 증거 저장 부모 디렉터리가 심볼릭 링크이거나 디렉터리가 아닙니다: ${parentDir}`);
+    err.code = "UNSAFE_EVIDENCE_PARENT_DIR";
+    throw err;
+  }
+
+  const serialized = `${JSON.stringify(evidence, null, 2)}\n`;
+  const openFlags =
+    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW || 0);
+  const fd = openSync(resolved, openFlags, 0o444);
+  try {
+    writeSync(fd, serialized, 0, "utf8");
+    fchmodSync(fd, 0o444);
+  } finally {
+    closeSync(fd);
+  }
+  return {
+    ok: true,
+    path: resolved,
+    canonicalDigestSha256: sealCheck.canonicalDigestSha256,
+    fileSha256: sha256Hex(serialized),
+    mode: 0o444,
+  };
+}
+
+/**
+ * 신뢰 동일 저장소 고위험 PR(`isCrossRepository === false`)에 대해 격리된 읽기 전용 detached 워크트리에서
+ * 결함 재현 테스트를 실행하고 봉인된 불변 증거를 첨부해 반환한다.
+ *
+ * @param {{
+ *   repo: string,
+ *   repoPath: string,
+ *   headRefOid: string,
+ *   risk: "standard" | "high",
+ *   isCrossRepository: boolean,
+ *   trustedAuthor: boolean,
+ *   offlineEnvEnforced?: boolean,
+ *   target: string | { file: string, lineStart?: number, line?: number, lineEnd?: number },
+ *   argv: string[],
+ *   reproMode?: "fail_proves_defect" | "pass_proves_defect",
+ *   reproScript?: { filename?: string, content: string } | null,
+ *   timeoutMs?: number,
+ *   maxOutputBytes?: number,
+ *   evidenceOutputPath?: string | null,
+ * }} request
+ * @param {{
+ *   policy?: any,
+ *   policyPath?: string,
+ *   allowedRepositories?: string[],
+ *   sourceEnv?: Record<string, string | undefined>,
+ *   sandboxMode?: "auto" | "bwrap" | "chmod-ro",
+ *   requireKernelSandbox?: boolean,
+ *   bwrapBin?: string,
+ *   executor?: (ctx: { worktreeDir: string, argv: string[], env: Record<string, string>, timeoutMs: number, maxOutputBytes: number }) => Promise<{ exitCode: number | null, signal?: string | null, timedOut?: boolean, durationMs?: number, stdout?: string, stderr?: string }>,
+ * }} [options]
+ */
+export async function runExecutableReview(request, options = {}) {
+  const buildFailed = (code, reason, extra = {}) =>
+    redactDeep({
+      ok: false,
+      blocked: true,
+      code,
+      reason,
+      evidence: null,
+      persistedArtifact: null,
+      ...extra,
+    });
+
+  if (!request || typeof request !== "object" || Array.isArray(request)) {
+    return buildFailed("INVALID_REQUEST", "Executable Review 요청 객체가 유효하지 않습니다.");
+  }
+
+  const policy = resolvePolicy(options);
+  const cfg = getExecutableReviewConfig(policy);
+  if (!cfg.enabled) {
+    return buildFailed("EXECUTABLE_REVIEW_DISABLED_BY_POLICY", "SSOT 정책에서 highRiskExecutableReview가 비활성화되어 있습니다.");
+  }
+
+  // 1) 저장소 신뢰·포크 차단·고위험·오프라인 게이트 (Fail-Closed)
+  const allowlist = new Set(
+    (Array.isArray(options.allowedRepositories) ? options.allowedRepositories : policy.allowedRepositories || []).map(
+      (r) => normalizeExecRepoKey(r, policy)
+    )
+  );
+  const repo = normalizeExecRepoKey(request.repo || "", policy);
+  const blockedReasons = [];
+  if (!repo || !allowlist.has(repo)) blockedReasons.push("repo_not_in_allowlist");
+  if (request.isCrossRepository !== false) blockedReasons.push("is_cross_repository_must_be_false");
+  if (request.trustedAuthor !== true) blockedReasons.push("trusted_author_required");
+  if (request.risk !== "high") blockedReasons.push("high_risk_only");
+  if (request.offlineEnvEnforced === false) blockedReasons.push("offline_sqlx_env_required");
+
+  if (blockedReasons.length > 0) {
+    const code =
+      request.isCrossRepository !== false
+        ? "FORK_PR_EXECUTABLE_REVIEW_BLOCKED"
+        : "EXECUTABLE_REVIEW_GATE_DENIED";
+    return buildFailed(
+      code,
+      request.isCrossRepository !== false
+        ? "고위험 Executable Review는 isCrossRepository === false인 신뢰 동일 저장소 PR에만 허용됩니다(포크·미확인 PR 차단)."
+        : `Executable Review 사전 게이트 조건 미충족(${blockedReasons.join(", ")}).`,
+      { repo: repo || null, blockedReasons }
+    );
+  }
+
+  // 2) 40자 headRefOid, 파일:라인, argv 검증
+  const headRefOid = safeTrimString(request.headRefOid).toLowerCase();
+  if (!headRefOid || !FULL_HEX_OID_RE.test(headRefOid)) {
+    return buildFailed(
+      "INVALID_HEAD_REF_OID",
+      `Executable Review는 40자 전체 headRefOid가 필수입니다: ${describeUntrustedValue(request.headRefOid)}`,
+      { repo }
+    );
+  }
+
+  const targetParsed = parseFileLineSpec(request.target);
+  if (!targetParsed.ok) {
+    return buildFailed(targetParsed.code, targetParsed.reason, { repo, headRefOid });
+  }
+
+  if (!Array.isArray(request.argv) || request.argv.length === 0) {
+    return buildFailed("INVALID_REPRO_ARGV", "결함 재현 명령(argv)은 비어 있지 않은 문자열 배열이어야 합니다.", {
+      repo,
+      headRefOid,
+    });
+  }
+  const rawArgv = [];
+  for (const arg of request.argv) {
+    if (typeof arg !== "string" || arg.length === 0 || arg.includes("\0")) {
+      return buildFailed("INVALID_REPRO_ARGV", `유효하지 않은 argv 원소입니다: ${describeUntrustedValue(arg)}`, {
+        repo,
+        headRefOid,
+      });
+    }
+    rawArgv.push(arg);
+  }
+
+  const reproMode = request.reproMode === undefined ? "fail_proves_defect" : safeTrimString(request.reproMode);
+  if (!VALID_REPRO_MODES.has(reproMode)) {
+    return buildFailed(
+      "INVALID_REPRO_MODE",
+      `허용되지 않은 reproMode입니다(fail_proves_defect|pass_proves_defect): ${describeUntrustedValue(request.reproMode)}`,
+      { repo, headRefOid }
+    );
+  }
+
+  const repoPath = safeTrimString(request.repoPath);
+  if (!repoPath) {
+    return buildFailed("MISSING_REPO_PATH", "격리 워크트리 생성을 위한 로컬 repoPath가 필수입니다.", { repo, headRefOid });
+  }
+
+  const effectiveTimeoutMs =
+    Number.isInteger(request.timeoutMs) && request.timeoutMs > 0
+      ? Math.min(request.timeoutMs, cfg.timeoutMs)
+      : cfg.timeoutMs;
+  const effectiveMaxOutputBytes =
+    Number.isInteger(request.maxOutputBytes) && request.maxOutputBytes > 0
+      ? Math.min(request.maxOutputBytes, cfg.maxOutputBytes)
+      : cfg.maxOutputBytes;
+
+  // 3) Git 저장소 신뢰·origin 원격 대조·headRefOid 커밋·대상 파일/라인 검증
+  let hardenedGit;
+  try {
+    hardenedGit = createHardenedGit(repoPath);
+  } catch (err) {
+    return buildFailed(
+      "INVALID_GIT_REPOSITORY",
+      `유효한 Git 저장소가 아닙니다: ${err instanceof Error ? err.message : String(err)}`,
+      { repo, headRefOid }
+    );
+  }
+
+  try {
+    const remotes = hardenedGit
+      .execBuffer(["remote"])
+      .toString("utf8")
+      .split(/\r?\n/)
+      .map((r) => r.trim())
+      .filter(Boolean);
+    if (remotes.includes("origin")) {
+      const originUrl = hardenedGit.execBuffer(["remote", "get-url", "origin"]).toString("utf8").trim();
+      if (/github\.com[:/]/i.test(originUrl)) {
+        const originKey = normalizeExecRepoKey(originUrl, policy);
+        if (originKey && originKey !== repo) {
+          return buildFailed(
+            "REPO_ORIGIN_MISMATCH",
+            `로컬 저장소 origin(${originKey})이 요청 저장소(${repo})와 일치하지 않습니다.`,
+            { repo, originKey, headRefOid }
+          );
+        }
+      }
+    }
+  } catch {
+    // 오프라인 로컬 임시 테스트 저장소처럼 origin 원격이 미설정인 경우는 허용
+  }
+
+  let verifiedCommit;
+  try {
+    verifiedCommit = hardenedGit.execBuffer(["rev-parse", "--verify", `${headRefOid}^{commit}`]).toString("utf8").trim().toLowerCase();
+  } catch {
+    return buildFailed(
+      "HEAD_REF_OID_NOT_FOUND",
+      `저장소에서 커밋 headRefOid(${headRefOid})를 찾을 수 없습니다.`,
+      { repo, headRefOid }
+    );
+  }
+  if (verifiedCommit !== headRefOid) {
+    return buildFailed(
+      "HEAD_REF_OID_MISMATCH",
+      `검증된 커밋(${verifiedCommit})이 요청 headRefOid(${headRefOid})와 일치하지 않습니다.`,
+      { repo, headRefOid }
+    );
+  }
+
+  const targetRead = readPinnedTargetFile(hardenedGit, headRefOid, targetParsed, cfg.maxTargetFileBytes);
+  if (!targetRead.ok) {
+    return buildFailed(targetRead.code, targetRead.reason, { repo, headRefOid });
+  }
+
+  // 4) 격리된 임시 디렉터리 및 detached 워크트리 생성 (원본 작업 디렉터리 0바이트 무접촉)
+  const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "gon-exec-review-"));
+  const worktreeDir = path.join(tmpRoot, "wt");
+  const scratchHome = path.join(tmpRoot, "home");
+  const scratchTmp = path.join(tmpRoot, "tmp");
+  let reproScriptDir = null;
+  let reproScriptPath = null;
+  let reproScriptSha256 = null;
+  let worktreeAdded = false;
+  let bwrapHandle = null;
+  let bwrapBackend = null;
+
+  try {
+    chmodSync(tmpRoot, 0o700);
+    mkdirSync(scratchHome, { mode: 0o700 });
+    mkdirSync(scratchTmp, { mode: 0o700 });
+
+    // 선택적 재현 스크립트는 워크트리 외부 전용 디렉터리에 0o400 읽기 전용으로 배치
+    if (request.reproScript && typeof request.reproScript === "object" && !Array.isArray(request.reproScript)) {
+      if (typeof request.reproScript.content !== "string" || !request.reproScript.content.trim()) {
+        return buildFailed("INVALID_REPRO_SCRIPT", "reproScript.content는 비어 있지 않은 문자열이어야 합니다.", {
+          repo,
+          headRefOid,
+        });
+      }
+      const rawName = safeTrimString(request.reproScript.filename) || "repro.mjs";
+      if (!/^[A-Za-z0-9._-]{1,64}$/.test(rawName) || rawName === "." || rawName === "..") {
+        return buildFailed("INVALID_REPRO_SCRIPT_NAME", `안전하지 않은 reproScript 파일명입니다: ${rawName}`, {
+          repo,
+          headRefOid,
+        });
+      }
+      reproScriptDir = path.join(tmpRoot, "repro");
+      mkdirSync(reproScriptDir, { mode: 0o500 });
+      reproScriptPath = path.join(reproScriptDir, rawName);
+      chmodSync(reproScriptDir, 0o700);
+      const fd = openSync(reproScriptPath, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, 0o400);
+      try {
+        writeSync(fd, request.reproScript.content, 0, "utf8");
+        fchmodSync(fd, 0o400);
+      } finally {
+        closeSync(fd);
+      }
+      chmodSync(reproScriptDir, 0o555);
+      reproScriptSha256 = sha256Hex(request.reproScript.content);
+    }
+
+    const effectiveArgv = rawArgv.map((arg) => (reproScriptPath && arg === "{REPRO_SCRIPT}" ? reproScriptPath : arg));
+
+    // 하드닝된 detached 워크트리 체크아웃 (훅·외부 smudge 필터 전면 비활성화)
+    hardenedGit.execBuffer([...EXTRA_CHECKOUT_HARDENING_ARGS, "worktree", "add", "--detach", worktreeDir, headRefOid]);
+    worktreeAdded = true;
+
+    const wtGit = createHardenedGit(worktreeDir);
+    const wtHead = wtGit.execBuffer(["rev-parse", "HEAD"]).toString("utf8").trim().toLowerCase();
+    if (wtHead !== headRefOid) {
+      return buildFailed("WORKTREE_HEAD_MISMATCH", `detached 워크트리 HEAD(${wtHead})가 ${headRefOid}와 불일치합니다.`, {
+        repo,
+        headRefOid,
+      });
+    }
+
+    // 시크릿 전수 제거 + SQLX_OFFLINE=true + 격리 HOME/TMPDIR 안전 환경
+    const safeEnv = {
+      ...buildSafeExecEnv(options.sourceEnv ?? process.env, DEFAULT_SAFE_ENV_POLICY),
+      HOME: scratchHome,
+      TMPDIR: scratchTmp,
+      SQLX_OFFLINE: "true",
+      CI: "1",
+      NODE_ENV: "test",
+      CARGO_TERM_COLOR: "never",
+    };
+
+    /** @type {"bwrap-ro" | "chmod-ro-worktree" | "injected-ro"} */
+    let usedSandboxMode = "chmod-ro-worktree";
+    let execRes;
+
+    if (typeof options.executor === "function") {
+      lockTreeReadOnly(worktreeDir);
+      usedSandboxMode = "injected-ro";
+      execRes = await options.executor({
+        worktreeDir,
+        argv: effectiveArgv,
+        env: safeEnv,
+        timeoutMs: effectiveTimeoutMs,
+        maxOutputBytes: effectiveMaxOutputBytes,
+      });
+    } else {
+      const requestedSandbox = options.sandboxMode || "auto";
+      let bwrapAvailable = false;
+      if (requestedSandbox === "auto" || requestedSandbox === "bwrap") {
+        bwrapBackend = createBwrapBackend(options.bwrapBin ? { bwrapBin: options.bwrapBin } : {});
+        const probe = await bwrapBackend.probe();
+        bwrapAvailable = probe.available === true;
+        if (!bwrapAvailable && (requestedSandbox === "bwrap" || options.requireKernelSandbox === true)) {
+          return buildFailed(
+            "SANDBOX_UNAVAILABLE",
+            `커널 bwrap 읽기 전용 샌드박스를 사용할 수 없어 Fail-Closed 차단합니다: ${probe.reason || "unavailable"}`,
+            { repo, headRefOid }
+          );
+        }
+      }
+
+      if (bwrapAvailable && bwrapBackend) {
+        usedSandboxMode = "bwrap-ro";
+        bwrapHandle = await bwrapBackend.create({
+          worktree: worktreeDir,
+          readOnlyWorktree: true,
+          exposeGitMetadata: false,
+          network: "none",
+          roBinds: reproScriptDir ? [reproScriptDir] : [],
+          hostEnv: safeEnv,
+        });
+        execRes = await bwrapBackend.exec(bwrapHandle, {
+          argv: effectiveArgv,
+          timeoutMs: effectiveTimeoutMs,
+          maxOutputBytes: effectiveMaxOutputBytes,
+          extraFixedEnv: {
+            SQLX_OFFLINE: "true",
+            CI: "1",
+            NODE_ENV: "test",
+            CARGO_TERM_COLOR: "never",
+          },
+          sourceEnv: safeEnv,
+        });
+      } else {
+        usedSandboxMode = "chmod-ro-worktree";
+        lockTreeReadOnly(worktreeDir);
+        execRes = await runBoundedCommand({
+          argv: effectiveArgv,
+          cwd: worktreeDir,
+          env: safeEnv,
+          timeoutMs: effectiveTimeoutMs,
+          maxOutputBytes: effectiveMaxOutputBytes,
+        });
+      }
+    }
+
+    // 실행 직후 detached 워크트리 무변경·HEAD 불변 검증
+    const postHead = wtGit.execBuffer(["rev-parse", "HEAD"]).toString("utf8").trim().toLowerCase();
+    const postStatus = wtGit.execBuffer(["status", "--porcelain"]).toString("utf8").trim();
+    const worktreeCleanAfter = postHead === headRefOid && postStatus === "";
+    if (!worktreeCleanAfter) {
+      return buildFailed(
+        "WORKTREE_MUTATION_DETECTED",
+        "읽기 전용 격리 워크트리에서 예기치 않은 변경 또는 HEAD 이동이 감지되어 결과를 폐기합니다.",
+        { repo, headRefOid, postHead, postStatusPresent: Boolean(postStatus) }
+      );
+    }
+
+    const exitCode = typeof execRes?.exitCode === "number" ? execRes.exitCode : null;
+    const timedOut = execRes?.timedOut === true;
+    const reproducedDefect =
+      !timedOut &&
+      exitCode !== null &&
+      (reproMode === "fail_proves_defect" ? exitCode !== 0 : exitCode === 0);
+
+    const evidence = createImmutableExecutableEvidence({
+      policyVersion: policy.version || DEFAULT_MODEL_POLICY.version,
+      repo,
+      repoTrust: {
+        allowedRepository: true,
+        isCrossRepository: false,
+        trustedAuthor: true,
+        risk: "high",
+        offlineEnvEnforced: true,
+        sqlxOffline: "true",
+        secretsStripped: true,
+      },
+      headRefOid,
+      target: {
+        file: targetRead.file,
+        lineStart: targetRead.lineStart,
+        lineEnd: targetRead.lineEnd,
+        fileLine: targetRead.fileLine,
+        blobOid: targetRead.blobOid,
+        fileSha256: targetRead.fileSha256,
+        lineCount: targetRead.lineCount,
+        excerpt: targetRead.excerpt,
+      },
+      execution: {
+        isolatedWorktree: true,
+        readOnlyWorktree: true,
+        sandboxMode: usedSandboxMode,
+        worktreeCleanAfter: true,
+        argv: rawArgv,
+        reproMode: /** @type {"fail_proves_defect" | "pass_proves_defect"} */ (reproMode),
+        reproScriptSha256,
+        timeoutMs: effectiveTimeoutMs,
+        exitCode,
+        signal: execRes?.signal || null,
+        timedOut,
+        durationMs: execRes?.durationMs ?? 0,
+        stdout: execRes?.stdout ?? "",
+        stderr: execRes?.stderr ?? "",
+        stdoutTruncated: execRes?.stdoutTruncated === true,
+        stderrTruncated: execRes?.stderrTruncated === true,
+        reproducedDefect,
+      },
+    });
+
+    let persistedArtifact = null;
+    if (typeof request.evidenceOutputPath === "string" && request.evidenceOutputPath.trim()) {
+      persistedArtifact = persistImmutableEvidence(evidence, request.evidenceOutputPath.trim());
+    }
+
+    return {
+      ok: true,
+      blocked: false,
+      repo,
+      headRefOid,
+      reproducedDefect,
+      sandboxMode: usedSandboxMode,
+      evidence,
+      persistedArtifact,
+    };
+  } finally {
+    if (bwrapHandle && bwrapBackend) {
+      try {
+        await bwrapBackend.destroy(bwrapHandle);
+      } catch {
+        // ignore cleanup error
+      }
+    }
+    if (reproScriptDir) {
+      unlockTreeForCleanup(reproScriptDir);
+    }
+    unlockTreeForCleanup(worktreeDir);
+    if (worktreeAdded) {
+      try {
+        hardenedGit.execBuffer(["worktree", "remove", "--force", worktreeDir]);
+      } catch {
+        // fallback prune below
+      }
+      try {
+        hardenedGit.execBuffer(["worktree", "prune"]);
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  }
+}
+
+/**
+ * `audit-dispatch`가 `Executable Review` 결과를 수락하기 전 5대 불변식을 Fail-Closed 검증한다:
+ * ① 불변 증거 봉인 해시(`canonicalDigestSha256`) 및 서브 해시 무결성
+ * ② 저장소 신뢰(`allowedRepositories`, `expectedRepo`, `isCrossRepository === false`, `trustedAuthor === true`, `risk === "high"`, `SQLX_OFFLINE=true`, 시크릿 제거)
+ * ③ 고정 40자 `headRefOid` 일치(호출자 `expectedHeadRefOid` 필수)
+ * ④ `파일:라인` 경로·범위·정규 표현식·발췌·해시 정합성(선택적 `repoPath` 지정 시 Git blob 실측 대조 포함)
+ * ⑤ 격리 읽기 전용 명령 실행 출력(비어 있지 않은 출력, 타임아웃 0, 워크트리 무변경, 시크릿 미유출, 결함 재현 여부 일치)
+ *
+ * @param {unknown} evidence
+ * @param {{
+ *   expectedHeadRefOid?: string | null,
+ *   expectedRepo?: string | null,
+ *   expectedFile?: string | null,
+ *   expectedLine?: number | null,
+ *   requireDefectReproduced?: boolean,
+ *   repoPath?: string | null,
+ * }} [expectation]
+ * @param {{ policy?: any, policyPath?: string, allowedRepositories?: string[] }} [options]
+ */
+export function validateExecutableReviewResult(evidence, expectation = {}, options = {}) {
+  const buildRejected = (code, reason, failedChecks = []) =>
+    redactDeep({
+      ok: false,
+      schema: EXECUTABLE_REVIEW_VALIDATION_SCHEMA,
+      accepted: false,
+      code,
+      reason,
+      failedChecks: failedChecks.length > 0 ? failedChecks : [code.toLowerCase()],
+      evidenceDigestSha256: null,
+      repo: null,
+      headRefOid: null,
+      fileLine: null,
+    });
+
+  const policy = resolvePolicy(options);
+  const cfg = getExecutableReviewConfig(policy);
+  if (!cfg.enabled) {
+    return buildRejected("EXECUTABLE_REVIEW_DISABLED_BY_POLICY", "SSOT 정책에서 highRiskExecutableReview가 비활성화되어 있습니다.");
+  }
+
+  // 1) 불변 봉인 및 구조 검증
+  const sealCheck = verifyImmutableExecutableEvidence(evidence);
+  if (!sealCheck.ok) {
+    return buildRejected(sealCheck.code || "INVALID_EVIDENCE_SEAL", sealCheck.reason || "불변 증거 검증 실패");
+  }
+
+  const ev = /** @type {Record<string, any>} */ (evidence);
+  const exp = expectation && typeof expectation === "object" && !Array.isArray(expectation) ? expectation : {};
+  const failedChecks = [];
+
+  // 2) 호출자 기대 headRefOid 필수(Fail-Closed) 및 40자 정확 일치 검증
+  const expectedOid = safeTrimString(exp.expectedHeadRefOid).toLowerCase();
+  if (!expectedOid || !FULL_HEX_OID_RE.test(expectedOid)) {
+    return buildRejected(
+      "MISSING_OR_INVALID_EXPECTED_HEAD_REF_OID",
+      `Executable Review 결과 수락에는 유효한 40자 expectedHeadRefOid가 필수입니다: ${describeUntrustedValue(exp.expectedHeadRefOid)}`,
+      ["expected_head_ref_oid_required"]
+    );
+  }
+  const evOid = safeTrimString(ev.headRefOid).toLowerCase();
+  if (!evOid || !FULL_HEX_OID_RE.test(evOid)) {
+    failedChecks.push("invalid_evidence_head_ref_oid");
+  } else if (evOid !== expectedOid) {
+    failedChecks.push("head_ref_oid_mismatch");
+  }
+
+  // 3) 저장소 신뢰(Repository Trust) 검증
+  const allowlist = new Set(
+    (Array.isArray(options.allowedRepositories) ? options.allowedRepositories : policy.allowedRepositories || []).map(
+      (r) => normalizeExecRepoKey(r, policy)
+    )
+  );
+  const evRepo = normalizeExecRepoKey(ev.repo || "", policy);
+  if (!evRepo || !allowlist.has(evRepo)) {
+    failedChecks.push("repo_not_in_allowlist");
+  }
+  if (exp.expectedRepo !== undefined && exp.expectedRepo !== null) {
+    const expRepo = normalizeExecRepoKey(exp.expectedRepo, policy);
+    if (!expRepo || expRepo !== evRepo) {
+      failedChecks.push("expected_repo_mismatch");
+    }
+  }
+
+  const trust = ev.repoTrust && typeof ev.repoTrust === "object" && !Array.isArray(ev.repoTrust) ? ev.repoTrust : {};
+  if (trust.allowedRepository !== true) failedChecks.push("repo_trust_not_allowed");
+  if (trust.isCrossRepository !== false) failedChecks.push("is_cross_repository_must_be_false");
+  if (trust.trustedAuthor !== true) failedChecks.push("trusted_author_required");
+  if (trust.risk !== "high") failedChecks.push("high_risk_only");
+  if (trust.offlineEnvEnforced !== true || trust.sqlxOffline !== "true" || trust.secretsStripped !== true) {
+    failedChecks.push("offline_secret_stripped_env_required");
+  }
+
+  // 4) 파일:라인(file/line) 검증
+  const target = ev.target && typeof ev.target === "object" && !Array.isArray(ev.target) ? ev.target : {};
+  const parsedFromFields = parseFileLineSpec({
+    file: target.file,
+    lineStart: target.lineStart,
+    lineEnd: target.lineEnd,
+  });
+  const parsedFromString = parseFileLineSpec(target.fileLine);
+  if (!parsedFromFields.ok || !parsedFromString.ok) {
+    failedChecks.push("invalid_file_line");
+  } else if (
+    parsedFromFields.file !== parsedFromString.file ||
+    parsedFromFields.lineStart !== parsedFromString.lineStart ||
+    parsedFromFields.lineEnd !== parsedFromString.lineEnd
+  ) {
+    failedChecks.push("file_line_field_mismatch");
+  }
+
+  if (!Number.isSafeInteger(target.lineCount) || target.lineCount < 1) {
+    failedChecks.push("invalid_target_line_count");
+  } else if (parsedFromFields.ok && parsedFromFields.lineEnd > target.lineCount) {
+    failedChecks.push("target_line_out_of_bounds");
+  }
+  if (!GIT_BLOB_OID_RE.test(safeTrimString(target.blobOid))) {
+    failedChecks.push("invalid_target_blob_oid");
+  }
+  if (!SHA256_RE.test(safeTrimString(target.fileSha256))) {
+    failedChecks.push("invalid_target_file_sha256");
+  }
+  if (typeof target.excerpt !== "string" || !target.excerpt.trim()) {
+    failedChecks.push("empty_target_excerpt");
+  }
+
+  if (exp.expectedFile !== undefined && exp.expectedFile !== null && parsedFromFields.ok) {
+    const expFile = normalizeExecRepoPath(exp.expectedFile);
+    if (!expFile || expFile !== parsedFromFields.file) {
+      failedChecks.push("expected_file_mismatch");
+    }
+  }
+  if (exp.expectedLine !== undefined && exp.expectedLine !== null && parsedFromFields.ok) {
+    if (!Number.isSafeInteger(exp.expectedLine) || exp.expectedLine < parsedFromFields.lineStart || exp.expectedLine > parsedFromFields.lineEnd) {
+      failedChecks.push("expected_line_mismatch");
+    }
+  }
+
+  // 선택적 로컬 Git 실측 교차 검증 (repoPath 제공 시)
+  if (typeof exp.repoPath === "string" && exp.repoPath.trim() && parsedFromFields.ok && FULL_HEX_OID_RE.test(evOid)) {
+    try {
+      const git = createHardenedGit(exp.repoPath.trim());
+      const liveTarget = readPinnedTargetFile(git, evOid, parsedFromFields, cfg.maxTargetFileBytes);
+      if (!liveTarget.ok) {
+        failedChecks.push(`live_git_${liveTarget.code.toLowerCase()}`);
+      } else if (
+        liveTarget.blobOid.toLowerCase() !== safeTrimString(target.blobOid).toLowerCase() ||
+        liveTarget.fileSha256.toLowerCase() !== safeTrimString(target.fileSha256).toLowerCase() ||
+        liveTarget.lineCount !== target.lineCount
+      ) {
+        failedChecks.push("live_git_blob_mismatch");
+      }
+    } catch {
+      failedChecks.push("live_git_verification_failed");
+    }
+  }
+
+  // 5) 명령 출력 및 격리 읽기 전용 실행 검증
+  const exec = ev.execution && typeof ev.execution === "object" && !Array.isArray(ev.execution) ? ev.execution : {};
+  if (exec.isolatedWorktree !== true) failedChecks.push("isolated_worktree_required");
+  if (exec.readOnlyWorktree !== true) failedChecks.push("read_only_worktree_required");
+  if (exec.worktreeCleanAfter !== true) failedChecks.push("worktree_not_clean_after_exec");
+  if (!VALID_SANDBOX_MODES.has(exec.sandboxMode)) failedChecks.push("invalid_sandbox_mode");
+  if (
+    !Array.isArray(exec.argv) ||
+    exec.argv.length === 0 ||
+    exec.argv.some((a) => typeof a !== "string" || !a.trim() || a.includes("\0"))
+  ) {
+    failedChecks.push("invalid_command_argv");
+  }
+  if (!Number.isInteger(exec.timeoutMs) || exec.timeoutMs <= 0 || exec.timeoutMs > cfg.timeoutMs) {
+    failedChecks.push("invalid_or_excessive_timeout");
+  }
+  if (exec.timedOut !== false) failedChecks.push("command_timed_out");
+  if (!Number.isInteger(exec.exitCode)) failedChecks.push("invalid_exit_code");
+  if (typeof exec.combinedOutput !== "string" || !exec.combinedOutput.trim()) {
+    failedChecks.push("empty_command_output");
+  } else {
+    if (redactText(exec.combinedOutput) !== exec.combinedOutput) {
+      failedChecks.push("unredacted_secret_in_output");
+    }
+    const expectedCombinedParts = [];
+    if (typeof exec.stdout === "string" && exec.stdout.trim()) {
+      expectedCombinedParts.push(`[stdout]\n${exec.stdout.trimEnd()}`);
+    }
+    if (typeof exec.stderr === "string" && exec.stderr.trim()) {
+      expectedCombinedParts.push(`[stderr]\n${exec.stderr.trimEnd()}`);
+    }
+    if (exec.combinedOutput !== expectedCombinedParts.join("\n")) {
+      failedChecks.push("combined_output_mismatch");
+    }
+  }
+  if (!VALID_REPRO_MODES.has(exec.reproMode)) {
+    failedChecks.push("invalid_repro_mode");
+  } else if (Number.isInteger(exec.exitCode)) {
+    const expectedRepro = exec.reproMode === "fail_proves_defect" ? exec.exitCode !== 0 : exec.exitCode === 0;
+    if (exec.reproducedDefect !== expectedRepro) {
+      failedChecks.push("reproduced_defect_exit_code_mismatch");
+    }
+  }
+
+  const requireDefectReproduced = exp.requireDefectReproduced !== false;
+  if (requireDefectReproduced && exec.reproducedDefect !== true) {
+    failedChecks.push("defect_not_reproduced");
+  }
+
+  if (failedChecks.length > 0) {
+    return buildRejected(
+      "EXECUTABLE_REVIEW_REJECTED",
+      `Executable Review 증거 검증 실패(${failedChecks.join(", ")}).`,
+      failedChecks
+    );
+  }
+
+  return redactDeep({
+    ok: true,
+    schema: EXECUTABLE_REVIEW_VALIDATION_SCHEMA,
+    accepted: true,
+    code: null,
+    reason: null,
+    failedChecks: [],
+    evidenceId: ev.evidenceId,
+    evidenceDigestSha256: sealCheck.canonicalDigestSha256,
+    repo: evRepo,
+    headRefOid: evOid,
+    fileLine: parsedFromFields.ok ? parsedFromFields.fileLine : null,
+    file: parsedFromFields.ok ? parsedFromFields.file : null,
+    lineStart: parsedFromFields.ok ? parsedFromFields.lineStart : null,
+    lineEnd: parsedFromFields.ok ? parsedFromFields.lineEnd : null,
+    sandboxMode: exec.sandboxMode,
+    exitCode: exec.exitCode,
+    reproMode: exec.reproMode,
+    reproducedDefect: exec.reproducedDefect,
+    combinedOutputSha256: exec.combinedOutputSha256,
+  });
+}
+
+/**
+ * CLI 인자에서 JSON 페이로드를 읽는다 (`--file` 또는 `--json`).
+ * @param {string[]} args
+ */
+function loadJsonPayloadArg(args) {
+  let filePath = null;
+  let inlineJson = null;
+  let compact = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i];
+    if (a === "--compact") compact = true;
+    else if (a === "--file" && i + 1 < args.length) {
+      filePath = args[i + 1];
+      i += 1;
+    } else if (a === "--json" && i + 1 < args.length) {
+      inlineJson = args[i + 1];
+      i += 1;
+    } else {
+      throw new Error(`알 수 없는 옵션입니다: ${a}`);
+    }
+  }
+  if (!filePath && !inlineJson) {
+    throw new Error("--file <json> 또는 --json <payload>가 필요합니다.");
+  }
+  const raw = filePath ? readRegularFileNoFollow(filePath).buffer.toString("utf8") : String(inlineJson);
+  return { payload: JSON.parse(raw), compact };
+}
+
+/**
+ * CLI 진입점 (`run` / `verify`).
+ * @param {string[]} [argv]
+ * @param {{ stdout?: (s: string) => void, stderr?: (s: string) => void }} [options]
+ * @returns {Promise<number>}
+ */
+export async function main(argv = process.argv.slice(2), options = {}) {
+  const writeOut = options.stdout || ((s) => process.stdout.write(s));
+  const writeErr = options.stderr || ((s) => process.stderr.write(s));
+
+  if (!Array.isArray(argv) || argv.length === 0 || argv[0] === "--help" || argv[0] === "-h") {
+    writeOut(
+      [
+        "사용법: executable-review <run|verify> (--file <json> | --json <str>) [--compact]",
+        "",
+        "서브커맨드:",
+        "  run     신뢰 동일 저장소 고위험 PR(isCrossRepository=false) 격리 읽기 전용 워크트리 결함 재현 실행 및 불변 증거 봉인",
+        "  verify  봉인된 불변 Executable Review 증거의 headRefOid·파일:라인·명령 출력·저장소 신뢰 검증",
+        "",
+      ].join("\n")
+    );
+    return 0;
+  }
+
+  const sub = argv[0];
+  try {
+    const { payload, compact } = loadJsonPayloadArg(argv.slice(1));
+    let result;
+    if (sub === "run") {
+      result = await runExecutableReview(payload.request ?? payload, {
+        policyPath: payload.policyPath,
+        sandboxMode: payload.sandboxMode,
+        requireKernelSandbox: payload.requireKernelSandbox,
+      });
+    } else if (sub === "verify") {
+      result = validateExecutableReviewResult(payload.evidence ?? payload, payload.expectation ?? payload, {
+        policyPath: payload.policyPath,
+      });
+    } else {
+      writeErr(`알 수 없는 서브커맨드입니다: ${sub}\n`);
+      return 2;
+    }
+    writeOut(compact ? `${JSON.stringify(result)}\n` : `${JSON.stringify(result, null, 2)}\n`);
+    return result.ok ? 0 : 1;
+  } catch (err) {
+    writeErr(`executable-review 오류: ${err instanceof Error ? err.message : String(err)}\n`);
+    return 2;
+  }
+}
+
+const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+if (isMain) {
+  main(process.argv.slice(2)).then((code) => {
+    process.exitCode = code;
+  });
+}

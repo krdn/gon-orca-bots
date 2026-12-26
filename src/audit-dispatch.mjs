@@ -12,11 +12,36 @@
  * 4. 모든 3P 호출에 `--settings '{"useG1Credits":false}'` (`useG1Credits: false`)와 읽기 전용 샌드박스·600초 타임아웃을 코드 레벨에서 강제 주입한다.
  * 5. 출력 검증기(`Citation-or-Downgrade`): `Astra`/`Opus`의 `Blocker`/`Major` 판정에 ① 고정 `headRefOid`, ② `파일:라인` diff 원문,
  *    ③ 위반 규칙, ④ 검증 실행 출력 또는 반례가 모두 없으면 비차단 `UNVERIFIED_NIT`로 자동 강등한다.
- * 6. `Carbon-Medium`(95.8%) 팩트 심판 게이트 및 고위험 `Executable Review`(`isCrossRepository === false` 한정) 연동 훅을 제공한다.
+ * 6. Phase 2 (P1): `Carbon-Medium`(95.8%) 단발 팩트 심판 프로토콜(`fact-adjudication.mjs`) 및 고위험 신뢰 동일 저장소
+ *    `Executable Review` 격리 읽기 전용 워크트리 실행·불변 증거 수락 검증(`executable-review.mjs`)을 통합한다.
  */
 
 import { pathToFileURL } from "node:url";
 
+import {
+  EXECUTABLE_REVIEW_EVIDENCE_SCHEMA,
+  EXECUTABLE_REVIEW_VALIDATION_SCHEMA,
+  canonicalJsonStringify,
+  createImmutableExecutableEvidence,
+  parseFileLineSpec,
+  persistImmutableEvidence,
+  runExecutableReview,
+  validateExecutableReviewResult,
+  verifyImmutableExecutableEvidence,
+} from "./executable-review.mjs";
+import {
+  FACT_ADJUDICATION_DECISION_SCHEMA,
+  FACT_ADJUDICATION_PACKET_SCHEMA,
+  FACT_ADJUDICATION_RESULT_SCHEMA,
+  applyFactAdjudicationDecision,
+  buildFactAdjudicationPrompt,
+  collectFactAdjudicationEvidence,
+  evaluateFactAdjudicationEligibility,
+  extractLockfileDefinitions,
+  prepareFactAdjudication,
+  runFactAdjudication,
+  verifyFactAdjudicationResult,
+} from "./fact-adjudication.mjs";
 import {
   ANTI_HALLUCINATION_GUARDS,
   DEFAULT_MODEL_POLICY,
@@ -31,6 +56,29 @@ import {
   redactDeep,
 } from "./model-advisor.mjs";
 import { readRegularFileNoFollow } from "./rsi-guard.mjs";
+
+export {
+  EXECUTABLE_REVIEW_EVIDENCE_SCHEMA,
+  EXECUTABLE_REVIEW_VALIDATION_SCHEMA,
+  FACT_ADJUDICATION_DECISION_SCHEMA,
+  FACT_ADJUDICATION_PACKET_SCHEMA,
+  FACT_ADJUDICATION_RESULT_SCHEMA,
+  applyFactAdjudicationDecision,
+  buildFactAdjudicationPrompt,
+  canonicalJsonStringify,
+  collectFactAdjudicationEvidence,
+  createImmutableExecutableEvidence,
+  evaluateFactAdjudicationEligibility,
+  extractLockfileDefinitions,
+  parseFileLineSpec,
+  persistImmutableEvidence,
+  prepareFactAdjudication,
+  runExecutableReview,
+  runFactAdjudication,
+  validateExecutableReviewResult,
+  verifyFactAdjudicationResult,
+  verifyImmutableExecutableEvidence,
+};
 
 /** 디스패치 응답 스키마 식별자 */
 export const AUDIT_DISPATCH_SCHEMA = "audit-dispatch/1";
@@ -367,6 +415,7 @@ export function prepareAuditDispatch(request, options = {}) {
     weeklyFraction: gemWeeklyRaw,
     burst5hFraction: gem5hRaw,
     failClosedOnUnknown: true,
+    policy,
   });
   const gemWeekly = gemTierInfo.weeklyFraction;
   const gem5h = gemTierInfo.burst5hFraction;
@@ -393,15 +442,21 @@ export function prepareAuditDispatch(request, options = {}) {
       );
     }
     const isHigh = effectiveRisk === "high";
-    const gem5hBelowBrake = !isValidQuotaFraction(gem5h) || /** @type {number} */ (gem5h) < 0.35;
-    const model = isHigh
-      ? "gemini-4-carbon-high"
+    const brakeThreshold =
+      typeof policy.guardrails?.burst5hBrakeThreshold === "number"
+        ? policy.guardrails.burst5hBrakeThreshold
+        : 0.35;
+    const gem5hBelowBrake = !isValidQuotaFraction(gem5h) || /** @type {number} */ (gem5h) < brakeThreshold;
+    const oppositeRole = isHigh
+      ? policy.antigravityUltra?.roles?.green?.security_infra_db
       : gem5hBelowBrake
-        ? "gemini-4-neon-high"
-        : "gemini-4-neon-xhigh";
-    const effort = model === "gemini-4-neon-xhigh" ? "xhigh" : "high";
-    const cliArgs = buildWorkerCliArgs({ agent: "antigravity", model, effort, timeoutMs: effectiveTimeoutMs });
-    const botSetCliArgs = buildBotSetCliArgs({ agent: "antigravity", model, effort });
+        ? policy.antigravityUltra?.roles?.yellow?.implementation
+        : policy.antigravityUltra?.roles?.green?.implementation;
+    const agent = oppositeRole?.agent || "antigravity";
+    const model = oppositeRole?.model;
+    const effort = oppositeRole?.effort;
+    const cliArgs = buildWorkerCliArgs({ agent, model, effort, timeoutMs: effectiveTimeoutMs, policy });
+    const botSetCliArgs = buildBotSetCliArgs({ agent, model, effort, policy });
     return redactDeep({
       ok: true,
       schema: AUDIT_DISPATCH_SCHEMA,
@@ -483,17 +538,19 @@ export function prepareAuditDispatch(request, options = {}) {
   }
 
   if (!codexSkipReason) {
-    const effort = codexEffortGuard.effectiveEffort || "high";
+    const effort = codexEffortGuard.effectiveEffort || tier1Cfg.defaultEffort;
     const cliArgs = buildWorkerCliArgs({
-      agent: "codex",
+      agent: tier1Cfg.agent,
       model: tier1Cfg.model,
       effort,
       timeoutMs: effectiveTimeoutMs,
+      policy,
     });
     const botSetCliArgs = buildBotSetCliArgs({
-      agent: "codex",
+      agent: tier1Cfg.agent,
       model: tier1Cfg.model,
       effort,
+      policy,
     });
     reasons.push(
       `1순위 Codex ${tier1Cfg.model}(plan_type=${codexEffortGuard.planType}, effort=${effort}, weekly=${codexWeekly}, 5h=${codex5h})를 선택했습니다.`
@@ -509,9 +566,9 @@ export function prepareAuditDispatch(request, options = {}) {
       tier: "tier1_codex_astra",
       sandbox,
       dispatch: {
-        provider: "codex",
-        agent: "codex",
-        family: "openai",
+        provider: tier1Cfg.provider || tier1Cfg.agent,
+        agent: tier1Cfg.agent,
+        family: tier1Cfg.family,
         model: tier1Cfg.model,
         effort,
         planType: codexEffortGuard.planType,
@@ -523,7 +580,7 @@ export function prepareAuditDispatch(request, options = {}) {
         requiresTrackAOnFallback: false,
         requiresOwnerConfirmationOnFallback: false,
         requiresEvidenceCitation: true,
-        citationGuard: ANTI_HALLUCINATION_GUARDS.citationOrDowngrade,
+        citationGuard: policy.antiHallucinationGuards?.citationOrDowngrade || ANTI_HALLUCINATION_GUARDS.citationOrDowngrade,
       },
       factJudgeHook,
       executableReviewGate,
@@ -575,17 +632,19 @@ export function prepareAuditDispatch(request, options = {}) {
 
   if (!threePSkipReason) {
     const cliArgs = buildWorkerCliArgs({
-      agent: "antigravity",
+      agent: tier2Cfg.agent,
       model: tier2Cfg.model,
       effort: tier2Cfg.effort,
       timeoutMs: effectiveTimeoutMs,
       is3p: true,
       useG1Credits: false,
+      policy,
     });
     const botSetCliArgs = buildBotSetCliArgs({
-      agent: "antigravity",
+      agent: tier2Cfg.agent,
       model: tier2Cfg.model,
       effort: tier2Cfg.effort,
+      policy,
     });
     reasons.push(
       `2순위 무료 3P 중간 쿠션 ${tier2Cfg.model}(3p-weekly=${threePWeekly}, useG1Credits:false, allow3pSonnet:false)를 선택했습니다.`
@@ -601,12 +660,12 @@ export function prepareAuditDispatch(request, options = {}) {
       tier: "tier2_free_3p_opus",
       sandbox,
       dispatch: {
-        provider: "antigravity",
-        agent: "antigravity",
-        family: "anthropic",
+        provider: tier2Cfg.provider || tier2Cfg.agent,
+        agent: tier2Cfg.agent,
+        family: tier2Cfg.family,
         model: tier2Cfg.model,
         effort: tier2Cfg.effort,
-        quotaBucket: "3p-weekly",
+        quotaBucket: tier2Cfg.quotaBucket || "3p-weekly",
         allow3pSonnet: false,
         useG1Credits: false,
         settings: { useG1Credits: false },
@@ -617,7 +676,7 @@ export function prepareAuditDispatch(request, options = {}) {
         requiresTrackAOnFallback: false,
         requiresOwnerConfirmationOnFallback: false,
         requiresEvidenceCitation: true,
-        citationGuard: ANTI_HALLUCINATION_GUARDS.citationOrDowngrade,
+        citationGuard: policy.antiHallucinationGuards?.citationOrDowngrade || ANTI_HALLUCINATION_GUARDS.citationOrDowngrade,
       },
       factJudgeHook,
       executableReviewGate,
@@ -664,15 +723,17 @@ export function prepareAuditDispatch(request, options = {}) {
   }
 
   const cliArgs = buildWorkerCliArgs({
-    agent: "antigravity",
+    agent: tier3Cfg.agent,
     model: fbModel,
     effort: fbEffort,
     timeoutMs: effectiveTimeoutMs,
+    policy,
   });
   const botSetCliArgs = buildBotSetCliArgs({
-    agent: "antigravity",
+    agent: tier3Cfg.agent,
     model: fbModel,
     effort: fbEffort,
+    policy,
   });
 
   warnings.push(
@@ -755,13 +816,20 @@ export function verifyAuditFindings(payload, options = {}) {
   }
 
   const rec = payload;
+  const policy = options.policy || (options.policyPath ? loadModelPolicy(options.policyPath) : DEFAULT_MODEL_POLICY);
+  const citationCfg = policy.antiHallucinationGuards?.citationOrDowngrade || ANTI_HALLUCINATION_GUARDS.citationOrDowngrade;
+  const downgradeTo = citationCfg.downgradeTo || "UNVERIFIED_NIT";
   const reviewerModel = typeof rec.reviewerModel === "string" ? rec.reviewerModel.trim() : "";
   const reviewerLower = reviewerModel.toLowerCase();
-  const targetModels = ANTI_HALLUCINATION_GUARDS.citationOrDowngrade.targetModels.map((m) => m.toLowerCase());
+  const targetModels = (Array.isArray(citationCfg.targetModels) ? citationCfg.targetModels : []).map((m) =>
+    String(m).toLowerCase()
+  );
   const appliesCitationGuard =
     Boolean(options.enforceAllModels) ||
     !reviewerLower ||
     targetModels.some((t) => reviewerLower === t || reviewerLower.includes("astra") || reviewerLower.includes("opus"));
+  const requireExecutableReview = rec.requireExecutableReview === true || options.requireExecutableReview === true;
+  const expectedRepo = rec.expectedRepo ?? options.expectedRepo ?? null;
 
   // 1) findings 배열 및 각 항목의 필수 severity 엄격 검증
   //    (비배열 손상 입력 또는 누락·비문자열·오타 severity의 빈 PASS/Nit 강하 원천 차단)
@@ -826,6 +894,34 @@ export function verifyAuditFindings(payload, options = {}) {
     );
   }
 
+  // 2.5) 최상위 executableReviewEvidence가 첨부된 경우 수락 전 Fail-Closed 검증
+  let topLevelExecutableReview = null;
+  if (rec.executableReviewEvidence !== undefined && rec.executableReviewEvidence !== null) {
+    topLevelExecutableReview = acceptExecutableReviewResult(
+      rec.executableReviewEvidence,
+      {
+        expectedHeadRefOid: expectedOid,
+        expectedRepo,
+        requireDefectReproduced: true,
+        repoPath: options.repoPath,
+      },
+      { policy, allowedRepositories: options.allowedRepositories }
+    );
+    if (!topLevelExecutableReview.accepted) {
+      return buildInvalid(
+        topLevelExecutableReview.code || "INVALID_EXECUTABLE_REVIEW",
+        `첨부된 최상위 Executable Review 증거 검증 실패: ${topLevelExecutableReview.reason}`,
+        {
+          reviewerModel: reviewerModel || null,
+          appliesCitationGuard,
+          verdict: "INVALID_EXECUTABLE_REVIEW",
+          executableReviewAccepted: false,
+          failedChecks: topLevelExecutableReview.failedChecks,
+        }
+      );
+    }
+  }
+
   const rawFindings = rec.findings;
   const normalizedFindings = [];
   let blockerCount = 0;
@@ -833,6 +929,8 @@ export function verifyAuditFindings(payload, options = {}) {
   let unverifiedNitCount = 0;
   let downgradedCount = 0;
   let unverifiedBlockingCount = 0;
+  let invalidExecutableReviewCount = 0;
+  let verifiedExecutableReviewCount = 0;
 
   for (let i = 0; i < rawFindings.length; i += 1) {
     const f = rawFindings[i];
@@ -853,7 +951,8 @@ export function verifyAuditFindings(payload, options = {}) {
     } else if (expectedOid && findingOid !== expectedOid && !expectedOid.startsWith(findingOid) && !findingOid.startsWith(expectedOid)) {
       missingEvidence.push("headRefOid_mismatch");
     }
-    const hasFileLine = FILE_LINE_REF_RE.test(fileLineDiff);
+    const fileLineMatch = FILE_LINE_REF_RE.exec(fileLineDiff);
+    const hasFileLine = Boolean(fileLineMatch);
     const diffRemainder = fileLineDiff.replace(FILE_LINE_REF_RE, "").trim();
     const hasDiffBody =
       diffRemainder.length >= 3 && (fileLineDiff.includes("\n") || /[+-]/.test(fileLineDiff) || diffRemainder.length >= 6);
@@ -863,9 +962,55 @@ export function verifyAuditFindings(payload, options = {}) {
     if (!violatedRule) {
       missingEvidence.push("violatedRule");
     }
-    if (!verificationOutput && !counterexample) {
+
+    // Phase 2 P1: 첨부된 Executable Review 불변 증거(headRefOid, file/line, command output, repository trust) 검증
+    let executableReviewVerified = null;
+    let executableReviewDigestSha256 = null;
+    let executableReviewRejection = null;
+    const hasExecEvidence = f.executableReviewEvidence !== undefined && f.executableReviewEvidence !== null;
+    if (hasExecEvidence) {
+      const execVal = acceptExecutableReviewResult(
+        f.executableReviewEvidence,
+        {
+          expectedHeadRefOid: expectedOid,
+          expectedRepo,
+          expectedFile: fileLineMatch ? fileLineMatch[1] : undefined,
+          expectedLine: fileLineMatch ? Number(fileLineMatch[2]) : undefined,
+          requireDefectReproduced: true,
+          repoPath: options.repoPath,
+        },
+        { policy, allowedRepositories: options.allowedRepositories }
+      );
+      if (execVal.accepted) {
+        executableReviewVerified = true;
+        executableReviewDigestSha256 = execVal.evidenceDigestSha256;
+        verifiedExecutableReviewCount += 1;
+      } else {
+        executableReviewVerified = false;
+        executableReviewRejection = {
+          code: execVal.code,
+          failedChecks: execVal.failedChecks,
+          reason: execVal.reason,
+        };
+        invalidExecutableReviewCount += 1;
+        missingEvidence.push("executableReviewEvidence_invalid");
+      }
+    } else if (requireExecutableReview && isBlockingSeverity) {
+      executableReviewVerified = false;
+      missingEvidence.push("executableReviewEvidence");
+    }
+
+    if (!verificationOutput && !counterexample && executableReviewVerified !== true) {
       missingEvidence.push("verificationOutputOrCounterexample");
     }
+
+    const execExtra = hasExecEvidence || (requireExecutableReview && isBlockingSeverity)
+      ? {
+          executableReviewVerified,
+          ...(executableReviewDigestSha256 ? { executableReviewDigestSha256 } : {}),
+          ...(executableReviewRejection ? { executableReviewRejection } : {}),
+        }
+      : {};
 
     if (appliesCitationGuard && isBlockingSeverity && missingEvidence.length > 0) {
       downgradedCount += 1;
@@ -873,19 +1018,22 @@ export function verifyAuditFindings(payload, options = {}) {
       normalizedFindings.push({
         id: f.id || `finding-${i + 1}`,
         title: typeof f.title === "string" ? f.title : "",
-        severity: "UNVERIFIED_NIT",
+        severity: downgradeTo,
         originalSeverity: origSeverityRaw,
         downgraded: true,
         blocking: false,
         citationVerified: false,
         missingEvidence,
+        ...execExtra,
       });
     } else {
       if (origUpper === "BLOCKER") blockerCount += 1;
       else if (origUpper === "MAJOR") majorCount += 1;
       else if (origUpper === "UNVERIFIED_NIT") unverifiedNitCount += 1;
 
-      const findingCitationOk = isBlockingSeverity ? missingEvidence.length === 0 : true;
+      const findingCitationOk = isBlockingSeverity
+        ? missingEvidence.length === 0
+        : executableReviewVerified !== false;
       if (isBlockingSeverity && !findingCitationOk) {
         unverifiedBlockingCount += 1;
       }
@@ -898,14 +1046,20 @@ export function verifyAuditFindings(payload, options = {}) {
         downgraded: false,
         blocking: isBlockingSeverity,
         citationVerified: findingCitationOk,
-        missingEvidence: isBlockingSeverity ? missingEvidence : [],
+        missingEvidence: isBlockingSeverity || executableReviewVerified === false ? missingEvidence : [],
+        ...execExtra,
       });
     }
   }
 
   const verdict = blockerCount === 0 && majorCount === 0 ? "PASS" : "REQUEST_CHANGES";
+  const executableReviewAccepted = invalidExecutableReviewCount === 0;
   const citationVerified =
-    Boolean(expectedOid) && downgradedCount === 0 && unverifiedBlockingCount === 0 && unverifiedNitCount === 0;
+    Boolean(expectedOid) &&
+    downgradedCount === 0 &&
+    unverifiedBlockingCount === 0 &&
+    unverifiedNitCount === 0 &&
+    invalidExecutableReviewCount === 0;
   return redactDeep({
     ok: true,
     schema: AUDIT_FINDINGS_VERIFICATION_SCHEMA,
@@ -918,6 +1072,9 @@ export function verifyAuditFindings(payload, options = {}) {
     unverifiedNitCount,
     downgradedCount,
     citationVerified,
+    executableReviewAccepted,
+    verifiedExecutableReviewCount,
+    invalidExecutableReviewCount,
     findings: normalizedFindings,
   });
 }
@@ -949,17 +1106,20 @@ export function buildFactJudgeDispatch(request = {}, options = {}) {
     )
   );
   const mode = req.mode === "preview" ? "preview" : "executable";
-  const cfg = ANTI_HALLUCINATION_GUARDS.carbonMediumFactJudge;
+  const cfg = policy.antiHallucinationGuards?.carbonMediumFactJudge || ANTI_HALLUCINATION_GUARDS.carbonMediumFactJudge;
+  const timeoutMs = Number.isInteger(cfg.timeoutMs) && cfg.timeoutMs > 0 ? cfg.timeoutMs : DEFAULT_DISPATCH_TIMEOUT_MS;
   const cliArgs = buildWorkerCliArgs({
     agent: cfg.agent,
     model: cfg.model,
     effort: cfg.effort,
-    timeoutMs: DEFAULT_DISPATCH_TIMEOUT_MS,
+    timeoutMs,
+    policy,
   });
   const botSetCliArgs = buildBotSetCliArgs({
     agent: cfg.agent,
     model: cfg.model,
     effort: cfg.effort,
+    policy,
   });
 
   const normalizedRepo = normalizeRepoKey(req.repo || "");
@@ -1120,7 +1280,8 @@ export function buildFactJudgeDispatch(request = {}, options = {}) {
  * @param {{ policy?: any, allowedRepositories?: string[] }} [options]
  */
 export function evaluateExecutableReviewGate(request = {}, options = {}) {
-  const policy = options.policy || DEFAULT_MODEL_POLICY;
+  const policy = options.policy || (options.policyPath ? loadModelPolicy(options.policyPath) : DEFAULT_MODEL_POLICY);
+  const execCfg = policy.antiHallucinationGuards?.highRiskExecutableReview || {};
   const allowlist = new Set(
     (Array.isArray(options.allowedRepositories) ? options.allowedRepositories : policy.allowedRepositories || []).map(
       normalizeRepoKey
@@ -1130,6 +1291,7 @@ export function evaluateExecutableReviewGate(request = {}, options = {}) {
   /** @type {string[]} */
   const reasons = [];
 
+  if (execCfg.enabled === false) reasons.push("executable_review_disabled_by_policy");
   if (!repo || !allowlist.has(repo)) reasons.push("repo_not_in_allowlist");
   if (request.isCrossRepository !== false) reasons.push("is_cross_repository_must_be_false");
   if (request.trustedAuthor !== true) reasons.push("trusted_author_required");
@@ -1137,6 +1299,8 @@ export function evaluateExecutableReviewGate(request = {}, options = {}) {
   if (request.offlineEnvEnforced === false) reasons.push("offline_sqlx_env_required");
 
   const allowed = reasons.length === 0;
+  const timeoutMs =
+    Number.isInteger(execCfg.timeoutMs) && execCfg.timeoutMs > 0 ? execCfg.timeoutMs : DEFAULT_DISPATCH_TIMEOUT_MS;
   return redactDeep({
     ok: true,
     schema: EXECUTABLE_REVIEW_GATE_SCHEMA,
@@ -1150,9 +1314,54 @@ export function evaluateExecutableReviewGate(request = {}, options = {}) {
       SQLX_OFFLINE: "true",
       stripSecrets: true,
     },
-    timeoutMs: DEFAULT_DISPATCH_TIMEOUT_MS,
-    readOnlyWorktreeRequired: true,
+    timeoutMs,
+    readOnlyWorktreeRequired: execCfg.readOnlySandbox !== false,
     blockedReasons: reasons,
+  });
+}
+
+/**
+ * `audit-dispatch` 수락 게이트: `Executable Review` 불변 증거를 수락하기 전
+ * ① 저장소 신뢰 게이트(`evaluateExecutableReviewGate`), ② 불변 봉인 해시, ③ 40자 `headRefOid`,
+ * ④ `파일:라인`, ⑤ 격리 읽기 전용 명령 출력을 모두 Fail-Closed 검증한다.
+ *
+ * @param {unknown} evidence
+ * @param {Parameters<typeof validateExecutableReviewResult>[1]} [expectation]
+ * @param {Parameters<typeof validateExecutableReviewResult>[2]} [options]
+ */
+export function acceptExecutableReviewResult(evidence, expectation = {}, options = {}) {
+  const result = validateExecutableReviewResult(evidence, expectation, options);
+  if (!result.ok || !result.accepted) {
+    return result;
+  }
+  const ev = /** @type {Record<string, any>} */ (evidence);
+  const gate = evaluateExecutableReviewGate(
+    {
+      repo: ev.repo,
+      risk: ev.repoTrust?.risk,
+      isCrossRepository: ev.repoTrust?.isCrossRepository,
+      trustedAuthor: ev.repoTrust?.trustedAuthor,
+      offlineEnvEnforced: ev.repoTrust?.offlineEnvEnforced,
+    },
+    options
+  );
+  if (!gate.allowed) {
+    return redactDeep({
+      ok: false,
+      schema: EXECUTABLE_REVIEW_VALIDATION_SCHEMA,
+      accepted: false,
+      code: "EXECUTABLE_REVIEW_GATE_DENIED",
+      reason: `Executable Review 저장소 신뢰 게이트 거부(${gate.blockedReasons.join(", ")}).`,
+      failedChecks: gate.blockedReasons,
+      evidenceDigestSha256: null,
+      repo: gate.repo,
+      headRefOid: result.headRefOid,
+      fileLine: result.fileLine,
+    });
+  }
+  return redactDeep({
+    ...result,
+    gate,
   });
 }
 
@@ -1200,10 +1409,13 @@ export function main(argv = process.argv.slice(2), options = {}) {
         "사용법: audit-dispatch <subcommand> (--file <json> | --json <str>) [--compact]",
         "",
         "서브커맨드:",
-        "  prepare          리뷰·패널 워커 안전 디스패치 사전 검사 및 CLI 조립 (Fail-Closed)",
-        "  verify-findings  Astra/Opus 출력 근거 검증기 (Citation-or-Downgrade)",
-        "  fact-judge       Carbon-Medium(95.8%) 분쟁 블로커 팩트 심판 명세 생성",
-        "  executable-gate  고위험 Executable Review 실행 적격성 판정 (isCrossRepository === false)",
+        "  prepare                   리뷰·패널 워커 안전 디스패치 사전 검사 및 CLI 조립 (Fail-Closed)",
+        "  verify-findings           Astra/Opus 출력 근거 검증기 (Citation-or-Downgrade + Executable Review 증거 검증)",
+        "  fact-judge                Carbon-Medium(95.8%) 분쟁 블로커 팩트 심판 명세 생성",
+        "  fact-adjudicate           Carbon-Medium 단발 팩트 심판 패킷 생성(인용 소스·락파일 격리 추출)",
+        "  verify-fact-adjudication  팩트 심판 결과 검증 및 watch-pr 수정 시도 소모 전 결정 산출",
+        "  executable-gate           고위험 Executable Review 실행 적격성 판정 (isCrossRepository === false)",
+        "  verify-executable-review  Executable Review 불변 증거 수락 검증(headRefOid·파일:라인·출력·저장소 신뢰)",
         "",
       ].join("\n")
     );
@@ -1217,8 +1429,22 @@ export function main(argv = process.argv.slice(2), options = {}) {
     if (sub === "prepare") result = prepareAuditDispatch(payload);
     else if (sub === "verify-findings") result = verifyAuditFindings(payload);
     else if (sub === "fact-judge") result = buildFactJudgeDispatch(payload);
-    else if (sub === "executable-gate") result = evaluateExecutableReviewGate(payload);
-    else {
+    else if (sub === "fact-adjudicate") {
+      result = prepareFactAdjudication(payload.request ?? payload, {
+        worktreePath: payload.worktreePath,
+        evidenceSnapshots: payload.evidenceSnapshots,
+        policyPath: payload.policyPath,
+      });
+    } else if (sub === "verify-fact-adjudication") {
+      const verification = verifyFactAdjudicationResult(payload.prepared, payload.judgeOutput);
+      const decision = applyFactAdjudicationDecision(payload.prepared, verification, payload.watchPrState);
+      result = { ok: verification.ok && decision.ok, verification, decision };
+    } else if (sub === "executable-gate") result = evaluateExecutableReviewGate(payload);
+    else if (sub === "verify-executable-review") {
+      result = acceptExecutableReviewResult(payload.evidence ?? payload, payload.expectation ?? payload, {
+        policyPath: payload.policyPath,
+      });
+    } else {
       writeErr(`알 수 없는 서브커맨드입니다: ${sub}\n`);
       return 2;
     }

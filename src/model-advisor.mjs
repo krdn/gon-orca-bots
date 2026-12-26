@@ -4633,7 +4633,8 @@ export function evaluateDualWindowQuota(params) {
  * }} [params]
  */
 export function evaluateAntigravityTier(params = {}) {
-  const ultra = DEFAULT_MODEL_POLICY.antigravityUltra;
+  const policy = params.policy || DEFAULT_MODEL_POLICY;
+  const ultra = policy.antigravityUltra;
   const th = ultra.thresholds;
   const tierRank = { critical: 0, red: 1, yellow: 2, green: 3 };
   const rankToTier = ["critical", "red", "yellow", "green"];
@@ -4721,10 +4722,10 @@ export function evaluateAntigravityTier(params = {}) {
         : null;
 
   const cliArgs = roleSpec
-    ? buildWorkerCliArgs({ agent: roleSpec.agent, model: roleSpec.model, effort: roleSpec.effort })
+    ? buildWorkerCliArgs({ agent: roleSpec.agent, model: roleSpec.model, effort: roleSpec.effort, policy })
     : [];
   const botSetCliArgs = roleSpec
-    ? buildBotSetCliArgs({ agent: roleSpec.agent, model: roleSpec.model, effort: roleSpec.effort })
+    ? buildBotSetCliArgs({ agent: roleSpec.agent, model: roleSpec.model, effort: roleSpec.effort, policy })
     : [];
 
   return {
@@ -4877,18 +4878,29 @@ export function evaluateCodexEffortGuard(params = {}) {
  * @returns {string[]}
  */
 export function buildWorkerCliArgs(worker) {
+  const policy = worker?.policy || DEFAULT_MODEL_POLICY;
+  const agySyntax = policy.cliSyntax?.antigravity?.workerStart || {};
   const agent = String(worker?.agent || "").trim();
   const agentLower = agent.toLowerCase();
   let model = String(worker?.model || "").trim();
   const effort = typeof worker?.effort === "string" && worker.effort.trim() ? worker.effort.trim() : null;
 
   // 실측 CLI 경계: worker-start에서 antigravity + xhigh는 반드시 `<base>-xhigh` 접미 모델명을 쓰고 `--effort` 생략
-  if (agentLower === "antigravity" && effort && effort.toLowerCase() === "xhigh" && !/-xhigh$/i.test(model)) {
+  if (
+    agentLower === "antigravity" &&
+    agySyntax.xhighUsesSuffixedModelOmitEffort !== false &&
+    effort &&
+    effort.toLowerCase() === "xhigh" &&
+    !/-xhigh$/i.test(model)
+  ) {
     model = `${model.replace(/-(?:low|medium|high)$/i, "")}-xhigh`;
   }
 
   const args = ["--agent", agent, "--model", model];
-  const isAntigravityXHigh = agentLower === "antigravity" && /-xhigh$/i.test(model);
+  const isAntigravityXHigh =
+    agentLower === "antigravity" &&
+    agySyntax.xhighUsesSuffixedModelOmitEffort !== false &&
+    /-xhigh$/i.test(model);
   if (effort && !isAntigravityXHigh) {
     args.push("--effort", effort);
   }
@@ -4900,7 +4912,13 @@ export function buildWorkerCliArgs(worker) {
       worker?.useG1Credits === false ||
       /^claude-/i.test(model));
   if (isAntigravity3p) {
-    args.push("--settings", JSON.stringify({ useG1Credits: false }));
+    const injectedSettings = {
+      ...(agySyntax.threePInjectsSettings && typeof agySyntax.threePInjectsSettings === "object"
+        ? agySyntax.threePInjectsSettings
+        : {}),
+      useG1Credits: false,
+    };
+    args.push("--settings", JSON.stringify(injectedSettings));
   }
 
   if (Number.isInteger(worker?.timeoutMs) && worker.timeoutMs > 0) {
@@ -4913,17 +4931,18 @@ export function buildWorkerCliArgs(worker) {
  * 봇 기본 설정(`orca bot set`)용 표준 `cliArgs` 배열을 조립한다.
  * - `orca agent models --agent antigravity --json` 및 실측 `orca bot set` 기준에 따라
  *   `gemini-4-neon-xhigh` 등은 기본 모델 ID(`gemini-4-neon`) + `--effort xhigh` 형태로 변환한다.
- * @param {{ agent: string, model: string, effort?: string | null }} worker
+ * @param {{ agent: string, model: string, effort?: string | null, policy?: any }} worker
  * @returns {string[]}
  */
 export function buildBotSetCliArgs(worker) {
+  const policy = worker?.policy || DEFAULT_MODEL_POLICY;
   const agent = String(worker?.agent || "").trim();
   const agentLower = agent.toLowerCase();
   const rawModel = String(worker?.model || "").trim();
   const rawEffort = typeof worker?.effort === "string" && worker.effort.trim() ? worker.effort.trim() : null;
 
   if (agentLower === "antigravity") {
-    const modelMap = DEFAULT_MODEL_POLICY.cliSyntax?.antigravity?.botSet?.modelIdMap || {};
+    const modelMap = policy.cliSyntax?.antigravity?.botSet?.modelIdMap || {};
     const mapped = modelMap[rawModel] || modelMap[rawModel.toLowerCase()] || null;
     if (mapped) {
       return ["--agent", "antigravity", "--model", mapped.model, "--effort", rawEffort || mapped.effort];
