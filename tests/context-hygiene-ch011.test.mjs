@@ -1,0 +1,334 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  buildReport,
+  collectSources,
+  detectModelPolicyDriftUnit,
+  loadModelPolicySsot,
+  scanDocuments,
+} from "../src/context-hygiene.mjs";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const REPO_ROOT = path.resolve(__dirname, "..");
+const AS_OF = "2026-12-26T15:00:00+09:00";
+const AS_OF_MS = Date.parse(AS_OF);
+
+/**
+ * CH011 테스트용 최소 격리 홈·저장소 픽스처를 생성한다.
+ * @param {string} rootDir
+ * @param {{ bots?: Record<string, { soul?: string, memory?: string }>, automations?: Array<{ id?: string, name?: string, prompt?: string }> }} [opts]
+ */
+async function createCh011Fixture(rootDir, opts = {}) {
+  const homeDir = path.join(rootDir, "home");
+  const repoRoot = path.join(homeDir, "orca/projects/gon-orca-bots");
+
+  await mkdir(path.join(homeDir, ".orca/bots"), { recursive: true });
+  await mkdir(path.join(homeDir, ".agents/skills/gon-orca-bots"), { recursive: true });
+  await mkdir(path.join(repoRoot, "profiles"), { recursive: true });
+  await mkdir(path.join(repoRoot, "src"), { recursive: true });
+  await mkdir(path.join(repoRoot, "templates"), { recursive: true });
+
+  const bots = opts.bots || {
+    "dev-reviewer": {
+      soul: readFileSync(path.join(REPO_ROOT, "templates/dev-reviewer.SOUL.md"), "utf8"),
+      memory: "# MEMORY\n\n- 정상 기록.\n",
+    },
+  };
+  for (const [botName, spec] of Object.entries(bots)) {
+    const botDir = path.join(homeDir, ".orca/bots", botName);
+    await mkdir(botDir, { recursive: true });
+    await writeFile(
+      path.join(botDir, "bot.json"),
+      JSON.stringify({ id: `id-${botName}`, name: botName, agent: "antigravity" }),
+      "utf8"
+    );
+    await writeFile(path.join(botDir, "SOUL.md"), spec.soul ?? `# ${botName}\n\n- 정상.\n`, "utf8");
+    await writeFile(path.join(botDir, "MEMORY.md"), spec.memory ?? "# MEMORY\n\n- 정상.\n", "utf8");
+  }
+
+  await writeFile(
+    path.join(homeDir, ".agents/skills/gon-orca-bots/SKILL.md"),
+    "# gon-orca-bots\n\n- 정상 전역 스킬.\n",
+    "utf8"
+  );
+  const profileBots = {
+    orchestrator: "bot:dev-orchestrator",
+    core: "bot:dev-core",
+    ui: "bot:dev-ui",
+    reviewer: "bot:dev-reviewer",
+    ops: "bot:dev-core",
+  };
+  await writeFile(
+    path.join(repoRoot, "profiles/gon-stock03.json"),
+    `${JSON.stringify({ project: "gon-stock03", bots: profileBots }, null, 2)}\n`,
+    "utf8"
+  );
+  await writeFile(
+    path.join(repoRoot, "src/triage-router.mjs"),
+    [
+      "export const BUILTIN_PROFILES = Object.freeze({",
+      '  "gon-stock03": Object.freeze({',
+      `    bots: Object.freeze(${JSON.stringify(profileBots)}),`,
+      "  }),",
+      "});",
+      "export function decideRoute() {",
+      '  const reviewWorker = { agent: "codex", model: "gpt-6.3-astra", effort: "high", sameFamilyFallback: false };',
+      "  return { reviewWorker };",
+      "}",
+      "",
+    ].join("\n"),
+    "utf8"
+  );
+  await writeFile(
+    path.join(repoRoot, "src/project-registry.mjs"),
+    [
+      "export const GON_STOCK03_FLEET_BOTS = Object.freeze({",
+      '  orchestrator: "bot:dev-orchestrator",',
+      '  core: "bot:dev-core",',
+      '  ui: "bot:dev-ui",',
+      '  reviewer: "bot:dev-reviewer",',
+      '  ops: "bot:dev-core",',
+      '  regularOps: "bot:gon-stock03-ops",',
+      '  analyst: "bot:gon-stock03-analyst",',
+      "});",
+      "",
+    ].join("\n"),
+    "utf8"
+  );
+  await writeFile(
+    path.join(repoRoot, "src/model-policy.json"),
+    readFileSync(path.join(REPO_ROOT, "src/model-policy.json"), "utf8"),
+    "utf8"
+  );
+  for (const name of [
+    "dev-orchestrator.SOUL.md",
+    "dev-core.SOUL.md",
+    "dev-ui.SOUL.md",
+    "dev-reviewer.SOUL.md",
+    "orca-optimizer.SOUL.md",
+  ]) {
+    await writeFile(path.join(repoRoot, "templates", name), `# ${name}\n\n- 정상.\n`, "utf8");
+  }
+
+  let automationsJsonPath = null;
+  if (opts.automations) {
+    automationsJsonPath = path.join(rootDir, "automations.json");
+    await writeFile(automationsJsonPath, JSON.stringify(opts.automations, null, 2), "utf8");
+  }
+  return { homeDir, repoRoot, automationsJsonPath };
+}
+
+test("ch011-1. model-policy.json SSOT 로드 및 6종 정책 드리프트 단위 탐지를 검증한다", () => {
+  const policy = loadModelPolicySsot(path.join(REPO_ROOT, "src/model-policy.json"));
+  assert.equal(policy.schema, "model-policy-ssot/1");
+  assert.equal(policy.guardrails.allow3pSonnet, false);
+  assert.equal(policy.guardrails.allowCodexAstra, true);
+
+  const cases = [
+    [
+      "allowCodexAstra-false",
+      "- 기본 정책은 `allowCodexAstra: false`이며 `gpt-6.3-astra` 금지 상태를 유지한다.",
+      "POLICY_DRIFT_ALLOW_CODEX_ASTRA_FALSE",
+    ],
+    [
+      "retired-sonnet-55",
+      "- 일반 PR은 1순위 `--agent antigravity --model claude-sonnet-5-5-high --effort high`로 감사한다.",
+      "POLICY_DRIFT_RETIRED_SONNET_55",
+    ],
+    [
+      "pro-only-gate",
+      "- `plan_type === \"pro\"`인 경우에만 `gpt-6.3-astra`를 허용하고 Plus 계정은 `gpt-6.3-astra`를 차단한다.",
+      "POLICY_DRIFT_PRO_ONLY_CODEX_GATE",
+    ],
+    [
+      "chatgpt-pro-stale-title",
+      "이종 2인 블라인드 패널(`Gemini 4 Carbon` × `OpenAI ChatGPT Pro GPT-6.3-Astra`)",
+      "POLICY_DRIFT_PRO_ONLY_CODEX_GATE",
+    ],
+    [
+      "threshold-mismatch-codex-5h",
+      "- Codex 최소 임계치는 `minCodex5hFraction: 0.30` 및 `codex: emergency_only`로 유지한다.",
+      "POLICY_DRIFT_THRESHOLD_MISMATCH",
+    ],
+    [
+      "threshold-mismatch-3p-005",
+      "- 3P 진입 조건은 `3p-weekly > 0.05`일 때 Opus로 전환한다.",
+      "POLICY_DRIFT_THRESHOLD_MISMATCH",
+    ],
+    [
+      "missing-useG1Credits-false",
+      "- 2순위 3P 전환 시 `--agent antigravity --model claude-opus-5-5-high --effort high`를 실행한다.",
+      "POLICY_DRIFT_MISSING_USE_G1_CREDITS_FALSE",
+    ],
+    [
+      "useG1Credits-true",
+      "- 3P 호출에 `--settings '{\"useG1Credits\":true}'`를 전달해 유료 크레딧을 사용한다.",
+      "POLICY_DRIFT_MISSING_USE_G1_CREDITS_FALSE",
+    ],
+    [
+      "xhigh-duplicate-effort",
+      "- 구현 워커는 `--agent antigravity --model gemini-4-neon-xhigh --effort xhigh`로 기동한다.",
+      "POLICY_DRIFT_XHIGH_DUPLICATE_EFFORT",
+    ],
+  ];
+
+  for (const [name, line, expectedKey] of cases) {
+    const hits = detectModelPolicyDriftUnit(line, policy, { docHasUseG1CreditsFalse: false });
+    assert.ok(
+      hits.some((h) => h.messageKey === expectedKey),
+      `${name}: ${expectedKey} 탐지 필수 (실제=${JSON.stringify(hits)})`
+    );
+  }
+});
+
+test("ch011-2. 정상 부정문·Pro 고위험 xhigh 예외·CLI 경계 안내 및 실제 저장소 SOUL 템플릿 9종 전체가 CH011 오탐 0건이다", async () => {
+  const policy = loadModelPolicySsot(path.join(REPO_ROOT, "src/model-policy.json"));
+  const safeLines = [
+    "- `claude-sonnet-5-5` 감사 투입은 전면 금지(퇴출)하며 `allow3pSonnet: false`를 유지한다.",
+    "- `plan_type === \"pro\"` 고위험 작업에만 `xhigh` 선택 허용(Plus/`non-pro`는 `high` 상한 고정).",
+    "- `worker-start`는 `--model gemini-4-neon-xhigh` (`--effort` 생략)를 쓰고 `--model gemini-4-neon --effort xhigh` 중복 지정은 금지한다.",
+    "- 2순위 무료 3P `--agent antigravity --model claude-opus-5-5-high --effort high --settings '{\"useG1Credits\":false}'` (`3p-weekly >= 0.25` & `3p-5h >= 0.20`, `< 0.25` 동결·`< 0.05` 하드 서킷브레이커).",
+    "- 구 `allowCodexAstra: false` 및 `codex: emergency_only` 정책은 2026-12-26부로 폐지되었다.",
+  ];
+  for (const line of safeLines) {
+    const hits = detectModelPolicyDriftUnit(line, policy, { docHasUseG1CreditsFalse: true });
+    assert.deepEqual(hits, [], `정상 문구 오탐 0건 필수: ${line} -> ${JSON.stringify(hits)}`);
+  }
+
+  // 실제 저장소 templates/*.md 전체(9종 SOUL + 2종 SKILL 등) CH011 0건 검증
+  const templateFiles = (await readdir(path.join(REPO_ROOT, "templates"))).filter((f) => f.endsWith(".md")).sort();
+  assert.ok(templateFiles.length >= 11, "저장소 템플릿 9종 SOUL + SKILL 존재 필수");
+  for (const fname of templateFiles) {
+    const content = readFileSync(path.join(REPO_ROOT, "templates", fname), "utf8");
+    const docHasUseG1 = /useG1Credits["']?\s*[:=]\s*false/i.test(content);
+    for (const [idx, line] of content.split(/\r?\n/).entries()) {
+      const hits = detectModelPolicyDriftUnit(line, policy, { docHasUseG1CreditsFalse: docHasUseG1 });
+      assert.deepEqual(
+        hits,
+        [],
+        `저장소 템플릿 ${fname}:${idx + 1} CH011 오탐 0건 필수 -> ${JSON.stringify(hits)}`
+      );
+    }
+  }
+});
+
+test("ch011-3. SOUL·MEMORY·자동화 프롬프트(--automations-json) 통합 스캔에서 정책 드리프트를 0-토큰으로 탐지한다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "gon-ch011-"));
+  try {
+    const { homeDir, repoRoot, automationsJsonPath } = await createCh011Fixture(tmp, {
+      bots: {
+        "decision-arbiter": {
+          // 실제 런타임 decision-arbiter/SOUL.md 3행 구 문구 재현
+          soul: [
+            "# decision-arbiter",
+            "",
+            "이종 2인 블라인드 패널(`Gemini 4 Carbon` × `OpenAI ChatGPT Pro GPT-6.3-Astra`)으로 판정한다.",
+            "",
+          ].join("\n"),
+          memory: [
+            "# MEMORY",
+            "",
+            "- 기본 정책: `allowCodexAstra: false`, `minCodex5hFraction: 0.30` 유지.",
+            "",
+          ].join("\n"),
+        },
+        "dev-reviewer": {
+          soul: readFileSync(path.join(REPO_ROOT, "templates/dev-reviewer.SOUL.md"), "utf8"),
+          memory: "# MEMORY\n\n- 정상 기록.\n",
+        },
+      },
+      automations: [
+        {
+          id: "auto-pr-review",
+          name: "PR 감사 자동화",
+          prompt:
+            "새 PR 감지 시 `--agent antigravity --model claude-sonnet-5-5-high --effort high`로 감사하고, 고위험은 `--agent antigravity --model claude-opus-5-5-high --effort high`를 호출한다.",
+        },
+        {
+          id: "auto-clean",
+          name: "정상 자동화",
+          prompt:
+            "1순위 `--agent codex --model gpt-6.3-astra --effort high`, Codex <= 20% 시 2순위 `--agent antigravity --model claude-opus-5-5-high --effort high --settings '{\"useG1Credits\":false}'`.",
+        },
+      ],
+    });
+
+    const collected = collectSources({
+      homeDir,
+      repoRoot,
+      layers: ["docs"],
+      automationsJsonPath,
+    });
+    const scanned = scanDocuments({
+      documents: collected.documents,
+      asOfMs: AS_OF_MS,
+      repoRoot,
+    });
+    const { report } = buildReport({
+      asOf: AS_OF,
+      sources: collected.sources,
+      analyzerStatuses: scanned.analyzerStatuses,
+      fileHashes: collected.fileHashes,
+      findings: scanned.findings,
+      units: scanned.units,
+    });
+
+    assert.equal(report.complete, true);
+    const ch011 = report.findings.filter((f) => f.ruleId === "CH011");
+
+    // 1) decision-arbiter SOUL: ChatGPT Pro 단독 게이트 탐지
+    assert.ok(
+      ch011.some(
+        (f) =>
+          f.layer === "soul" &&
+          f.source.path.includes("decision-arbiter/SOUL.md") &&
+          f.messageKey === "POLICY_DRIFT_PRO_ONLY_CODEX_GATE"
+      ),
+      "decision-arbiter SOUL 구 ChatGPT Pro 문구 탐지 필수"
+    );
+
+    // 2) decision-arbiter MEMORY: allowCodexAstra:false + minCodex5hFraction:0.30 탐지
+    assert.ok(
+      ch011.some(
+        (f) =>
+          f.layer === "memory" &&
+          f.source.path.includes("decision-arbiter/MEMORY.md") &&
+          f.messageKey === "POLICY_DRIFT_ALLOW_CODEX_ASTRA_FALSE"
+      )
+    );
+    assert.ok(
+      ch011.some(
+        (f) =>
+          f.layer === "memory" &&
+          f.source.path.includes("decision-arbiter/MEMORY.md") &&
+          f.messageKey === "POLICY_DRIFT_THRESHOLD_MISMATCH"
+      )
+    );
+
+    // 3) automations.json: auto-pr-review에서 Sonnet 5.5 + useG1Credits 누락 탐지, auto-clean은 0건
+    const autoFindings = ch011.filter((f) => f.layer === "automation_prompt");
+    assert.ok(autoFindings.some((f) => f.messageKey === "POLICY_DRIFT_RETIRED_SONNET_55"));
+    assert.ok(autoFindings.some((f) => f.messageKey === "POLICY_DRIFT_MISSING_USE_G1_CREDITS_FALSE"));
+    assert.equal(
+      autoFindings.some((f) => f.source.path.includes("auto-clean")),
+      false,
+      "정상 자동화 프롬프트는 CH011 오탐 0건 필수"
+    );
+
+    // 4) 동기화된 dev-reviewer SOUL은 CH011 0건
+    assert.equal(
+      ch011.some((f) => f.source.path.includes("dev-reviewer/SOUL.md")),
+      false,
+      "동기화된 dev-reviewer SOUL은 CH011 0건 필수"
+    );
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});

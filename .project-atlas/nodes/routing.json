@@ -146,7 +146,9 @@
       "group": "routing",
       "layer": "external",
       "paths": [
+        "src/model-policy.json",
         "src/model-advisor.mjs",
+        "src/audit-dispatch.mjs",
         "templates/model-advisor.SOUL.md"
       ],
       "status": "active",

@@ -69,7 +69,7 @@ export const QUESTIONS = Object.freeze({
   needs_multi_model_panel: {
     type: "noul",
     instructions:
-      "아키텍처·운영 정책·우선순위 트레이드오프가 걸려 있어 이종 추론 모델 가문(Gemini 4 Neon/Carbon·Claude Sonnet 5.5 3P)의 블라인드 교차검증이 실질적 가치를 더하는가?",
+      "아키텍처·운영 정책·우선순위 트레이드오프가 걸려 있어 이종 추론 모델 가문(Gemini 4 Neon/Carbon · Codex GPT-6.3-Astra / 무료 3P Claude Opus 5.5)의 블라인드 교차검증이 실질적 가치를 더하는가?",
     criteria: {
       true: "설계·정책·우선순위 트레이드오프나 숨은 리스크가 있어 독립 다관점 교차검증이 유용함",
       false: "오타 수정, 내부 이름 정리, 단순 포맷 등 명백한 저위험 정리라서 단일 경량 판정으로 충분함",
@@ -99,36 +99,69 @@ const VALID_CATEGORIES = new Set(Object.keys(QUESTIONS.decision_category.criteri
  */
 export function buildPanelModelCliArgs(worker) {
   if (!worker || typeof worker !== "object") return Object.freeze([]);
-  const model = typeof worker.model === "string" ? worker.model.trim() : "";
+  let model = typeof worker.model === "string" ? worker.model.trim() : "";
   if (!model) return Object.freeze([]);
-  const args = ["--model", model];
   const agent = typeof worker.agent === "string" ? worker.agent.trim().toLowerCase() : "";
   const effort = typeof worker.effort === "string" ? worker.effort.trim() : "";
+  // 실측 Orca worker-start CLI 제약: antigravity xhigh는 `<base>-xhigh` 모델명만 사용하고 `--effort`를 생략한다.
+  if ((!agent || agent === "antigravity") && effort.toLowerCase() === "xhigh" && !/-xhigh$/i.test(model)) {
+    model = `${model.replace(/-(?:low|medium|high)$/i, "")}-xhigh`;
+  }
+  const args = ["--model", model];
   const isAntigravityXHigh = (!agent || agent === "antigravity") && /-xhigh$/i.test(model);
   if (effort && !isAntigravityXHigh) {
     args.push("--effort", effort);
+  }
+  const isAntigravity3p =
+    (!agent || agent === "antigravity") &&
+    (worker.useG1Credits === false || worker.quotaBucket === "3p-weekly" || /^claude-/i.test(model));
+  if (isAntigravity3p) {
+    args.push("--settings", JSON.stringify({ useG1Credits: false }));
   }
   return Object.freeze(args);
 }
 
 /**
- * 고정 패널 정의 (Google Gemini 4 ↔ 이종 3단계 사다리 2인 블라인드 대결, C 타이브레이커 폐지).
- * - Panelist A (`Google` · 고사양 다이어트): 고위험(금융·보안·DB·인프라) `antigravity / gemini-4-carbon-high` (`effort: "high"`),
- *   일반/표준(`TIER_1` 등 비고위험) `antigravity / gemini-4-neon-high` (`effort: "high"`).
- * - Panelist B (이종 3단계 사다리 · 로컬 `claude: disabled`, `codex: emergency_only`, `allow3pOpus: true` [고위험 전용]):
- *   1순위 일반 `antigravity / claude-sonnet-5-5-high` / 고위험 `antigravity / claude-opus-5-5-high` (`effort: "high"`, `quotaBucket: "3p-weekly"`, `3p-weekly < 0.25` 시 Sonnet 자동 강등, `<= 0.05` 시 전환),
- *   2순위 비상 `codex / gpt-6.2-sol` (`effort: "medium"`, `emergencyOnly: true`, `maxCodexModel: "gpt-6.2-sol"`, `minCodex5hFraction: 0.30`),
- *   3순위 동일 가문 최후 폴백 `Gemini 4 Carbon High` (Panelist A가 `Carbon`인 경우 `Gemini 4 Neon XHigh` 반전, `sameFamilyFallback: true`, `requiresOwnerConfirmationOnFallback: true`).
+ * `orca bot set`용 기본 모델 + `--effort` 인자 배열을 조립한다.
+ * @param {{ agent?: unknown, model?: unknown, effort?: unknown } | null | undefined} worker
+ * @returns {readonly string[]}
+ */
+export function buildPanelBotSetCliArgs(worker) {
+  if (!worker || typeof worker !== "object") return Object.freeze([]);
+  const rawModel = typeof worker.model === "string" ? worker.model.trim() : "";
+  if (!rawModel) return Object.freeze([]);
+  const agent = typeof worker.agent === "string" ? worker.agent.trim().toLowerCase() : "";
+  const rawEffort = typeof worker.effort === "string" ? worker.effort.trim() : "";
+  if (!agent || agent === "antigravity") {
+    const suffix = /^(.+)-(xhigh|high|medium|low)$/i.exec(rawModel);
+    if (suffix) {
+      return Object.freeze(["--model", suffix[1], "--effort", rawEffort || suffix[2].toLowerCase()]);
+    }
+  }
+  return Object.freeze(rawEffort ? ["--model", rawModel, "--effort", rawEffort] : ["--model", rawModel]);
+}
+
+/**
+ * 고정 패널 정의 (Phase 1 SSOT — Google Gemini 4 × Codex Plus/Pro GPT-6.3-Astra 주력 → 무료 3P Claude Opus 5.5 → Carbon/Neon 반전).
+ * - Panelist A (`Google` · 3축 역할별 정점): 고위험(금융·보안·DB·인프라) `antigravity / gemini-4-carbon-high` (`effort: "high"`),
+ *   일반/표준 Green(`weekly >= 50% & 5h >= 35%`) `antigravity / gemini-4-neon-xhigh`(`worker-start`는 `--effort` 생략, `bot set`은 `--model gemini-4-neon --effort xhigh`),
+ *   Yellow 구간 `antigravity / gemini-4-neon-high` (`effort: "high"`), Red 구간 `gemini-helium-high`.
+ * - Panelist B (이종 3단계 우선 사다리 · 로컬 `claude: disabled`, `allow3pSonnet: false` Sonnet 5.5 퇴출):
+ *   1순위 `codex / gpt-6.3-astra` (`effort: "high"`, `plan_type` in `["plus", "pro"]`, `weekly > 0.20 & 5h > 0.20`, non-pro `high` 상한, `max`/`ultra` 차단),
+ *   2순위 무료 3P 중간 쿠션 `antigravity / claude-opus-5-5-high` (`effort: "high"`, `3p-weekly >= 0.25 & 3p-5h >= 0.20`, `--settings '{"useG1Credits":false}'` 강제, `allow3pSonnet: false`),
+ *   3순위 동일 가문 최후 폴백 `Gemini 4 Carbon High` (Panelist A가 `Carbon`인 경우 `Gemini 4 Neon XHigh` / `5h < 35%` 시 `Neon High` 반전, `sameFamilyFallback: true`, `requiresTrackAOnFallback: true`, `requiresOwnerConfirmationOnFallback: true`).
  */
 export const PANEL_PROFILES = Object.freeze({
   panelistA: Object.freeze({
     id: "carbon-4",
-    standardId: "neon-4",
+    standardId: "neon-4-xhigh",
     agent: "antigravity",
     model: "gemini-4-carbon-high",
-    standardModel: "gemini-4-neon-high",
+    standardModel: "gemini-4-neon-xhigh",
+    yellowStandardModel: "gemini-4-neon-high",
+    redStandardModel: "gemini-helium-high",
     effort: "high",
-    standardEffort: "high",
+    standardEffort: "xhigh",
     cliArgs: buildPanelModelCliArgs({
       agent: "antigravity",
       model: "gemini-4-carbon-high",
@@ -136,49 +169,75 @@ export const PANEL_PROFILES = Object.freeze({
     }),
     standardCliArgs: buildPanelModelCliArgs({
       agent: "antigravity",
+      model: "gemini-4-neon-xhigh",
+      effort: "xhigh",
+    }),
+    standardBotSetCliArgs: buildPanelBotSetCliArgs({
+      agent: "antigravity",
+      model: "gemini-4-neon-xhigh",
+      effort: "xhigh",
+    }),
+    yellowStandardCliArgs: buildPanelModelCliArgs({
+      agent: "antigravity",
       model: "gemini-4-neon-high",
       effort: "high",
     }),
     lens: "아키텍처·정책 일관성·시스템 리스크",
   }),
   panelistB: Object.freeze({
-    id: "opus-5.5",
-    standardId: "sonnet-5.5",
-    agent: "antigravity",
-    model: "claude-opus-5-5-high",
-    standardModel: "claude-sonnet-5-5-high",
+    id: "astra-6.3",
+    standardId: "astra-6.3",
+    agent: "codex",
+    model: "gpt-6.3-astra",
+    standardModel: "gpt-6.3-astra",
     effort: "high",
     cliArgs: buildPanelModelCliArgs({
-      agent: "antigravity",
-      model: "claude-opus-5-5-high",
+      agent: "codex",
+      model: "gpt-6.3-astra",
       effort: "high",
     }),
     standardCliArgs: buildPanelModelCliArgs({
-      agent: "antigravity",
-      model: "claude-sonnet-5-5-high",
+      agent: "codex",
+      model: "gpt-6.3-astra",
       effort: "high",
     }),
+    allowedPlanTypes: Object.freeze(["plus", "pro"]),
+    minCodexWeeklyFraction: 0.2,
+    minCodex5hFraction: 0.2,
+    nonProMaxEffort: "high",
+    proHighRiskMaxEffort: "xhigh",
+    blockedEfforts: Object.freeze(["max", "ultra", "persistent"]),
+    allowCodexAstra: true,
     allow3pOpus: true,
+    allow3pSonnet: false,
     max3pModel: "claude-opus-5-5-high",
     min3pWeeklyOpusFraction: 0.25,
-    quotaBucket: "3p-weekly",
+    min3p5hFraction: 0.2,
+    useG1Credits: false,
     blockOnSubscriptionError: true,
     secondaryFallback: Object.freeze({
-      agent: "codex",
-      model: "gpt-6.2-sol",
-      effort: "medium",
-      emergencyOnly: true,
-      maxCodexModel: "gpt-6.2-sol",
+      agent: "antigravity",
+      model: "claude-opus-5-5-high",
+      effort: "high",
+      quotaBucket: "3p-weekly",
+      min3pWeeklyOpusFraction: 0.25,
+      min3p5hFraction: 0.2,
+      allow3pOpus: true,
+      allow3pSonnet: false,
+      useG1Credits: false,
+      blockOnSubscriptionError: true,
       cliArgs: buildPanelModelCliArgs({
-        agent: "codex",
-        model: "gpt-6.2-sol",
-        effort: "medium",
+        agent: "antigravity",
+        model: "claude-opus-5-5-high",
+        effort: "high",
+        useG1Credits: false,
       }),
     }),
     tertiaryFallback: Object.freeze({
       agent: "antigravity",
       model: "gemini-4-neon-xhigh",
       standardModel: "gemini-4-carbon-high",
+      degradedModel: "gemini-4-neon-high",
       effort: "xhigh",
       standardEffort: "high",
       cliArgs: buildPanelModelCliArgs({
@@ -195,16 +254,17 @@ export const PANEL_PROFILES = Object.freeze({
       requiresTrackAOnFallback: true,
       requiresOwnerConfirmationOnFallback: true,
     }),
-    fallbackAgent: "codex",
-    fallbackModel: "gpt-6.2-sol",
-    fallbackEffort: "medium",
+    fallbackAgent: "antigravity",
+    fallbackModel: "claude-opus-5-5-high",
+    fallbackEffort: "high",
     fallbackCliArgs: buildPanelModelCliArgs({
-      agent: "codex",
-      model: "gpt-6.2-sol",
-      effort: "medium",
+      agent: "antigravity",
+      model: "claude-opus-5-5-high",
+      effort: "high",
+      useG1Credits: false,
     }),
     emergencyOnly: false,
-    maxCodexModel: "gpt-6.2-sol",
+    maxCodexModel: "gpt-6.3-astra",
     sameFamilyFallback: false,
     lens: "구현 타당성·보안 경계·엣지 케이스·반대 논거",
   }),
@@ -307,10 +367,53 @@ function readChoice(answers, key, validSet) {
   return value;
 }
 
+/** Track A 조건부 단락에서 공식 허용되는 이종 감사 가문 목록 */
+export const ALLOWED_HETERO_REVIEWER_FAMILIES = Object.freeze(new Set(["openai", "anthropic"]));
+
 /** Track A 조건부 단락을 영구 금지하는 금융·보안 핵심 도메인 위험 등급 */
 const FAST_TRACK_BLOCKED_RISK_CLASSES = Object.freeze(
   new Set(["kis_order_ledger", "security_infra_db", "critical_core"])
 );
+
+/**
+ * `heteroAudit` 객체가 근거 인용 검증(`Citation-or-Downgrade`) 요건을 충족하는지 Fail-Closed 판별한다.
+ * - 명시적 불충족 플래그(`citationVerified === false`, `evidenceCitationVerified === false`, `evidenceCitationsSatisfied === false`) 또는
+ *   미검증 블로커/메이저 잔존 시 거부한다.
+ * - `evidenceCitation` 구조화 객체가 제공된 경우 `verified === true` 및 누락 필드 0건을 확인한다.
+ * @param {Record<string, any>} auditRec
+ * @returns {boolean}
+ */
+function isHeteroAuditCitationSatisfied(auditRec) {
+  if (
+    auditRec.citationVerified === false ||
+    auditRec.evidenceCitationVerified === false ||
+    auditRec.evidenceCitationsSatisfied === false
+  ) {
+    return false;
+  }
+  if (
+    (typeof auditRec.unverifiedFindingsCount === "number" && auditRec.unverifiedFindingsCount > 0) ||
+    (typeof auditRec.unverifiedBlockerCount === "number" && auditRec.unverifiedBlockerCount > 0) ||
+    (typeof auditRec.unverifiedMajorCount === "number" && auditRec.unverifiedMajorCount > 0)
+  ) {
+    return false;
+  }
+  if (auditRec.evidenceCitation !== undefined) {
+    const ec = auditRec.evidenceCitation;
+    if (!ec || typeof ec !== "object" || Array.isArray(ec)) return false;
+    if (ec.verified !== true) return false;
+    if (Array.isArray(ec.missingFields) && ec.missingFields.length > 0) return false;
+  }
+  if (auditRec.citationsRequired === true) {
+    const explicitlyVerified =
+      auditRec.citationVerified === true ||
+      auditRec.evidenceCitationVerified === true ||
+      auditRec.evidenceCitationsSatisfied === true ||
+      auditRec.evidenceCitation?.verified === true;
+    if (!explicitlyVerified) return false;
+  }
+  return true;
+}
 
 /**
  * Track A(`advisoryOnly: true`) 조건부 단락(`FAST_TRACK_OWNER_APPROVAL_LOCKED`)의 엄격한 Fail-Closed 조건을 검증한다.
@@ -320,7 +423,7 @@ const FAST_TRACK_BLOCKED_RISK_CLASSES = Object.freeze(
  * 2. 4종 안전 플래그 모두 명시적 `false`: `sameFamilyFallback`, `destructiveMigration`, `multiPrStackConflict`, `auditDisagreement`
  * 3. `riskClass`가 비어 있지 않은 문자열이며 금융·보안 도메인(`kis_order_ledger`, `security_infra_db`, `critical_core`)이 아닐 것
  * 4. 정규화 PR 목록(`entries`)이 `1 <= length < 3`이고 모든 PR에 7자 이상 지문(`patchId` 또는 `headSha`) 존재(`hasLegacyPrTextHint` 단독 금지)
- * 5. `heteroAudit` 증거 객체(`reviewerFamily: "anthropic"`, `verdict: "PASS"`, `blocker === 0`, `major === 0`)의
+ * 5. `heteroAudit` 증거 객체(`reviewerFamily` in `["openai", "anthropic"]`, `verdict: "PASS"`, `blocker === 0`, `major === 0`, 근거 인용 검증 충족)의
  *    감사 완료 PR·지문이 요청된 모든 `entries`와 정확히 일치할 것
  *
  * @param {{
@@ -333,7 +436,7 @@ const FAST_TRACK_BLOCKED_RISK_CLASSES = Object.freeze(
  *   heteroAudit?: unknown,
  *   entries?: Array<{ prNumber: number, headSha: string, patchId: string }>,
  * }} params
- * @returns {{ eligible: boolean, prCount: number, riskClass: string | null }}
+ * @returns {{ eligible: boolean, prCount: number, riskClass: string | null, reviewerFamily?: string | null, citationVerified?: boolean }}
  */
 function evaluateAdvisoryFastTrackEligibility(params) {
   if (!params || typeof params !== "object") {
@@ -369,7 +472,7 @@ function evaluateAdvisoryFastTrackEligibility(params) {
     return { eligible: false, prCount: entries.length, riskClass: normalizedRiskClass };
   }
 
-  // 4) heteroAudit 감사 증거 객체 검증 및 모든 PR 번호·지문 일치 확인
+  // 4) heteroAudit 감사 증거 객체 검증(openai / anthropic 공식 허용 + 근거 인용 검증) 및 모든 PR 번호·지문 일치 확인
   const audit = params.heteroAudit;
   if (!audit || typeof audit !== "object" || Array.isArray(audit)) {
     return { eligible: false, prCount: entries.length, riskClass: normalizedRiskClass };
@@ -379,12 +482,13 @@ function evaluateAdvisoryFastTrackEligibility(params) {
     typeof auditRec.reviewerFamily === "string" ? auditRec.reviewerFamily.trim().toLowerCase() : "";
   const verdict = typeof auditRec.verdict === "string" ? auditRec.verdict.trim().toUpperCase() : "";
   if (
-    reviewerFamily !== "anthropic" ||
+    !ALLOWED_HETERO_REVIEWER_FAMILIES.has(reviewerFamily) ||
     verdict !== "PASS" ||
     auditRec.blocker !== 0 ||
-    auditRec.major !== 0
+    auditRec.major !== 0 ||
+    !isHeteroAuditCitationSatisfied(auditRec)
   ) {
-    return { eligible: false, prCount: entries.length, riskClass: normalizedRiskClass };
+    return { eligible: false, prCount: entries.length, riskClass: normalizedRiskClass, reviewerFamily: reviewerFamily || null };
   }
 
   /** @type {Array<{ prNumber: number, headSha: string, patchId: string }>} */
@@ -412,7 +516,13 @@ function evaluateAdvisoryFastTrackEligibility(params) {
     return { eligible: false, prCount: entries.length, riskClass: normalizedRiskClass };
   }
 
-  return { eligible: true, prCount: entries.length, riskClass: normalizedRiskClass };
+  return {
+    eligible: true,
+    prCount: entries.length,
+    riskClass: normalizedRiskClass,
+    reviewerFamily,
+    citationVerified: true,
+  };
 }
 
 /**
@@ -608,6 +718,8 @@ const KNOWN_PROJECT_ALIASES = Object.freeze({
   "krdn/gon-orca-bots": "krdn/gon-orca-bots",
   "orca-chat-tts": "krdn/orca-chat-tts",
   "krdn/orca-chat-tts": "krdn/orca-chat-tts",
+  "ai-dev-atlas": "krdn/ai-dev-atlas",
+  "krdn/ai-dev-atlas": "krdn/ai-dev-atlas",
 });
 
 /**

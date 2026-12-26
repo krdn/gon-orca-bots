@@ -135,6 +135,15 @@ export const REGISTERED_PROJECTS = Object.freeze({
     exclusiveLockPath: null,
     aliases: Object.freeze(["orca-chat-tts", "krdn/orca-chat-tts"]),
   }),
+  "ai-dev-atlas": Object.freeze({
+    slug: "ai-dev-atlas",
+    canonicalRepoKey: "krdn/ai-dev-atlas",
+    builtinProfile: "minimal-3bot",
+    repoPath: path.join(DEFAULT_HOME_DIR, "orca/projects/ai-dev-atlas"),
+    workspaceRoot: path.join(DEFAULT_HOME_DIR, "orca/workspaces/ai-dev-atlas"),
+    exclusiveLockPath: null,
+    aliases: Object.freeze(["ai-dev-atlas", "krdn/ai-dev-atlas"]),
+  }),
 });
 
 /** 격리 검증 프로세스 실행 시 기본 안전 환경변수 정책 */

@@ -106,9 +106,10 @@ test("sbf-1. 생성봇 STANDARD_CORE_BOTS 등록 및 bot-factory SOUL·multi-bot
     assert.match(text, /orca bot create --offer/, `${label}에 --offer 카드 발행 규약 필수`);
     assert.match(text, /\[dev-core 위임 필요\]/, `${label}에 [dev-core 위임 필요] 경계 블록 필수`);
 
-    // 모델·안전 회귀 가드 (3P·Codex 리뷰 전용, 고위험 3P Opus 25% 가드, Codex Astra 금지)
-    assert.match(text, /3P.*Codex|Codex.*폴백/i, `${label}에 구현 봇 3P·Codex 폴백 금지 명시 필수`);
-    assert.match(text, /allowCodexAstra:\s*false/, `${label}에 allowCodexAstra: false 명시 필수`);
+    // 모델·안전 회귀 가드 (구현 봇 3P 폴백 금지, useG1Credits:false 강제, Sonnet 퇴출, Plus Codex high 상한)
+    assert.match(text, /3P.*폴백.*금지|3P\(`claude-\*`\) 폴백을 넣지 않/, `${label}에 구현 봇 3P 폴백 금지 명시 필수`);
+    assert.match(text, /useG1Credits:false/, `${label}에 useG1Credits:false 명시 필수`);
+    assert.match(text, /gpt-6\.3-astra/, `${label}에 Codex gpt-6.3-astra 기준 명시 필수`);
     assert.match(text, /\/swarm/, `${label}에 무인 자동화 /swarm 금지 명시 필수`);
     assert.doesNotMatch(
       text,

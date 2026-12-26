@@ -48,6 +48,9 @@ const TTS_GEMINI_BEGIN_MARKER = "<!-- orca-chat-tts:begin -->";
 const TTS_GEMINI_END_MARKER = "<!-- orca-chat-tts:end -->";
 const VALID_TTS_ANNOUNCE_MODES = new Set(["on-change", "always", "off"]);
 
+/** `gon-stock03-bot` 런타임에 함께 배포·무결성 검증할 정적 SSOT 데이터 파일 */
+export const RUNTIME_DATA_FILES = Object.freeze(["model-policy.json"]);
+
 /** `decision-arbiter` 런타임 디렉터리에 배포할 코어 모듈 8종 */
 export const ARBITER_RUNTIME_MODULES = Object.freeze([
   "decision-gate.mjs",
@@ -122,6 +125,17 @@ export const STANDARD_CORE_BOTS = Object.freeze([
     offerByDefault: true,
     purpose: "로컬 OAuth AI 모델·요금제·할당량·Artificial Analysis 평가 기준을 수집·저장하고 리뷰·검증·협의용 최적 모델을 추천하는 경량 어드바이저 봇",
     soulTemplate: "model-advisor.SOUL.md",
+    skills: Object.freeze([]),
+  }),
+]);
+
+/** 선택적 Track 2 상설 전문 봇 명세 (탐지 시 SOUL.md 동기화 대상, 미존재 시 missingBots에 포함하지 않음) */
+export const OPTIONAL_SPECIALIST_BOTS = Object.freeze([
+  Object.freeze({
+    name: "twin-steward",
+    offerByDefault: false,
+    purpose: "전 프로젝트 3D/4D 라이브 디지털 트윈(/ontology*)·근거 아틀라스(krdn/ai-dev-atlas) 구축 및 주간 드리프트 점검 전문 봇",
+    soulTemplate: "twin-steward.SOUL.md",
     skills: Object.freeze([]),
   }),
 ]);
@@ -934,7 +948,7 @@ export function installSystem(options = {}) {
   mkdirSync(arbiterOptDir, { recursive: true });
   mkdirSync(globalSkillDir, { recursive: true });
 
-  // 1. 22종 실행 모듈 및 4종 프로파일 배포
+  // 1. 실행 모듈(.mjs) · SSOT 데이터 파일(model-policy.json) 및 프로파일 배포
   const srcModules = readdirSync(srcDir)
     .filter((f) => f.endsWith(".mjs"))
     .sort();
@@ -942,6 +956,17 @@ export function installSystem(options = {}) {
     const dest = path.join(runtimeDir, file);
     copyFileSync(path.join(srcDir, file), dest);
     chmodSync(dest, 0o755);
+  }
+
+  const deployedDataFiles = [];
+  for (const file of RUNTIME_DATA_FILES) {
+    const srcPath = path.join(srcDir, file);
+    if (existsSync(srcPath)) {
+      const dest = path.join(runtimeDir, file);
+      copyFileSync(srcPath, dest);
+      chmodSync(dest, 0o644);
+      deployedDataFiles.push(file);
+    }
   }
 
   const profileFiles = readdirSync(profilesSrcDir)
@@ -1048,6 +1073,30 @@ export function installSystem(options = {}) {
     });
   }
 
+  // 4b. 탐지된 Track 2 전문 봇(twin-steward 등)의 SOUL.md 선택 동기화 (미존재 시 missingBots에 추가하지 않음)
+  for (const spec of OPTIONAL_SPECIALIST_BOTS) {
+    const found = botMap.get(spec.name);
+    if (!found) continue;
+    let soulUpdated = false;
+    if (spec.soulTemplate) {
+      const soulDest = path.join(found.dirPath, "SOUL.md");
+      if (applySouls || !existsSync(soulDest)) {
+        const renderedSoul = renderTemplateForHome(
+          readFileSync(path.join(templatesDir, spec.soulTemplate), "utf8"),
+          homeDir
+        );
+        writeFileSync(soulDest, renderedSoul, "utf8");
+        soulUpdated = true;
+      }
+    }
+    configuredBots.push({
+      name: spec.name,
+      dirName: found.dirName,
+      soulUpdated,
+      installedSkills: [],
+    });
+  }
+
   const ttsResult = withTts
     ? installOrcaChatTts({
         homeDir,
@@ -1071,6 +1120,7 @@ export function installSystem(options = {}) {
     globalSkillPath,
     claudeSkillLink,
     deployedModulesCount: srcModules.length,
+    deployedDataFilesCount: deployedDataFiles.length,
     deployedProfilesCount: profileFiles.length,
     configuredBots,
     missingBots,
@@ -1239,7 +1289,7 @@ export function runDoctor(options = {}) {
     issues.push(`중립 심볼릭 링크 미구성 또는 불일치: ${neutralLink} -> ${runtimeDir}`);
   }
 
-  // 2. 배포 모듈 22종 해시 일치 점검
+  // 2. 배포 모듈(.mjs) 및 SSOT 데이터 파일(model-policy.json) 해시 일치 점검
   const srcModules = readdirSync(srcDir)
     .filter((f) => f.endsWith(".mjs"))
     .sort();
@@ -1252,6 +1302,19 @@ export function runDoctor(options = {}) {
   }
   if (mismatchedModules.length > 0) {
     issues.push(`런타임 배포 모듈 미설치/구버전(${mismatchedModules.length}종): ${mismatchedModules.join(", ")}`);
+  }
+
+  const mismatchedDataFiles = [];
+  for (const file of RUNTIME_DATA_FILES) {
+    const srcPath = path.join(srcDir, file);
+    if (!existsSync(srcPath)) continue;
+    const deployed = path.join(runtimeDir, file);
+    if (!existsSync(deployed) || sha256File(srcPath) !== sha256File(deployed)) {
+      mismatchedDataFiles.push(file);
+    }
+  }
+  if (mismatchedDataFiles.length > 0) {
+    issues.push(`런타임 정책 SSOT 데이터 미설치/구버전(${mismatchedDataFiles.length}종): ${mismatchedDataFiles.join(", ")}`);
   }
 
   // 3. decision-arbiter 모듈 8종 해시 일치 점검

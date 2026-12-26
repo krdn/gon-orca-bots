@@ -2168,7 +2168,14 @@ function formatAdvisorReviewWorker(cand) {
     worker.quotaBucket = cand.quotaBucket || "3p-weekly";
   }
   if (cand.max3pModel || is3p) {
-    worker.max3pModel = cand.max3pModel || "claude-sonnet-5-5-high";
+    worker.max3pModel = cand.max3pModel || "claude-opus-5-5-high";
+  }
+  if (is3p) {
+    worker.useG1Credits = false;
+    worker.settings = { useG1Credits: false };
+    if (cand.allow3pSonnet !== undefined) {
+      worker.allow3pSonnet = Boolean(cand.allow3pSonnet);
+    }
   }
   if (cand.blockOnSubscriptionError !== undefined || is3p) {
     worker.blockOnSubscriptionError = cand.blockOnSubscriptionError !== false;
@@ -2181,9 +2188,20 @@ function formatAdvisorReviewWorker(cand) {
     if (cand.maxCodexModel) {
       worker.maxCodexModel = cand.maxCodexModel;
     }
+    if (cand.planType) {
+      worker.planType = cand.planType;
+    }
+    if (cand.effortCap) {
+      worker.effortCap = cand.effortCap;
+    }
     if (cand.requiresEvidenceCitation) {
       worker.requiresEvidenceCitation = true;
     }
+    if (Array.isArray(cand.evidenceCitationRequirements) && cand.evidenceCitationRequirements.length > 0) {
+      worker.evidenceCitationRequirements = [...cand.evidenceCitationRequirements];
+    }
+  } else if (is3p && cand.requiresEvidenceCitation) {
+    worker.requiresEvidenceCitation = true;
     if (Array.isArray(cand.evidenceCitationRequirements) && cand.evidenceCitationRequirements.length > 0) {
       worker.evidenceCitationRequirements = [...cand.evidenceCitationRequirements];
     }
@@ -2193,7 +2211,13 @@ function formatAdvisorReviewWorker(cand) {
     worker.requiresTrackAOnFallback = true;
     worker.requiresOwnerConfirmationOnFallback = true;
   }
-  worker.cliArgs = buildWorkerModelCliArgs({ agent: worker.agent, model: worker.model, effort });
+  const baseCliArgs = buildWorkerModelCliArgs({ agent: worker.agent, model: worker.model, effort });
+  worker.cliArgs = is3p
+    ? [...baseCliArgs, "--settings", JSON.stringify({ useG1Credits: false })]
+    : baseCliArgs;
+  if (Array.isArray(cand.botSetCliArgs)) {
+    worker.botSetCliArgs = [...cand.botSetCliArgs];
+  }
   return worker;
 }
 
@@ -2210,25 +2234,29 @@ function formatAdvisorSecondaryWorker(cand) {
     Boolean(cand.max3pModel) ||
     (cand.agent === "antigravity" && cand.family === "anthropic");
   const isCodex = cand.agent === "codex" || cand.provider === "codex";
+  const baseCliArgs = buildWorkerModelCliArgs({ agent: cand.agent, model: cand.model, effort });
   return {
     agent: cand.agent,
     model: cand.model,
     effort,
     sameFamilyFallback: Boolean(cand.sameFamilyFallback),
     ...(cand.quotaBucket || is3p ? { quotaBucket: cand.quotaBucket || "3p-weekly" } : {}),
-    ...(cand.max3pModel || is3p ? { max3pModel: cand.max3pModel || "claude-sonnet-5-5-high" } : {}),
+    ...(cand.max3pModel || is3p ? { max3pModel: cand.max3pModel || "claude-opus-5-5-high" } : {}),
+    ...(is3p ? { useG1Credits: false, settings: { useG1Credits: false } } : {}),
+    ...(is3p && cand.allow3pSonnet !== undefined ? { allow3pSonnet: Boolean(cand.allow3pSonnet) } : {}),
     ...(cand.blockOnSubscriptionError !== undefined || is3p
       ? { blockOnSubscriptionError: cand.blockOnSubscriptionError !== false }
       : {}),
     ...(isCodex && cand.emergencyOnly !== undefined ? { emergencyOnly: Boolean(cand.emergencyOnly) } : {}),
     ...(isCodex && cand.maxCodexModel ? { maxCodexModel: cand.maxCodexModel } : {}),
-    ...(isCodex && cand.requiresEvidenceCitation ? { requiresEvidenceCitation: true } : {}),
-    ...(isCodex &&
-    Array.isArray(cand.evidenceCitationRequirements) &&
-    cand.evidenceCitationRequirements.length > 0
+    ...(isCodex && cand.planType ? { planType: cand.planType } : {}),
+    ...(isCodex && cand.effortCap ? { effortCap: cand.effortCap } : {}),
+    ...(cand.requiresEvidenceCitation ? { requiresEvidenceCitation: true } : {}),
+    ...(Array.isArray(cand.evidenceCitationRequirements) && cand.evidenceCitationRequirements.length > 0
       ? { evidenceCitationRequirements: [...cand.evidenceCitationRequirements] }
       : {}),
-    cliArgs: buildWorkerModelCliArgs({ agent: cand.agent, model: cand.model, effort }),
+    cliArgs: is3p ? [...baseCliArgs, "--settings", JSON.stringify({ useG1Credits: false })] : baseCliArgs,
+    ...(Array.isArray(cand.botSetCliArgs) ? { botSetCliArgs: [...cand.botSetCliArgs] } : {}),
   };
 }
 

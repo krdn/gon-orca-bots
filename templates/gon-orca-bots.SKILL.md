@@ -14,7 +14,7 @@ description: krdn/gon-orca-bots v2.1.2 22종 모듈(스택 레지스트리, 트�
 - **파이프라인 4대 규칙**:
   1. **Q4·KIS**: `gon-stock03` 개발·리뷰는 `dev-*`, 정기 주식은 `ops`·`analyst`, `/tmp/gon-stock03-kis.lock`·실거래·4303/4304·원장 Hard Gate 강제.
   2. **Fast-Path·기상 `handoff`**: `--worktree new-child --setup skip` 직통 기동, CI 유무별 검증 이원화(`SQLX_OFFLINE=true`), `--type handoff`/`reply --id` 보고.
-  3. **1R 감사·3단계 이종 사다리(3P·Codex 리뷰 전용)**: `Author-Agent` 반전(구현·최적화 봇 3P·Codex 폴백 금지). 1순위 3P(일반 `claude-sonnet-5-5-high`, 고위험 `claude-opus-5-5-high`, `<0.25` 강등, `<=0.05` 전환) → 2순위 `codex` `gpt-6.2-sol`(`medium`, 5h `<=0.30` 차단, `orca-usage-readings.json`, `gpt-6.3-astra` 금지) → 3순위 `gemini-4-carbon-high`(`Carbon` 작성 시 `gemini-4-neon-xhigh` + Track A), `Blocker=0·Major=0` 1R `PASS`·R2 델타.
+  3. **1R 감사·3단 사다리(`model-policy.json`)**: `Author-Agent` 반전(구현 3P 금지). ① Codex `gpt-6.3-astra high`(`>20%`, Plus `high` 상한) → ② 무료 3P `claude-opus-5-5-high`(`>=25%`, `useG1Credits:false`, Sonnet 퇴출) → ③ `gemini-4-carbon-high`(`Carbon`→`neon-xhigh`+Track A), `Blocker=0·Major=0` 1R `PASS`·R2 델타.
   4. **반자동 봇 협업·시각 카드**: 일회성은 12개 상설 봇·`worker-start`로 처리(Bot Sprawl 방지), 상설 역할 공백 시만 `dev-orchestrator`가 `bot:생성봇` `--type question` 자문 → 현재 채팅 `orca bot create --offer` 승인 → `--type handoff` 위임. `ORCA_CHAT_SCRATCH_DIR` 시 `orca-chat-visuals/SKILL.md` 병행.
 
 ## 2. 작업별 실행 명령 (22종 모듈 · `OPT=~/.local/opt/gon-orca-bots`)
@@ -62,7 +62,7 @@ git show master:templates/gon-orca-bots.SKILL.md > /tmp/before-skill.md && node 
 ```
 
 ### ⑥ 정화·토큰·사전검사·장후 동기화 (`context-hygiene.mjs` · `token-audit.mjs` · `automation-precheck.mjs` · `post-close-sync.mjs`)
-`token-audit` 비용·구독오류, `context-hygiene` `CH001`~`CH010`(`--atlas-dir`). `install:system`·`install:souls`는 승인 후 실행.
+`token-audit` 비용·구독오류, `context-hygiene` `CH001`~`CH011`(`--atlas-dir`, `--automations-json`). `install:system`·`install:souls`는 승인 후 실행.
 
 ```bash
 node "$OPT/automation-precheck.mjs" pr-opened --repo krdn/gon-orca-bots --pr 18 --head-ref-oid abc1234 --compact
@@ -70,8 +70,8 @@ node "$OPT/context-hygiene.mjs" scan --as-of "$(date -Iseconds)" --compact
 node "$OPT/token-audit.mjs" --days 7 --compact && npm --prefix ~/orca/projects/gon-orca-bots run doctor
 ```
 
-### ⑦ OAuth 모델·할당량·AA 어드바이저 (`model-advisor.mjs`)
-무비밀(`0700`/`0600`) 추천(`claude: disabled`, `codex: emergency_only`, `allow3pOpus: true` [고위험·`<0.25` 강등·`<=0.05` 전환], `maxCodexModel: gpt-6.2-sol`, `minCodex5hFraction: 0.30`, `allowCodexAstra: false`).
+### ⑦ OAuth 모델·할당량·안전 디스패치 (`model-policy.json` · `model-advisor.mjs` · `audit-dispatch.mjs`)
+무비밀(`0700`/`0600`) SSOT(`claude: disabled`, `codex: enabled` [`>20%` Astra `high`], `allow3pOpus: true` [`>=25%`, `useG1Credits:false`], `allow3pSonnet: false`).
 
 ```bash
 node "$OPT/model-advisor.mjs" collect --write-summary --compact

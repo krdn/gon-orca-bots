@@ -293,13 +293,14 @@ test("install-3. 격리된 타 계정 HOME 환경변수 하위 프로세스에�
       devJson.decision.primaryWorker.model
     );
 
-    // 3) 배포된 dev-reviewer SOUL 템플릿이 새 3단계 리뷰 체인(① Antigravity 3P Sonnet 5.5 상한, 3P Opus 금지 → ② 3P 소진 시 비상 Codex gpt-6.2-sol, Astra 금지 → ③ 반전 Gemini 폴백)을 고정하는지 검증
+    // 3) 배포된 dev-reviewer SOUL 템플릿이 Phase 1 SSOT 3단계 리뷰 사다리(① Codex Plus/Pro gpt-6.3-astra high [>20%, non-pro high 상한] → ② 무료 3P Opus [>=25%, 5h>=20%, useG1Credits:false, Sonnet 5.5 퇴출] → ③ Carbon High / Carbon→Neon XHigh 반전)를 고정하는지 검증
     const revSoulText = readFileSync(path.join(REPO_ROOT, "templates/dev-reviewer.SOUL.md"), "utf8");
-    assert.match(revSoulText, /--agent antigravity --model claude-sonnet-5-5-high --effort high/);
-    assert.match(revSoulText, /--agent codex --model gpt-6\.2-sol --effort medium/);
+    assert.match(revSoulText, /--agent codex --model gpt-6\.3-astra --effort high/);
     assert.match(revSoulText, /--agent antigravity --model claude-opus-5-5-high --effort high/);
+    assert.match(revSoulText, /useG1Credits/);
+    assert.match(revSoulText, /claude-sonnet-5-5.*퇴출|claude-sonnet-5-5.*금지/);
     assert.match(revSoulText, /0\.25/);
-    assert.match(revSoulText, /minCodex5hFraction:\s*0\.30/);
+    assert.match(revSoulText, /0\.20/);
     assert.match(revSoulText, /payment is past due/);
     assert.match(revSoulText, /3p-weekly/);
     assert.match(revSoulText, /3p-5h/);
@@ -1532,6 +1533,47 @@ test("install-14. model-advisor 런타임 배포·해시 검사·SOUL.md 주입�
     const docTampered = runDoctor({ homeDir: fakeHome, repoRoot: DEFAULT_REPO_ROOT });
     assert.equal(docTampered.ok, false);
     assert.ok(docTampered.issues.some((m) => m.includes("model-advisor.mjs")));
+  } finally {
+    await rm(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test("install-15. [Phase 1 SSOT] model-policy.json·audit-dispatch.mjs 배포·해시 검증 및 선택적 twin-steward SOUL 동기화를 검증한다", async () => {
+  const tmpBase = await mkdtemp(path.join(os.tmpdir(), "gon-orca-ssot-install-"));
+  const fakeHome = path.join(tmpBase, "ssot-host");
+  try {
+    const twinDir = path.join(fakeHome, ".orca/bots/twin-steward");
+    await mkdir(twinDir, { recursive: true });
+    await writeFile(
+      path.join(twinDir, "bot.json"),
+      JSON.stringify({ id: "id-twin", name: "twin-steward", agent: "antigravity" }),
+      "utf8"
+    );
+
+    const installed = installSystem({ homeDir: fakeHome, repoRoot: DEFAULT_REPO_ROOT, applySouls: true });
+    assert.equal(installed.ok, true);
+    assert.equal(installed.deployedDataFilesCount, 1);
+
+    const deployedPolicy = path.join(fakeHome, ".local/opt/gon-orca-bots/model-policy.json");
+    const deployedDispatch = path.join(fakeHome, ".local/opt/gon-orca-bots/audit-dispatch.mjs");
+    assert.equal(existsSync(deployedPolicy), true);
+    assert.equal(existsSync(deployedDispatch), true);
+    assert.equal(JSON.parse(readFileSync(deployedPolicy, "utf8")).schema, "model-policy-ssot/1");
+
+    // twin-steward SOUL이 동적 홈 치환과 함께 동기화됨
+    const twinSoul = readFileSync(path.join(twinDir, "SOUL.md"), "utf8");
+    assert.match(twinSoul, /twin-steward/);
+    assert.match(twinSoul, /krdn\/ai-dev-atlas/);
+    assert.equal(twinSoul.includes("/home/gon/"), false);
+
+    // doctor 정상 통과 후 model-policy.json 변조 시 즉시 탐지
+    const cleanDoc = runDoctor({ homeDir: fakeHome, repoRoot: DEFAULT_REPO_ROOT });
+    assert.equal(cleanDoc.ok, true, `doctor 실패: ${JSON.stringify(cleanDoc.issues)}`);
+
+    await writeFile(path.join(fakeHome, ".local/opt/gon-stock03-bot/model-policy.json"), "{}\n", "utf8");
+    const tamperedDoc = runDoctor({ homeDir: fakeHome, repoRoot: DEFAULT_REPO_ROOT });
+    assert.equal(tamperedDoc.ok, false);
+    assert.ok(tamperedDoc.issues.some((msg) => msg.includes("model-policy.json")));
   } finally {
     await rm(tmpBase, { recursive: true, force: true });
   }

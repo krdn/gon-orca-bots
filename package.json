@@ -22,6 +22,7 @@
     "post-close-sync": "./src/post-close-sync.mjs",
     "context-hygiene": "./src/context-hygiene.mjs",
     "model-advisor": "./src/model-advisor.mjs",
+    "audit-dispatch": "./src/audit-dispatch.mjs",
     "project-atlas": "./src/project-atlas.mjs",
     "egress-gateway": "./src/egress-gateway.mjs",
     "sandbox-exec": "./src/sandbox-exec.mjs"
