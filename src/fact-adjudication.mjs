@@ -25,11 +25,12 @@ import {
   buildWorkerCliArgs,
   evaluateAntigravityTier,
   isResetTimeElapsed,
+  isRetiredSonnetModel,
   loadModelPolicy,
   redactDeep,
   redactText,
 } from "./model-advisor.mjs";
-import { createHardenedGit, readRegularFileNoFollow, sha256Hex } from "./rsi-guard.mjs";
+import { MAX_REPO_PATH_LENGTH, createHardenedGit, readRegularFileNoFollow, sha256Hex } from "./rsi-guard.mjs";
 
 /** 단발 팩트 심판 준비 패킷 스키마 */
 export const FACT_ADJUDICATION_PACKET_SCHEMA = "audit-fact-adjudication-packet/1";
@@ -42,9 +43,39 @@ export const FACT_ADJUDICATION_DECISION_SCHEMA = "audit-fact-adjudication-decisi
 
 const FULL_HEX_OID_RE = /^[a-f0-9]{40}$/i;
 const SHA256_RE = /^[a-f0-9]{64}$/i;
-const SENSITIVE_PATH_RE =
-  /(?:^|\/)(?:\.env(?:\..+)?|\.secrets(?:\/|$)|\.git(?:\/|$)|id_rsa(?:\.pub)?|id_ed25519(?:\.pub)?|.*\.(?:pem|key|p12|pfx|jks))$/i;
 const ALLOWED_VERDICTS = new Set(["CLAIM_VALID", "CLAIM_REFUTED", "INCONCLUSIVE"]);
+const MAX_PATH_SEGMENTS = 64;
+const MAX_SEGMENT_LENGTH = 255;
+
+/** 세그먼트 단위 민감 디렉터리(해당 디렉터리 및 하위 모든 경로 차단: `.secrets/**`, `.git/**` 등) */
+const SENSITIVE_DIRECTORY_SEGMENTS = new Set([".git", ".secrets", ".ssh", ".aws", ".gnupg"]);
+
+/** 세그먼트 단위 민감 파일명 */
+const SENSITIVE_EXACT_FILENAMES = new Set([
+  ".npmrc",
+  ".netrc",
+  ".pypirc",
+  "id_rsa",
+  "id_rsa.pub",
+  "id_ed25519",
+  "id_ed25519.pub",
+  "id_ecdsa",
+  "id_ecdsa.pub",
+  "id_dsa",
+  "id_dsa.pub",
+]);
+
+/** 세그먼트 단위 민감 키·인증서 확장자(정규식 백트래킹 없이 O(1) `endsWith` 검사) */
+const SENSITIVE_EXTENSIONS = Object.freeze([".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx"]);
+
+/**
+ * 일반 plain object 여부를 판별한다.
+ * @param {unknown} val
+ * @returns {val is Record<string, any>}
+ */
+function isPlainObject(val) {
+  return Boolean(val) && typeof val === "object" && !Array.isArray(val);
+}
 
 /**
  * 비신뢰 값을 `TypeError` 없이 안전하게 요약 문자열로 변환한다(`{ toString: 0 }`, `Object.create(null)` 방어).
@@ -70,17 +101,79 @@ function safeTrimString(val) {
 }
 
 /**
- * SSOT 정책 객체를 로드한다(`options.policy` → `options.policyPath` → `DEFAULT_MODEL_POLICY`).
- * @param {{ policy?: any, policyPath?: string }} [options]
+ * SSOT 정책 객체를 안전하게 해석한다(partial 평문 객체는 SSOT 기본값 병합, malformed 비객체/손상 섹션은 Fail-Closed 반환).
+ * @param {{ policy?: unknown, policyPath?: string }} [options]
+ * @returns {{ ok: true, policy: any } | { ok: false, code: string, reason: string }}
  */
-function resolvePolicy(options = {}) {
-  if (options?.policy && typeof options.policy === "object") {
-    return options.policy;
+function resolvePolicySafe(options = {}) {
+  if (options?.policy !== undefined && options.policy !== null) {
+    if (!isPlainObject(options.policy)) {
+      return {
+        ok: false,
+        code: "MALFORMED_MODEL_POLICY",
+        reason: `유효하지 않은 model policy 객체입니다: ${describeUntrustedValue(options.policy)}`,
+      };
+    }
+    const raw = options.policy;
+    if (raw.providers !== undefined && !isPlainObject(raw.providers)) {
+      return { ok: false, code: "MALFORMED_MODEL_POLICY", reason: "policy.providers는 객체여야 합니다." };
+    }
+    if (raw.antiHallucinationGuards !== undefined && !isPlainObject(raw.antiHallucinationGuards)) {
+      return { ok: false, code: "MALFORMED_MODEL_POLICY", reason: "policy.antiHallucinationGuards는 객체여야 합니다." };
+    }
+    if (
+      raw.antiHallucinationGuards?.carbonMediumFactJudge !== undefined &&
+      !isPlainObject(raw.antiHallucinationGuards.carbonMediumFactJudge)
+    ) {
+      return { ok: false, code: "MALFORMED_MODEL_POLICY", reason: "policy.antiHallucinationGuards.carbonMediumFactJudge는 객체여야 합니다." };
+    }
+    if (raw.allowedRepositories !== undefined && !Array.isArray(raw.allowedRepositories)) {
+      return { ok: false, code: "MALFORMED_MODEL_POLICY", reason: "policy.allowedRepositories는 배열이어야 합니다." };
+    }
+    const mergedGuards = {
+      ...DEFAULT_MODEL_POLICY.antiHallucinationGuards,
+      ...(raw.antiHallucinationGuards || {}),
+      carbonMediumFactJudge: {
+        ...DEFAULT_MODEL_POLICY.antiHallucinationGuards.carbonMediumFactJudge,
+        ...(raw.antiHallucinationGuards?.carbonMediumFactJudge || {}),
+      },
+      citationOrDowngrade: {
+        ...DEFAULT_MODEL_POLICY.antiHallucinationGuards.citationOrDowngrade,
+        ...(isPlainObject(raw.antiHallucinationGuards?.citationOrDowngrade)
+          ? raw.antiHallucinationGuards.citationOrDowngrade
+          : {}),
+      },
+    };
+    const mergedPolicy = {
+      ...DEFAULT_MODEL_POLICY,
+      ...raw,
+      providers: {
+        ...DEFAULT_MODEL_POLICY.providers,
+        ...(raw.providers || {}),
+      },
+      guardrails: {
+        ...DEFAULT_MODEL_POLICY.guardrails,
+        ...(isPlainObject(raw.guardrails) ? raw.guardrails : {}),
+        allow3pSonnet: false,
+        useG1Credits: false,
+      },
+      antiHallucinationGuards: mergedGuards,
+      allowedRepositories: raw.allowedRepositories ?? DEFAULT_MODEL_POLICY.allowedRepositories,
+    };
+    return { ok: true, policy: mergedPolicy };
   }
   if (typeof options?.policyPath === "string" && options.policyPath.trim()) {
-    return loadModelPolicy(options.policyPath.trim());
+    try {
+      return { ok: true, policy: loadModelPolicy(options.policyPath.trim()) };
+    } catch (err) {
+      return {
+        ok: false,
+        code: "MALFORMED_MODEL_POLICY",
+        reason: `model-policy 로드 실패: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
   }
-  return DEFAULT_MODEL_POLICY;
+  return { ok: true, policy: DEFAULT_MODEL_POLICY };
 }
 
 /**
@@ -108,27 +201,57 @@ export function normalizeFactRepoKey(rawRepo, policy = DEFAULT_MODEL_POLICY) {
 }
 
 /**
- * 저장소 내부 안전 상대 경로만 허용한다(절대 경로, `..`, `.`, 백슬래시, NUL 원천 차단).
+ * 저장소 내부 안전 상대 경로만 허용한다(길이·깊이·세그먼트 상한 강제, 절대 경로·`..`·`.`·백슬래시·NUL 원천 차단).
  * @param {unknown} rawPath
  * @returns {string | null}
  */
 export function normalizeFactRepoPath(rawPath) {
   if (typeof rawPath !== "string") return null;
+  if (rawPath.length > MAX_REPO_PATH_LENGTH + 64) return null;
   const trimmed = rawPath.trim();
-  if (!trimmed || trimmed.includes("\0") || trimmed.includes("\\")) return null;
-  if (trimmed.startsWith("/") || /^[A-Za-z]:/.test(trimmed)) return null;
+  if (!trimmed || trimmed.length > MAX_REPO_PATH_LENGTH || trimmed.includes("\0") || trimmed.includes("\\")) {
+    return null;
+  }
+  if (trimmed.startsWith("/")) return null;
+  if (trimmed.length >= 2 && trimmed[1] === ":") {
+    const code0 = trimmed.charCodeAt(0);
+    if ((code0 >= 65 && code0 <= 90) || (code0 >= 97 && code0 <= 122)) return null;
+  }
   const segments = trimmed.split("/");
-  if (segments.some((seg) => !seg || seg === "." || seg === "..")) return null;
+  if (segments.length > MAX_PATH_SEGMENTS) return null;
+  for (const seg of segments) {
+    if (!seg || seg === "." || seg === ".." || seg.length > MAX_SEGMENT_LENGTH) return null;
+  }
   return segments.join("/");
 }
 
 /**
- * 민감 설정·비밀키 경로 여부를 판별한다.
- * @param {string} relPath
+ * 세그먼트 기반 O(N) 경계 민감 경로 검사(정규식 백트래킹 0, `.secrets/**`·`.git/**`·`.ssh/**`·`.aws/**`·`.env*`·키 확장자 전수 차단).
+ * @param {unknown} relPath
  * @returns {boolean}
  */
-function isSensitiveRepoPath(relPath) {
-  return SENSITIVE_PATH_RE.test(relPath);
+export function isSensitiveRepoPath(relPath) {
+  if (typeof relPath !== "string" || relPath.length === 0 || relPath.length > MAX_REPO_PATH_LENGTH) {
+    return true;
+  }
+  if (relPath.includes("\0") || relPath.includes("\\")) {
+    return true;
+  }
+  const segments = relPath.split("/");
+  if (segments.length > MAX_PATH_SEGMENTS) {
+    return true;
+  }
+  for (const seg of segments) {
+    if (!seg || seg.length > MAX_SEGMENT_LENGTH) return true;
+    const lower = seg.toLowerCase();
+    if (SENSITIVE_DIRECTORY_SEGMENTS.has(lower)) return true;
+    if (lower === ".env" || lower.startsWith(".env.")) return true;
+    if (SENSITIVE_EXACT_FILENAMES.has(lower)) return true;
+    for (const ext of SENSITIVE_EXTENSIONS) {
+      if (lower.endsWith(ext) && lower.length > ext.length) return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -163,7 +286,7 @@ function getFactJudgePolicyConfig(policy) {
         : []
     )
       .map((m) => safeTrimString(m).toLowerCase())
-      .filter(Boolean),
+      .filter((m) => Boolean(m) && !isRetiredSonnetModel(m)),
     enforcedSeverities: (Array.isArray(factCfg.enforcedSeverities)
       ? factCfg.enforcedSeverities
       : Array.isArray(citationCfg.enforcedSeverities)
@@ -195,13 +318,11 @@ function getFactJudgePolicyConfig(policy) {
 }
 
 /**
- * 퇴출된 Sonnet 모델 여부를 SSOT 가드레일 기준으로 판별한다.
- * @param {string} modelLower
- * @param {any} policy
+ * 퇴출된 Sonnet 모델 여부를 주입/부분 정책과 무관하게 무조건(unconditional) 판별한다.
+ * @param {unknown} rawModel
  */
-function isRetiredSonnet(modelLower, policy) {
-  if (!modelLower) return false;
-  return policy?.guardrails?.allow3pSonnet === false && modelLower.includes("claude-sonnet-5-5");
+function isRetiredSonnet(rawModel) {
+  return isRetiredSonnetModel(rawModel);
 }
 
 /**
@@ -616,9 +737,16 @@ export function evaluateFactAdjudicationEligibility(request, options = {}) {
     return buildBlocked("INVALID_REQUEST", "팩트 심판 요청은 비어 있지 않은 객체여야 합니다.");
   }
 
-  const policy = resolvePolicy(options);
+  const resolved = resolvePolicySafe(options);
+  if (!resolved.ok) {
+    return buildBlocked(resolved.code, resolved.reason);
+  }
+  const policy = resolved.policy;
   const cfg = getFactJudgePolicyConfig(policy);
 
+  if (isRetiredSonnet(cfg.model) || isRetiredSonnet(cfg.botModel)) {
+    return buildBlocked("THREE_P_SONNET_RETIRED", "퇴출된 Claude Sonnet 5.5는 팩트 심판 모델로 영구 금지됩니다.");
+  }
   if (!cfg.enabled) {
     return buildBlocked("FACT_JUDGE_DISABLED_BY_POLICY", "SSOT 정책에서 carbonMediumFactJudge가 비활성화되어 있습니다.");
   }
@@ -630,7 +758,7 @@ export function evaluateFactAdjudicationEligibility(request, options = {}) {
   }
 
   const reqModelLower = safeTrimString(request.requestedModel).toLowerCase();
-  if (isRetiredSonnet(reqModelLower, policy)) {
+  if (isRetiredSonnet(reqModelLower)) {
     return buildBlocked("THREE_P_SONNET_RETIRED", "allow3pSonnet: false 정책에 따라 Sonnet 5.5는 영구 금지됩니다.");
   }
 
@@ -690,10 +818,10 @@ export function evaluateFactAdjudicationEligibility(request, options = {}) {
     );
   }
 
-  // 리뷰어 모델: SSOT allowedReviewerModels(Astra/Opus)만 허용, 퇴출 Sonnet은 즉시 차단
+  // 리뷰어 모델: SSOT allowedReviewerModels(Astra/Opus)만 허용, 퇴출 Sonnet은 정책과 무관하게 무조건 차단
   const reviewerModelRaw = safeTrimString(request.reviewerModel);
   const reviewerModelLower = reviewerModelRaw.toLowerCase();
-  if (isRetiredSonnet(reviewerModelLower, policy)) {
+  if (isRetiredSonnet(reviewerModelLower)) {
     return buildBlocked("THREE_P_SONNET_RETIRED", "퇴출된 Claude Sonnet 5.5 결과는 허용되지 않습니다.", {
       repo,
       headRefOid,
@@ -859,6 +987,20 @@ export function evaluateFactAdjudicationEligibility(request, options = {}) {
     policy,
   });
 
+  if (gemTierInfo.reason === "retired_sonnet_forbidden") {
+    return buildBlocked("THREE_P_SONNET_RETIRED", "퇴출된 Claude Sonnet 5.5는 팩트 심판 모델로 사용할 수 없습니다.", {
+      repo,
+      headRefOid,
+      disputeId,
+    });
+  }
+  if (gemTierInfo.policyInvalid) {
+    return buildBlocked("MALFORMED_MODEL_POLICY", "Antigravity 모델 정책이 손상되어 팩트 심판을 Fail-Closed 차단합니다.", {
+      repo,
+      headRefOid,
+      disputeId,
+    });
+  }
   if (!gemOauthOk || gemCooldown || gemWeeklyElapsed || gem5hElapsed || gemTierInfo.autoInvokeBlocked || !gemTierInfo.roleModel) {
     return buildBlocked(
       "FACT_JUDGE_QUOTA_UNAVAILABLE_CRITICAL",
@@ -874,7 +1016,7 @@ export function evaluateFactAdjudicationEligibility(request, options = {}) {
   }
 
   const judgeSpec = gemTierInfo.roleModel;
-  if (isRetiredSonnet(safeTrimString(judgeSpec.model).toLowerCase(), policy)) {
+  if (isRetiredSonnet(judgeSpec.model) || isRetiredSonnet(judgeSpec.botModel)) {
     return buildBlocked("THREE_P_SONNET_RETIRED", "퇴출된 Claude Sonnet 5.5는 팩트 심판 모델로 사용할 수 없습니다.", {
       repo,
       headRefOid,
@@ -979,7 +1121,11 @@ export function evaluateFactAdjudicationEligibility(request, options = {}) {
  * }} [options]
  */
 export function collectFactAdjudicationEvidence(scopeSpec, options = {}) {
-  const policy = resolvePolicy(options);
+  const resolved = resolvePolicySafe(options);
+  if (!resolved.ok) {
+    return { ok: false, code: resolved.code, reason: resolved.reason };
+  }
+  const policy = resolved.policy;
   const cfg = getFactJudgePolicyConfig(policy);
   const allowedLockfileSet = new Set(cfg.allowedLockfiles);
 
@@ -1389,6 +1535,9 @@ export function verifyFactAdjudicationResult(preparedPacket, rawJudgeOutput) {
 
   const expectedModel = safeTrimString(preparedPacket.dispatch?.model);
   const judgeModel = safeTrimString(parsed.judgeModel);
+  if (isRetiredSonnet(judgeModel) || isRetiredSonnet(expectedModel)) {
+    return buildInvalid("THREE_P_SONNET_RETIRED", "퇴출된 Claude Sonnet 5.5 심판 출력은 영구 거부됩니다.");
+  }
   if (!expectedModel || !judgeModel || judgeModel.toLowerCase() !== expectedModel.toLowerCase()) {
     return buildInvalid(
       "JUDGE_MODEL_MISMATCH",

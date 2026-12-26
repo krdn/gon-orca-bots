@@ -15,6 +15,7 @@ import {
   collectFactAdjudicationEvidence,
   evaluateFactAdjudicationEligibility,
   extractLockfileDefinitions,
+  isSensitiveRepoPath,
   main as factCliMain,
   prepareFactAdjudication,
   runFactAdjudication,
@@ -637,4 +638,126 @@ test("fa-5. 변조·범위 외 심판 출력 거부(verifyFactAdjudicationResult
   ]);
   assert.equal(verifyCliFail.code, 1);
   assert.equal(JSON.parse(verifyCliFail.stdout).decision.watchPrAction, "BLOCKED_FAIL_CLOSED");
+});
+
+test("fa-6. [R1 Major 2 & Major 3 회귀] .secrets/**·.git/** 세그먼트 차단·초대형 경로 선형 방어·주입/부분 정책 Sonnet 무조건 차단 및 손상 정책 무예외 Fail-Closed를 검증한다", () => {
+  const oid = "f".repeat(40);
+  const baseReq = {
+    repo: "krdn/gon-orca-bots",
+    headRefOid: oid,
+    disputeId: "F-R1-1",
+    reviewerModel: "gpt-6.3-astra",
+    finding: { severity: "Blocker", claimSummary: "claim" },
+    implementationRebuttal: {
+      category: "api_contradiction",
+      reason: "reason",
+      citedSourceFiles: ["src/a.mjs"],
+      citedLockfiles: ["package.json"],
+    },
+    antigravityGemini: goodGeminiQuota(),
+  };
+
+  // 1) Major 2: .secrets/** 및 .git/** 하위 모든 경로 차단 + 정상 파일 오탐 0
+  for (const sensitive of [
+    ".secrets/token.json",
+    ".secrets/a/b/secret.txt",
+    "sub/.secrets/cred.json",
+    ".git/config",
+    ".git/hooks/pre-commit",
+    "sub/.git/HEAD",
+    ".ssh/id_ed25519",
+    ".aws/credentials",
+    ".npmrc",
+    "certs/tls.pem",
+    "keys/private.key",
+  ]) {
+    assert.equal(isSensitiveRepoPath(sensitive), true, `민감 경로 차단 필수: ${sensitive}`);
+    const res = evaluateFactAdjudicationEligibility(
+      {
+        ...baseReq,
+        implementationRebuttal: { ...baseReq.implementationRebuttal, citedSourceFiles: [sensitive] },
+      },
+      { asOfMs: AS_OF_MS }
+    );
+    assert.equal(res.ok, false, `차단 필수: ${sensitive}`);
+    assert.equal(res.code, "SENSITIVE_PATH_FORBIDDEN", `SENSITIVE_PATH_FORBIDDEN 필수: ${sensitive}`);
+  }
+  assert.equal(isSensitiveRepoPath("src/secrets-validator.mjs"), false);
+  assert.equal(isSensitiveRepoPath("src/git-helper.mjs"), false);
+
+  // 초대형/악성 경로 catastrophic backtracking 방어 (<100ms 선형 차단)
+  const t0 = Date.now();
+  const hugePath = `${"a/".repeat(5000)}file.mjs`;
+  const hugePem = `${"a/".repeat(5000)}x.pem`;
+  const deep65 = `${"a/".repeat(65)}file.mjs`;
+  assert.equal(isSensitiveRepoPath(hugePath), true);
+  assert.equal(isSensitiveRepoPath(hugePem), true);
+  assert.equal(
+    evaluateFactAdjudicationEligibility(
+      { ...baseReq, implementationRebuttal: { ...baseReq.implementationRebuttal, citedSourceFiles: [hugePath] } },
+      { asOfMs: AS_OF_MS }
+    ).code,
+    "INVALID_CITED_SOURCE_PATH"
+  );
+  assert.equal(
+    evaluateFactAdjudicationEligibility(
+      { ...baseReq, implementationRebuttal: { ...baseReq.implementationRebuttal, citedSourceFiles: [deep65] } },
+      { asOfMs: AS_OF_MS }
+    ).code,
+    "INVALID_CITED_SOURCE_PATH"
+  );
+  assert.ok(Date.now() - t0 < 100, "초대형 경로 차단은 100ms 이내 완료 필수");
+
+  // 2) Major 3: 주입/부분 정책으로 Sonnet 차단을 우회하려는 모든 시도를 무조건 차단
+  const sonnetBypassPolicies = [
+    {},
+    { guardrails: {} },
+    { guardrails: { allow3pSonnet: true } },
+    {
+      guardrails: { allow3pSonnet: true },
+      antiHallucinationGuards: {
+        carbonMediumFactJudge: {
+          allowedReviewerModels: ["gpt-6.3-astra", "claude-sonnet-5-5-high"],
+        },
+      },
+    },
+  ];
+  for (const pol of sonnetBypassPolicies) {
+    const revRes = evaluateFactAdjudicationEligibility(
+      { ...baseReq, reviewerModel: "claude-sonnet-5-5-high" },
+      { policy: pol, asOfMs: AS_OF_MS }
+    );
+    assert.equal(revRes.ok, false);
+    assert.equal(revRes.code, "THREE_P_SONNET_RETIRED");
+
+    const reqRes = evaluateFactAdjudicationEligibility(
+      { ...baseReq, requestedModel: "claude-sonnet-5-5" },
+      { policy: pol, asOfMs: AS_OF_MS }
+    );
+    assert.equal(reqRes.ok, false);
+    assert.equal(reqRes.code, "THREE_P_SONNET_RETIRED");
+  }
+
+  // 정책에 직접 Sonnet을 fact_judge 모델로 주입해도 무조건 차단
+  const injectedJudgeSonnet = {
+    guardrails: { allow3pSonnet: true },
+    antiHallucinationGuards: {
+      carbonMediumFactJudge: { model: "claude-sonnet-5-5-high" },
+    },
+  };
+  assert.equal(
+    evaluateFactAdjudicationEligibility(baseReq, { policy: injectedJudgeSonnet, asOfMs: AS_OF_MS }).code,
+    "THREE_P_SONNET_RETIRED"
+  );
+
+  // 3) Major 3: partial {} 정책은 SSOT 기본값으로 정상 동작, malformed 정책은 throw 없이 MALFORMED_MODEL_POLICY 반환
+  const partialOk = evaluateFactAdjudicationEligibility(baseReq, { policy: {}, asOfMs: AS_OF_MS });
+  assert.equal(partialOk.ok, true);
+  assert.equal(partialOk.dispatch.model, DEFAULT_MODEL_POLICY.antiHallucinationGuards.carbonMediumFactJudge.model);
+
+  for (const badPolicy of ["corrupt", 123, [], { providers: "bad" }, { antiHallucinationGuards: [] }, { allowedRepositories: "nope" }]) {
+    const res = evaluateFactAdjudicationEligibility(baseReq, { policy: badPolicy, asOfMs: AS_OF_MS });
+    assert.equal(res.ok, false);
+    assert.equal(res.code, "MALFORMED_MODEL_POLICY");
+  }
 });

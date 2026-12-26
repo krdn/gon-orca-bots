@@ -23,6 +23,8 @@ import {
   EXECUTABLE_REVIEW_VALIDATION_SCHEMA,
   canonicalJsonStringify,
   createImmutableExecutableEvidence,
+  isSensitiveExecRepoPath,
+  normalizeExecRepoPath,
   parseFileLineSpec,
   persistImmutableEvidence,
   runExecutableReview,
@@ -38,6 +40,7 @@ import {
   collectFactAdjudicationEvidence,
   evaluateFactAdjudicationEligibility,
   extractLockfileDefinitions,
+  isSensitiveRepoPath,
   prepareFactAdjudication,
   runFactAdjudication,
   verifyFactAdjudicationResult,
@@ -51,6 +54,7 @@ import {
   evaluateCodexEffortGuard,
   evaluateDualWindowQuota,
   isResetTimeElapsed,
+  isRetiredSonnetModel,
   isValidQuotaFraction,
   loadModelPolicy,
   redactDeep,
@@ -70,6 +74,8 @@ export {
   createImmutableExecutableEvidence,
   evaluateFactAdjudicationEligibility,
   extractLockfileDefinitions,
+  isSensitiveExecRepoPath,
+  isSensitiveRepoPath,
   parseFileLineSpec,
   persistImmutableEvidence,
   prepareFactAdjudication,
@@ -97,21 +103,111 @@ export const DEFAULT_DISPATCH_TIMEOUT_MS = 600_000;
 
 const HEX_OID_RE = /^[a-f0-9]{7,40}$/i;
 const FULL_HEX_OID_RE = /^[a-f0-9]{40}$/i;
-const FILE_LINE_REF_RE = /(?:^|[\s(`"'[])([A-Za-z0-9_./-]+\.[A-Za-z0-9_+-]+):(\d+)(?:-\d+)?(?=$|[\s)`"',;\]])/m;
+const FILE_LINE_REF_RE = /(?:^|[\s(`"'[])([A-Za-z0-9_./-]+\.[A-Za-z0-9_+-]+):(\d{1,10})(?:-(\d{1,10}))?(?=$|[\s)`"',;\]])/m;
 
 /**
- * 저장소 내부 안전 상대 경로만 허용한다(절대 경로, `..` 탈출, 빈 문자열, 백슬래시, NUL 차단).
+ * 일반 plain object 여부를 판별한다.
+ * @param {unknown} val
+ * @returns {val is Record<string, any>}
+ */
+function isPlainAuditObject(val) {
+  return Boolean(val) && typeof val === "object" && !Array.isArray(val);
+}
+
+/**
+ * `audit-dispatch` 정책 객체를 안전하게 해석한다(partial 평문 객체는 SSOT 기본값 병합, malformed 입력은 Fail-Closed 반환).
+ * @param {{ policy?: unknown, policyPath?: string }} [options]
+ * @returns {{ ok: true, policy: any } | { ok: false, code: string, reason: string }}
+ */
+function resolveAuditPolicySafe(options = {}) {
+  if (options?.policy !== undefined && options.policy !== null) {
+    if (!isPlainAuditObject(options.policy)) {
+      return { ok: false, code: "MALFORMED_MODEL_POLICY", reason: "유효하지 않은 model policy 객체입니다." };
+    }
+    const raw = options.policy;
+    if (raw.reviewLadder !== undefined && !isPlainAuditObject(raw.reviewLadder)) {
+      return { ok: false, code: "MALFORMED_MODEL_POLICY", reason: "policy.reviewLadder는 객체여야 합니다." };
+    }
+    if (raw.antiHallucinationGuards !== undefined && !isPlainAuditObject(raw.antiHallucinationGuards)) {
+      return { ok: false, code: "MALFORMED_MODEL_POLICY", reason: "policy.antiHallucinationGuards는 객체여야 합니다." };
+    }
+    if (raw.antigravityUltra !== undefined && !isPlainAuditObject(raw.antigravityUltra)) {
+      return { ok: false, code: "MALFORMED_MODEL_POLICY", reason: "policy.antigravityUltra는 객체여야 합니다." };
+    }
+    if (raw.allowedRepositories !== undefined && !Array.isArray(raw.allowedRepositories)) {
+      return { ok: false, code: "MALFORMED_MODEL_POLICY", reason: "policy.allowedRepositories는 배열이어야 합니다." };
+    }
+    const defLadder = DEFAULT_MODEL_POLICY.reviewLadder;
+    const rawLadder = raw.reviewLadder || {};
+    const defGuards = DEFAULT_MODEL_POLICY.antiHallucinationGuards;
+    const rawGuards = raw.antiHallucinationGuards || {};
+    return {
+      ok: true,
+      policy: {
+        ...DEFAULT_MODEL_POLICY,
+        ...raw,
+        guardrails: {
+          ...DEFAULT_MODEL_POLICY.guardrails,
+          ...(isPlainAuditObject(raw.guardrails) ? raw.guardrails : {}),
+          allow3pSonnet: false,
+          useG1Credits: false,
+        },
+        reviewLadder: {
+          tier1Codex: {
+            ...defLadder.tier1Codex,
+            ...(isPlainAuditObject(rawLadder.tier1Codex) ? rawLadder.tier1Codex : {}),
+          },
+          tier2ThreePOpus: {
+            ...defLadder.tier2ThreePOpus,
+            ...(isPlainAuditObject(rawLadder.tier2ThreePOpus) ? rawLadder.tier2ThreePOpus : {}),
+            allow3pSonnet: false,
+          },
+          tier3GeminiFallback: {
+            ...defLadder.tier3GeminiFallback,
+            ...(isPlainAuditObject(rawLadder.tier3GeminiFallback) ? rawLadder.tier3GeminiFallback : {}),
+          },
+        },
+        antiHallucinationGuards: {
+          citationOrDowngrade: {
+            ...defGuards.citationOrDowngrade,
+            ...(isPlainAuditObject(rawGuards.citationOrDowngrade) ? rawGuards.citationOrDowngrade : {}),
+          },
+          carbonMediumFactJudge: {
+            ...defGuards.carbonMediumFactJudge,
+            ...(isPlainAuditObject(rawGuards.carbonMediumFactJudge) ? rawGuards.carbonMediumFactJudge : {}),
+          },
+          highRiskExecutableReview: {
+            ...defGuards.highRiskExecutableReview,
+            ...(isPlainAuditObject(rawGuards.highRiskExecutableReview) ? rawGuards.highRiskExecutableReview : {}),
+          },
+        },
+        allowedRepositories: raw.allowedRepositories ?? DEFAULT_MODEL_POLICY.allowedRepositories,
+      },
+    };
+  }
+  if (typeof options?.policyPath === "string" && options.policyPath.trim()) {
+    try {
+      return { ok: true, policy: loadModelPolicy(options.policyPath.trim()) };
+    } catch (err) {
+      return {
+        ok: false,
+        code: "MALFORMED_MODEL_POLICY",
+        reason: `model-policy 로드 실패: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+  return { ok: true, policy: DEFAULT_MODEL_POLICY };
+}
+
+/**
+ * 저장소 내부 안전 상대 경로만 허용한다(길이·깊이·세그먼트 상한 + 민감 경로 차단, O(N) 선형).
  * @param {unknown} rawPath
  * @returns {string | null}
  */
 function normalizeRepoRelativePath(rawPath) {
-  if (typeof rawPath !== "string") return null;
-  const trimmed = rawPath.trim();
-  if (!trimmed || trimmed.includes("\0") || trimmed.includes("\\")) return null;
-  if (trimmed.startsWith("/") || /^[A-Za-z]:/.test(trimmed)) return null;
-  const segments = trimmed.split("/");
-  if (segments.some((seg) => !seg || seg === "." || seg === "..")) return null;
-  return segments.join("/");
+  const clean = normalizeExecRepoPath(rawPath);
+  if (!clean || isSensitiveExecRepoPath(clean)) return null;
+  return clean;
 }
 
 /**
@@ -242,7 +338,11 @@ export function prepareAuditDispatch(request, options = {}) {
     return buildBlockedDispatch("INVALID_REQUEST", "디스패치 요청 객체가 비어 있거나 유효하지 않습니다.");
   }
 
-  const policy = options.policy || (options.policyPath ? loadModelPolicy(options.policyPath) : DEFAULT_MODEL_POLICY);
+  const resolvedPolicy = resolveAuditPolicySafe(options);
+  if (!resolvedPolicy.ok) {
+    return buildBlockedDispatch(resolvedPolicy.code, resolvedPolicy.reason);
+  }
+  const policy = resolvedPolicy.policy;
   const task = request.task === "decision_panel" ? "decision_panel" : "pr_review";
   const risk = request.risk === "high" ? "high" : "standard";
 
@@ -269,9 +369,9 @@ export function prepareAuditDispatch(request, options = {}) {
     );
   }
 
-  // 3) 퇴출된 Sonnet 5.5 명시 요청 차단 (allow3pSonnet: false)
+  // 3) 퇴출된 Sonnet 5.5 명시 요청 무조건 차단 (주입·부분 정책으로 우회 불가)
   const reqModelLower = typeof request.requestedModel === "string" ? request.requestedModel.trim().toLowerCase() : "";
-  if (reqModelLower && reqModelLower.includes("claude-sonnet-5-5")) {
+  if (isRetiredSonnetModel(reqModelLower)) {
     return buildBlockedDispatch(
       "THREE_P_SONNET_RETIRED",
       "allow3pSonnet: false 정책에 따라 Claude Sonnet 5.5의 감사·패널 투입은 영구 금지됩니다."
@@ -448,13 +548,20 @@ export function prepareAuditDispatch(request, options = {}) {
         : 0.35;
     const gem5hBelowBrake = !isValidQuotaFraction(gem5h) || /** @type {number} */ (gem5h) < brakeThreshold;
     const oppositeRole = isHigh
-      ? policy.antigravityUltra?.roles?.green?.security_infra_db
+      ? policy.antigravityUltra?.roles?.green?.security_infra_db || DEFAULT_MODEL_POLICY.antigravityUltra.roles.green.security_infra_db
       : gem5hBelowBrake
-        ? policy.antigravityUltra?.roles?.yellow?.implementation
-        : policy.antigravityUltra?.roles?.green?.implementation;
+        ? policy.antigravityUltra?.roles?.yellow?.implementation || DEFAULT_MODEL_POLICY.antigravityUltra.roles.yellow.implementation
+        : policy.antigravityUltra?.roles?.green?.implementation || DEFAULT_MODEL_POLICY.antigravityUltra.roles.green.implementation;
     const agent = oppositeRole?.agent || "antigravity";
     const model = oppositeRole?.model;
     const effort = oppositeRole?.effort;
+    if (isRetiredSonnetModel(model)) {
+      return buildBlockedDispatch(
+        "THREE_P_SONNET_RETIRED",
+        "퇴출된 Claude Sonnet 5.5는 정책 주입으로도 배정할 수 없습니다.",
+        { repo: normalizedRepo }
+      );
+    }
     const cliArgs = buildWorkerCliArgs({ agent, model, effort, timeoutMs: effectiveTimeoutMs, policy });
     const botSetCliArgs = buildBotSetCliArgs({ agent, model, effort, policy });
     return redactDeep({
@@ -631,6 +738,13 @@ export function prepareAuditDispatch(request, options = {}) {
   }
 
   if (!threePSkipReason) {
+    if (isRetiredSonnetModel(tier2Cfg.model) || isRetiredSonnetModel(tier2Cfg.botModel)) {
+      return buildBlockedDispatch(
+        "THREE_P_SONNET_RETIRED",
+        "퇴출된 Claude Sonnet 5.5는 3P 정책 주입으로도 배정할 수 없습니다.",
+        { repo: normalizedRepo }
+      );
+    }
     const cliArgs = buildWorkerCliArgs({
       agent: tier2Cfg.agent,
       model: tier2Cfg.model,
@@ -720,6 +834,14 @@ export function prepareAuditDispatch(request, options = {}) {
       fbModel = tier3Cfg.invertedModelGreen;
       fbEffort = tier3Cfg.invertedEffortGreen;
     }
+  }
+
+  if (isRetiredSonnetModel(fbModel)) {
+    return buildBlockedDispatch(
+      "THREE_P_SONNET_RETIRED",
+      "퇴출된 Claude Sonnet 5.5는 폴백 정책 주입으로도 배정할 수 없습니다.",
+      { repo: normalizedRepo }
+    );
   }
 
   const cliArgs = buildWorkerCliArgs({
@@ -816,7 +938,11 @@ export function verifyAuditFindings(payload, options = {}) {
   }
 
   const rec = payload;
-  const policy = options.policy || (options.policyPath ? loadModelPolicy(options.policyPath) : DEFAULT_MODEL_POLICY);
+  const resolvedPolicy = resolveAuditPolicySafe(options);
+  if (!resolvedPolicy.ok) {
+    return buildInvalid(resolvedPolicy.code, resolvedPolicy.reason);
+  }
+  const policy = resolvedPolicy.policy;
   const citationCfg = policy.antiHallucinationGuards?.citationOrDowngrade || ANTI_HALLUCINATION_GUARDS.citationOrDowngrade;
   const downgradeTo = citationCfg.downgradeTo || "UNVERIFIED_NIT";
   const reviewerModel = typeof rec.reviewerModel === "string" ? rec.reviewerModel.trim() : "";
@@ -830,6 +956,10 @@ export function verifyAuditFindings(payload, options = {}) {
     targetModels.some((t) => reviewerLower === t || reviewerLower.includes("astra") || reviewerLower.includes("opus"));
   const requireExecutableReview = rec.requireExecutableReview === true || options.requireExecutableReview === true;
   const expectedRepo = rec.expectedRepo ?? options.expectedRepo ?? null;
+  const callerIsCrossRepository =
+    rec.isCrossRepository !== undefined ? rec.isCrossRepository : options.isCrossRepository;
+  const callerTrustedAuthor =
+    rec.trustedAuthor !== undefined ? rec.trustedAuthor : options.trustedAuthor;
 
   // 1) findings 배열 및 각 항목의 필수 severity 엄격 검증
   //    (비배열 손상 입력 또는 누락·비문자열·오타 severity의 빈 PASS/Nit 강하 원천 차단)
@@ -894,7 +1024,7 @@ export function verifyAuditFindings(payload, options = {}) {
     );
   }
 
-  // 2.5) 최상위 executableReviewEvidence가 첨부된 경우 수락 전 Fail-Closed 검증
+  // 2.5) 최상위 executableReviewEvidence가 첨부된 경우 리뷰어 가문·appliesCitationGuard와 무관하게 수락 전 Fail-Closed 검증
   let topLevelExecutableReview = null;
   if (rec.executableReviewEvidence !== undefined && rec.executableReviewEvidence !== null) {
     topLevelExecutableReview = acceptExecutableReviewResult(
@@ -902,6 +1032,8 @@ export function verifyAuditFindings(payload, options = {}) {
       {
         expectedHeadRefOid: expectedOid,
         expectedRepo,
+        isCrossRepository: callerIsCrossRepository,
+        trustedAuthor: callerTrustedAuthor,
         requireDefectReproduced: true,
         repoPath: options.repoPath,
       },
@@ -930,6 +1062,7 @@ export function verifyAuditFindings(payload, options = {}) {
   let downgradedCount = 0;
   let unverifiedBlockingCount = 0;
   let invalidExecutableReviewCount = 0;
+  let missingExecutableReviewCount = 0;
   let verifiedExecutableReviewCount = 0;
 
   for (let i = 0; i < rawFindings.length; i += 1) {
@@ -963,40 +1096,89 @@ export function verifyAuditFindings(payload, options = {}) {
       missingEvidence.push("violatedRule");
     }
 
-    // Phase 2 P1: 첨부된 Executable Review 불변 증거(headRefOid, file/line, command output, repository trust) 검증
+    // finding의 file/line 결합 정보 추출(fileLineDiff 또는 명시적 fileLine 필드)
+    let boundFile = null;
+    let boundLineStart = null;
+    let boundLineEnd = null;
+    if (fileLineMatch) {
+      boundFile = normalizeExecRepoPath(fileLineMatch[1]);
+      boundLineStart = Number(fileLineMatch[2]);
+      boundLineEnd = fileLineMatch[3] ? Number(fileLineMatch[3]) : boundLineStart;
+    } else if (f.fileLine !== undefined && f.fileLine !== null) {
+      const parsedExplicit = parseFileLineSpec(f.fileLine);
+      if (parsedExplicit.ok) {
+        boundFile = parsedExplicit.file;
+        boundLineStart = parsedExplicit.lineStart;
+        boundLineEnd = parsedExplicit.lineEnd;
+      }
+    }
+
+    // Phase 2 P1: appliesCitationGuard와 독립된 모델 무관 Executable Review 검증(Astra/Opus/Carbon 전 경로 강제)
     let executableReviewVerified = null;
     let executableReviewDigestSha256 = null;
     let executableReviewRejection = null;
+    let executableReviewFailed = false;
     const hasExecEvidence = f.executableReviewEvidence !== undefined && f.executableReviewEvidence !== null;
     if (hasExecEvidence) {
       const execVal = acceptExecutableReviewResult(
         f.executableReviewEvidence,
         {
           expectedHeadRefOid: expectedOid,
-          expectedRepo,
-          expectedFile: fileLineMatch ? fileLineMatch[1] : undefined,
-          expectedLine: fileLineMatch ? Number(fileLineMatch[2]) : undefined,
+          expectedRepo: f.repo ?? expectedRepo,
+          isCrossRepository: f.isCrossRepository !== undefined ? f.isCrossRepository : callerIsCrossRepository,
+          trustedAuthor: f.trustedAuthor !== undefined ? f.trustedAuthor : callerTrustedAuthor,
+          expectedFile: boundFile ?? undefined,
+          expectedLineStart: boundLineStart ?? undefined,
+          expectedLineEnd: boundLineEnd ?? undefined,
           requireDefectReproduced: true,
           repoPath: options.repoPath,
         },
         { policy, allowedRepositories: options.allowedRepositories }
       );
-      if (execVal.accepted) {
+      /** @type {string[]} */
+      const bindingFailures = [];
+      if (!boundFile || !Number.isSafeInteger(boundLineStart) || boundLineStart < 1) {
+        bindingFailures.push("finding_file_line_missing");
+      }
+      if (!HEX_OID_RE.test(findingOid)) {
+        bindingFailures.push("finding_head_ref_oid_missing");
+      } else if (
+        execVal.headRefOid &&
+        findingOid !== execVal.headRefOid &&
+        !execVal.headRefOid.startsWith(findingOid) &&
+        !findingOid.startsWith(execVal.headRefOid)
+      ) {
+        bindingFailures.push("finding_head_ref_oid_mismatch");
+      }
+      if (f.repo !== undefined && f.repo !== null && execVal.repo) {
+        const normFindingRepo = normalizeRepoKey(f.repo);
+        if (!normFindingRepo || normFindingRepo !== execVal.repo) {
+          bindingFailures.push("finding_repo_mismatch");
+        }
+      }
+
+      if (execVal.accepted && bindingFailures.length === 0) {
         executableReviewVerified = true;
         executableReviewDigestSha256 = execVal.evidenceDigestSha256;
         verifiedExecutableReviewCount += 1;
       } else {
         executableReviewVerified = false;
+        executableReviewFailed = true;
+        const combinedFailedChecks = [...(execVal.failedChecks || []), ...bindingFailures];
         executableReviewRejection = {
-          code: execVal.code,
-          failedChecks: execVal.failedChecks,
-          reason: execVal.reason,
+          code: execVal.accepted ? "EXECUTABLE_REVIEW_BINDING_MISMATCH" : execVal.code,
+          failedChecks: combinedFailedChecks,
+          reason: execVal.accepted
+            ? `Executable Review 증거와 finding 메타데이터 결속 불일치(${bindingFailures.join(", ")}).`
+            : execVal.reason,
         };
         invalidExecutableReviewCount += 1;
         missingEvidence.push("executableReviewEvidence_invalid");
       }
     } else if (requireExecutableReview && isBlockingSeverity) {
       executableReviewVerified = false;
+      executableReviewFailed = true;
+      missingExecutableReviewCount += 1;
       missingEvidence.push("executableReviewEvidence");
     }
 
@@ -1012,7 +1194,10 @@ export function verifyAuditFindings(payload, options = {}) {
         }
       : {};
 
-    if (appliesCitationGuard && isBlockingSeverity && missingEvidence.length > 0) {
+    // 모델 무관 Executable Review 실패(위조/변조 또는 requireExecutableReview 누락)는 appliesCitationGuard와 분리하여 전 모델 강등
+    const shouldDowngradeForCitation = appliesCitationGuard && isBlockingSeverity && missingEvidence.length > 0;
+    const shouldDowngradeForExecutableReview = isBlockingSeverity && executableReviewFailed;
+    if (shouldDowngradeForCitation || shouldDowngradeForExecutableReview) {
       downgradedCount += 1;
       unverifiedNitCount += 1;
       normalizedFindings.push({
@@ -1052,21 +1237,32 @@ export function verifyAuditFindings(payload, options = {}) {
     }
   }
 
-  const verdict = blockerCount === 0 && majorCount === 0 ? "PASS" : "REQUEST_CHANGES";
-  const executableReviewAccepted = invalidExecutableReviewCount === 0;
+  const executableReviewAccepted = invalidExecutableReviewCount === 0 && missingExecutableReviewCount === 0;
+  const hasInvalidExecEvidence = invalidExecutableReviewCount > 0;
+  const verdict = hasInvalidExecEvidence
+    ? "INVALID_EXECUTABLE_REVIEW"
+    : blockerCount === 0 && majorCount === 0
+      ? "PASS"
+      : "REQUEST_CHANGES";
   const citationVerified =
     Boolean(expectedOid) &&
     downgradedCount === 0 &&
     unverifiedBlockingCount === 0 &&
     unverifiedNitCount === 0 &&
-    invalidExecutableReviewCount === 0;
+    executableReviewAccepted;
   return redactDeep({
-    ok: true,
+    ok: !hasInvalidExecEvidence,
     schema: AUDIT_FINDINGS_VERIFICATION_SCHEMA,
     reviewerModel: reviewerModel || null,
     expectedHeadRefOid: expectedOid,
     appliesCitationGuard,
     verdict,
+    ...(hasInvalidExecEvidence
+      ? {
+          errorCode: "INVALID_EXECUTABLE_REVIEW",
+          error: `첨부된 finding Executable Review 증거 검증 실패(${invalidExecutableReviewCount}건)로 Fail-Closed 거부합니다.`,
+        }
+      : {}),
     blockerCount,
     majorCount,
     unverifiedNitCount,
@@ -1075,6 +1271,8 @@ export function verifyAuditFindings(payload, options = {}) {
     executableReviewAccepted,
     verifiedExecutableReviewCount,
     invalidExecutableReviewCount,
+    missingExecutableReviewCount,
+    ...(topLevelExecutableReview ? { topLevelExecutableReview } : {}),
     findings: normalizedFindings,
   });
 }
@@ -1099,7 +1297,25 @@ export function verifyAuditFindings(payload, options = {}) {
  */
 export function buildFactJudgeDispatch(request = {}, options = {}) {
   const req = request && typeof request === "object" && !Array.isArray(request) ? request : {};
-  const policy = options.policy || DEFAULT_MODEL_POLICY;
+  const resolvedPolicy = resolveAuditPolicySafe(options);
+  if (!resolvedPolicy.ok) {
+    return redactDeep({
+      ok: false,
+      schema: FACT_JUDGE_DISPATCH_SCHEMA,
+      mode: req.mode === "preview" ? "preview" : "executable",
+      executable: false,
+      blocked: true,
+      code: resolvedPolicy.code,
+      reasons: [resolvedPolicy.code.toLowerCase()],
+      repo: null,
+      headRefOid: null,
+      disputeId: null,
+      disputedFindingId: null,
+      targetFiles: [],
+      lockfiles: [],
+    });
+  }
+  const policy = resolvedPolicy.policy;
   const allowlist = new Set(
     (Array.isArray(options.allowedRepositories) ? options.allowedRepositories : policy.allowedRepositories || []).map(
       normalizeRepoKey
@@ -1107,6 +1323,23 @@ export function buildFactJudgeDispatch(request = {}, options = {}) {
   );
   const mode = req.mode === "preview" ? "preview" : "executable";
   const cfg = policy.antiHallucinationGuards?.carbonMediumFactJudge || ANTI_HALLUCINATION_GUARDS.carbonMediumFactJudge;
+  if (isRetiredSonnetModel(cfg.model) || isRetiredSonnetModel(cfg.botModel)) {
+    return redactDeep({
+      ok: false,
+      schema: FACT_JUDGE_DISPATCH_SCHEMA,
+      mode,
+      executable: false,
+      blocked: true,
+      code: "THREE_P_SONNET_RETIRED",
+      reasons: ["three_p_sonnet_retired"],
+      repo: null,
+      headRefOid: null,
+      disputeId: null,
+      disputedFindingId: null,
+      targetFiles: [],
+      lockfiles: [],
+    });
+  }
   const timeoutMs = Number.isInteger(cfg.timeoutMs) && cfg.timeoutMs > 0 ? cfg.timeoutMs : DEFAULT_DISPATCH_TIMEOUT_MS;
   const cliArgs = buildWorkerCliArgs({
     agent: cfg.agent,
@@ -1280,7 +1513,26 @@ export function buildFactJudgeDispatch(request = {}, options = {}) {
  * @param {{ policy?: any, allowedRepositories?: string[] }} [options]
  */
 export function evaluateExecutableReviewGate(request = {}, options = {}) {
-  const policy = options.policy || (options.policyPath ? loadModelPolicy(options.policyPath) : DEFAULT_MODEL_POLICY);
+  const resolvedPolicy = resolveAuditPolicySafe(options);
+  if (!resolvedPolicy.ok) {
+    return redactDeep({
+      ok: false,
+      schema: EXECUTABLE_REVIEW_GATE_SCHEMA,
+      allowed: false,
+      code: resolvedPolicy.code,
+      reason: resolvedPolicy.reason,
+      repo: null,
+      isCrossRepository: request?.isCrossRepository ?? null,
+      trustedAuthor: request?.trustedAuthor === true,
+      offlineEnvEnforced: request?.offlineEnvEnforced !== false,
+      risk: request?.risk || "standard",
+      requiredEnv: { SQLX_OFFLINE: "true", stripSecrets: true },
+      timeoutMs: DEFAULT_DISPATCH_TIMEOUT_MS,
+      readOnlyWorktreeRequired: true,
+      blockedReasons: ["malformed_model_policy"],
+    });
+  }
+  const policy = resolvedPolicy.policy;
   const execCfg = policy.antiHallucinationGuards?.highRiskExecutableReview || {};
   const allowlist = new Set(
     (Array.isArray(options.allowedRepositories) ? options.allowedRepositories : policy.allowedRepositories || []).map(

@@ -4632,25 +4632,162 @@ export function evaluateDualWindowQuota(params) {
  *   failClosedOnUnknown?: boolean,
  * }} [params]
  */
+/**
+ * 일반 plain object 여부를 판별한다(null·배열·원시값 제외).
+ * @param {unknown} val
+ * @returns {val is Record<string, any>}
+ */
+function isPlainPolicyObject(val) {
+  return Boolean(val) && typeof val === "object" && !Array.isArray(val);
+}
+
+/**
+ * 안전 문자열 트림 헬퍼(`{ toString: 0 }`, `Object.create(null)` 방어).
+ * @param {unknown} val
+ * @returns {string}
+ */
+function safePolicyTrim(val) {
+  return typeof val === "string" ? val.trim() : "";
+}
+
+/**
+ * 퇴출된 `claude-sonnet-5-5*` 모델 여부를 정책 주입·부분 정책과 무관하게 무조건(unconditional) 판별한다.
+ * @param {unknown} rawModel
+ * @returns {boolean}
+ */
+export function isRetiredSonnetModel(rawModel) {
+  if (typeof rawModel !== "string") return false;
+  const lower = rawModel.trim().toLowerCase();
+  if (!lower) return false;
+  return /claude-sonnet-5[.-]5|\bsonnet-5[.-]5\b/i.test(lower);
+}
+
+/**
+ * `evaluateAntigravityTier`가 partial·malformed `policy` 입력에서도 예외(TypeError)를 던지지 않고
+ * SSOT 기본값 병합 또는 fail-closed 구조화 결과로 안전하게 판정하도록 정책을 해석한다.
+ *
+ * @param {unknown} rawPolicy
+ * @returns {{ ok: true, ultra: any, effectivePolicy: any } | { ok: false, reason: string }}
+ */
+function resolveAntigravityUltraPolicy(rawPolicy) {
+  const defaultUltra = DEFAULT_MODEL_POLICY.antigravityUltra;
+  if (rawPolicy === undefined || rawPolicy === null) {
+    return { ok: true, ultra: defaultUltra, effectivePolicy: DEFAULT_MODEL_POLICY };
+  }
+  if (!isPlainPolicyObject(rawPolicy)) {
+    return { ok: false, reason: "malformed_model_policy" };
+  }
+  if (rawPolicy.antigravityUltra !== undefined && !isPlainPolicyObject(rawPolicy.antigravityUltra)) {
+    return { ok: false, reason: "malformed_model_policy" };
+  }
+
+  const rawUltra = rawPolicy.antigravityUltra || {};
+  if (rawUltra.thresholds !== undefined && !isPlainPolicyObject(rawUltra.thresholds)) {
+    return { ok: false, reason: "malformed_model_policy" };
+  }
+  if (rawUltra.roles !== undefined && !isPlainPolicyObject(rawUltra.roles)) {
+    return { ok: false, reason: "malformed_model_policy" };
+  }
+  if (rawUltra.hysteresisPoints !== undefined && !isValidQuotaFraction(rawUltra.hysteresisPoints)) {
+    return { ok: false, reason: "malformed_model_policy" };
+  }
+
+  const rawTh = rawUltra.thresholds || {};
+  const mergedThresholds = {};
+  for (const tierName of ["green", "yellow", "red"]) {
+    const defTier = defaultUltra.thresholds[tierName];
+    const overTier = rawTh[tierName];
+    if (overTier !== undefined && !isPlainPolicyObject(overTier)) {
+      return { ok: false, reason: "malformed_model_policy" };
+    }
+    const mergedTier = { ...defTier };
+    if (overTier) {
+      for (const boundKey of ["minWeekly", "reenterWeekly", "min5h", "reenter5h"]) {
+        if (overTier[boundKey] !== undefined) {
+          if (!isValidQuotaFraction(overTier[boundKey])) {
+            return { ok: false, reason: "malformed_model_policy" };
+          }
+          mergedTier[boundKey] = overTier[boundKey];
+        }
+      }
+    }
+    mergedThresholds[tierName] = mergedTier;
+  }
+
+  const rawRoles = rawUltra.roles || {};
+  const mergedRoles = {};
+  for (const tierName of ["green", "yellow", "red", "critical"]) {
+    const defRoleTable = defaultUltra.roles?.[tierName] || {};
+    const overRoleTable = rawRoles[tierName];
+    if (overRoleTable !== undefined && !isPlainPolicyObject(overRoleTable)) {
+      return { ok: false, reason: "malformed_model_policy" };
+    }
+    mergedRoles[tierName] = overRoleTable ? { ...defRoleTable, ...overRoleTable } : { ...defRoleTable };
+  }
+
+  const mergedUltra = {
+    ...defaultUltra,
+    ...rawUltra,
+    hysteresisPoints:
+      rawUltra.hysteresisPoints !== undefined ? rawUltra.hysteresisPoints : defaultUltra.hysteresisPoints,
+    thresholds: mergedThresholds,
+    roles: mergedRoles,
+  };
+  return {
+    ok: true,
+    ultra: mergedUltra,
+    effectivePolicy: {
+      ...DEFAULT_MODEL_POLICY,
+      ...rawPolicy,
+      antigravityUltra: mergedUltra,
+    },
+  };
+}
+
 export function evaluateAntigravityTier(params = {}) {
-  const policy = params.policy || DEFAULT_MODEL_POLICY;
-  const ultra = policy.antigravityUltra;
-  const th = ultra.thresholds;
+  const safeParams = isPlainPolicyObject(params) ? params : {};
   const tierRank = { critical: 0, red: 1, yellow: 2, green: 3 };
   const rankToTier = ["critical", "red", "yellow", "green"];
 
-  const rawPrev = typeof params.previousTier === "string" ? params.previousTier.trim().toLowerCase() : null;
+  const rawPrev = safePolicyTrim(safeParams.previousTier).toLowerCase() || null;
   const prevRank = rawPrev && Object.prototype.hasOwnProperty.call(tierRank, rawPrev) ? tierRank[rawPrev] : null;
-  const failClosedOnUnknown = params.failClosedOnUnknown !== false;
+  const failClosedOnUnknown = safeParams.failClosedOnUnknown !== false;
+  const roleKey = safePolicyTrim(safeParams.role) || "implementation";
 
-  const rawW = params.weeklyFraction;
-  const rawH = params.burst5hFraction;
+  const rawW = safeParams.weeklyFraction;
+  const rawH = safeParams.burst5hFraction;
   const weeklyInvalid = rawW !== undefined && rawW !== null && !isValidQuotaFraction(rawW);
   const burst5hInvalid = rawH !== undefined && rawH !== null && !isValidQuotaFraction(rawH);
   const w = isValidQuotaFraction(rawW) ? /** @type {number} */ (rawW) : null;
   const h = isValidQuotaFraction(rawH) ? /** @type {number} */ (rawH) : null;
   const quotaInvalid = weeklyInvalid || burst5hInvalid;
   const quotaUnknown = w === null || h === null;
+
+  const resolvedPolicy = resolveAntigravityUltraPolicy(safeParams.policy);
+  if (!resolvedPolicy.ok) {
+    return {
+      effectiveTier: "critical",
+      weeklyTier: "critical",
+      burst5hTier: "critical",
+      weeklyFraction: w,
+      burst5hFraction: h,
+      quotaUnknown,
+      quotaInvalid,
+      policyInvalid: true,
+      reason: resolvedPolicy.reason,
+      previousTier: rawPrev && Object.prototype.hasOwnProperty.call(tierRank, rawPrev) ? rawPrev : null,
+      lockOnceAtTaskStart: true,
+      hysteresisPoints: DEFAULT_MODEL_POLICY.antigravityUltra.hysteresisPoints,
+      rsiPaused: true,
+      autoInvokeBlocked: true,
+      role: roleKey,
+      roleModel: null,
+    };
+  }
+
+  const ultra = resolvedPolicy.ultra;
+  const policy = resolvedPolicy.effectivePolicy;
+  const th = ultra.thresholds;
 
   /**
    * 단일 축의 티어 랭크를 5%p 상향 복귀 히스테리시스를 포함해 산출한다.
@@ -4712,14 +4849,40 @@ export function evaluateAntigravityTier(params = {}) {
       : "gemini_quota_critical"
     : null;
 
-  const roleKey = typeof params.role === "string" && params.role.trim() ? params.role.trim() : "implementation";
   const roleTable = ultra.roles?.[effectiveTier] || {};
-  const roleSpec =
-    !autoInvokeBlocked && roleTable && typeof roleTable[roleKey] === "object" && roleTable[roleKey]
+  const hasExplicitRole = Object.prototype.hasOwnProperty.call(roleTable, roleKey);
+  const rawRoleCandidate = !autoInvokeBlocked
+    ? hasExplicitRole
       ? roleTable[roleKey]
-      : !autoInvokeBlocked && roleTable?.implementation
-        ? roleTable.implementation
-        : null;
+      : roleTable.implementation
+    : null;
+  let roleSpec = null;
+  let roleBlockReason = null;
+  if (!autoInvokeBlocked) {
+    if (!isPlainPolicyObject(rawRoleCandidate)) {
+      roleBlockReason = "malformed_model_policy";
+    } else {
+      const rAgent = safePolicyTrim(rawRoleCandidate.agent);
+      const rModel = safePolicyTrim(rawRoleCandidate.model);
+      const rBotModel = safePolicyTrim(rawRoleCandidate.botModel) || null;
+      const rEffort = safePolicyTrim(rawRoleCandidate.effort) || null;
+      if (!rAgent || !rModel) {
+        roleBlockReason = "malformed_model_policy";
+      } else if (isRetiredSonnetModel(rModel) || isRetiredSonnetModel(rBotModel)) {
+        roleBlockReason = "retired_sonnet_forbidden";
+      } else {
+        roleSpec = {
+          agent: rAgent,
+          model: rModel,
+          botModel: rBotModel,
+          effort: rEffort,
+        };
+      }
+    }
+  }
+
+  const effectiveAutoInvokeBlocked = autoInvokeBlocked || Boolean(roleBlockReason);
+  const effectiveReason = roleBlockReason || reason;
 
   const cliArgs = roleSpec
     ? buildWorkerCliArgs({ agent: roleSpec.agent, model: roleSpec.model, effort: roleSpec.effort, policy })
@@ -4729,19 +4892,20 @@ export function evaluateAntigravityTier(params = {}) {
     : [];
 
   return {
-    effectiveTier,
+    effectiveTier: roleBlockReason ? "critical" : effectiveTier,
     weeklyTier,
     burst5hTier,
     weeklyFraction: w,
     burst5hFraction: h,
     quotaUnknown,
     quotaInvalid,
-    reason,
+    ...(roleBlockReason === "malformed_model_policy" ? { policyInvalid: true } : {}),
+    reason: effectiveReason,
     previousTier: rawPrev && Object.prototype.hasOwnProperty.call(tierRank, rawPrev) ? rawPrev : null,
     lockOnceAtTaskStart: true,
     hysteresisPoints: ultra.hysteresisPoints,
-    rsiPaused,
-    autoInvokeBlocked,
+    rsiPaused: rsiPaused || effectiveAutoInvokeBlocked,
+    autoInvokeBlocked: effectiveAutoInvokeBlocked,
     role: roleKey,
     roleModel: roleSpec
       ? {
@@ -4878,12 +5042,26 @@ export function evaluateCodexEffortGuard(params = {}) {
  * @returns {string[]}
  */
 export function buildWorkerCliArgs(worker) {
-  const policy = worker?.policy || DEFAULT_MODEL_POLICY;
-  const agySyntax = policy.cliSyntax?.antigravity?.workerStart || {};
-  const agent = String(worker?.agent || "").trim();
+  if (!isPlainPolicyObject(worker)) return [];
+  const defaultAgySyntax = DEFAULT_MODEL_POLICY.cliSyntax?.antigravity?.workerStart || {};
+  const rawAgySyntax = isPlainPolicyObject(worker.policy) &&
+    isPlainPolicyObject(worker.policy.cliSyntax) &&
+    isPlainPolicyObject(worker.policy.cliSyntax.antigravity) &&
+    isPlainPolicyObject(worker.policy.cliSyntax.antigravity.workerStart)
+      ? worker.policy.cliSyntax.antigravity.workerStart
+      : {};
+  const agySyntax = { ...defaultAgySyntax, ...rawAgySyntax };
+
+  const agent = safePolicyTrim(worker.agent);
   const agentLower = agent.toLowerCase();
-  let model = String(worker?.model || "").trim();
-  const effort = typeof worker?.effort === "string" && worker.effort.trim() ? worker.effort.trim() : null;
+  let model = safePolicyTrim(worker.model);
+  const effort = safePolicyTrim(worker.effort) || null;
+  if (!agent || !model) return [];
+
+  // Antigravity 3P 경로의 퇴출 claude-sonnet-5-5*는 부분/주입 정책과 무관하게 무조건 차단
+  if (agentLower === "antigravity" && isRetiredSonnetModel(model)) {
+    return [];
+  }
 
   // 실측 CLI 경계: worker-start에서 antigravity + xhigh는 반드시 `<base>-xhigh` 접미 모델명을 쓰고 `--effort` 생략
   if (
@@ -4901,27 +5079,25 @@ export function buildWorkerCliArgs(worker) {
     agentLower === "antigravity" &&
     agySyntax.xhighUsesSuffixedModelOmitEffort !== false &&
     /-xhigh$/i.test(model);
-  if (effort && !isAntigravityXHigh) {
+  if (effort && !isAntigravityXHigh && agySyntax.nonXhighIncludesEffortFlag !== false) {
     args.push("--effort", effort);
   }
 
   const isAntigravity3p =
     agentLower === "antigravity" &&
-    (worker?.is3p === true ||
-      worker?.quotaBucket === "3p-weekly" ||
-      worker?.useG1Credits === false ||
+    (worker.is3p === true ||
+      worker.quotaBucket === "3p-weekly" ||
+      worker.useG1Credits === false ||
       /^claude-/i.test(model));
   if (isAntigravity3p) {
     const injectedSettings = {
-      ...(agySyntax.threePInjectsSettings && typeof agySyntax.threePInjectsSettings === "object"
-        ? agySyntax.threePInjectsSettings
-        : {}),
+      ...(isPlainPolicyObject(agySyntax.threePInjectsSettings) ? agySyntax.threePInjectsSettings : {}),
       useG1Credits: false,
     };
     args.push("--settings", JSON.stringify(injectedSettings));
   }
 
-  if (Number.isInteger(worker?.timeoutMs) && worker.timeoutMs > 0) {
+  if (Number.isInteger(worker.timeoutMs) && worker.timeoutMs > 0) {
     args.push("--timeout-ms", String(worker.timeoutMs));
   }
   return args;
@@ -4935,17 +5111,48 @@ export function buildWorkerCliArgs(worker) {
  * @returns {string[]}
  */
 export function buildBotSetCliArgs(worker) {
-  const policy = worker?.policy || DEFAULT_MODEL_POLICY;
-  const agent = String(worker?.agent || "").trim();
+  if (!isPlainPolicyObject(worker)) return [];
+  const defaultModelMap = DEFAULT_MODEL_POLICY.cliSyntax?.antigravity?.botSet?.modelIdMap || {};
+  const overrideModelMap =
+    isPlainPolicyObject(worker.policy) &&
+    isPlainPolicyObject(worker.policy.cliSyntax) &&
+    isPlainPolicyObject(worker.policy.cliSyntax.antigravity) &&
+    isPlainPolicyObject(worker.policy.cliSyntax.antigravity.botSet) &&
+    isPlainPolicyObject(worker.policy.cliSyntax.antigravity.botSet.modelIdMap)
+      ? worker.policy.cliSyntax.antigravity.botSet.modelIdMap
+      : null;
+
+  const agent = safePolicyTrim(worker.agent);
   const agentLower = agent.toLowerCase();
-  const rawModel = String(worker?.model || "").trim();
-  const rawEffort = typeof worker?.effort === "string" && worker.effort.trim() ? worker.effort.trim() : null;
+  const rawModel = safePolicyTrim(worker.model);
+  const rawEffort = safePolicyTrim(worker.effort) || null;
+  if (!agent || !rawModel) return [];
+
+  if (agentLower === "antigravity" && isRetiredSonnetModel(rawModel)) {
+    return [];
+  }
 
   if (agentLower === "antigravity") {
-    const modelMap = policy.cliSyntax?.antigravity?.botSet?.modelIdMap || {};
-    const mapped = modelMap[rawModel] || modelMap[rawModel.toLowerCase()] || null;
+    const lookupMapped = (map, key) => {
+      if (!isPlainPolicyObject(map)) return null;
+      if (Object.prototype.hasOwnProperty.call(map, key) && isPlainPolicyObject(map[key])) {
+        const entry = map[key];
+        const m = safePolicyTrim(entry.model);
+        const e = safePolicyTrim(entry.effort) || null;
+        if (m && !isRetiredSonnetModel(m)) return { model: m, effort: e };
+      }
+      return null;
+    };
+    const mapped =
+      lookupMapped(overrideModelMap, rawModel) ||
+      lookupMapped(overrideModelMap, rawModel.toLowerCase()) ||
+      lookupMapped(defaultModelMap, rawModel) ||
+      lookupMapped(defaultModelMap, rawModel.toLowerCase());
     if (mapped) {
-      return ["--agent", "antigravity", "--model", mapped.model, "--effort", rawEffort || mapped.effort];
+      const eff = rawEffort || mapped.effort;
+      return eff
+        ? ["--agent", "antigravity", "--model", mapped.model, "--effort", eff]
+        : ["--agent", "antigravity", "--model", mapped.model];
     }
     const suffixMatch = /^(.+)-(xhigh|high|medium|low)$/i.exec(rawModel);
     if (suffixMatch) {

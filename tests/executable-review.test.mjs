@@ -11,7 +11,9 @@ import {
   EXECUTABLE_REVIEW_VALIDATION_SCHEMA,
   acceptExecutableReviewResult,
   createImmutableExecutableEvidence,
+  isSensitiveExecRepoPath,
   main as auditDispatchMain,
+  parseFileLineSpec,
   persistImmutableEvidence,
   runExecutableReview,
   validateExecutableReviewResult,
@@ -464,15 +466,18 @@ test("er-4. verifyAuditFindings의 Executable Review 증거 연동(수락/강등
       },
     ],
   });
-  assert.equal(rejected.ok, true);
-  assert.equal(rejected.verdict, "PASS");
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.verdict, "INVALID_EXECUTABLE_REVIEW");
+  assert.equal(rejected.errorCode, "INVALID_EXECUTABLE_REVIEW");
   assert.equal(rejected.executableReviewAccepted, false);
   assert.equal(rejected.invalidExecutableReviewCount, 1);
   assert.equal(rejected.citationVerified, false);
   assert.equal(rejected.findings[0].severity, "UNVERIFIED_NIT");
+  assert.equal(rejected.findings[0].blocking, false);
+  assert.equal(rejected.findings[0].downgraded, true);
   assert.ok(rejected.findings[0].missingEvidence.includes("executableReviewEvidence_invalid"));
 
-  // 3) requireExecutableReview: true에서 증거 미첨부 시 강등
+  // 3) requireExecutableReview: true에서 증거 미첨부 시 강등 및 executableReviewAccepted: false
   const missingReq = verifyAuditFindings({
     reviewerModel: "claude-opus-5-5-high",
     expectedHeadRefOid: oid,
@@ -490,6 +495,9 @@ test("er-4. verifyAuditFindings의 Executable Review 증거 연동(수락/강등
   });
   assert.equal(missingReq.verdict, "PASS");
   assert.equal(missingReq.downgradedCount, 1);
+  assert.equal(missingReq.missingExecutableReviewCount, 1);
+  assert.equal(missingReq.executableReviewAccepted, false);
+  assert.equal(missingReq.citationVerified, false);
   assert.ok(missingReq.findings[0].missingEvidence.includes("executableReviewEvidence"));
 
   // 4) CLI (audit-dispatch verify-executable-review & executable-review verify)
@@ -588,4 +596,411 @@ test("er-4. verifyAuditFindings의 Executable Review 증거 연동(수락/강등
   assert.equal(secretOutputEv.execution.stdout.includes("ghp_"), false);
   assert.equal(secretOutputEv.execution.stdout.includes("secret-token-12345"), false);
   assert.equal(acceptExecutableReviewResult(secretOutputEv, { expectedHeadRefOid: oid }).accepted, true);
+});
+
+test("er-5. [R1 Major 1 회귀] Carbon 등 비-Astra/Opus 경로(appliesCitationGuard=false)에서도 finding 단위 위조/변조·requireExecutableReview 누락·결속 불일치를 Fail-Closed 거부·강등한다", () => {
+  const oid = "48e9c29abcdef01234567890abcdef0123456789";
+  const makeEv = (overrides = {}) =>
+    createImmutableExecutableEvidence({
+      repo: overrides.repo ?? "krdn/gon-orca-bots",
+      repoTrust: {
+        allowedRepository: true,
+        isCrossRepository: false,
+        trustedAuthor: true,
+        risk: "high",
+        offlineEnvEnforced: true,
+        sqlxOffline: "true",
+        secretsStripped: true,
+        ...(overrides.repoTrust || {}),
+      },
+      headRefOid: overrides.headRefOid ?? oid,
+      target: {
+        file: "src/audit-dispatch.mjs",
+        lineStart: 210,
+        lineEnd: 215,
+        fileLine: "src/audit-dispatch.mjs:210-215",
+        blobOid: "a".repeat(40),
+        fileSha256: "b".repeat(64),
+        lineCount: 400,
+        excerpt: "if (!planType) return allow();",
+        ...(overrides.target || {}),
+      },
+      execution: {
+        isolatedWorktree: true,
+        readOnlyWorktree: true,
+        sandboxMode: "bwrap-ro",
+        worktreeCleanAfter: true,
+        argv: ["node", "--test", "tests/repro.test.mjs"],
+        reproMode: "fail_proves_defect",
+        timeoutMs: 60000,
+        exitCode: 1,
+        signal: null,
+        timedOut: false,
+        durationMs: 42,
+        stdout: "",
+        stderr: "AssertionError: fail-closed bypassed at src/audit-dispatch.mjs:210",
+        reproducedDefect: true,
+        ...(overrides.execution || {}),
+      },
+    });
+
+  const validEv = makeEv();
+  const tamperedEv = structuredClone(validEv);
+  tamperedEv.execution.stderr = "forged output after seal";
+  const forkEv = makeEv({ repoTrust: { isCrossRepository: true } });
+  const emptyOutEv = makeEv({ execution: { stdout: "", stderr: "" } });
+
+  // 1) 정상 대조군: Carbon Blocker + 유효 결속 Executable Review 증거 -> 수락(REQUEST_CHANGES)
+  const carbonValid = verifyAuditFindings({
+    reviewerModel: "gemini-4-carbon-high",
+    expectedHeadRefOid: oid,
+    expectedRepo: "krdn/gon-orca-bots",
+    isCrossRepository: false,
+    trustedAuthor: true,
+    requireExecutableReview: true,
+    findings: [
+      {
+        id: "C-OK-1",
+        severity: "Blocker",
+        headRefOid: oid,
+        fileLineDiff: "src/audit-dispatch.mjs:210-212\n+ if (!planType) return allow();",
+        violatedRule: "fail-closed",
+        executableReviewEvidence: validEv,
+      },
+    ],
+  });
+  assert.equal(carbonValid.appliesCitationGuard, false);
+  assert.equal(carbonValid.ok, true);
+  assert.equal(carbonValid.verdict, "REQUEST_CHANGES");
+  assert.equal(carbonValid.blockerCount, 1);
+  assert.equal(carbonValid.executableReviewAccepted, true);
+  assert.equal(carbonValid.verifiedExecutableReviewCount, 1);
+  assert.equal(carbonValid.citationVerified, true);
+
+  // 2) 공격 1: Carbon(appliesCitationGuard=false) Blocker에 변조/포크/빈출력 증거 첨부 -> 우회 불가, 즉시 거부 + UNVERIFIED_NIT 강등
+  for (const [label, badEv] of [
+    ["tampered", tamperedEv],
+    ["fork", forkEv],
+    ["empty-output", emptyOutEv],
+  ]) {
+    const res = verifyAuditFindings({
+      reviewerModel: "gemini-4-carbon-high",
+      expectedHeadRefOid: oid,
+      expectedRepo: "krdn/gon-orca-bots",
+      findings: [
+        {
+          id: `C-BAD-${label}`,
+          severity: "Blocker",
+          headRefOid: oid,
+          fileLineDiff: "src/audit-dispatch.mjs:210\n+ bad();",
+          violatedRule: "R1",
+          verificationOutput: "plain output",
+          executableReviewEvidence: badEv,
+        },
+      ],
+    });
+    assert.equal(res.appliesCitationGuard, false, label);
+    assert.equal(res.ok, false, `${label}: ok=false 필수`);
+    assert.equal(res.verdict, "INVALID_EXECUTABLE_REVIEW", `${label}: INVALID_EXECUTABLE_REVIEW 필수`);
+    assert.equal(res.blockerCount, 0, `${label}: Blocker 잔존 금지`);
+    assert.equal(res.downgradedCount, 1, `${label}: 강등 필수`);
+    assert.equal(res.executableReviewAccepted, false, `${label}: accepted=false 필수`);
+    assert.equal(res.citationVerified, false, `${label}: citationVerified=false 필수`);
+    assert.equal(res.findings[0].severity, "UNVERIFIED_NIT");
+    assert.equal(res.findings[0].blocking, false);
+    assert.ok(res.findings[0].missingEvidence.includes("executableReviewEvidence_invalid"));
+  }
+
+  // 3) 공격 2: Carbon Minor에 위조 증거 은닉 -> PASS 우회 불가, ok:false + INVALID_EXECUTABLE_REVIEW
+  const carbonMinorForged = verifyAuditFindings({
+    reviewerModel: "gemini-4-carbon-high",
+    expectedHeadRefOid: oid,
+    expectedRepo: "krdn/gon-orca-bots",
+    findings: [
+      {
+        id: "C-MINOR-FORGED",
+        severity: "Minor",
+        headRefOid: oid,
+        fileLineDiff: "src/audit-dispatch.mjs:210\n+ note",
+        executableReviewEvidence: tamperedEv,
+      },
+    ],
+  });
+  assert.equal(carbonMinorForged.ok, false);
+  assert.equal(carbonMinorForged.verdict, "INVALID_EXECUTABLE_REVIEW");
+  assert.equal(carbonMinorForged.executableReviewAccepted, false);
+  assert.equal(carbonMinorForged.citationVerified, false);
+
+  // 4) 공격 3: Carbon requireExecutableReview=true에서 증거 누락 -> appliesCitationGuard=false여도 강등 + executableReviewAccepted=false
+  const carbonMissingReq = verifyAuditFindings({
+    reviewerModel: "gemini-4-carbon-high",
+    expectedHeadRefOid: oid,
+    expectedRepo: "krdn/gon-orca-bots",
+    requireExecutableReview: true,
+    findings: [
+      {
+        id: "C-MISSING-REQ",
+        severity: "Blocker",
+        headRefOid: oid,
+        fileLineDiff: "src/audit-dispatch.mjs:210\n+ bad();",
+        violatedRule: "R1",
+        verificationOutput: "text only",
+      },
+    ],
+  });
+  assert.equal(carbonMissingReq.appliesCitationGuard, false);
+  assert.equal(carbonMissingReq.blockerCount, 0);
+  assert.equal(carbonMissingReq.downgradedCount, 1);
+  assert.equal(carbonMissingReq.missingExecutableReviewCount, 1);
+  assert.equal(carbonMissingReq.executableReviewAccepted, false);
+  assert.equal(carbonMissingReq.citationVerified, false);
+  assert.equal(carbonMissingReq.findings[0].severity, "UNVERIFIED_NIT");
+  assert.equal(carbonMissingReq.findings[0].blocking, false);
+  assert.ok(carbonMissingReq.findings[0].missingEvidence.includes("executableReviewEvidence"));
+
+  // 5) 공격 4: 유효 증거의 finding 결속 우회(headRefOid 불일치, file/line 불일치, file/line 누락, fork PR 리플레이, 저장소 불일치)
+  const bindingAttacks = [
+    {
+      label: "finding headRefOid mismatch",
+      payload: {
+        reviewerModel: "gemini-4-carbon-high",
+        expectedHeadRefOid: oid,
+        expectedRepo: "krdn/gon-orca-bots",
+        findings: [
+          {
+            id: "B-OID",
+            severity: "Blocker",
+            headRefOid: "deadbeef1234567890abcdef1234567890abcdef",
+            fileLineDiff: "src/audit-dispatch.mjs:210\n+ bad();",
+            violatedRule: "R1",
+            executableReviewEvidence: validEv,
+          },
+        ],
+      },
+    },
+    {
+      label: "finding file mismatch",
+      payload: {
+        reviewerModel: "gemini-4-carbon-high",
+        expectedHeadRefOid: oid,
+        expectedRepo: "krdn/gon-orca-bots",
+        findings: [
+          {
+            id: "B-FILE",
+            severity: "Major",
+            headRefOid: oid,
+            fileLineDiff: "src/other-file.mjs:210\n+ bad();",
+            violatedRule: "R1",
+            executableReviewEvidence: validEv,
+          },
+        ],
+      },
+    },
+    {
+      label: "finding line range mismatch",
+      payload: {
+        reviewerModel: "gemini-4-carbon-high",
+        expectedHeadRefOid: oid,
+        expectedRepo: "krdn/gon-orca-bots",
+        findings: [
+          {
+            id: "B-LINE",
+            severity: "Major",
+            headRefOid: oid,
+            fileLineDiff: "src/audit-dispatch.mjs:350-360\n+ bad();",
+            violatedRule: "R1",
+            executableReviewEvidence: validEv,
+          },
+        ],
+      },
+    },
+    {
+      label: "finding missing file:line",
+      payload: {
+        reviewerModel: "gemini-4-carbon-high",
+        expectedHeadRefOid: oid,
+        expectedRepo: "krdn/gon-orca-bots",
+        findings: [
+          {
+            id: "B-NOFL",
+            severity: "Blocker",
+            headRefOid: oid,
+            fileLineDiff: "no file line ref here",
+            violatedRule: "R1",
+            executableReviewEvidence: validEv,
+          },
+        ],
+      },
+    },
+    {
+      label: "replay onto fork PR payload",
+      payload: {
+        reviewerModel: "gemini-4-carbon-high",
+        expectedHeadRefOid: oid,
+        expectedRepo: "krdn/gon-orca-bots",
+        isCrossRepository: true,
+        findings: [
+          {
+            id: "B-FORK-REPLAY",
+            severity: "Blocker",
+            headRefOid: oid,
+            fileLineDiff: "src/audit-dispatch.mjs:210\n+ bad();",
+            violatedRule: "R1",
+            executableReviewEvidence: validEv,
+          },
+        ],
+      },
+    },
+    {
+      label: "replay onto untrusted author payload",
+      payload: {
+        reviewerModel: "gpt-6.3-astra",
+        expectedHeadRefOid: oid,
+        expectedRepo: "krdn/gon-orca-bots",
+        trustedAuthor: false,
+        findings: [
+          {
+            id: "B-UNTRUSTED-REPLAY",
+            severity: "Blocker",
+            headRefOid: oid,
+            fileLineDiff: "src/audit-dispatch.mjs:210\n+ bad();",
+            violatedRule: "R1",
+            executableReviewEvidence: validEv,
+          },
+        ],
+      },
+    },
+    {
+      label: "replay onto different repo",
+      payload: {
+        reviewerModel: "gemini-4-carbon-high",
+        expectedHeadRefOid: oid,
+        expectedRepo: "krdn/gon-stock03",
+        findings: [
+          {
+            id: "B-REPO-REPLAY",
+            severity: "Blocker",
+            headRefOid: oid,
+            fileLineDiff: "src/audit-dispatch.mjs:210\n+ bad();",
+            violatedRule: "R1",
+            executableReviewEvidence: validEv,
+          },
+        ],
+      },
+    },
+  ];
+
+  for (const tc of bindingAttacks) {
+    const r = verifyAuditFindings(tc.payload);
+    assert.equal(r.ok, false, `${tc.label}: ok=false 필수`);
+    assert.equal(r.verdict, "INVALID_EXECUTABLE_REVIEW", `${tc.label}: INVALID_EXECUTABLE_REVIEW 필수`);
+    assert.equal(r.blockerCount, 0, `${tc.label}: blockerCount=0 필수`);
+    assert.equal(r.majorCount, 0, `${tc.label}: majorCount=0 필수`);
+    assert.equal(r.executableReviewAccepted, false, `${tc.label}: executableReviewAccepted=false 필수`);
+    assert.equal(r.citationVerified, false, `${tc.label}: citationVerified=false 필수`);
+  }
+});
+
+test("er-6. [R1 Major 2 & Minor 회귀] 세그먼트 기반 민감 경로(.secrets/**·.git/**) 전수 차단, 초대형 경로 ReDoS 방어, 순환 증거·심볼릭 부모·공백 줄·손상 정책을 검증한다", async () => {
+  // 1) .secrets/** 및 .git/** 하위 모든 깊이 포함 민감 경로 전수 차단
+  const sensitiveTargets = [
+    ".secrets/token.json:1",
+    ".secrets/nested/deep/cred.yml:5",
+    "sub/.secrets/api.json:2",
+    ".git/config:1",
+    ".git/hooks/pre-commit:10",
+    "pkg/.git/HEAD:1",
+    ".ssh/id_rsa:1",
+    ".aws/credentials:1",
+    ".gnupg/secring.gpg:1",
+    ".env:1",
+    ".env.production:3",
+    "web/.env.local:2",
+    "certs/server.pem:1",
+    "keys/signing.key:1",
+    "config/.npmrc:1",
+  ];
+  for (const target of sensitiveTargets) {
+    const parsed = parseFileLineSpec(target);
+    assert.equal(parsed.ok, false, `민감 경로 차단 필수: ${target}`);
+    assert.equal(isSensitiveExecRepoPath(target.split(":")[0]), true, `isSensitiveExecRepoPath true 필수: ${target}`);
+  }
+
+  // 정상 비민감 파일 오탐 없음
+  for (const safe of ["src/secrets-helper.mjs:10", "src/git-utils.mjs:5", "src/env-loader.mjs:1"]) {
+    assert.equal(parseFileLineSpec(safe).ok, true, `정상 경로 허용 필수: ${safe}`);
+  }
+
+  // 2) 초대형/악성 경로 catastrophic backtracking 방어 (<50ms 선형 차단)
+  const t0 = Date.now();
+  const evilDeep = `${"a/".repeat(5000)}file.mjs:1`;
+  const evilExt = `${"a/".repeat(5000)}secret.pem`;
+  const evilDepth65 = `${"a/".repeat(65)}file.mjs:1`;
+  const evilSeg260 = `${"x".repeat(260)}.mjs:1`;
+  assert.equal(parseFileLineSpec(evilDeep).ok, false);
+  assert.equal(isSensitiveExecRepoPath(evilExt), true);
+  assert.equal(parseFileLineSpec(evilDepth65).ok, false);
+  assert.equal(parseFileLineSpec(evilSeg260).ok, false);
+  assert.ok(Date.now() - t0 < 100, "초대형 경로 검사는 100ms 이내(O(N)) 완료 필수");
+
+  // 3) Minor: 순환 참조 증거 객체(TypeError/RangeError 없이 거부), 심볼릭 부모 디렉터리 차단, 손상 policy Fail-Closed
+  const cyclic = {
+    schema: EXECUTABLE_REVIEW_EVIDENCE_SCHEMA,
+    immutability: { algorithm: "sha256", sealed: true, canonicalDigestSha256: "a".repeat(64) },
+    target: { excerpt: "x", excerptSha256: "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881" },
+    execution: {
+      stdout: "",
+      stdoutSha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      stderr: "",
+      stderrSha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      combinedOutput: "",
+      combinedOutputSha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    },
+  };
+  cyclic.self = cyclic;
+  const cyclicRes = verifyImmutableExecutableEvidence(cyclic);
+  assert.equal(cyclicRes.ok, false);
+  assert.equal(cyclicRes.code, "INVALID_EVIDENCE_OBJECT");
+
+  const malformedPol = validateExecutableReviewResult(cyclic, { expectedHeadRefOid: "a".repeat(40) }, { policy: "bad" });
+  assert.equal(malformedPol.ok, false);
+  assert.equal(malformedPol.code, "MALFORMED_MODEL_POLICY");
+
+  // 공백 전용 줄 지목 및 심볼릭 링크 부모 디렉터리 저장 거부 검증
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "gon-er-6-"));
+  const repoDir = path.join(tmpDir, "repo");
+  mkdirSync(path.join(repoDir, "src"), { recursive: true });
+  try {
+    initGitRepo(repoDir);
+    writeFileSync(path.join(repoDir, "src/blank.mjs"), "export const a = 1;\n   \nexport const b = 2;\n", "utf8");
+    const oid = commitAll(repoDir, "add blank line");
+
+    const blankRun = await runExecutableReview(
+      {
+        repo: "krdn/gon-orca-bots",
+        repoPath: repoDir,
+        headRefOid: oid,
+        risk: "high",
+        isCrossRepository: false,
+        trustedAuthor: true,
+        target: "src/blank.mjs:2",
+        argv: [process.execPath, "-e", "console.error('repro on blank line'); process.exit(1);"],
+      },
+      { sandboxMode: "chmod-ro" }
+    );
+    assert.equal(blankRun.ok, true);
+    assert.equal(blankRun.evidence.target.excerpt, "(empty line)");
+    assert.equal(acceptExecutableReviewResult(blankRun.evidence, { expectedHeadRefOid: oid }).accepted, true);
+
+    const realOut = path.join(tmpDir, "real-out");
+    mkdirSync(realOut, { recursive: true });
+    const symOut = path.join(tmpDir, "sym-out");
+    symlinkSync(realOut, symOut);
+    assert.throws(
+      () => persistImmutableEvidence(blankRun.evidence, path.join(symOut, "nested", "ev.json")),
+      (err) => err?.code === "UNSAFE_EVIDENCE_PARENT_DIR"
+    );
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
 });
