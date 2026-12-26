@@ -7297,13 +7297,25 @@ export function detectModelPolicyDriftUnit(unitText, modelPolicy = DEFAULT_MODEL
     }
 
     /**
-     * 주어진 인덱스 `idx`에서 작은따옴표(`'`)가 셸 인용 시작인지(영문 축약어 아포스트로피가 아니며 닫는 `'`가 존재) 판별한다.
+     * 주어진 인덱스 `idx`에서 작은따옴표(`'`)가 셸 인용 시작인지 판별한다.
+     * - 결합 인자 인용(`foo' # bar'`, `--spec=foo'bar'`, `foo's'`)은 닫는 `'`가 존재하면 셸 인용으로 인정한다.
+     * - 앞이 영문자이고 뒤가 영문 축약 접미사(`don't`, `owner's`, `it's`, `we're`, `you've`, `they'll`, `I'd`, `I'm`)이며
+     *   축약어 바로 뒤가 닫는 `'`가 아닌 단발 아포스트로피만 제외한다.
      * @param {string} str
      * @param {number} idx
      */
     const canOpenSingleQuote = (str, idx) => {
-      if (idx > 0 && /[A-Za-z0-9]/.test(str[idx - 1])) return false;
-      return str.indexOf("'", idx + 1) > idx;
+      if (str.indexOf("'", idx + 1) <= idx) return false;
+      const insideCommand = /\b(?:orca|orca-ide)\b|--[a-z]/i.test(str.slice(0, idx));
+      if (
+        !insideCommand &&
+        idx > 0 &&
+        /[A-Za-z]/.test(str[idx - 1]) &&
+        /^(?:t|s|re|ve|ll|d|m)(?:[^A-Za-z0-9'"]|$)/i.test(str.slice(idx + 1))
+      ) {
+        return false;
+      }
+      return true;
     };
 
     /**
@@ -7324,15 +7336,16 @@ export function detectModelPolicyDriftUnit(unitText, modelPolicy = DEFAULT_MODEL
 
     /**
      * 셸 따옴표(`'...'`, `"..."`) 내부를 보존하면서 줄 끝 셸 주석(`# ...`)을 절단하고
-     * `&&`, `||`, `;`, `|` 경계로 명령 세그먼트와 시작 오프셋을 분리한다.
+     * `&&`, `||`, `;`, `|` 경계로 명령 세그먼트와 시작 오프셋, 주석 시작 오프셋을 분리한다.
      * @param {string} line
-     * @returns {Array<{ text: string, offset: number }>}
+     * @returns {{ segments: Array<{ text: string, offset: number }>, commentStart: number }}
      */
     const splitShellOperators = (line) => {
       /** @type {Array<{ text: string, offset: number }>} */
       const out = [];
       let cur = "";
       let segStart = 0;
+      let commentStart = line.length;
       let inSingle = false;
       let inDouble = false;
       const flush = () => {
@@ -7378,6 +7391,7 @@ export function detectModelPolicyDriftUnit(unitText, modelPolicy = DEFAULT_MODEL
           (/\b(?:orca|orca-ide)\b|--[a-z]/i.test(cur) ||
             (cur.trim().length === 0 && (i + 1 >= line.length || /\s/.test(next)) && !/^#{1,6}\s/.test(line.slice(i))))
         ) {
+          commentStart = i;
           break;
         }
         if ((ch === "&" && next === "&") || (ch === "|" && next === "|")) {
@@ -7396,7 +7410,7 @@ export function detectModelPolicyDriftUnit(unitText, modelPolicy = DEFAULT_MODEL
         cur += ch;
       }
       flush();
-      return out;
+      return { segments: out, commentStart };
     };
 
     /**
@@ -7704,7 +7718,12 @@ export function detectModelPolicyDriftUnit(unitText, modelPolicy = DEFAULT_MODEL
       const chunks = extractInlineCommandChunks(rawLine);
       for (const chunk of chunks) {
         if (missingUseG1Detected) break;
-        const segments = splitShellOperators(chunk.text);
+        const { segments, commentStart } = splitShellOperators(chunk.text);
+        // 금지 문맥 검사 시 비백틱 청크의 줄 끝 셸 주석(`# 유료 과금 금지` 등)을 문맥에서 제외한다.
+        const prohibitionContextText =
+          !chunk.isBacktickSpan && commentStart < chunk.text.length
+            ? chunk.contextText.slice(0, chunk.start + commentStart)
+            : chunk.contextText;
         for (const segObj of segments) {
           if (missingUseG1Detected) break;
           const seg = segObj.text;
@@ -7716,7 +7735,7 @@ export function detectModelPolicyDriftUnit(unitText, modelPolicy = DEFAULT_MODEL
             const is3pClaudeModel = models.some((mod) => /^claude-(?:opus|sonnet)-5-5(?:-high)?$/i.test(mod));
             if (!isAntigravityAgent || !is3pClaudeModel) continue;
 
-            // 단일 명령일 때만 해당 명령 시작점 앞·끝 뒤의 직접 금지 문맥(예: "금지: orca ...")을 확인한다.
+            // 단일 명령일 때만 해당 명령 시작점 앞·끝 뒤의 직접 금지 문맥(예: "금지: orca ...")을 확인한다(주석 제외).
             const isSingleCommand = segments.length === 1 && tokenGroups.length === 1;
             if (isSingleCommand) {
               const localCmdStart = chunk.isBacktickSpan ? 0 : findCommandStartOffsetInSeg(seg);
@@ -7726,7 +7745,7 @@ export function detectModelPolicyDriftUnit(unitText, modelPolicy = DEFAULT_MODEL
               const cmdEnd = chunk.isBacktickSpan
                 ? chunk.end
                 : chunk.start + segObj.offset + seg.length;
-              if (cmdStart >= 0 && isCommandProhibited(chunk.contextText, cmdStart, cmdEnd)) {
+              if (cmdStart >= 0 && isCommandProhibited(prohibitionContextText, cmdStart, cmdEnd)) {
                 continue;
               }
             }

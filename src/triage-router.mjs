@@ -1234,14 +1234,14 @@ function canonicalizeReviewWorkerCliArgs(worker, isAntigravity3p) {
 
   for (let i = 0; i < rawArgs.length; i += 1) {
     const token = rawArgs[i];
-    if (token === "--model" || token === "--effort") {
+    if (token === "--model" || token === "--effort" || token === "--agent") {
       const nextVal = i + 1 < rawArgs.length ? rawArgs[i + 1] : null;
       if (nextVal !== null && !nextVal.startsWith("--")) {
         i += 1;
       }
       continue;
     }
-    if (token.startsWith("--model=") || token.startsWith("--effort=")) {
+    if (token.startsWith("--model=") || token.startsWith("--effort=") || token.startsWith("--agent=")) {
       continue;
     }
     if (token === "--settings") {

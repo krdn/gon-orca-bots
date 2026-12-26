@@ -1535,11 +1535,11 @@ export function extractLatestOrcaSeriesPoint(seriesObj, key, defaultWindowMinute
   const wmNum = Number(entry.windowMinutes);
   const windowMinutes = Number.isFinite(wmNum) && wmNum > 0 ? wmNum : defaultWindowMinutes;
 
-  // 1단계: 유효한 타임스탬프(ts)를 가진 표본 중 가장 최신 시각(동률 시 마지막 요소)의 표본을 먼저 선택한다.
-  /** @type {{ observedAtMs: number, usedRaw: unknown, resetRaw: unknown } | null} */
+  // 1단계: 유효한 타임스탬프(ts)를 가진 표본(길이 1 `[T]` 포함) 중 가장 최신 시각(동률 시 마지막 요소)의 표본을 먼저 선택한다.
+  /** @type {{ observedAtMs: number, hasUsedField: boolean, usedRaw: unknown, resetRaw: unknown } | null} */
   let latest = null;
   for (const pt of entry.points) {
-    if (!Array.isArray(pt) || pt.length < 2) continue;
+    if (!Array.isArray(pt) || pt.length < 1) continue;
     const tsRaw = pt[0];
     if (typeof tsRaw !== "number" || !Number.isFinite(tsRaw) || tsRaw <= 0) continue;
     const observedAtMs = tsRaw < 1e12 ? Math.round(tsRaw * 1000) : Math.round(tsRaw);
@@ -1548,7 +1548,8 @@ export function extractLatestOrcaSeriesPoint(seriesObj, key, defaultWindowMinute
     if (!latest || observedAtMs >= latest.observedAtMs) {
       latest = {
         observedAtMs,
-        usedRaw: pt[1],
+        hasUsedField: pt.length >= 2,
+        usedRaw: pt.length >= 2 ? pt[1] : undefined,
         resetRaw: pt.length >= 3 ? pt[2] : null,
       };
     }
@@ -1573,8 +1574,9 @@ export function extractLatestOrcaSeriesPoint(seriesObj, key, defaultWindowMinute
     }
   }
 
-  // 2단계: 선택된 최신 표본의 사용률만 검증한다(오류 시 과거 정상 표본 부활·클램프 금지).
+  // 2단계: 선택된 최신 표본의 사용률만 검증한다(누락 `[T]`·오류 시 과거 정상 표본 부활·클램프 금지).
   const validUsed =
+    latest.hasUsedField &&
     typeof latest.usedRaw === "number" &&
     Number.isFinite(latest.usedRaw) &&
     latest.usedRaw >= 0 &&
@@ -1628,6 +1630,7 @@ function readOrcaCodexUsageReadings(homeReal) {
     secondaryObservedMs: null,
     planType: null,
     hasExplicitPlanField: false,
+    planTypeConflict: false,
     warning: null,
   };
   let readRes;
@@ -1658,35 +1661,160 @@ function readOrcaCodexUsageReadings(homeReal) {
   }
 
   const hasKey = (obj, k) => Boolean(obj && typeof obj === "object" && Object.prototype.hasOwnProperty.call(obj, k));
+  const normalizePlanVal = (raw) =>
+    typeof raw === "string" && raw.trim() ? redactText(raw.trim().toLowerCase()) : null;
+
+  /**
+   * 단일 객체에서 `plan_type`/`planType`을 추출하고 동일 객체 내 두 키 간 충돌 여부를 판별한다.
+   * @param {any} obj
+   * @returns {{ hasField: boolean, plan: string | null, conflict: boolean }}
+   */
+  const extractObjPlan = (obj) => {
+    if (!obj || typeof obj !== "object") return { hasField: false, plan: null, conflict: false };
+    const hasSnake = hasKey(obj, "plan_type");
+    const hasCamel = hasKey(obj, "planType");
+    if (!hasSnake && !hasCamel) return { hasField: false, plan: null, conflict: false };
+    const pSnake = hasSnake ? normalizePlanVal(obj.plan_type) : undefined;
+    const pCamel = hasCamel ? normalizePlanVal(obj.planType) : undefined;
+    if (hasSnake && hasCamel && pSnake !== pCamel) {
+      return { hasField: true, plan: null, conflict: true };
+    }
+    return { hasField: true, plan: (hasSnake ? pSnake : pCamel) ?? null, conflict: false };
+  };
+
+  const rootPlanMeta = extractObjPlan(parsed);
+  const codexSubPlanMeta = extractObjPlan(parsed?.codex);
+  let topHasField = false;
+  let topPlan = null;
+  let topConflict = false;
+  if (rootPlanMeta.conflict || codexSubPlanMeta.conflict) {
+    topHasField = true;
+    topConflict = true;
+  } else if (rootPlanMeta.hasField && codexSubPlanMeta.hasField) {
+    topHasField = true;
+    if (rootPlanMeta.plan && codexSubPlanMeta.plan && rootPlanMeta.plan === codexSubPlanMeta.plan) {
+      topPlan = rootPlanMeta.plan;
+    } else if (rootPlanMeta.plan === null && codexSubPlanMeta.plan === null) {
+      topPlan = null;
+    } else {
+      topConflict = true;
+    }
+  } else if (rootPlanMeta.hasField) {
+    topHasField = true;
+    topPlan = rootPlanMeta.plan;
+  } else if (codexSubPlanMeta.hasField) {
+    topHasField = true;
+    topPlan = codexSubPlanMeta.plan;
+  }
+
   const sessSeries = parsed.series[ORCA_USAGE_CODEX_SESSION_KEY];
   const weekSeries = parsed.series[ORCA_USAGE_CODEX_WEEKLY_KEY];
-  const hasExplicitPlanField =
-    hasKey(parsed, "plan_type") ||
-    hasKey(parsed, "planType") ||
-    hasKey(parsed?.codex, "plan_type") ||
-    hasKey(parsed?.codex, "planType") ||
-    hasKey(sessSeries, "plan_type") ||
-    hasKey(sessSeries, "planType") ||
-    hasKey(weekSeries, "plan_type") ||
-    hasKey(weekSeries, "planType");
-
-  const rawPlan =
-    parsed?.plan_type ??
-    parsed?.planType ??
-    parsed?.codex?.plan_type ??
-    parsed?.codex?.planType ??
-    sessSeries?.plan_type ??
-    sessSeries?.planType ??
-    weekSeries?.plan_type ??
-    weekSeries?.planType ??
-    null;
-  const planType =
-    typeof rawPlan === "string" && rawPlan.trim()
-      ? redactText(rawPlan.trim().toLowerCase())
-      : null;
+  const sessMeta = extractObjPlan(sessSeries);
+  const weekMeta = extractObjPlan(weekSeries);
 
   const sessionPt = extractLatestOrcaSeriesPoint(parsed.series, ORCA_USAGE_CODEX_SESSION_KEY, 300);
   const weeklyPt = extractLatestOrcaSeriesPoint(parsed.series, ORCA_USAGE_CODEX_WEEKLY_KEY, 10080);
+  const sessObsMs = sessionPt?.observedAtMs ?? null;
+  const weekObsMs = weeklyPt?.observedAtMs ?? null;
+  const hasSessWin = Boolean(sessionPt || sessMeta.hasField);
+  const hasWeekWin = Boolean(weeklyPt || weekMeta.hasField);
+
+  // 창별(session vs weekly) 관측 시각과 등급을 짝지어 가장 최신 창의 등급만 채택한다(오래된 창의 Pro 폴백 금지).
+  let seriesHasExplicit = false;
+  /** @type {string | null} */
+  let seriesPlan = null;
+  let seriesConflict = false;
+
+  if (sessMeta.conflict || weekMeta.conflict) {
+    seriesHasExplicit = true;
+    seriesConflict = true;
+  } else if (hasSessWin && hasWeekWin) {
+    const bothTimed =
+      typeof sessObsMs === "number" &&
+      Number.isFinite(sessObsMs) &&
+      typeof weekObsMs === "number" &&
+      Number.isFinite(weekObsMs);
+    if (bothTimed) {
+      if (weekObsMs > sessObsMs) {
+        if (weekMeta.plan) {
+          seriesHasExplicit = true;
+          seriesPlan = weekMeta.plan;
+        } else if (weekMeta.hasField || sessMeta.hasField) {
+          // 최신 weekly 창이 plan_type: null이거나 필드가 생략되었으면 오래된 session의 Pro/등급으로 폴백하지 않음
+          seriesHasExplicit = true;
+          seriesPlan = null;
+        }
+      } else if (sessObsMs > weekObsMs) {
+        if (sessMeta.plan) {
+          seriesHasExplicit = true;
+          seriesPlan = sessMeta.plan;
+        } else if (sessMeta.hasField || weekMeta.hasField) {
+          seriesHasExplicit = true;
+          seriesPlan = null;
+        }
+      } else {
+        // 두 창 관측 시각 동률
+        if (sessMeta.plan && weekMeta.plan) {
+          seriesHasExplicit = true;
+          if (sessMeta.plan === weekMeta.plan) {
+            seriesPlan = sessMeta.plan;
+          } else {
+            seriesPlan = null;
+            seriesConflict = true;
+          }
+        } else if (sessMeta.hasField || weekMeta.hasField) {
+          seriesHasExplicit = true;
+          seriesPlan = null;
+          if (sessMeta.plan || weekMeta.plan) {
+            seriesConflict = true;
+          }
+        }
+      }
+    } else {
+      // 두 창 관측 시각 비교 불가
+      if (sessMeta.plan && weekMeta.plan && sessMeta.plan === weekMeta.plan) {
+        seriesHasExplicit = true;
+        seriesPlan = sessMeta.plan;
+      } else if (sessMeta.hasField || weekMeta.hasField) {
+        seriesHasExplicit = true;
+        seriesPlan = null;
+        seriesConflict = true;
+      }
+    }
+  } else if (hasSessWin) {
+    seriesHasExplicit = sessMeta.hasField;
+    seriesPlan = sessMeta.plan;
+  } else if (hasWeekWin) {
+    seriesHasExplicit = weekMeta.hasField;
+    seriesPlan = weekMeta.plan;
+  }
+
+  // 최상위 plan_type과 창별 최신 plan_type을 대조(충돌 시 Fail-Closed)
+  let planType = null;
+  let hasExplicitPlanField = false;
+  let planTypeConflict = false;
+  if (topConflict || seriesConflict) {
+    planType = null;
+    hasExplicitPlanField = true;
+    planTypeConflict = true;
+  } else if (topHasField && seriesHasExplicit) {
+    hasExplicitPlanField = true;
+    if (topPlan && seriesPlan && topPlan === seriesPlan) {
+      planType = topPlan;
+    } else if (topPlan === null && seriesPlan === null) {
+      planType = null;
+    } else {
+      planType = null;
+      planTypeConflict = true;
+    }
+  } else if (seriesHasExplicit) {
+    hasExplicitPlanField = true;
+    planType = seriesPlan;
+  } else if (topHasField) {
+    hasExplicitPlanField = true;
+    planType = topPlan;
+  }
+
   if (!sessionPt && !weeklyPt && !planType && !hasExplicitPlanField) {
     return empty;
   }
@@ -1694,10 +1822,11 @@ function readOrcaCodexUsageReadings(homeReal) {
     found: Boolean(sessionPt || weeklyPt || planType || hasExplicitPlanField),
     primary: sessionPt?.window || null,
     secondary: weeklyPt?.window || null,
-    primaryObservedMs: sessionPt?.observedAtMs ?? null,
-    secondaryObservedMs: weeklyPt?.observedAtMs ?? null,
+    primaryObservedMs: sessObsMs,
+    secondaryObservedMs: weekObsMs,
     planType,
     hasExplicitPlanField,
+    planTypeConflict,
     warning: null,
   };
 }
@@ -1872,8 +2001,14 @@ export function readCodexLatestRateLimits(homeReal, asOfMs = Date.now()) {
     effectivePlanType = sessPlan;
     planTypeSource = sessPlan ? "codex_session" : "latest_source_plan_unknown";
   } else if (orcaRes.found && !sessRes.found) {
-    effectivePlanType = orcaPlan;
-    planTypeSource = orcaPlan ? "orca_usage_readings" : "latest_source_plan_unknown";
+    if (orcaRes.planTypeConflict) {
+      effectivePlanType = null;
+      planTypeSource = "plan_type_conflict";
+      warnings.push("Orca 사용량 기록 내부의 요금제(창별/최상위)가 충돌해 Fail-Closed 차단했습니다.");
+    } else {
+      effectivePlanType = orcaPlan;
+      planTypeSource = orcaPlan ? "orca_usage_readings" : "latest_source_plan_unknown";
+    }
   } else if (sessRes.found && orcaRes.found) {
     const bothTimed =
       typeof sessionObsMs === "number" &&
@@ -1883,7 +2018,11 @@ export function readCodexLatestRateLimits(homeReal, asOfMs = Date.now()) {
 
     if (!bothTimed) {
       // 관측 시각 비교 불가: 두 소스가 동일한 유효 planType에 합의할 때만 인정하고, 누락·충돌 시 Fail-Closed
-      if (sessPlan && orcaPlan && sessPlan === orcaPlan) {
+      if (orcaRes.planTypeConflict) {
+        effectivePlanType = null;
+        planTypeSource = "plan_type_conflict";
+        warnings.push("Orca 사용량 기록 내부 요금제가 충돌해 Fail-Closed 차단했습니다.");
+      } else if (sessPlan && orcaPlan && sessPlan === orcaPlan) {
         effectivePlanType = sessPlan;
         planTypeSource = "codex_session";
       } else if (sessPlan && orcaPlan && sessPlan !== orcaPlan) {
@@ -1915,7 +2054,11 @@ export function readCodexLatestRateLimits(homeReal, asOfMs = Date.now()) {
       }
     } else if (orcaObsMs > sessionObsMs) {
       // Orca 기록이 최신
-      if (orcaPlan) {
+      if (orcaRes.planTypeConflict) {
+        effectivePlanType = null;
+        planTypeSource = "plan_type_conflict";
+        warnings.push("최신 Orca 사용량 기록 내부 요금제가 충돌해 Fail-Closed 차단했습니다.");
+      } else if (orcaPlan) {
         effectivePlanType = orcaPlan;
         planTypeSource = "orca_usage_readings";
       } else if (orcaRes.hasExplicitPlanField) {
@@ -1941,7 +2084,11 @@ export function readCodexLatestRateLimits(homeReal, asOfMs = Date.now()) {
       }
     } else {
       // 관측 시각 동률(sessionObsMs === orcaObsMs)
-      if (sessPlan && orcaPlan) {
+      if (orcaRes.planTypeConflict) {
+        effectivePlanType = null;
+        planTypeSource = "plan_type_conflict";
+        warnings.push("동일 시점 Orca 사용량 기록 내부 요금제가 충돌해 Fail-Closed 차단했습니다.");
+      } else if (sessPlan && orcaPlan) {
         if (sessPlan === orcaPlan) {
           effectivePlanType = sessPlan;
           planTypeSource = "codex_session";
@@ -2024,10 +2171,20 @@ function collectCodexProvider(homeReal, runner, asOfMs = Date.now(), accountMeta
   }
 
   const rateResult = readCodexLatestRateLimits(homeReal, asOfMs);
-  const detectedPlanTier =
-    rateResult.planTypeSource === "plan_type_conflict"
-      ? null
-      : rateResult.planType || accountMeta?.codexPlanType || null;
+  const UNRESOLVED_LIVE_PLAN_SOURCES = new Set([
+    "plan_type_conflict",
+    "latest_source_plan_unknown",
+    "plan_type_timestamp_unverified",
+  ]);
+  const livePlanUnresolved =
+    Boolean(rateResult.found) &&
+    !rateResult.planType &&
+    UNRESOLVED_LIVE_PLAN_SOURCES.has(String(rateResult.planTypeSource || ""));
+
+  // 병합 단계에서 이미 충돌·최신 미확인으로 판정된 경우 accountMeta(plan=pro 등)으로 절대 폴백하지 않는다(Fail-Closed).
+  const detectedPlanTier = livePlanUnresolved
+    ? null
+    : rateResult.planType || accountMeta?.codexPlanType || null;
   const models = [];
   if (oauthEligible) {
     const primaryModel = configMeta.model || "gpt-6.3-astra";
@@ -2053,9 +2210,12 @@ function collectCodexProvider(homeReal, runner, asOfMs = Date.now(), accountMeta
   const quota = rateResult.quota
     ? {
         ...rateResult.quota,
-        planType: rateResult.quota.planType || accountMeta?.codexPlanType || null,
-        planTypeSource:
-          rateResult.quota.planTypeSource || (accountMeta?.codexPlanType ? "orca_account_list" : null),
+        planType: livePlanUnresolved
+          ? null
+          : rateResult.quota.planType || accountMeta?.codexPlanType || null,
+        planTypeSource: livePlanUnresolved
+          ? rateResult.planTypeSource
+          : rateResult.quota.planTypeSource || (accountMeta?.codexPlanType ? "orca_account_list" : null),
       }
     : null;
 
@@ -2065,6 +2225,12 @@ function collectCodexProvider(homeReal, runner, asOfMs = Date.now(), accountMeta
       oauthEligible,
       authMethod: oauthEligible ? "chatgpt_oauth" : isApiKey ? "api_key_excluded" : "not_logged_in",
       detectedPlanTier,
+      ...(livePlanUnresolved
+        ? {
+            livePlanObservedMissing: true,
+            livePlanUnresolvedSource: rateResult.planTypeSource,
+          }
+        : {}),
       configuredModel: configMeta.model,
       configuredReasoningEffort: configMeta.modelReasoningEffort,
       configuredContextWindow: configMeta.modelContextWindow,
@@ -2329,14 +2495,26 @@ function computeEffectivePlansAndMissing(providers, manualPlanOverrides) {
     const detected = typeof p.detectedPlanTier === "string" && p.detectedPlanTier.trim() ? p.detectedPlanTier.trim() : null;
     let effective = null;
     let planTierSource = "unknown";
+    const unresolvedSources = new Set([
+      "plan_type_conflict",
+      "latest_source_plan_unknown",
+      "plan_type_timestamp_unverified",
+      "live_quota_plan_unknown",
+    ]);
+    const unresolvedSource =
+      unresolvedSources.has(String(p.livePlanUnresolvedSource || ""))
+        ? String(p.livePlanUnresolvedSource)
+        : unresolvedSources.has(String(p.quota?.planTypeSource || ""))
+          ? String(p.quota.planTypeSource)
+          : null;
     if (name === "codex" && liveQuotaPlan) {
       // Codex는 실시간 관측된 quota.planType이 수동 설정·구 캐시보다 항상 최우선이다(권한 상향 차단).
       effective = liveQuotaPlan;
       planTierSource = "live_quota_observed";
-    } else if (name === "codex" && p.livePlanObservedMissing === true) {
-      // 신규 관측에 plan_type이 null/미확인인 경우 과거 detectedPlanTier·수동 오버라이드 승계를 금지한다(Fail-Closed).
+    } else if (name === "codex" && (p.livePlanObservedMissing === true || unresolvedSource)) {
+      // 신규 관측에 plan_type이 null/충돌/미확인인 경우 과거 detectedPlanTier·수동 오버라이드 승계를 금지한다(Fail-Closed).
       effective = null;
-      planTierSource = "live_quota_plan_unknown";
+      planTierSource = unresolvedSource || "live_quota_plan_unknown";
     } else if (name === "codex" && detected) {
       effective = detected.toLowerCase();
       planTierSource = "cli_detected";
@@ -4046,11 +4224,14 @@ export function applyLiveOverlay(profile, options = {}) {
         // 최신 실측 plan_type으로 기존 detectedPlanTier를 덮어써 과거 Pro 잔존 오염을 차단한다.
         cloned.providers.codex.detectedPlanTier = livePlanType;
         cloned.providers.codex.livePlanObservedMissing = false;
+        cloned.providers.codex.livePlanUnresolvedSource = null;
       } else {
         // 신규 관측에 등급이 없으면 과거 detectedPlanTier·effectivePlanTier 승계를 차단(Fail-Closed)한다.
         cloned.providers.codex.detectedPlanTier = null;
         cloned.providers.codex.effectivePlanTier = null;
         cloned.providers.codex.livePlanObservedMissing = true;
+        cloned.providers.codex.livePlanUnresolvedSource =
+          codexLive.planTypeSource || "live_quota_plan_unknown";
         liveOverlayWarnings.push(
           "실시간 codex 할당량 관측에 plan_type이 없어 과거 저장 요금제(quota/detected/effective) 승계를 차단했습니다(Fail-Closed)."
         );
@@ -5053,6 +5234,12 @@ export function evaluateAvailability(profile, activeCooldowns, asOfMs = Date.now
       ? codexP.effectivePlanTier.trim().toLowerCase()
       : null;
 
+  const unresolvedCodexPlanSources = new Set([
+    "live_quota_plan_unknown",
+    "plan_type_conflict",
+    "latest_source_plan_unknown",
+    "plan_type_timestamp_unverified",
+  ]);
   let codexPlanType = null;
   let codexPlanConflictBlocked = false;
   if (liveQuotaPlan) {
@@ -5064,7 +5251,9 @@ export function evaluateAvailability(profile, activeCooldowns, asOfMs = Date.now
     }
   } else if (
     codexP.livePlanObservedMissing === true ||
-    codexP.planTierSource === "live_quota_plan_unknown" ||
+    unresolvedCodexPlanSources.has(String(codexP.planTierSource || "")) ||
+    unresolvedCodexPlanSources.has(String(codexP.livePlanUnresolvedSource || "")) ||
+    unresolvedCodexPlanSources.has(String(codexP.quota?.planTypeSource || "")) ||
     (codexP.planTierSource === "live_quota_observed" && !liveQuotaPlan)
   ) {
     // 최신 실시간 관측에 plan_type이 누락된 경우 이전 detected/effective/수동 설정으로 승계하지 않는다(Fail-Closed).

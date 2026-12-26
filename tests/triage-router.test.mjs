@@ -2671,4 +2671,50 @@ test("38. [R3 Major 7 회귀] static_fallback 3슬롯의 worker.model↔cliArgs 
   assert.equal(mismatchOverlay.secondaryReviewWorker.model, "gemini-4-neon-high");
   assert.equal(mismatchOverlay.secondaryReviewWorker.cliArgs.includes("--settings"), false);
   assert.equal(mismatchOverlay.secondaryReviewWorker.cliArgs.includes("claude-opus-5-5-high"), false);
+
+  // [R4 신규 Minor N1 회귀] 3슬롯 모두 구형 CLI의 --agent codex / --agent=codex 불일치 플래그 완전 제거
+  const agentMismatchOverlay = applyModelAdvisorReviewOverlay(
+    {
+      action: "DISPATCH_ISOLATED_WORKER",
+      reviewWorker: {
+        agent: "antigravity",
+        model: "claude-opus-5-5-high",
+        effort: "high",
+        cliArgs: ["--agent", "codex"],
+      },
+      secondaryReviewWorker: {
+        agent: "antigravity",
+        model: "claude-opus-5-5-high",
+        effort: "high",
+        cliArgs: ["--agent=codex"],
+      },
+      fallbackReviewWorker: {
+        agent: "antigravity",
+        model: "claude-opus-5-5-high",
+        effort: "high",
+        cliArgs: ["--agent", "codex", "--agent=codex"],
+      },
+    },
+    { project: "krdn/gon-orca-bots", event: "pr_opened", files: ["src/x.mjs"] },
+    { advisorHome: "/nonexistent/advisor-home-r4-n1", advisorOffline: true }
+  );
+  for (const slot of [
+    agentMismatchOverlay.reviewWorker,
+    agentMismatchOverlay.secondaryReviewWorker,
+    agentMismatchOverlay.fallbackReviewWorker,
+  ]) {
+    assert.ok(slot);
+    assert.equal(slot.agent, "antigravity");
+    assert.equal(slot.cliArgs.includes("--agent"), false);
+    assert.equal(slot.cliArgs.some((t) => String(t).startsWith("--agent=")), false);
+    assert.equal(slot.cliArgs.includes("codex"), false);
+    assert.deepEqual(slot.cliArgs, [
+      "--model",
+      "claude-opus-5-5-high",
+      "--effort",
+      "high",
+      "--settings",
+      '{"useG1Credits":false}',
+    ]);
+  }
 });

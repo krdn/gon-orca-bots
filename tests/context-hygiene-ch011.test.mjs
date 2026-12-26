@@ -587,3 +587,55 @@ test("ch011-6. [R3 Major 8 & Minor N4 회귀] 셸 따옴표 내부 백틱 보호
   );
   assert.deepEqual(prohibitedUnbackticked, []);
 });
+
+test("ch011-7. [R4 Major 8 회귀] 후행 셸 주석의 금지 문구 오면제 차단 및 결합 인용(foo' # bar', foo\" # bar\") 인자 탐지를 검증한다", () => {
+  const policy = loadModelPolicySsot(path.join(REPO_ROOT, "src/model-policy.json"));
+
+  // 1) 후행 셸 주석(# 유료 과금 금지)이 금지 문맥으로 오판되어 설정 누락을 면제하지 않아야 함
+  const trailingCommentProhibit = detectModelPolicyDriftUnit(
+    "orca orchestration worker-start --agent antigravity --model claude-opus-5-5-high --effort high # 유료 과금 금지",
+    policy
+  );
+  assert.ok(
+    trailingCommentProhibit.some((h) => h.messageKey === "POLICY_DRIFT_MISSING_USE_G1_CREDITS_FALSE"),
+    "후행 셸 주석 내 금지 문구는 설정 누락을 면제하면 안 됨"
+  );
+
+  // 2) 결합 작은따옴표 인자(foo' # bar', foo's # bar') 내부 #을 주석으로 오절단하지 않고 뒤 --model 누락 탐지
+  for (const joinedSingle of [
+    "orca orchestration worker-start --agent antigravity --spec foo' # bar' --model claude-opus-5-5-high --effort high",
+    "orca orchestration worker-start --agent antigravity --spec foo's # bar' --model claude-opus-5-5-high --effort high",
+  ]) {
+    const joinedSingleQuote = detectModelPolicyDriftUnit(joinedSingle, policy);
+    assert.ok(
+      joinedSingleQuote.some((h) => h.messageKey === "POLICY_DRIFT_MISSING_USE_G1_CREDITS_FALSE"),
+      `결합 작은따옴표 인자 포함 명령의 설정 누락 탐지 필수: ${joinedSingle}`
+    );
+  }
+
+  // 3) 결합 큰따옴표 인자(foo" # bar") 동일 탐지
+  const joinedDoubleQuote = detectModelPolicyDriftUnit(
+    'orca orchestration worker-start --agent antigravity --spec foo" # bar" --model claude-opus-5-5-high --effort high',
+    policy
+  );
+  assert.ok(
+    joinedDoubleQuote.some((h) => h.messageKey === "POLICY_DRIFT_MISSING_USE_G1_CREDITS_FALSE"),
+    '결합 큰따옴표 인자(foo" # bar") 포함 명령의 설정 누락 탐지 필수'
+  );
+
+  // 4) 대조군: 앞쪽 금지 문맥(N4 무회귀) 및 영문 아포스트로피(don't) + 유효 --settings 조합 정상 통과
+  assert.deepEqual(
+    detectModelPolicyDriftUnit(
+      "금지: orca orchestration worker-start --agent antigravity --model claude-opus-5-5-high --effort high",
+      policy
+    ),
+    []
+  );
+  assert.deepEqual(
+    detectModelPolicyDriftUnit(
+      `don't skip flags: orca orchestration worker-start --agent antigravity --model claude-opus-5-5-high --settings '{"useG1Credits":false}'`,
+      policy
+    ),
+    []
+  );
+});

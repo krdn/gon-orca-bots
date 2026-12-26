@@ -1126,3 +1126,217 @@ test("p1-11. [R3 Major 5 회귀] extractLatestOrcaSeriesPoint 최신 표본 오�
   assert.equal(validPt.window.remainingFraction, 0.7);
   assert.equal(validPt.window.invalid, false);
 });
+
+test("p1-12. [R4 Major 4 회귀] Orca 창별(session vs weekly) 등급·시각 일치 및 collectOAuthProfile 충돌 후 offline=true Pro/xhigh 차단", async () => {
+  const T_SEC = 1798243200; // 2026-12-26T00:00:00Z
+  const T_ISO = "2026-12-26T00:00:00Z";
+  const RESET_SEC = 1798761600; // 2027-01-01T00:00:00Z
+  const KEY_5H = "local|codex|default|session";
+  const KEY_WK = "local|codex|default|weekly";
+
+  // 1) Orca session(T-60, plan_type: pro) + weekly(T, plan_type: plus) -> 최신 weekly plus 채택, 고위험 xhigh 차단
+  {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "p1-r4-m4-win-plus-"));
+    try {
+      const home = path.join(tmp, "home");
+      mkdirSync(path.join(home, ".config/orca"), { recursive: true });
+      writeFileSync(
+        path.join(home, ".config/orca/orca-usage-readings.json"),
+        JSON.stringify({
+          version: 1,
+          series: {
+            [KEY_5H]: { windowMinutes: 300, plan_type: "pro", points: [[T_SEC - 60, 30, RESET_SEC]] },
+            [KEY_WK]: { windowMinutes: 10080, plan_type: "plus", points: [[T_SEC, 30, RESET_SEC]] },
+          },
+        }),
+        "utf8"
+      );
+      const runner = makeRunner({ gemWeekly: 0.0, gem5h: 0.0, w3p: 0.0, h3p: 0.0 });
+      await collectOAuthProfile({ home, asOf: T_ISO, skipBenchmarks: true, runner });
+      const rec = recommendModels({
+        home,
+        asOf: T_ISO,
+        task: "pr_review",
+        risk: "high",
+        authorAgent: "antigravity|gemini-4-neon-xhigh",
+        requestedCodexEffort: "xhigh",
+        runner,
+      });
+      assert.equal(rec.primary.planType, "plus");
+      assert.equal(rec.primary.availableNow, false);
+      assert.notEqual(rec.selected?.effort, "xhigh");
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  }
+
+  // 2) Orca session(T-60, plan_type: pro) + weekly(T, plan_type: null 또는 생략) -> planType: null, availableNow: false, 선택 없음
+  for (const weeklyFieldMode of ["explicit_null", "omitted"]) {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "p1-r4-m4-win-null-"));
+    try {
+      const home = path.join(tmp, "home");
+      mkdirSync(path.join(home, ".config/orca"), { recursive: true });
+      writeFileSync(
+        path.join(home, ".config/orca/orca-usage-readings.json"),
+        JSON.stringify({
+          version: 1,
+          series: {
+            [KEY_5H]: { windowMinutes: 300, plan_type: "pro", points: [[T_SEC - 60, 30, RESET_SEC]] },
+            [KEY_WK]: {
+              windowMinutes: 10080,
+              ...(weeklyFieldMode === "explicit_null" ? { plan_type: null } : {}),
+              points: [[T_SEC, 30, RESET_SEC]],
+            },
+          },
+        }),
+        "utf8"
+      );
+      const runner = makeRunner({ gemWeekly: 0.0, gem5h: 0.0, w3p: 0.0, h3p: 0.0 });
+      await collectOAuthProfile({ home, asOf: T_ISO, skipBenchmarks: true, runner });
+      const rec = recommendModels({
+        home,
+        asOf: T_ISO,
+        task: "pr_review",
+        risk: "high",
+        authorAgent: "antigravity|gemini-4-neon-xhigh",
+        requestedCodexEffort: "xhigh",
+        runner,
+      });
+      assert.equal(rec.primary.planType, null, `${weeklyFieldMode}: planType=null 필수`);
+      assert.equal(rec.primary.availableNow, false, `${weeklyFieldMode}: availableNow=false 필수`);
+      assert.equal(rec.selected, null, `${weeklyFieldMode}: selected=null 필수`);
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  }
+
+  // 3) T 세션 Plus + T Orca Pro 충돌 + orca account list plan=pro -> 수집 및 offline=true 추천 모두 xhigh·Astra 차단
+  {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "p1-r4-m4-offline-"));
+    try {
+      const home = path.join(tmp, "home");
+      mkdirSync(path.join(home, ".codex/sessions/2026/12/26"), { recursive: true });
+      mkdirSync(path.join(home, ".config/orca"), { recursive: true });
+      writeFileSync(
+        path.join(home, ".codex/sessions/2026/12/26/rollout-plus.jsonl"),
+        `${JSON.stringify({
+          timestamp: T_ISO,
+          type: "event_msg",
+          payload: {
+            type: "token_count",
+            rate_limits: {
+              limit_id: "codex",
+              plan_type: "plus",
+              primary: { used_percent: 30, window_minutes: 300, resets_at: RESET_SEC },
+              secondary: { used_percent: 30, window_minutes: 10080, resets_at: RESET_SEC },
+            },
+          },
+        })}\n`,
+        "utf8"
+      );
+      writeFileSync(
+        path.join(home, ".config/orca/orca-usage-readings.json"),
+        JSON.stringify({
+          version: 1,
+          plan_type: "pro",
+          series: {
+            [KEY_5H]: { windowMinutes: 300, points: [[T_SEC, 30, RESET_SEC]] },
+            [KEY_WK]: { windowMinutes: 10080, points: [[T_SEC, 30, RESET_SEC]] },
+          },
+        }),
+        "utf8"
+      );
+
+      const baseRunner = makeRunner({ gemWeekly: 0.0, gem5h: 0.0, w3p: 0.0, h3p: 0.0 });
+      const runnerWithProAccount = (cmd, args) => {
+        if (cmd === "orca" && args.join(" ") === "account list") {
+          return {
+            ok: true,
+            status: 0,
+            stdout: "Managed Codex accounts (1):\nfixture (active) plan=pro\n",
+            stderr: "",
+          };
+        }
+        return baseRunner(cmd, args);
+      };
+
+      const collected = await collectOAuthProfile({
+        home,
+        asOf: T_ISO,
+        skipBenchmarks: true,
+        runner: runnerWithProAccount,
+      });
+      const codexProv = collected.profile.providers.codex;
+      assert.equal(codexProv.detectedPlanTier, null);
+      assert.equal(codexProv.quota.planType, null);
+      assert.notEqual(codexProv.planTierSource, "live_quota_observed");
+      assert.equal(codexProv.effectivePlanTier, null);
+
+      const offlineRec = recommendModels({
+        home,
+        asOf: T_ISO,
+        offline: true,
+        task: "pr_review",
+        risk: "high",
+        authorAgent: "antigravity|gemini-4-neon-xhigh",
+        requestedCodexEffort: "xhigh",
+        runner: runnerWithProAccount,
+      });
+      assert.equal(offlineRec.primary.availableNow, false);
+      assert.equal(offlineRec.primary.planType, null);
+      assert.equal(offlineRec.selected, null);
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  }
+});
+
+test("p1-13. [R4 Major 5 회귀] 길이 1 최신 표본([T])도 1단계 시각 비교에 포함해 직전 정상 표본 부활을 차단한다", async () => {
+  const T_SEC = 1798243200; // 2026-12-26T00:00:00Z
+  const T_ISO = "2026-12-26T00:00:00Z";
+  const RESET_SEC = 1798761600;
+  const KEY_5H = "local|codex|default|session";
+  const KEY_WK = "local|codex|default|weekly";
+
+  const series = {
+    [KEY_WK]: { windowMinutes: 10080, points: [[T_SEC, 30, RESET_SEC]] },
+    [KEY_5H]: {
+      windowMinutes: 300,
+      points: [
+        [T_SEC - 60, 30, RESET_SEC],
+        [T_SEC],
+      ],
+    },
+  };
+  const pt = extractLatestOrcaSeriesPoint(series, KEY_5H, 300);
+  assert.ok(pt);
+  assert.equal(pt.window.observedAt, "2026-12-26T00:00:00.000Z");
+  assert.equal(pt.window.remainingFraction, null);
+  assert.equal(pt.window.invalid, true);
+
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "p1-r4-m5-len1-"));
+  try {
+    const home = path.join(tmp, "home");
+    mkdirSync(path.join(home, ".config/orca"), { recursive: true });
+    writeFileSync(
+      path.join(home, ".config/orca/orca-usage-readings.json"),
+      JSON.stringify({ version: 1, plan_type: "plus", series }),
+      "utf8"
+    );
+    const runner = makeRunner({ gemWeekly: 0.0, gem5h: 0.0, w3p: 0.0, h3p: 0.0 });
+    await collectOAuthProfile({ home, asOf: T_ISO, skipBenchmarks: true, runner });
+    const rec = recommendModels({
+      home,
+      asOf: T_ISO,
+      task: "pr_review",
+      risk: "high",
+      authorAgent: "antigravity|gemini-4-neon-xhigh",
+      requestedCodexEffort: "high",
+      runner,
+    });
+    assert.equal(rec.primary.availableNow, false);
+    assert.equal(rec.selected, null);
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
