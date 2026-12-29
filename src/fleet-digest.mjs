@@ -2,22 +2,26 @@
 /**
  * 0-토큰 Fail-Closed 멀티프로젝트 통합 관제 모듈 (`src/fleet-digest.mjs`).
  *
- * Astra 6.3 × Carbon 4 2인 블라인드 교차 검토 수정 합의 반영:
+ * Astra 6.3 × Carbon 4 교차 검토 및 R2 감사(Major 11 · Minor 4 · Nit 1) 반영:
  * 1. 원자적 하트비트 영수증(`writeHeartbeatReceipt`, `evaluateHeartbeats`):
- *    - `jobId` 엄격 화이트리스트 검증 및 경로 탈출 차단, `0700`/`0600` 권한, 임시 파일+`renameSync` 원자적 교체, 쓰기 전 비밀값 패턴 차단.
- *    - `ok` / `failed` / `stale` / `missing` 4상태 Fail-Closed 판정.
+ *    - `jobId` 엄격 화이트리스트 검증 및 경로 탈출 차단, `0700`/`0600` 권한, 임시 파일+`renameSync` 원자적 교체.
+ *    - `timestamp` 엄격 ISO-8601 검증 및 모든 입력 필드 비밀값·토큰 패턴 사전 차단, 출력 허용 필드 화이트리스트 + 기본 마스킹.
+ *    - 영수증 읽기·파싱·스키마 오류(`invalid`)는 업무 실패(`exit 1`)와 분리해 `unknownSources`·`exit 2`(Fail-Closed)로 전파.
+ *    - SLA 초과는 반올림 전 원시 밀리초(`ageMs > slaHours * 3600_000`)로 엄격 판정.
  * 2. 거짓 초록(False Green) 방지 통합 요약(`digest`):
- *    - `orca automations list`·`runs`(페이지네이션)·하트비트 영수증을 조인하여 run이 `completed`여도 영수증이 `failed`이거나 `exitCode !== 0`이면 `FAILED`로 강등.
- *    - 전 봇 `Needs you`를 `uid` 중복 제거 집계하되 본문/프롬프트 원문은 저장하지 않으며, 조회 실패 봇은 `unknownSources`에 기록.
- *    - 2축 포트폴리오(`live-exposed`/`local-runtime` 보안 영구 노출 + 소프트 WIP `2+1` + 14일 LRU 접기) 평가.
+ *    - `orca automations list`·`runs`(페이지네이션 상한·커서 순환·빈 페이지+커서 Fail-Closed)·하트비트 영수증을
+ *      최악 상태 우선(`failed > stale > missing > invalid > skipped > ok`)으로 조인해 거짓 초록을 강등.
+ *    - `bot list`의 `unreachable` 및 손상 행(automations/runs/bots/items)을 조용히 버리지 않고 `unknownSources` 기록.
+ *    - 비활성 자동화(`enabled === false`)라도 `--expected-jobs` 필수 영수증 누락·지연 경보는 소거 금지.
+ *    - GitHub `gh pr/issue list` 빈 stdout 및 `--limit` 절단 가능성을 Fail-Closed(`unknownSources`)로 감지.
+ *    - 2축 포트폴리오 보호 계층(`live-exposed`/`local-runtime`) 필수 검증 및 보안 영구 노출 강제.
  * 3. 저장소 명시 강제 실시간 브리핑(`brief`):
  *    - `--repo` 미지정 시 기본 저장소 폴백 없이 즉시 `exit 2`(`explicit_repo_required`) 반환.
- *    - `STATE.md`/`docs/STATE.md` 마지막 커밋 대비 HEAD 지연이 3커밋 초과이면 `stateWatermark: "STALE"` 경고.
- *    - `.project-atlas` 존재 시 2KB 상한(`hardGate` 우선) 요약 연계.
+ *    - `--repo`와 `--repo-path` 충돌(레지스트리·워크스페이스·Git origin·Atlas projectId) 시 즉시 `exit 2`(`repo_path_mismatch`) 차단.
+ *    - `STATE.md`/`docs/STATE.md` 3커밋 초과 시 `stateWatermark: "STALE"`, `.project-atlas` 최종 직렬화 2KB(`<= 2048B`) 상한 강제.
  * 4. OS 외부 Dead-Man's Switch(`watchdog`):
- *    - 종료 코드 계약: `0`(정상·완전 조회), `1`(경보 필요), `2`(조회 실패·파싱 오류 등 불완전 검사 Fail-Closed).
- * 5. 비식별 마스킹 가드(`redactSensitiveText`):
- *    - 사설 IPv4, 로컬 홈 절대 경로, 흔한 토큰 패턴을 기본 마스킹(`--no-redact` 명시 시만 원본 로컬 확인).
+ *    - 기본 Orca CLI 폴백을 `orca-ide`로 고정(Linux GNOME 스크린 리더 `/usr/bin/orca` 오실행 방지).
+ *    - 종료 코드 계약: `0`(정상·완전 조회), `1`(경보 필요), `2`(조회 실패·파싱/스키마/런타임 오류 등 불완전 검사 Fail-Closed).
  */
 
 import { spawnSync } from "node:child_process";
@@ -42,7 +46,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { DEFAULT_QUERY_MAX_BYTES, queryAtlas } from "./project-atlas-core.mjs";
-import { resolveProjectContext } from "./project-registry.mjs";
+import { REGISTERED_PROJECTS, resolveProjectContext } from "./project-registry.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -50,8 +54,24 @@ const __dirname = path.dirname(__filename);
 /** 모듈 스키마 버전 */
 export const SCHEMA_VERSION = 1;
 
+/** 기본 Orca CLI 실행 파일명 (Linux `/usr/bin/orca` 스크린 리더 오실행 방지) */
+export const DEFAULT_ORCA_CLI_BIN = "orca-ide";
+
+/** 기본 GitHub CLI 조회 상한 */
+export const DEFAULT_GH_LIST_LIMIT = 100;
+
 /** 허용되는 하트비트 jobId 패턴 (영숫자 시작, 영숫자/점/밑줄/하이픈 허용, 경로 탈출 금지) */
 export const SAFE_JOB_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+
+/** 엄격한 ISO-8601 타임스탬프 정규식 */
+export const STRICT_ISO_TIMESTAMP_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/;
+
+/** `owner/repo` 저장소 식별자 정규식 */
+const OWNER_REPO_RE = /^[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*$/i;
+
+/** JavaScript Date 유효 최대 epoch ms 범위 */
+const MAX_VALID_DATE_MS = 8_640_000_000_000_000;
 
 /** `STATE.md` 드리프트 허용 최대 커밋 수(초과 시 `STALE`) */
 export const STATE_DRIFT_MAX_COMMITS = 3;
@@ -84,6 +104,16 @@ export const EXPOSURE_TIER_ORDER = Object.freeze([
   "static-public",
   "non-runtime",
 ]);
+
+/** 복수 영수증 조인 시 최악 상태 우선순위 (숫자가 클수록 우선) */
+const HEARTBEAT_SEVERITY_RANK = Object.freeze({
+  failed: 5,
+  stale: 4,
+  missing: 3,
+  invalid: 2,
+  skipped: 1,
+  ok: 0,
+});
 
 /** 시크릿·토큰 탐지 및 마스킹 규칙 (원문은 로그·오류 메시지에 절대 반향하지 않음) */
 const SECRET_RULES = Object.freeze([
@@ -134,15 +164,23 @@ const SECRET_RULES = Object.freeze([
   },
 ]);
 
-/** 사설 IPv4 마스킹 정규식 (RFC1918: 192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12) */
+/** 사설 IPv4 마스킹 정규식 (문장 끝 마침표 `10.1.2.3.` 포함, 5옥텟 `10.1.2.3.4` 배제) */
 const PRIVATE_IPV4_RE =
-  /(?<![\d.])(?:192\.168\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)|10\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)|172\.(?:1[6-9]|2\d|3[01])\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d))(?![\d.])/g;
+  /(?<![\d.])(?:192\.168\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)|10\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)|172\.(?:1[6-9]|2\d|3[01])\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d))(?!(?:\d|\.\d))/g;
 
-/** POSIX 로컬 홈 절대 경로(`/home/<user>`, `/Users/<user>`) 마스킹 정규식 */
-const POSIX_HOME_PATH_RE = /\/(?:home|Users)\/[A-Za-z0-9._-]+(?=\/|$|[^A-Za-z0-9._-])/g;
+/** macOS 공백 포함 `/Users/First Last/...` 홈 경로 마스킹 정규식 */
+const POSIX_USERS_SPACED_HOME_PATH_RE =
+  /\/Users\/[^\s/"'`<>|;:()[\]{},=\x00-\x1f]+(?: [^\s/"'`<>|;:()[\]{},=\x00-\x1f]+){1,2}(?=\/)/gu;
 
-/** Windows 로컬 홈 절대 경로(`C:\Users\<user>`) 마스킹 정규식 */
-const WIN_HOME_PATH_RE = /[A-Za-z]:[\\/]+Users[\\/]+[A-Za-z0-9._-]+(?=[\\/]|$|[^A-Za-z0-9._-])/g;
+/** POSIX 로컬 홈 절대 경로(`/home/<user>`, `/Users/<user>`, 비ASCII 유니코드 사용자명 포함) 마스킹 정규식 */
+const POSIX_HOME_PATH_RE = /\/(?:home|Users)\/[^\s/"'`<>|;:()[\]{},=\x00-\x1f]+/gu;
+
+/** Windows 공백 포함 `C:\Users\First Last\...` 홈 경로 마스킹 정규식 */
+const WIN_USERS_SPACED_HOME_PATH_RE =
+  /[A-Za-z]:[\\/]+Users[\\/]+[^\s\\/"'`<>|;:()[\]{},=\x00-\x1f]+(?: [^\s\\/"'`<>|;:()[\]{},=\x00-\x1f]+){1,2}(?=[\\/])/gu;
+
+/** Windows 로컬 홈 절대 경로(`C:\Users\<user>`, 비ASCII 포함) 마스킹 정규식 */
+const WIN_HOME_PATH_RE = /[A-Za-z]:[\\/]+Users[\\/]+[^\s\\/"'`<>|;:()[\]{},=\x00-\x1f]+/gu;
 
 /**
  * 기준 홈 디렉터리를 해석한다 (`GON_ORCA_BOTS_HOME` 격리 테스트 지원).
@@ -172,16 +210,63 @@ function resolveNowMs(nowInput) {
     return resolveNowMs(nowInput());
   }
   if (nowInput instanceof Date) {
-    return nowInput.getTime();
+    const ms = nowInput.getTime();
+    if (Number.isFinite(ms)) return ms;
   }
-  if (typeof nowInput === "number" && Number.isFinite(nowInput)) {
+  if (typeof nowInput === "number" && Number.isFinite(nowInput) && Math.abs(nowInput) <= MAX_VALID_DATE_MS) {
     return nowInput;
   }
   if (typeof nowInput === "string" && nowInput.trim()) {
     const parsed = Date.parse(nowInput);
-    if (Number.isFinite(parsed)) return parsed;
+    if (Number.isFinite(parsed) && Math.abs(parsed) <= MAX_VALID_DATE_MS) return parsed;
   }
   return Date.now();
+}
+
+/**
+ * 엄격한 ISO-8601 타임스탬프 형식 및 실존 달력 날짜 여부를 검증한다.
+ * @param {unknown} raw
+ * @returns {{ ok: true, ms: number, iso: string } | { ok: false, reason: string }}
+ */
+export function parseStrictIsoTimestamp(raw) {
+  if (typeof raw !== "string") {
+    return { ok: false, reason: "timestamp는 문자열이어야 합니다." };
+  }
+  const trimmed = raw.trim();
+  const m = trimmed.match(STRICT_ISO_TIMESTAMP_RE);
+  if (!m) {
+    return {
+      ok: false,
+      reason: "timestamp는 엄격한 ISO-8601 형식(YYYY-MM-DDTHH:mm:ss(.sss)?(Z|±HH:MM))이어야 합니다.",
+    };
+  }
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = Number(m[6]);
+  const tz = m[8];
+
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+    return { ok: false, reason: "timestamp 날짜 또는 시각 구성 요소가 유효 범위를 벗어났습니다." };
+  }
+  const cal = new Date(Date.UTC(year, month - 1, day));
+  if (cal.getUTCFullYear() !== year || cal.getUTCMonth() !== month - 1 || cal.getUTCDate() !== day) {
+    return { ok: false, reason: "timestamp가 실존하지 않는 달력 날짜입니다." };
+  }
+  if (tz !== "Z") {
+    const tzHour = Number(tz.slice(1, 3));
+    const tzMin = Number(tz.slice(4, 6));
+    if (tzHour > 23 || tzMin > 59) {
+      return { ok: false, reason: "timestamp 타임존 오프셋이 유효하지 않습니다." };
+    }
+  }
+  const ms = Date.parse(trimmed);
+  if (!Number.isFinite(ms) || Math.abs(ms) > MAX_VALID_DATE_MS) {
+    return { ok: false, reason: "timestamp를 유효한 epoch 시각으로 변환할 수 없습니다." };
+  }
+  return { ok: true, ms, iso: new Date(ms).toISOString() };
 }
 
 /**
@@ -205,8 +290,8 @@ export function detectSecretPatterns(text) {
 
 /**
  * 문자열 내 사설 IPv4, 로컬 홈 절대 경로, 흔한 토큰·비밀값 패턴을 비식별 마스킹한다.
- * - 사설 IPv4 -> `[REDACTED_IP]`
- * - `/home/<user>`, `/Users/<user>` -> `~`
+ * - 사설 IPv4(문장 끝 마침표 포함) -> `[REDACTED_IP]`
+ * - `/home/<user>`, `/Users/<user>` (비ASCII 및 공백 포함 사용자명 지원) -> `~`
  * - 토큰·비밀값(`ghp_`, `gho_`, `sk-`, `Bearer ` 등) -> `[REDACTED_SECRET]`
  *
  * @param {unknown} input
@@ -221,7 +306,9 @@ export function redactSensitiveText(input) {
     rule.pattern.lastIndex = 0;
   }
   out = out.replace(PRIVATE_IPV4_RE, "[REDACTED_IP]");
+  out = out.replace(POSIX_USERS_SPACED_HOME_PATH_RE, "~");
   out = out.replace(POSIX_HOME_PATH_RE, "~");
+  out = out.replace(WIN_USERS_SPACED_HOME_PATH_RE, "~");
   out = out.replace(WIN_HOME_PATH_RE, "~");
   return out;
 }
@@ -278,8 +365,9 @@ export function validateJobId(rawJobId) {
     jobId.includes("\\") ||
     !SAFE_JOB_ID_RE.test(jobId)
   ) {
+    const safeSample = redactSensitiveText(jobId.slice(0, 48));
     const err = new Error(
-      `유효하지 않거나 안전하지 않은 jobId입니다([a-zA-Z0-9._-]+, 경로 탈출 금지): '${jobId.slice(0, 64)}'`
+      `유효하지 않거나 안전하지 않은 jobId입니다([a-zA-Z0-9._-]+, 경로 탈출 금지): '${safeSample}'`
     );
     err.code = "INVALID_JOB_ID";
     throw err;
@@ -323,7 +411,7 @@ export function defaultRunCommand(cmd, args, opts = {}) {
 
 /**
  * 하트비트 영수증을 원자적으로 기록한다(`0700` 디렉터리, `0600` 임시파일 + `renameSync`).
- * 쓰기 전 `jobId` 경로 탈출 검증 및 비밀값·토큰 패턴 차단을 수행한다.
+ * 쓰기 전 `jobId` 경로 탈출 검증, `timestamp` 엄격 ISO-8601 검증 및 모든 문자열 필드 비밀값·토큰 차단을 수행한다.
  *
  * @param {{
  *   jobId: string,
@@ -346,35 +434,68 @@ export function writeHeartbeatReceipt(options) {
     throw new Error("writeHeartbeatReceipt 옵션 객체가 필요합니다.");
   }
 
+  // 원문 반향 없이 모든 문자열 입력의 비밀값·토큰 패턴을 최우선 차단
+  const preScanFields = [
+    ["jobId", options.jobId],
+    ["status", options.status],
+    ["timestamp", options.timestamp],
+    ["summary", options.summary],
+    ["source", options.source],
+    ["automationId", options.automationId],
+  ];
+  for (const [fieldName, fieldVal] of preScanFields) {
+    if (typeof fieldVal !== "string") continue;
+    const detected = detectSecretPatterns(fieldVal);
+    if (detected.length > 0) {
+      const err = new Error(
+        `보안 차단: 영수증 필드(${fieldName})에 비밀값·토큰 패턴(${detected.join(", ")})이 포함되어 쓰기를 거부했습니다.`
+      );
+      err.code = "SECRET_DETECTED";
+      throw err;
+    }
+  }
+
   const jobId = validateJobId(options.jobId);
   const exitCode = options.exitCode === undefined ? 0 : Number(options.exitCode);
   if (!Number.isInteger(exitCode)) {
-    throw new Error(`exitCode는 정수여야 합니다(현재=${String(options.exitCode)}).`);
+    throw new Error("exitCode는 정수여야 합니다.");
   }
 
   const failCount = options.failCount === undefined ? 0 : Number(options.failCount);
   if (!Number.isInteger(failCount) || failCount < 0) {
-    throw new Error(`failCount는 0 이상의 정수여야 합니다(현재=${String(options.failCount)}).`);
+    throw new Error("failCount는 0 이상의 정수여야 합니다.");
   }
 
   const slaHours = options.slaHours === undefined ? 24 : Number(options.slaHours);
   if (!Number.isFinite(slaHours) || slaHours <= 0) {
-    throw new Error(`slaHours는 0보다 큰 유한 숫자여야 합니다(현재=${String(options.slaHours)}).`);
+    throw new Error("slaHours는 0보다 큰 유한 숫자여야 합니다.");
   }
 
   const derivedStatus = exitCode !== 0 || failCount > 0 ? "failed" : "ok";
-  const status = options.status === undefined ? derivedStatus : String(options.status).trim().toLowerCase();
-  if (!VALID_HEARTBEAT_STATUSES.has(status)) {
-    throw new Error(`유효하지 않은 status입니다(ok|failed|skipped): '${status}'`);
+  let status = derivedStatus;
+  if (options.status !== undefined) {
+    if (typeof options.status !== "string") {
+      throw new Error("유효하지 않은 status입니다(문자열 ok|failed|skipped 필수).");
+    }
+    const normalizedStatus = options.status.trim().toLowerCase();
+    if (!VALID_HEARTBEAT_STATUSES.has(normalizedStatus)) {
+      throw new Error("유효하지 않은 status입니다(ok|failed|skipped만 허용).");
+    }
+    status = normalizedStatus;
   }
 
   const nowMs = resolveNowMs(options.now);
-  const timestamp =
-    typeof options.timestamp === "string" && options.timestamp.trim()
-      ? options.timestamp.trim()
-      : new Date(nowMs).toISOString();
-  if (!Number.isFinite(Date.parse(timestamp))) {
-    throw new Error(`유효하지 않은 timestamp 형식입니다: '${timestamp}'`);
+  let timestamp;
+  if (options.timestamp !== undefined && options.timestamp !== null && String(options.timestamp).trim() !== "") {
+    const parsedTs = parseStrictIsoTimestamp(options.timestamp);
+    if (!parsedTs.ok) {
+      const err = new Error(`유효하지 않은 timestamp 형식입니다: ${parsedTs.reason}`);
+      err.code = "INVALID_TIMESTAMP";
+      throw err;
+    }
+    timestamp = parsedTs.iso;
+  } else {
+    timestamp = new Date(nowMs).toISOString();
   }
 
   const summary = typeof options.summary === "string" ? options.summary.trim().slice(0, 500) : "";
@@ -387,31 +508,13 @@ export function writeHeartbeatReceipt(options) {
       ? options.automationId.trim().slice(0, 128)
       : undefined;
 
-  // 쓰기 전 비밀값·토큰 패턴 사전 차단 (원문 비반향)
-  const fieldsToScan = [
-    ["jobId", jobId],
-    ["summary", summary],
-    ["source", source],
-    ...(automationId ? [["automationId", automationId]] : []),
-  ];
-  for (const [fieldName, fieldVal] of fieldsToScan) {
-    const detected = detectSecretPatterns(fieldVal);
-    if (detected.length > 0) {
-      const err = new Error(
-        `보안 차단: 영수증 필드(${fieldName})에 비밀값·토큰 패턴(${detected.join(", ")})이 포함되어 쓰기를 거부했습니다.`
-      );
-      err.code = "SECRET_DETECTED";
-      throw err;
-    }
-  }
-
   const heartbeatsDir = path.resolve(
     options.heartbeatsDir || resolveDefaultHeartbeatsDir(options.homeDir)
   );
   if (existsSync(heartbeatsDir)) {
     const dirStat = lstatSync(heartbeatsDir);
     if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
-      const err = new Error(`보안 차단: heartbeatsDir가 심볼릭 링크이거나 디렉터리가 아닙니다: ${heartbeatsDir}`);
+      const err = new Error("보안 차단: heartbeatsDir가 심볼릭 링크이거나 디렉터리가 아닙니다.");
       err.code = "UNSAFE_HEARTBEATS_DIR";
       throw err;
     }
@@ -491,53 +594,127 @@ export function writeHeartbeatReceipt(options) {
 }
 
 /**
- * 단일 영수증 객체를 SLA 및 실패 규칙에 따라 평가한다.
- * - `exitCode !== 0 || failCount > 0 || status === "failed"` -> `"failed"`
- * - `ageHours > slaHours` -> `"stale"`
- * - `status === "skipped"` -> `"skipped"`
- * - 그 외 -> `"ok"`
+ * 영수증 객체에서 허용된 스키마 필드만 추출한다(미허용 임의 extra 필드 출력 누출 차단).
+ * @param {Record<string, any>} receipt
+ * @returns {Record<string, unknown>}
+ */
+function pickAllowedReceiptFields(receipt) {
+  /** @type {Record<string, unknown>} */
+  const clean = {
+    schemaVersion: receipt.schemaVersion,
+    jobId: receipt.jobId,
+    status: receipt.status,
+    exitCode: receipt.exitCode,
+    timestamp: receipt.timestamp,
+    slaHours: receipt.slaHours,
+    failCount: receipt.failCount,
+    summary: typeof receipt.summary === "string" ? receipt.summary : "",
+    source: typeof receipt.source === "string" ? receipt.source : "",
+  };
+  if (typeof receipt.automationId === "string" && receipt.automationId.trim()) {
+    clean.automationId = receipt.automationId.trim();
+  }
+  return clean;
+}
+
+/**
+ * 단일 영수증 객체를 스키마·SLA(원시 ms)·실패 규칙에 따라 평가한다.
+ * - 스키마/타입/버전/시각 오류 -> `evalStatus: "invalid"`, `isParseOrSchemaError: true` (watchdog exit 2)
+ * - `exitCode !== 0 || failCount > 0 || status === "failed"` -> `evalStatus: "failed"` (exit 1)
+ * - `ageMs > slaHours * 3600_000` (반올림 전 원시 ms 비교) -> `evalStatus: "stale"` (exit 1)
+ * - `status === "skipped"` -> `evalStatus: "skipped"`
+ * - 그 외 -> `evalStatus: "ok"`
  *
  * @param {Record<string, any>} receipt
  * @param {number} nowMs
- * @returns {{ evalStatus: "ok" | "skipped" | "failed" | "stale", ageHours: number | null, reason: string | null }}
+ * @returns {{
+ *   evalStatus: "ok" | "skipped" | "failed" | "stale" | "invalid",
+ *   isParseOrSchemaError: boolean,
+ *   ageHours: number | null,
+ *   ageMs: number | null,
+ *   reason: string | null,
+ * }}
  */
 function evaluateSingleReceiptObject(receipt, nowMs) {
   if (!receipt || typeof receipt !== "object" || Array.isArray(receipt)) {
-    return { evalStatus: "failed", ageHours: null, reason: "영수증 루트가 JSON 객체가 아닙니다." };
+    return {
+      evalStatus: "invalid",
+      isParseOrSchemaError: true,
+      ageHours: null,
+      ageMs: null,
+      reason: "영수증 루트가 JSON 객체가 아닙니다.",
+    };
   }
   if (receipt.schemaVersion !== SCHEMA_VERSION) {
     return {
-      evalStatus: "failed",
+      evalStatus: "invalid",
+      isParseOrSchemaError: true,
       ageHours: null,
+      ageMs: null,
       reason: `지원하지 않는 영수증 schemaVersion(${String(receipt.schemaVersion)})입니다.`,
     };
   }
-  if (!VALID_HEARTBEAT_STATUSES.has(String(receipt.status))) {
+  // 엄격한 string 타입 검증 (["failed"] 등 배열·객체의 문자열 변환 우회 차단)
+  if (typeof receipt.status !== "string" || !VALID_HEARTBEAT_STATUSES.has(receipt.status)) {
     return {
-      evalStatus: "failed",
+      evalStatus: "invalid",
+      isParseOrSchemaError: true,
       ageHours: null,
-      reason: `유효하지 않은 영수증 status(${String(receipt.status)})입니다.`,
+      ageMs: null,
+      reason: `유효하지 않은 영수증 status 타입 또는 값(type=${typeof receipt.status})입니다.`,
     };
   }
   if (typeof receipt.exitCode !== "number" || !Number.isInteger(receipt.exitCode)) {
-    return { evalStatus: "failed", ageHours: null, reason: "영수증 exitCode가 정수가 아닙니다." };
+    return {
+      evalStatus: "invalid",
+      isParseOrSchemaError: true,
+      ageHours: null,
+      ageMs: null,
+      reason: "영수증 exitCode가 정수가 아닙니다.",
+    };
   }
   if (typeof receipt.failCount !== "number" || !Number.isInteger(receipt.failCount) || receipt.failCount < 0) {
-    return { evalStatus: "failed", ageHours: null, reason: "영수증 failCount가 0 이상 정수가 아닙니다." };
+    return {
+      evalStatus: "invalid",
+      isParseOrSchemaError: true,
+      ageHours: null,
+      ageMs: null,
+      reason: "영수증 failCount가 0 이상 정수가 아닙니다.",
+    };
   }
   if (typeof receipt.slaHours !== "number" || !Number.isFinite(receipt.slaHours) || receipt.slaHours <= 0) {
-    return { evalStatus: "failed", ageHours: null, reason: "영수증 slaHours가 양수가 아닙니다." };
+    return {
+      evalStatus: "invalid",
+      isParseOrSchemaError: true,
+      ageHours: null,
+      ageMs: null,
+      reason: "영수증 slaHours가 양수가 아닙니다.",
+    };
   }
 
-  const tsMs = typeof receipt.timestamp === "string" ? Date.parse(receipt.timestamp) : Number.NaN;
-  if (!Number.isFinite(tsMs)) {
-    return { evalStatus: "failed", ageHours: null, reason: "영수증 timestamp가 유효한 ISO 시각이 아닙니다." };
+  const parsedTs = parseStrictIsoTimestamp(receipt.timestamp);
+  if (!parsedTs.ok) {
+    return {
+      evalStatus: "invalid",
+      isParseOrSchemaError: true,
+      ageHours: null,
+      ageMs: null,
+      reason: `영수증 timestamp 스키마 오류: ${parsedTs.reason}`,
+    };
   }
-  if (tsMs - nowMs > MAX_FUTURE_SKEW_MS) {
-    return { evalStatus: "failed", ageHours: null, reason: "영수증 timestamp가 허용 미래 오차(1시간)를 초과했습니다." };
+  if (parsedTs.ms - nowMs > MAX_FUTURE_SKEW_MS) {
+    return {
+      evalStatus: "invalid",
+      isParseOrSchemaError: true,
+      ageHours: null,
+      ageMs: null,
+      reason: "영수증 timestamp가 허용 미래 오차(1시간)를 초과했습니다.",
+    };
   }
 
-  const ageHours = Math.max(0, Number(((nowMs - tsMs) / 3600000).toFixed(2)));
+  const ageMs = Math.max(0, nowMs - parsedTs.ms);
+  const slaMs = receipt.slaHours * 3_600_000;
+  const ageHours = Number((ageMs / 3_600_000).toFixed(2));
 
   if (receipt.exitCode !== 0 || receipt.failCount > 0 || receipt.status === "failed") {
     const parts = [];
@@ -546,38 +723,47 @@ function evaluateSingleReceiptObject(receipt, nowMs) {
     if (receipt.failCount > 0) parts.push(`failCount=${receipt.failCount}`);
     return {
       evalStatus: "failed",
+      isParseOrSchemaError: false,
       ageHours,
+      ageMs,
       reason: `실행 실패 감지(${parts.join(", ")})`,
     };
   }
 
-  if (ageHours > receipt.slaHours) {
+  // Minor 2: 반올림 전 원시 밀리초 비교로 24시간 1초 경과 영수증 누락 차단
+  if (ageMs > slaMs) {
     return {
       evalStatus: "stale",
+      isParseOrSchemaError: false,
       ageHours,
-      reason: `SLA 초과(경과 ${ageHours}시간 > 기준 ${receipt.slaHours}시간)`,
+      ageMs,
+      reason: `SLA 초과(경과 ${ageMs}ms > 기준 ${slaMs}ms, 약 ${ageHours}시간)`,
     };
   }
 
   if (receipt.status === "skipped") {
-    return { evalStatus: "skipped", ageHours, reason: null };
+    return { evalStatus: "skipped", isParseOrSchemaError: false, ageHours, ageMs, reason: null };
   }
 
-  return { evalStatus: "ok", ageHours, reason: null };
+  return { evalStatus: "ok", isParseOrSchemaError: false, ageHours, ageMs, reason: null };
 }
 
 /**
  * 영수증 디렉터리 전체와 필수 SLA `expectedJobs`를 대조 평가한다.
+ * - 읽기·파싱·스키마 오류는 `errors[]`와 `evalStatus: "invalid"`로 분리해 Fail-Closed(`exit 2`)로 전파한다.
+ * - 출력 영수증은 허용 필드 화이트리스트만 노출하며 기본적으로 비식별 마스킹한다.
  *
  * @param {{
  *   heartbeatsDir?: string,
  *   expectedJobs?: string[],
  *   homeDir?: string,
+ *   redact?: boolean,
  *   now?: Date | number | (() => Date | number),
  * }} [options]
  */
 export function evaluateHeartbeats(options = {}) {
   const nowMs = resolveNowMs(options.now);
+  const redact = options.redact !== false;
   const heartbeatsDir = path.resolve(
     options.heartbeatsDir || resolveDefaultHeartbeatsDir(options.homeDir)
   );
@@ -607,7 +793,9 @@ export function evaluateHeartbeats(options = {}) {
         dirExists = true;
         let entries = [];
         try {
-          entries = readdirSync(heartbeatsDir).filter((f) => f.endsWith(".json") && !f.startsWith(".")).sort();
+          entries = readdirSync(heartbeatsDir)
+            .filter((f) => f.endsWith(".json") && !f.startsWith("."))
+            .sort();
         } catch (err) {
           errors.push(`영수증 디렉터리 읽기 실패: ${err instanceof Error ? err.message : String(err)}`);
         }
@@ -620,25 +808,31 @@ export function evaluateHeartbeats(options = {}) {
           try {
             st = lstatSync(fullPath);
           } catch (err) {
+            const reason = `영수증(${fileName}) 파일 상태 확인 실패: ${err instanceof Error ? err.message : String(err)}`;
+            errors.push(reason);
             jobMap.set(stem, {
               jobId: stem,
-              evalStatus: "failed",
+              evalStatus: "invalid",
               ageHours: null,
+              ageMs: null,
               slaHours: null,
               receipt: null,
-              reason: `파일 상태 확인 실패: ${err instanceof Error ? err.message : String(err)}`,
+              reason,
             });
             continue;
           }
 
           if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_RECEIPT_BYTES) {
+            const reason = `영수증(${fileName}): 심볼릭 링크·비정규 파일 또는 크기 상한(64KiB) 초과`;
+            errors.push(reason);
             jobMap.set(stem, {
               jobId: stem,
-              evalStatus: "failed",
+              evalStatus: "invalid",
               ageHours: null,
+              ageMs: null,
               slaHours: null,
               receipt: null,
-              reason: "심볼릭 링크·비정규 파일 또는 크기 상한(64KiB) 초과 영수증",
+              reason,
             });
             continue;
           }
@@ -647,13 +841,16 @@ export function evaluateHeartbeats(options = {}) {
           try {
             parsed = JSON.parse(readFileSync(fullPath, "utf8"));
           } catch (err) {
+            const reason = `영수증(${fileName}) JSON 파싱 실패: ${err instanceof Error ? err.message : String(err)}`;
+            errors.push(reason);
             jobMap.set(stem, {
               jobId: stem,
-              evalStatus: "failed",
+              evalStatus: "invalid",
               ageHours: null,
+              ageMs: null,
               slaHours: null,
               receipt: null,
-              reason: `영수증 JSON 파싱 실패: ${err instanceof Error ? err.message : String(err)}`,
+              reason,
             });
             continue;
           }
@@ -662,36 +859,57 @@ export function evaluateHeartbeats(options = {}) {
           try {
             validJobId = validateJobId(parsed?.jobId);
           } catch (err) {
+            const reason = `영수증(${fileName}) jobId 스키마 오류: ${err instanceof Error ? err.message : String(err)}`;
+            errors.push(reason);
             jobMap.set(stem, {
               jobId: stem,
-              evalStatus: "failed",
+              evalStatus: "invalid",
               ageHours: null,
+              ageMs: null,
               slaHours: null,
               receipt: null,
-              reason: err instanceof Error ? err.message : String(err),
+              reason,
             });
             continue;
           }
 
           if (validJobId !== stem) {
+            const reason = `영수증 파일명(${stem})과 내부 jobId(${validJobId}) 불일치`;
+            errors.push(reason);
             jobMap.set(stem, {
               jobId: stem,
-              evalStatus: "failed",
+              evalStatus: "invalid",
               ageHours: null,
+              ageMs: null,
               slaHours: typeof parsed.slaHours === "number" ? parsed.slaHours : null,
-              receipt: parsed,
-              reason: `영수증 파일명(${stem})과 내부 jobId(${validJobId}) 불일치`,
+              receipt: null,
+              reason,
             });
             continue;
           }
 
           const evalRes = evaluateSingleReceiptObject(parsed, nowMs);
+          if (evalRes.isParseOrSchemaError) {
+            errors.push(`영수증(${fileName}) 스키마 오류: ${evalRes.reason}`);
+            jobMap.set(validJobId, {
+              jobId: validJobId,
+              evalStatus: "invalid",
+              ageHours: null,
+              ageMs: null,
+              slaHours: null,
+              receipt: null,
+              reason: evalRes.reason,
+            });
+            continue;
+          }
+
           jobMap.set(validJobId, {
             jobId: validJobId,
             evalStatus: evalRes.evalStatus,
             ageHours: evalRes.ageHours,
-            slaHours: typeof parsed.slaHours === "number" ? parsed.slaHours : null,
-            receipt: parsed,
+            ageMs: evalRes.ageMs,
+            slaHours: parsed.slaHours,
+            receipt: pickAllowedReceiptFields(parsed),
             reason: evalRes.reason,
           });
         }
@@ -704,13 +922,16 @@ export function evaluateHeartbeats(options = {}) {
     try {
       expId = validateJobId(expRaw);
     } catch (err) {
+      const reason = `expectedJobs 항목 스키마 오류: ${err instanceof Error ? err.message : String(err)}`;
+      errors.push(reason);
       jobMap.set(expRaw, {
         jobId: expRaw,
-        evalStatus: "failed",
+        evalStatus: "invalid",
         ageHours: null,
+        ageMs: null,
         slaHours: null,
         receipt: null,
-        reason: err instanceof Error ? err.message : String(err),
+        reason,
       });
       continue;
     }
@@ -719,6 +940,7 @@ export function evaluateHeartbeats(options = {}) {
         jobId: expId,
         evalStatus: "missing",
         ageHours: null,
+        ageMs: null,
         slaHours: null,
         receipt: null,
         reason: "필수 SLA 영수증이 존재하지 않습니다.",
@@ -734,6 +956,7 @@ export function evaluateHeartbeats(options = {}) {
     failed: 0,
     stale: 0,
     missing: 0,
+    invalid: 0,
   };
   for (const j of jobs) {
     if (j.evalStatus in counts) {
@@ -741,21 +964,30 @@ export function evaluateHeartbeats(options = {}) {
     }
   }
 
-  return {
-    ok: errors.length === 0 && counts.failed === 0 && counts.stale === 0 && counts.missing === 0,
+  const result = {
+    ok:
+      errors.length === 0 &&
+      counts.invalid === 0 &&
+      counts.failed === 0 &&
+      counts.stale === 0 &&
+      counts.missing === 0,
     dirExists,
     heartbeatsDir,
     checkedAt: new Date(nowMs).toISOString(),
     counts,
     hasAlerts: counts.failed + counts.stale + counts.missing > 0,
+    hasParseErrors: errors.length > 0 || counts.invalid > 0,
     errors,
     jobs,
   };
+
+  return redactDeep(result, redact);
 }
 
 /**
- * 2축 포트폴리오 설정 파일(`profiles/live-exposed-portfolio.json`)을 로드·검증한다.
- * `live-exposed`·`local-runtime` 계층은 설정 변조 시에도 `suppressSecurityAlerts: false` 불변식을 강제한다.
+ * 2축 포트폴리오 설정 파일(`profiles/live-exposed-portfolio.json`)을 로드·엄격 검증한다.
+ * - `live-exposed`·`local-runtime` 보호 계층은 필수 존재·유효 배열·1건 이상이어야 하며 누락·손상 시 Fail-Closed 예외를 던진다.
+ * - 보호 계층은 설정 변조 시에도 `suppressSecurityAlerts: false` 불변식을 강제한다.
  *
  * @param {{ portfolioPath?: string }} [options]
  */
@@ -791,16 +1023,24 @@ export function loadPortfolioConfig(options = {}) {
 
   const raw = JSON.parse(readFileSync(chosenPath, "utf8"));
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    throw new Error("포트폴리오 JSON 루트가 객체가 아닙니다.");
+    const err = new Error("포트폴리오 JSON 루트가 객체가 아닙니다.");
+    err.code = "PORTFOLIO_INVALID_SCHEMA";
+    throw err;
   }
   if (raw.schemaVersion !== SCHEMA_VERSION) {
-    throw new Error(`지원하지 않는 포트폴리오 schemaVersion입니다: ${String(raw.schemaVersion)}`);
+    const err = new Error(`지원하지 않는 포트폴리오 schemaVersion입니다: ${String(raw.schemaVersion)}`);
+    err.code = "PORTFOLIO_INVALID_SCHEMA";
+    throw err;
   }
   if (!raw.exposure || typeof raw.exposure !== "object" || Array.isArray(raw.exposure)) {
-    throw new Error("포트폴리오 exposure 섹션이 누락되었습니다.");
+    const err = new Error("포트폴리오 exposure 섹션이 누락되었습니다.");
+    err.code = "PORTFOLIO_INVALID_SCHEMA";
+    throw err;
   }
   if (!raw.codingPolicy || typeof raw.codingPolicy !== "object" || Array.isArray(raw.codingPolicy)) {
-    throw new Error("포트폴리오 codingPolicy 섹션이 누락되었습니다.");
+    const err = new Error("포트폴리오 codingPolicy 섹션이 누락되었습니다.");
+    err.code = "PORTFOLIO_INVALID_SCHEMA";
+    throw err;
   }
 
   /** @type {string[]} */
@@ -809,20 +1049,53 @@ export function loadPortfolioConfig(options = {}) {
   const normalizedExposure = {};
 
   for (const tier of EXPOSURE_TIER_ORDER) {
+    const isProtected = PROTECTED_EXPOSURE_TIERS.has(tier);
     const spec = raw.exposure[tier];
-    if (!spec || typeof spec !== "object") {
+
+    if (spec === undefined) {
+      if (isProtected) {
+        const err = new Error(`필수 보호 계층('${tier}')이 포트폴리오 exposure에 누락되었습니다.`);
+        err.code = "PORTFOLIO_INVALID_SCHEMA";
+        throw err;
+      }
       normalizedExposure[tier] = {
         label: tier,
-        suppressSecurityAlerts: !PROTECTED_EXPOSURE_TIERS.has(tier),
+        suppressSecurityAlerts: true,
         repos: [],
       };
       continue;
     }
-    const repos = Array.isArray(spec.repos)
-      ? [...new Set(spec.repos.map((r) => String(r).trim().toLowerCase()).filter(Boolean))]
-      : [];
+
+    if (!spec || typeof spec !== "object" || Array.isArray(spec)) {
+      const err = new Error(`포트폴리오 exposure.${tier} 정의가 유효한 객체가 아닙니다.`);
+      err.code = "PORTFOLIO_INVALID_SCHEMA";
+      throw err;
+    }
+    if (!Array.isArray(spec.repos)) {
+      const err = new Error(`포트폴리오 exposure.${tier}.repos는 배열이어야 합니다.`);
+      err.code = "PORTFOLIO_INVALID_SCHEMA";
+      throw err;
+    }
+
+    /** @type {string[]} */
+    const cleanedRepos = [];
+    for (const rawEntry of spec.repos) {
+      if (typeof rawEntry !== "string" || !OWNER_REPO_RE.test(rawEntry.trim())) {
+        const err = new Error(`포트폴리오 exposure.${tier}.repos에 유효하지 않은 owner/repo 항목이 포함되어 있습니다.`);
+        err.code = "PORTFOLIO_INVALID_SCHEMA";
+        throw err;
+      }
+      cleanedRepos.push(rawEntry.trim().toLowerCase());
+    }
+    const repos = [...new Set(cleanedRepos)];
+    if (isProtected && repos.length === 0) {
+      const err = new Error(`필수 보호 계층('${tier}')의 repos 목록이 비어 있습니다(1건 이상 필수).`);
+      err.code = "PORTFOLIO_INVALID_SCHEMA";
+      throw err;
+    }
+
     let suppressSecurityAlerts = Boolean(spec.suppressSecurityAlerts);
-    if (PROTECTED_EXPOSURE_TIERS.has(tier) && suppressSecurityAlerts) {
+    if (isProtected && suppressSecurityAlerts) {
       policyWarnings.push(
         `정책 강제 보정: '${tier}' 계층은 보안 경보 숨김이 영구 금지되어 suppressSecurityAlerts=false로 고정했습니다.`
       );
@@ -835,20 +1108,32 @@ export function loadPortfolioConfig(options = {}) {
     };
   }
 
-  const activeFeatureSoftCap = Number(raw.codingPolicy.activeFeatureSoftCap ?? 2);
-  const hotfixFastLaneSoftCap = Number(raw.codingPolicy.hotfixFastLaneSoftCap ?? 1);
-  const lruAutoFoldDays = Number(raw.codingPolicy.lruAutoFoldDays ?? 14);
+  const rawFeatureCap = raw.codingPolicy.activeFeatureSoftCap;
+  const rawHotfixCap = raw.codingPolicy.hotfixFastLaneSoftCap;
+  const rawLruDays = raw.codingPolicy.lruAutoFoldDays;
   if (
-    !Number.isFinite(activeFeatureSoftCap) ||
-    activeFeatureSoftCap < 0 ||
-    !Number.isFinite(hotfixFastLaneSoftCap) ||
-    hotfixFastLaneSoftCap < 0 ||
-    !Number.isFinite(lruAutoFoldDays) ||
-    lruAutoFoldDays <= 0
+    typeof rawFeatureCap !== "number" ||
+    !Number.isFinite(rawFeatureCap) ||
+    rawFeatureCap < 0 ||
+    typeof rawHotfixCap !== "number" ||
+    !Number.isFinite(rawHotfixCap) ||
+    rawHotfixCap < 0 ||
+    typeof rawLruDays !== "number" ||
+    !Number.isFinite(rawLruDays) ||
+    rawLruDays <= 0
   ) {
-    throw new Error("포트폴리오 codingPolicy 숫자 정책 값이 유효하지 않습니다.");
+    const err = new Error(
+      "포트폴리오 codingPolicy 필수 숫자 필드(activeFeatureSoftCap, hotfixFastLaneSoftCap, lruAutoFoldDays)가 누락되거나 유효하지 않습니다."
+    );
+    err.code = "PORTFOLIO_INVALID_SCHEMA";
+    throw err;
   }
 
+  if (raw.codingPolicy.activeRepos !== undefined && !Array.isArray(raw.codingPolicy.activeRepos)) {
+    const err = new Error("포트폴리오 codingPolicy.activeRepos는 배열이어야 합니다.");
+    err.code = "PORTFOLIO_INVALID_SCHEMA";
+    throw err;
+  }
   const activeRepos = Array.isArray(raw.codingPolicy.activeRepos)
     ? [...new Set(raw.codingPolicy.activeRepos.map((r) => String(r).trim().toLowerCase()).filter(Boolean))]
     : [];
@@ -859,10 +1144,10 @@ export function loadPortfolioConfig(options = {}) {
     profile: typeof raw.profile === "string" ? raw.profile : "live-exposed-portfolio",
     exposure: normalizedExposure,
     codingPolicy: {
-      activeFeatureSoftCap,
-      hotfixFastLaneSoftCap,
-      totalSoftCap: activeFeatureSoftCap + hotfixFastLaneSoftCap,
-      lruAutoFoldDays,
+      activeFeatureSoftCap: rawFeatureCap,
+      hotfixFastLaneSoftCap: rawHotfixCap,
+      totalSoftCap: rawFeatureCap + rawHotfixCap,
+      lruAutoFoldDays: rawLruDays,
       activeRepos,
     },
     policyWarnings,
@@ -945,8 +1230,8 @@ export function evaluatePortfolio(portfolio, options = {}) {
     const isProtectedTier = PROTECTED_EXPOSURE_TIERS.has(meta.exposure);
     const isActive = dormantDays !== null ? dormantDays <= lruAutoFoldDays : configuredActiveSet.has(repo);
     const codingDormant = dormantDays !== null ? dormantDays > lruAutoFoldDays : !isActive;
-    // live-exposed / local-runtime은 커밋 휴면 일수와 무관하게 보안 경보 숨김·LRU 접기 영구 금지
-    const lruFolded = !isProtectedTier && meta.suppressSecurityAlerts && dormantDays !== null && dormantDays > lruAutoFoldDays;
+    const lruFolded =
+      !isProtectedTier && meta.suppressSecurityAlerts && dormantDays !== null && dormantDays > lruAutoFoldDays;
     const securityVisible = isProtectedTier ? true : !lruFolded;
 
     if (isActive) activeRepos.push(repo);
@@ -1000,6 +1285,9 @@ export function evaluatePortfolio(portfolio, options = {}) {
  * @returns {{ ok: true, data: any } | { ok: false, error: string }}
  */
 function parseOrcaJsonResponse(stdout, label) {
+  if (typeof stdout !== "string" || !stdout.trim()) {
+    return { ok: false, error: `${label} 출력이 비어 있습니다.` };
+  }
   let parsed;
   try {
     parsed = JSON.parse(stdout);
@@ -1021,6 +1309,52 @@ function parseOrcaJsonResponse(stdout, label) {
     }
   }
   return { ok: true, data: parsed };
+}
+
+/**
+ * `gh pr/issue list --json` 출력을 빈 출력 거부·JSON 배열 검증·상한 절단 감지 규칙으로 파싱한다.
+ * @param {{ ok: boolean, stdout: string, error: string | null }} res
+ * @param {string} label
+ * @param {number} limit
+ * @returns {{ ok: true, items: any[], truncated: boolean } | { ok: false, items: null, truncated: false, error: string }}
+ */
+function parseGhJsonArrayOutput(res, label, limit) {
+  if (!res.ok) {
+    return { ok: false, items: null, truncated: false, error: res.error || `${label} 실패` };
+  }
+  const trimmed = typeof res.stdout === "string" ? res.stdout.trim() : "";
+  if (!trimmed) {
+    return {
+      ok: false,
+      items: null,
+      truncated: false,
+      error: `${label} 출력이 비어 있습니다(빈 stdout — 파싱 실패).`,
+    };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch (err) {
+    return {
+      ok: false,
+      items: null,
+      truncated: false,
+      error: `${label} JSON 파싱 실패: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+  if (!Array.isArray(parsed)) {
+    return {
+      ok: false,
+      items: null,
+      truncated: false,
+      error: `${label} 결과가 JSON 배열이 아닙니다.`,
+    };
+  }
+  return {
+    ok: true,
+    items: parsed,
+    truncated: parsed.length >= limit,
+  };
 }
 
 /**
@@ -1064,27 +1398,50 @@ function extractAutomationHeartbeatKeys(auto) {
 }
 
 /**
- * 타임스탬프(숫자 epoch ms 또는 ISO 문자열)를 epoch ms로 변환한다.
+ * 타임스탬프(숫자 epoch ms 또는 ISO 문자열)를 유효 Date 범위 내 epoch ms로 변환한다.
  * @param {unknown} value
  * @returns {number | null}
  */
 function toEpochMs(value) {
-  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value) || Math.abs(value) > MAX_VALID_DATE_MS) return null;
+    return value;
+  }
   if (typeof value === "string" && value.trim()) {
     const parsed = Date.parse(value);
-    if (Number.isFinite(parsed)) return parsed;
+    if (Number.isFinite(parsed) && Math.abs(parsed) <= MAX_VALID_DATE_MS) return parsed;
   }
   return null;
 }
 
 /**
- * 타임스탬프를 ISO 문자열로 정규화한다.
+ * 타임스탬프를 범위 안전한 ISO 문자열로 정규화한다 (`RangeError` 원천 방지).
  * @param {unknown} value
  * @returns {string | null}
  */
 function toIsoStringOrNull(value) {
   const ms = toEpochMs(value);
-  return ms !== null ? new Date(ms).toISOString() : null;
+  if (ms === null) return null;
+  const d = new Date(ms);
+  return Number.isFinite(d.getTime()) ? d.toISOString() : null;
+}
+
+/**
+ * 두 영수증 평가 결과를 최악 상태 우선(`failed > stale > missing > invalid > skipped > ok`, 동순위 시 최신 시각)으로 비교한다.
+ * @param {Record<string, any>} a
+ * @param {Record<string, any>} b
+ * @returns {number}
+ */
+function compareHeartbeatsByWorstFirst(a, b) {
+  const rankA = HEARTBEAT_SEVERITY_RANK[a?.evalStatus] ?? 0;
+  const rankB = HEARTBEAT_SEVERITY_RANK[b?.evalStatus] ?? 0;
+  if (rankA !== rankB) return rankB - rankA;
+  const tsA = toEpochMs(a?.receipt?.timestamp) ?? -1;
+  const tsB = toEpochMs(b?.receipt?.timestamp) ?? -1;
+  if (tsA !== tsB) return tsB - tsA;
+  const idA = String(a?.jobId ?? "");
+  const idB = String(b?.jobId ?? "");
+  return idA < idB ? -1 : idA > idB ? 1 : 0;
 }
 
 /**
@@ -1118,6 +1475,7 @@ function isSecurityPr(pr) {
  *   redact?: boolean,
  *   orcaBin?: string,
  *   ghBin?: string,
+ *   ghLimit?: number,
  *   maxRunPages?: number,
  *   maxItemPages?: number,
  *   topN?: number,
@@ -1130,17 +1488,23 @@ function isSecurityPr(pr) {
  * }} [options]
  * @param {{
  *   runCommand?: typeof defaultRunCommand,
+ *   env?: NodeJS.ProcessEnv,
  *   now?: Date | number | (() => Date | number),
  * }} [deps]
  */
 export function collectFleetDigest(options = {}, deps = {}) {
   const runCommand = deps.runCommand || defaultRunCommand;
+  const env = deps.env || process.env;
   const nowMs = resolveNowMs(options.now ?? deps.now);
   const nowDate = new Date(nowMs);
   const redact = options.redact !== false;
   const offline = Boolean(options.offline);
-  const orcaBin = options.orcaBin || process.env.ORCA_CLI_COMMAND || "orca";
+  const envOrcaBin = typeof env.ORCA_CLI_COMMAND === "string" ? env.ORCA_CLI_COMMAND.trim() : "";
+  const orcaBin =
+    (typeof options.orcaBin === "string" && options.orcaBin.trim()) || envOrcaBin || DEFAULT_ORCA_CLI_BIN;
   const ghBin = options.ghBin || "gh";
+  const ghLimit =
+    Number.isInteger(options.ghLimit) && options.ghLimit > 0 ? options.ghLimit : DEFAULT_GH_LIST_LIMIT;
   const maxRunPages = Number.isInteger(options.maxRunPages) && options.maxRunPages > 0 ? options.maxRunPages : 5;
   const maxItemPages = Number.isInteger(options.maxItemPages) && options.maxItemPages > 0 ? options.maxItemPages : 5;
   const topN = Number.isInteger(options.topN) && options.topN > 0 ? options.topN : 5;
@@ -1153,6 +1517,12 @@ export function collectFleetDigest(options = {}, deps = {}) {
       ? options.securityPrAlertHours
       : DEFAULT_SECURITY_PR_STALE_HOURS;
 
+  const expectedJobsSet = new Set(
+    Array.isArray(options.expectedJobs)
+      ? options.expectedJobs.map((s) => String(s).trim()).filter(Boolean)
+      : []
+  );
+
   /** @type {Array<{ source: string, target?: string, reason: string }>} */
   const unknownSources = [];
   /** @type {Array<{ severity: "critical" | "high" | "warn", code: string, target: string, message: string }>} */
@@ -1160,11 +1530,13 @@ export function collectFleetDigest(options = {}, deps = {}) {
   /** @type {Array<{ severity: "advisory", code: string, target: string, message: string }>} */
   const advisories = [];
 
-  // 1. 포트폴리오 로드
+  // 1. 포트폴리오 로드 (보호 계층 누락·형식 오류 시 Fail-Closed)
   let portfolioConfig = null;
+  let portfolioValid = true;
   try {
     portfolioConfig = loadPortfolioConfig({ portfolioPath: options.portfolioPath });
   } catch (err) {
+    portfolioValid = false;
     unknownSources.push({
       source: "portfolio",
       reason: err instanceof Error ? err.message : String(err),
@@ -1190,11 +1562,12 @@ export function collectFleetDigest(options = {}, deps = {}) {
     };
   }
 
-  // 2. 하트비트 영수증 평가
+  // 2. 하트비트 영수증 평가 (읽기/파싱/스키마 오류는 unknownSources로 분리)
   const heartbeats = evaluateHeartbeats({
     heartbeatsDir: options.heartbeatsDir,
     expectedJobs: options.expectedJobs,
     homeDir: options.homeDir,
+    redact,
     now: nowMs,
   });
   for (const hbErr of heartbeats.errors) {
@@ -1203,19 +1576,22 @@ export function collectFleetDigest(options = {}, deps = {}) {
 
   /** @type {Map<string, any>} */
   const hbByJobId = new Map();
-  /** @type {Map<string, any>} */
+  /** @type {Map<string, Array<any>>} */
   const hbByAutomationId = new Map();
   for (const job of heartbeats.jobs) {
     hbByJobId.set(job.jobId, job);
     const linkedAutoId = job.receipt?.automationId;
     if (typeof linkedAutoId === "string" && linkedAutoId.trim()) {
-      hbByAutomationId.set(linkedAutoId.trim(), job);
+      const key = linkedAutoId.trim();
+      const list = hbByAutomationId.get(key) || [];
+      list.push(job);
+      hbByAutomationId.set(key, list);
     }
   }
 
-  // 3. Orca 자동화 목록 및 실행 이력(페이지네이션) 조회
+  // 3. Orca 자동화 목록 및 실행 이력(페이지네이션 Fail-Closed) 조회
   /** @type {Array<Record<string, any>>} */
-  let automationsRaw = [];
+  const automationsRaw = [];
   const autoListRes = runCommand(orcaBin, ["automations", "list", "--json"]);
   if (!autoListRes.ok) {
     unknownSources.push({
@@ -1226,15 +1602,33 @@ export function collectFleetDigest(options = {}, deps = {}) {
     const parsedList = parseOrcaJsonResponse(autoListRes.stdout, "orca automations list");
     if (!parsedList.ok) {
       unknownSources.push({ source: "orca.automations.list", reason: parsedList.error });
-    } else if (Array.isArray(parsedList.data)) {
-      automationsRaw = parsedList.data;
-    } else if (Array.isArray(parsedList.data?.automations)) {
-      automationsRaw = parsedList.data.automations;
     } else {
-      unknownSources.push({
-        source: "orca.automations.list",
-        reason: "automations 배열 필드를 찾을 수 없습니다.",
-      });
+      const rawArray = Array.isArray(parsedList.data)
+        ? parsedList.data
+        : Array.isArray(parsedList.data?.automations)
+          ? parsedList.data.automations
+          : null;
+      if (!rawArray) {
+        unknownSources.push({
+          source: "orca.automations.list",
+          reason: "automations 배열 필드를 찾을 수 없습니다.",
+        });
+      } else {
+        let malformedAutomations = 0;
+        for (const a of rawArray) {
+          if (!a || typeof a !== "object" || Array.isArray(a) || typeof a.id !== "string" || !a.id.trim()) {
+            malformedAutomations += 1;
+            continue;
+          }
+          automationsRaw.push(a);
+        }
+        if (malformedAutomations > 0) {
+          unknownSources.push({
+            source: "orca.automations.list",
+            reason: `필수 필드(id)가 누락되거나 손상된 자동화 행 ${malformedAutomations}건`,
+          });
+        }
+      }
     }
   }
 
@@ -1280,32 +1674,91 @@ export function collectFleetDigest(options = {}, deps = {}) {
     }
 
     allRuns.push(...pageRuns);
-    const nextCursor =
-      typeof parsedRuns.data?.nextCursor === "string" && parsedRuns.data.nextCursor.trim()
-        ? parsedRuns.data.nextCursor.trim()
-        : null;
-    if (!nextCursor || pageRuns.length === 0 || seenRunCursors.has(nextCursor)) {
+
+    const rawNextCursor = parsedRuns.data?.nextCursor;
+    if (rawNextCursor !== undefined && rawNextCursor !== null && typeof rawNextCursor !== "string") {
+      unknownSources.push({
+        source: "orca.automations.runs",
+        reason: "유효하지 않은 nextCursor 타입이 반환되었습니다.",
+      });
       break;
     }
+    const nextCursor = typeof rawNextCursor === "string" && rawNextCursor.trim() ? rawNextCursor.trim() : null;
+
+    if (!nextCursor) {
+      break;
+    }
+    if (pageRuns.length === 0) {
+      unknownSources.push({
+        source: "orca.automations.runs",
+        reason: "빈 페이지와 함께 후속 nextCursor가 반환되어 완전 조회를 보장할 수 없습니다.",
+      });
+      break;
+    }
+    if (seenRunCursors.has(nextCursor)) {
+      unknownSources.push({
+        source: "orca.automations.runs",
+        reason: "중복 nextCursor 순환이 감지되어 실행 이력 페이지네이션을 중단했습니다.",
+      });
+      break;
+    }
+    if (runPagesFetched >= maxRunPages) {
+      unknownSources.push({
+        source: "orca.automations.runs",
+        reason: `최대 페이지 상한(${maxRunPages})에 도달했으나 미조회 nextCursor가 남아 있습니다.`,
+      });
+      break;
+    }
+
     seenRunCursors.add(nextCursor);
     runCursor = nextCursor;
   }
 
   /** @type {Map<string, Record<string, any>>} */
   const latestRunByAutoId = new Map();
+  let malformedRuns = 0;
+  let invalidRunTimestamps = 0;
   for (const run of allRuns) {
-    const autoId = typeof run?.automationId === "string" ? run.automationId : null;
-    if (!autoId) continue;
+    if (
+      !run ||
+      typeof run !== "object" ||
+      Array.isArray(run) ||
+      typeof run.automationId !== "string" ||
+      !run.automationId.trim() ||
+      typeof run.status !== "string" ||
+      !run.status.trim()
+    ) {
+      malformedRuns += 1;
+      continue;
+    }
+    const autoId = run.automationId.trim();
+    const rawTsVal = run.startedAt ?? run.createdAt ?? run.scheduledFor;
+    const curTs = toEpochMs(rawTsVal);
+    if (rawTsVal !== undefined && rawTsVal !== null && curTs === null) {
+      invalidRunTimestamps += 1;
+    }
     const prev = latestRunByAutoId.get(autoId);
-    const curTs = toEpochMs(run.startedAt ?? run.createdAt ?? run.scheduledFor) ?? 0;
-    const prevTs = prev ? toEpochMs(prev.startedAt ?? prev.createdAt ?? prev.scheduledFor) ?? 0 : -1;
-    if (!prev || curTs > prevTs) {
+    const prevTs = prev ? toEpochMs(prev.startedAt ?? prev.createdAt ?? prev.scheduledFor) ?? -1 : -1;
+    if (!prev || (curTs ?? 0) > prevTs) {
       latestRunByAutoId.set(autoId, run);
     }
   }
+  if (malformedRuns > 0) {
+    unknownSources.push({
+      source: "orca.automations.runs",
+      reason: `필수 필드(automationId)가 누락되거나 손상된 실행 행 ${malformedRuns}건`,
+    });
+  }
+  if (invalidRunTimestamps > 0) {
+    unknownSources.push({
+      source: "orca.automations.runs",
+      reason: `유효 Date 범위를 벗어난 실행 시각 행 ${invalidRunTimestamps}건`,
+    });
+  }
 
+  /** 실제 경보를 발생시킨 영수증 ID 집합 (중복 경보 방지용 — 미경보 영수증은 소거하지 않음) */
   /** @type {Set<string>} */
-  const matchedHeartbeatIds = new Set();
+  const alertedHeartbeatIds = new Set();
   const categorized = {
     scheduled: [],
     event: [],
@@ -1313,25 +1766,26 @@ export function collectFleetDigest(options = {}, deps = {}) {
   };
 
   for (const auto of automationsRaw) {
-    const autoId = String(auto?.id ?? "");
-    const autoName = String(auto?.name ?? autoId);
-    const isEnabled = auto?.enabled !== false;
+    const autoId = auto.id.trim();
+    const autoName = typeof auto.name === "string" && auto.name.trim() ? auto.name.trim() : autoId;
+    const isEnabled = auto.enabled !== false;
     const category = classifyAutomationCategory(auto);
     const latestRun = latestRunByAutoId.get(autoId) || null;
 
-    // 하트비트 조인
-    let matchedHb = hbByAutomationId.get(autoId) || null;
-    if (!matchedHb) {
-      for (const candidateKey of extractAutomationHeartbeatKeys(auto)) {
-        if (hbByJobId.has(candidateKey)) {
-          matchedHb = hbByJobId.get(candidateKey);
-          break;
-        }
+    // 동일 automationId 및 jobId 후보에 대응하는 모든 영수증을 최악 상태 우선으로 병합
+    /** @type {Map<string, any>} */
+    const matchedMap = new Map();
+    for (const hb of hbByAutomationId.get(autoId) || []) {
+      matchedMap.set(hb.jobId, hb);
+    }
+    for (const candidateKey of extractAutomationHeartbeatKeys(auto)) {
+      if (hbByJobId.has(candidateKey)) {
+        const hb = hbByJobId.get(candidateKey);
+        matchedMap.set(hb.jobId, hb);
       }
     }
-    if (matchedHb) {
-      matchedHeartbeatIds.add(matchedHb.jobId);
-    }
+    const matchedList = [...matchedMap.values()].sort(compareHeartbeatsByWorstFirst);
+    const matchedHb = matchedList[0] || null;
 
     const rawRunStatus = latestRun ? String(latestRun.status ?? "unknown").toLowerCase() : "never_run";
     const precheck = latestRun?.precheckResult ?? null;
@@ -1344,14 +1798,19 @@ export function collectFleetDigest(options = {}, deps = {}) {
     let falseGreenDetected = false;
     let statusReason = null;
 
-    // 거짓 초록(False Green) 방지: Orca run은 completed여도 영수증이 failed 또는 exitCode !== 0이면 FAILED 강등
+    // 거짓 초록(False Green) 방지: 최악 상태 영수증이 failed 또는 exitCode !== 0이면 FAILED 강등
     const hbFailed =
       matchedHb &&
-      (matchedHb.evalStatus === "failed" ||
-        (matchedHb.receipt && matchedHb.receipt.exitCode !== 0));
+      matchedHb.evalStatus === "failed";
+    const hbInvalid = matchedHb && matchedHb.evalStatus === "invalid";
+    const hbRequiredSlaViolation =
+      matchedHb &&
+      (matchedHb.evalStatus === "stale" || matchedHb.evalStatus === "missing") &&
+      (isEnabled || expectedJobsSet.has(matchedHb.jobId));
 
     if (hbFailed) {
       effectiveStatus = "FAILED";
+      alertedHeartbeatIds.add(matchedHb.jobId);
       if (rawRunStatus === "completed") {
         falseGreenDetected = true;
         statusReason = `거짓 초록(False Green) 차단: Orca run은 completed이나 영수증(${matchedHb.jobId})이 실패(${matchedHb.reason || "failed"})`;
@@ -1366,6 +1825,31 @@ export function collectFleetDigest(options = {}, deps = {}) {
         alerts.push({
           severity: "critical",
           code: "HEARTBEAT_FAILED",
+          target: autoName,
+          message: statusReason,
+        });
+      }
+    } else if (hbInvalid) {
+      // 파싱/스키마 오류는 heartbeats.errors -> unknownSources(exit 2)로 전파되므로 업무 FAILED로 오분류하지 않음
+      effectiveStatus = "INVALID_RECEIPT";
+      statusReason = `영수증(${matchedHb.jobId}) 파싱·스키마 오류: ${matchedHb.reason || "invalid"}`;
+    } else if (hbRequiredSlaViolation) {
+      alertedHeartbeatIds.add(matchedHb.jobId);
+      if (matchedHb.evalStatus === "stale") {
+        effectiveStatus = "STALE";
+        statusReason = `영수증(${matchedHb.jobId}) SLA 지연: ${matchedHb.reason}`;
+        alerts.push({
+          severity: "high",
+          code: "HEARTBEAT_STALE",
+          target: autoName,
+          message: statusReason,
+        });
+      } else {
+        effectiveStatus = "MISSING";
+        statusReason = `영수증(${matchedHb.jobId}) 미존재`;
+        alerts.push({
+          severity: "critical",
+          code: "HEARTBEAT_MISSING",
           target: autoName,
           message: statusReason,
         });
@@ -1392,37 +1876,18 @@ export function collectFleetDigest(options = {}, deps = {}) {
         target: autoName,
         message: statusReason,
       });
-    } else if (matchedHb && matchedHb.evalStatus === "stale") {
-      effectiveStatus = "STALE";
-      statusReason = `영수증(${matchedHb.jobId}) SLA 지연: ${matchedHb.reason}`;
-      alerts.push({
-        severity: "high",
-        code: "HEARTBEAT_STALE",
-        target: autoName,
-        message: statusReason,
-      });
-    } else if (matchedHb && matchedHb.evalStatus === "missing") {
-      effectiveStatus = "MISSING";
-      statusReason = `영수증(${matchedHb.jobId}) 미존재`;
-      alerts.push({
-        severity: "critical",
-        code: "HEARTBEAT_MISSING",
-        target: autoName,
-        message: statusReason,
-      });
     } else if (rawRunStatus === "completed") {
       effectiveStatus = "OK";
     } else if (rawRunStatus === "skipped_precheck") {
       effectiveStatus = "SKIPPED_PRECHECK";
     }
 
-    // 프롬프트 및 출력 스냅샷 원문은 절대 저장하지 않고 안전 메타데이터만 보관
     const record = {
       id: autoId,
       name: autoName,
       category,
       enabled: isEnabled,
-      rrule: typeof auto?.rrule === "string" ? auto.rrule : null,
+      rrule: typeof auto.rrule === "string" ? auto.rrule : null,
       latestRunId: latestRun?.id ?? null,
       latestRunAt: toIsoStringOrNull(latestRun?.startedAt ?? latestRun?.createdAt ?? latestRun?.scheduledFor),
       runStatus: rawRunStatus,
@@ -1430,6 +1895,7 @@ export function collectFleetDigest(options = {}, deps = {}) {
       falseGreenDetected,
       heartbeatJobId: matchedHb?.jobId ?? null,
       heartbeatStatus: matchedHb?.evalStatus ?? null,
+      matchedHeartbeatJobIds: matchedList.map((h) => h.jobId),
       precheckTimedOut,
       precheckHasError,
       reason: statusReason,
@@ -1437,10 +1903,11 @@ export function collectFleetDigest(options = {}, deps = {}) {
     categorized[category].push(record);
   }
 
-  // 자동화에 직접 매칭되지 않은 단독 하트비트(OS 크론, expectedJobs 등) 경보 반영
+  // 아직 경보가 발생하지 않은 모든 실패·지연·누락 하트비트(단독 OS 크론, expectedJobs, 복수 매칭 잔여분 등) 경보 반영
   for (const hb of heartbeats.jobs) {
-    if (matchedHeartbeatIds.has(hb.jobId)) continue;
+    if (alertedHeartbeatIds.has(hb.jobId)) continue;
     if (hb.evalStatus === "failed") {
+      alertedHeartbeatIds.add(hb.jobId);
       alerts.push({
         severity: "critical",
         code: "HEARTBEAT_FAILED",
@@ -1448,6 +1915,7 @@ export function collectFleetDigest(options = {}, deps = {}) {
         message: `영수증(${hb.jobId}) 실패: ${hb.reason || "failed"}`,
       });
     } else if (hb.evalStatus === "stale") {
+      alertedHeartbeatIds.add(hb.jobId);
       alerts.push({
         severity: "high",
         code: "HEARTBEAT_STALE",
@@ -1455,6 +1923,7 @@ export function collectFleetDigest(options = {}, deps = {}) {
         message: `영수증(${hb.jobId}) SLA 지연: ${hb.reason || "stale"}`,
       });
     } else if (hb.evalStatus === "missing") {
+      alertedHeartbeatIds.add(hb.jobId);
       alerts.push({
         severity: "critical",
         code: "HEARTBEAT_MISSING",
@@ -1464,7 +1933,7 @@ export function collectFleetDigest(options = {}, deps = {}) {
     }
   }
 
-  // 4. 전 봇 판단 대기(Needs you) 집계 및 uid 중복 제거 (본문/프롬프트 저장 금지)
+  // 4. 전 봇 판단 대기(Needs you) 집계, unreachable·손상 행 Fail-Closed, uid 중복 제거
   /** @type {Array<{ id: string, name: string, paused: boolean }>} */
   const bots = [];
   const botListRes = runCommand(orcaBin, ["bot", "list", "--json"]);
@@ -1478,6 +1947,22 @@ export function collectFleetDigest(options = {}, deps = {}) {
     if (!parsedBots.ok) {
       unknownSources.push({ source: "orca.bot.list", reason: parsedBots.error });
     } else {
+      // unreachable 필드 Fail-Closed 검사
+      const unreachable = parsedBots.data?.unreachable;
+      if (unreachable !== undefined && unreachable !== null) {
+        if (!Array.isArray(unreachable)) {
+          unknownSources.push({
+            source: "orca.bot.list",
+            reason: "unreachable 필드가 배열이 아닙니다.",
+          });
+        } else if (unreachable.length > 0) {
+          unknownSources.push({
+            source: "orca.bot.list",
+            reason: `도달 불가(unreachable) 봇/호스트 ${unreachable.length}건 감지`,
+          });
+        }
+      }
+
       const botArray = Array.isArray(parsedBots.data)
         ? parsedBots.data
         : Array.isArray(parsedBots.data?.bots)
@@ -1489,14 +1974,23 @@ export function collectFleetDigest(options = {}, deps = {}) {
           reason: "bots 배열 필드를 찾을 수 없습니다.",
         });
       } else {
+        let malformedBots = 0;
         for (const b of botArray) {
-          if (b && typeof b.name === "string" && b.name.trim()) {
-            bots.push({
-              id: String(b.id ?? ""),
-              name: b.name.trim(),
-              paused: Boolean(b.paused),
-            });
+          if (!b || typeof b !== "object" || Array.isArray(b) || typeof b.name !== "string" || !b.name.trim()) {
+            malformedBots += 1;
+            continue;
           }
+          bots.push({
+            id: String(b.id ?? ""),
+            name: b.name.trim(),
+            paused: Boolean(b.paused),
+          });
+        }
+        if (malformedBots > 0) {
+          unknownSources.push({
+            source: "orca.bot.list",
+            reason: `필수 필드(name)가 누락되거나 손상된 봇 행 ${malformedBots}건`,
+          });
         }
       }
     }
@@ -1511,6 +2005,7 @@ export function collectFleetDigest(options = {}, deps = {}) {
     let itemPages = 0;
     const seenItemCursors = new Set();
     let botFailed = false;
+    let malformedItemsForBot = 0;
 
     while (itemPages < maxItemPages) {
       const args = ["bot", "item", "list", "--bot", bot.name, "--status", "needs_you", "--limit", "100", "--json"];
@@ -1557,11 +2052,21 @@ export function collectFleetDigest(options = {}, deps = {}) {
       }
 
       for (const item of items) {
-        if (!item || typeof item !== "object") continue;
+        const hasValidId =
+          item &&
+          typeof item === "object" &&
+          !Array.isArray(item) &&
+          ((typeof item.uid === "string" && item.uid.trim().length > 0) ||
+            (typeof item.number === "number" && Number.isFinite(item.number)) ||
+            (typeof item.id === "string" && item.id.trim().length > 0));
+        if (!hasValidId) {
+          malformedItemsForBot += 1;
+          continue;
+        }
         const uid =
           typeof item.uid === "string" && item.uid.trim()
             ? item.uid.trim()
-            : `${bot.name}#${String(item.number ?? item.id ?? "unknown")}`;
+            : `${bot.name}#${String(item.number ?? item.id)}`;
         if (needsYouByUid.has(uid)) continue;
 
         const createdMs = toEpochMs(item.createdAt ?? item.updatedAt);
@@ -1580,15 +2085,60 @@ export function collectFleetDigest(options = {}, deps = {}) {
         });
       }
 
-      const nextCursor =
-        typeof parsedItems.data?.nextCursor === "string" && parsedItems.data.nextCursor.trim()
-          ? parsedItems.data.nextCursor.trim()
-          : null;
-      if (!nextCursor || items.length === 0 || seenItemCursors.has(nextCursor)) {
+      const rawNextCursor = parsedItems.data?.nextCursor;
+      if (rawNextCursor !== undefined && rawNextCursor !== null && typeof rawNextCursor !== "string") {
+        unknownSources.push({
+          source: "orca.bot.item.list",
+          target: bot.name,
+          reason: "유효하지 않은 nextCursor 타입이 반환되었습니다.",
+        });
+        botFailed = true;
         break;
       }
+      const nextCursor = typeof rawNextCursor === "string" && rawNextCursor.trim() ? rawNextCursor.trim() : null;
+
+      if (!nextCursor) {
+        break;
+      }
+      if (items.length === 0) {
+        unknownSources.push({
+          source: "orca.bot.item.list",
+          target: bot.name,
+          reason: "빈 페이지와 함께 후속 nextCursor가 반환되었습니다.",
+        });
+        botFailed = true;
+        break;
+      }
+      if (seenItemCursors.has(nextCursor)) {
+        unknownSources.push({
+          source: "orca.bot.item.list",
+          target: bot.name,
+          reason: "중복 nextCursor 순환이 감지되어 아이템 페이지네이션을 중단했습니다.",
+        });
+        botFailed = true;
+        break;
+      }
+      if (itemPages >= maxItemPages) {
+        unknownSources.push({
+          source: "orca.bot.item.list",
+          target: bot.name,
+          reason: `최대 페이지 상한(${maxItemPages})에 도달했으나 미조회 nextCursor가 남아 있습니다.`,
+        });
+        botFailed = true;
+        break;
+      }
+
       seenItemCursors.add(nextCursor);
       itemCursor = nextCursor;
+    }
+
+    if (malformedItemsForBot > 0) {
+      unknownSources.push({
+        source: "orca.bot.item.list",
+        target: bot.name,
+        reason: `필수 식별 필드가 누락되거나 손상된 아이템 행 ${malformedItemsForBot}건`,
+      });
+      botFailed = true;
     }
 
     if (!botFailed) {
@@ -1608,7 +2158,7 @@ export function collectFleetDigest(options = {}, deps = {}) {
     }
   }
 
-  // 5. GitHub 열린 이슈/PR 및 Live-Exposed 보안 PR 요약 (--offline 시 unknown)
+  // 5. GitHub 열린 이슈/PR 및 Live-Exposed 보안 PR 요약 (--offline 시 unknown, 빈 출력·한도 절단 Fail-Closed)
   /** @type {Record<string, any>} */
   let githubSummary;
   /** @type {Map<string, Record<string, any>>} */
@@ -1638,7 +2188,8 @@ export function collectFleetDigest(options = {}, deps = {}) {
       repos: [],
     };
   } else {
-    const targetGithubRepos = Array.isArray(options.githubRepos)
+    const hasExplicitGithubRepos = Array.isArray(options.githubRepos);
+    const targetGithubRepos = hasExplicitGithubRepos
       ? [...new Set(options.githubRepos.map((r) => String(r).trim().toLowerCase()).filter(Boolean))]
       : [
           ...new Set([
@@ -1646,6 +2197,13 @@ export function collectFleetDigest(options = {}, deps = {}) {
             ...(portfolioConfig.exposure["local-runtime"]?.repos ?? []),
           ]),
         ];
+
+    if (!hasExplicitGithubRepos && targetGithubRepos.length === 0 && portfolioValid) {
+      unknownSources.push({
+        source: "portfolio",
+        reason: "보호 대상(live-exposed/local-runtime) GitHub 저장소가 0건입니다.",
+      });
+    }
 
     /** @type {Array<Record<string, any>>} */
     const repoSummaries = [];
@@ -1655,6 +2213,7 @@ export function collectFleetDigest(options = {}, deps = {}) {
     let totalOpenIssues = 0;
     let totalSecurityPrs = 0;
     let ghFailures = 0;
+    let anyGhTruncated = false;
 
     for (const repo of targetGithubRepos) {
       const prRes = runCommand(ghBin, [
@@ -1665,38 +2224,31 @@ export function collectFleetDigest(options = {}, deps = {}) {
         "--state",
         "open",
         "--limit",
-        "100",
+        String(ghLimit),
         "--json",
         "number,title,author,labels,createdAt,updatedAt,isDraft",
       ]);
 
+      const parsedPrs = parseGhJsonArrayOutput(prRes, "gh pr list", ghLimit);
       let prs = null;
-      if (!prRes.ok) {
+      let prsTruncated = false;
+      if (!parsedPrs.ok) {
         ghFailures += 1;
         unknownSources.push({
           source: "gh.pr.list",
           target: repo,
-          reason: prRes.error || "gh pr list 실패",
+          reason: parsedPrs.error,
         });
       } else {
-        try {
-          const parsedPrs = JSON.parse(prRes.stdout || "[]");
-          if (Array.isArray(parsedPrs)) {
-            prs = parsedPrs;
-          } else {
-            ghFailures += 1;
-            unknownSources.push({
-              source: "gh.pr.list",
-              target: repo,
-              reason: "gh pr list 결과가 배열이 아닙니다.",
-            });
-          }
-        } catch (err) {
+        prs = parsedPrs.items;
+        prsTruncated = parsedPrs.truncated;
+        if (prsTruncated) {
+          anyGhTruncated = true;
           ghFailures += 1;
           unknownSources.push({
             source: "gh.pr.list",
             target: repo,
-            reason: `gh pr list JSON 파싱 실패: ${err instanceof Error ? err.message : String(err)}`,
+            reason: `PR 조회 결과가 상한(${ghLimit}건)에 도달해 절단 가능성이 있습니다(전체 미확인 — Fail-Closed).`,
           });
         }
       }
@@ -1709,38 +2261,31 @@ export function collectFleetDigest(options = {}, deps = {}) {
         "--state",
         "open",
         "--limit",
-        "100",
+        String(ghLimit),
         "--json",
         "number,title,labels,createdAt,updatedAt",
       ]);
 
+      const parsedIssues = parseGhJsonArrayOutput(issueRes, "gh issue list", ghLimit);
       let issues = null;
-      if (!issueRes.ok) {
+      let issuesTruncated = false;
+      if (!parsedIssues.ok) {
         ghFailures += 1;
         unknownSources.push({
           source: "gh.issue.list",
           target: repo,
-          reason: issueRes.error || "gh issue list 실패",
+          reason: parsedIssues.error,
         });
       } else {
-        try {
-          const parsedIssues = JSON.parse(issueRes.stdout || "[]");
-          if (Array.isArray(parsedIssues)) {
-            issues = parsedIssues;
-          } else {
-            ghFailures += 1;
-            unknownSources.push({
-              source: "gh.issue.list",
-              target: repo,
-              reason: "gh issue list 결과가 배열이 아닙니다.",
-            });
-          }
-        } catch (err) {
+        issues = parsedIssues.items;
+        issuesTruncated = parsedIssues.truncated;
+        if (issuesTruncated) {
+          anyGhTruncated = true;
           ghFailures += 1;
           unknownSources.push({
             source: "gh.issue.list",
             target: repo,
-            reason: `gh issue list JSON 파싱 실패: ${err instanceof Error ? err.message : String(err)}`,
+            reason: `이슈 조회 결과가 상한(${ghLimit}건)에 도달해 절단 가능성이 있습니다(전체 미확인 — Fail-Closed).`,
           });
         }
       }
@@ -1787,6 +2332,7 @@ export function collectFleetDigest(options = {}, deps = {}) {
         openPrCount: Array.isArray(prs) ? prs.length : null,
         openIssueCount: Array.isArray(issues) ? issues.length : null,
         openSecurityPrCount: Array.isArray(prs) ? secPrs.length : null,
+        truncated: prsTruncated || issuesTruncated,
         topPrs: Array.isArray(prs)
           ? prs.slice(0, topN).map((p) => ({
               number: p.number ?? null,
@@ -1799,8 +2345,9 @@ export function collectFleetDigest(options = {}, deps = {}) {
     }
 
     githubSummary = {
-      status: ghFailures === 0 ? "ok" : "partial",
+      status: ghFailures === 0 && (hasExplicitGithubRepos || targetGithubRepos.length > 0) ? "ok" : "partial",
       offline: false,
+      truncated: anyGhTruncated,
       totals: {
         checkedRepos: targetGithubRepos.length,
         openPrs: totalOpenPrs,
@@ -1913,7 +2460,7 @@ export function renderDigestMarkdown(digest, options = {}) {
     `- 자동화 총 ${ac.total}건 (정기 ${ac.scheduled} · 이벤트 ${ac.event} · 일회 ${ac.once} · 거짓 초록 차단 ${ac.falseGreen}건)`
   );
   lines.push(
-    `- 영수증 총 ${hc.total}건 (정상 ${hc.ok} · 스킵 ${hc.skipped} · 실패 ${hc.failed} · 지연 ${hc.stale} · 누락 ${hc.missing})`
+    `- 영수증 총 ${hc.total}건 (정상 ${hc.ok} · 스킵 ${hc.skipped} · 실패 ${hc.failed} · 지연 ${hc.stale} · 누락 ${hc.missing} · 손상 ${hc.invalid ?? 0})`
   );
   for (const [label, list] of [
     ["정기", digest.automations.scheduled],
@@ -1973,9 +2520,186 @@ export function renderDigestMarkdown(digest, options = {}) {
 }
 
 /**
+ * Git 원격 URL 문자열에서 `owner/repo` 정규 키를 추출한다.
+ * @param {string} rawUrl
+ * @returns {{ owner: string, repo: string, canonicalKey: string } | null}
+ */
+function parseGithubRemoteOrigin(rawUrl) {
+  if (typeof rawUrl !== "string") return null;
+  const trimmed = rawUrl.trim();
+  const m = trimmed.match(/github\.com[:/]([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/i);
+  if (!m) return null;
+  const owner = m[1].toLowerCase();
+  const repo = m[2].toLowerCase();
+  return { owner, repo, canonicalKey: `${owner}/${repo}` };
+}
+
+/**
+ * `brief`에서 명시된 `--repo`와 로컬 `--repo-path`의 실제 프로젝트 식별자가 충돌하는지 검증한다.
+ * (레지스트리 경로·워크스페이스 경로·Git origin URL·`.project-atlas/meta.json` 교차 대조)
+ *
+ * @param {{ slug: string, canonicalRepoKey: string }} resolvedByRepo
+ * @param {string} targetRepoPath
+ * @param {typeof defaultRunCommand} runCommand
+ * @param {string} gitBin
+ * @param {string} [homeDir]
+ * @returns {string | null} 충돌 시 오류 사유, 일치/충돌 없음 시 null
+ */
+function detectRepoPathConflict(resolvedByRepo, targetRepoPath, runCommand, gitBin, homeDir) {
+  const normPath = path.resolve(targetRepoPath);
+  const expectedKey = resolvedByRepo.canonicalRepoKey.toLowerCase();
+  const expectedSlug = resolvedByRepo.slug.toLowerCase();
+  const isLocalExpected = expectedKey.startsWith("local/");
+
+  // 1) 등록 프로젝트 메인/워크스페이스 경로 대조
+  for (const reg of Object.values(REGISTERED_PROJECTS)) {
+    const regRepoPath = path.resolve(reg.repoPath);
+    const regWsRoot = path.resolve(reg.workspaceRoot);
+    const inReg =
+      normPath === regRepoPath ||
+      normPath.startsWith(`${regRepoPath}${path.sep}`) ||
+      normPath === regWsRoot ||
+      normPath.startsWith(`${regWsRoot}${path.sep}`);
+    if (inReg) {
+      const regKey = reg.canonicalRepoKey.toLowerCase();
+      if ((isLocalExpected && reg.slug !== expectedSlug) || (!isLocalExpected && regKey !== expectedKey)) {
+        return `저장소 경로 충돌: --repo='${resolvedByRepo.canonicalRepoKey}'이나 --repo-path는 등록 프로젝트 '${reg.canonicalRepoKey}' 경로에 속합니다.`;
+      }
+    }
+  }
+
+  // 2) `<HOME>/orca/workspaces/<slug>/...` 워크스페이스 경로 대조
+  const wsPrefix = `${path.join(resolveHomeDir(homeDir), "orca/workspaces")}${path.sep}`;
+  if (normPath.startsWith(wsPrefix)) {
+    const segs = normPath.slice(wsPrefix.length).split(path.sep).filter(Boolean);
+    if (segs.length >= 1) {
+      const wsSlug = segs[0].toLowerCase();
+      if (wsSlug !== expectedSlug) {
+        return `저장소 경로 충돌: --repo='${resolvedByRepo.canonicalRepoKey}'이나 --repo-path 워크스페이스 슬러그는 '${wsSlug}'입니다.`;
+      }
+    }
+  }
+
+  // 3) Git remote.origin.url 대조
+  let confirmedByOrigin = false;
+  const originRes = runCommand(gitBin, ["-C", normPath, "config", "--get", "remote.origin.url"]);
+  if (originRes.ok && originRes.stdout.trim()) {
+    const remote = parseGithubRemoteOrigin(originRes.stdout);
+    if (remote) {
+      if ((isLocalExpected && remote.repo !== expectedSlug) || (!isLocalExpected && remote.canonicalKey !== expectedKey)) {
+        return `저장소 경로 충돌: --repo='${resolvedByRepo.canonicalRepoKey}'이나 --repo-path의 Git origin은 '${remote.canonicalKey}'입니다.`;
+      }
+      confirmedByOrigin = true;
+    }
+  }
+
+  // 4) `.project-atlas/meta.json`의 project.id 대조
+  let confirmedByAtlas = false;
+  const metaPath = path.join(normPath, ".project-atlas", "meta.json");
+  if (existsSync(metaPath)) {
+    try {
+      const st = lstatSync(metaPath);
+      if (!st.isSymbolicLink() && st.isFile() && st.size <= MAX_PORTFOLIO_BYTES) {
+        const meta = JSON.parse(readFileSync(metaPath, "utf8"));
+        const atlasProjId = typeof meta?.project?.id === "string" ? meta.project.id.trim().toLowerCase() : "";
+        if (atlasProjId && atlasProjId !== expectedSlug) {
+          return `저장소 경로 충돌: --repo='${resolvedByRepo.canonicalRepoKey}'이나 --repo-path의 .project-atlas projectId는 '${atlasProjId}'입니다.`;
+        }
+        if (atlasProjId && atlasProjId === expectedSlug) {
+          confirmedByAtlas = true;
+        }
+      }
+    } catch {
+      // 손상된 atlas meta는 이후 atlas 로드 단계에서 unknownSources로 노출됨
+    }
+  }
+
+  // 5) 원격 origin·아틀라스·워크스페이스 매칭이 모두 없는 독립 로컬 디렉터리는 디렉터리 슬러그 대조
+  const inWorkspaceRoot = normPath.startsWith(wsPrefix);
+  if (!confirmedByOrigin && !confirmedByAtlas && !inWorkspaceRoot) {
+    const dirSlug = path.basename(normPath).toLowerCase();
+    if (dirSlug !== expectedSlug) {
+      return `저장소 경로 충돌: --repo='${resolvedByRepo.canonicalRepoKey}'(slug='${expectedSlug}')이나 --repo-path 디렉터리 슬러그는 '${dirSlug}'입니다.`;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * `.project-atlas` 슬라이스를 중복 없이 최종 직렬화 JSON 2KB(`<= maxBytes`) 이하로 패킹한다.
+ * (`hardGate` 노드 우선 유지, `dataNotice`·`omittedHardGates` 보존)
+ *
+ * @param {string} atlasDir
+ * @param {number} [maxBytes=2048]
+ */
+function buildCompactAtlasSummary(atlasDir, maxBytes = DEFAULT_QUERY_MAX_BYTES) {
+  const sliceBudget = Math.max(256, maxBytes - 256);
+  const slice = queryAtlas(atlasDir, {
+    maxBytes: sliceBudget,
+    compact: true,
+  });
+
+  const nodes = (slice.nodes ?? []).map((n) => ({ ...n }));
+  const decisions = (slice.decisions ?? []).map((d) => ({ ...d }));
+  const omittedHardGates = Array.isArray(slice.omittedHardGates) ? [...slice.omittedHardGates] : [];
+
+  /** @type {Record<string, any>} */
+  const summary = {
+    available: true,
+    projectId: slice.projectId,
+    basis: slice.basis,
+    dataNotice: slice.dataNotice ?? null,
+    omittedHardGates,
+    hardGateIds: nodes.filter((n) => n.hardGate).map((n) => n.id),
+    truncated: slice.truncated ?? 0,
+    bytes: 0,
+    nodes,
+    decisions,
+  };
+
+  const measure = () => {
+    summary.bytes = 0;
+    const approx = Buffer.byteLength(JSON.stringify(summary), "utf8");
+    summary.bytes = approx;
+    const exact = Buffer.byteLength(JSON.stringify(summary), "utf8");
+    summary.bytes = exact;
+    return exact;
+  };
+
+  while (measure() > maxBytes && summary.decisions.length > 0) {
+    summary.decisions.pop();
+    summary.truncated += 1;
+  }
+
+  while (measure() > maxBytes) {
+    const nonHgIdx = [...summary.nodes].reverse().findIndex((n) => !n.hardGate);
+    if (nonHgIdx === -1) break;
+    const actualIdx = summary.nodes.length - 1 - nonHgIdx;
+    summary.nodes.splice(actualIdx, 1);
+    summary.truncated += 1;
+  }
+
+  if (measure() > maxBytes) {
+    for (const n of summary.nodes) {
+      if (typeof n.oneLine === "string" && n.oneLine.length > 24) {
+        n.oneLine = `${n.oneLine.slice(0, 21)}...`;
+      }
+      if (measure() <= maxBytes) break;
+    }
+  }
+
+  summary.hardGateIds = summary.nodes.filter((n) => n.hardGate).map((n) => n.id);
+  measure();
+  return summary;
+}
+
+/**
  * 저장소 명시 강제 실시간 0-토큰 프로젝트 브리핑을 생성한다 (`brief` 서브커맨드 코어).
- * - `--repo` 미지정 시 절대 기본 폴백하지 않고 `exitCode: 2`, `errorCode: "explicit_repo_required"`를 반환한다.
- * - `docs/STATE.md` 또는 `STATE.md`의 마지막 커밋 대비 HEAD 차이가 3커밋 초과이면 `stateWatermark: "STALE"`을 반환한다.
+ * - `--repo` 미지정 시 기본 폴백 없이 `exitCode: 2`, `errorCode: "explicit_repo_required"` 반환.
+ * - `--repo`와 `--repo-path` 충돌 시 `exitCode: 2`, `errorCode: "repo_path_mismatch"` 반환.
+ * - `docs/STATE.md` 또는 `STATE.md`의 마지막 커밋 대비 HEAD 차이가 3커밋 초과이면 `stateWatermark: "STALE"`.
+ * - 포트폴리오·Git 로그·Atlas·GitHub(온라인 빈 stdout/상한 절단) 오류는 `unknownSources`와 `complete: false`로 노출.
  *
  * @param {{
  *   repo?: string,
@@ -1984,8 +2708,10 @@ export function renderDigestMarkdown(digest, options = {}) {
  *   redact?: boolean,
  *   gitBin?: string,
  *   ghBin?: string,
+ *   ghLimit?: number,
  *   portfolioPath?: string,
  *   topN?: number,
+ *   homeDir?: string,
  *   now?: Date | number | (() => Date | number),
  * }} [options]
  * @param {{
@@ -2000,6 +2726,8 @@ export function collectProjectBrief(options = {}, deps = {}) {
   const offline = Boolean(options.offline);
   const gitBin = options.gitBin || "git";
   const ghBin = options.ghBin || "gh";
+  const ghLimit =
+    Number.isInteger(options.ghLimit) && options.ghLimit > 0 ? options.ghLimit : DEFAULT_GH_LIST_LIMIT;
   const topN = Number.isInteger(options.topN) && options.topN > 0 ? options.topN : 5;
 
   const rawRepo = typeof options.repo === "string" ? options.repo.trim() : "";
@@ -2012,18 +2740,20 @@ export function collectProjectBrief(options = {}, deps = {}) {
     };
   }
 
-  // project-registry.mjs로 저장소 정규 키·기본 경로 해석 (명시 강제)
   const resolved = resolveProjectContext(
     { repo: rawRepo },
     { requireExplicitProject: true, allowDynamicScan: false }
   );
   if (!resolved.ok) {
-    return {
-      ok: false,
-      exitCode: 2,
-      errorCode: "invalid_repo",
-      error: resolved.error || "저장소 식별자를 해석할 수 없습니다.",
-    };
+    return redactDeep(
+      {
+        ok: false,
+        exitCode: 2,
+        errorCode: "invalid_repo",
+        error: resolved.error || "저장소 식별자를 해석할 수 없습니다.",
+      },
+      redact
+    );
   }
 
   const targetRepoPath = options.repoPath
@@ -2032,7 +2762,35 @@ export function collectProjectBrief(options = {}, deps = {}) {
       ? path.resolve(resolved.repoPath)
       : null;
 
-  // 포트폴리오 노출 계층 조회
+  // Major 10: --repo와 명시적 --repo-path 간 프로젝트 충돌 차단
+  if (options.repoPath && targetRepoPath && existsSync(targetRepoPath)) {
+    const st = lstatSync(targetRepoPath);
+    if (st.isDirectory() && !st.isSymbolicLink()) {
+      const conflictReason = detectRepoPathConflict(
+        resolved,
+        targetRepoPath,
+        runCommand,
+        gitBin,
+        options.homeDir
+      );
+      if (conflictReason) {
+        return redactDeep(
+          {
+            ok: false,
+            exitCode: 2,
+            errorCode: "repo_path_mismatch",
+            error: conflictReason,
+          },
+          redact
+        );
+      }
+    }
+  }
+
+  /** @type {Array<{ source: string, target?: string, reason: string }>} */
+  const unknownSources = [];
+
+  // 포트폴리오 노출 계층 조회 (실패 은닉 금지 -> unknownSources 기록)
   let exposureTier = "unclassified";
   let securityVisible = true;
   try {
@@ -2043,11 +2801,13 @@ export function collectProjectBrief(options = {}, deps = {}) {
       exposureTier = found.exposure;
       securityVisible = found.securityVisible;
     }
-  } catch {
-    // 포트폴리오 조회 불가 시 보수적으로 securityVisible=true 유지
+  } catch (err) {
+    unknownSources.push({
+      source: "portfolio",
+      reason: err instanceof Error ? err.message : String(err),
+    });
   }
 
-  // 로컬 Git 상태 및 STATE.md 드리프트 워터마크 검사
   /** @type {Record<string, any>} */
   const gitSummary = {
     available: false,
@@ -2084,20 +2844,29 @@ export function collectProjectBrief(options = {}, deps = {}) {
         gitSummary.available = true;
         gitSummary.branch = branchRes.stdout.trim();
         gitSummary.headSha = headRes.stdout.trim();
-        gitSummary.dirtyFilesCount = statusRes.ok
-          ? statusRes.stdout
-              .split(/\r?\n/)
-              .map((l) => l.trimEnd())
-              .filter(Boolean).length
-          : null;
-        gitSummary.recentCommits = logRes.ok
-          ? logRes.stdout
-              .split(/\r?\n/)
-              .map((l) => l.trim())
-              .filter(Boolean)
-          : [];
+        if (statusRes.ok) {
+          gitSummary.dirtyFilesCount = statusRes.stdout
+            .split(/\r?\n/)
+            .map((l) => l.trimEnd())
+            .filter(Boolean).length;
+        } else {
+          unknownSources.push({
+            source: "git.status",
+            reason: statusRes.error || "git status 실패",
+          });
+        }
+        if (logRes.ok) {
+          gitSummary.recentCommits = logRes.stdout
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .filter(Boolean);
+        } else {
+          unknownSources.push({
+            source: "git.log",
+            reason: logRes.error || "git log 실패",
+          });
+        }
 
-        // docs/STATE.md 우선, 없으면 STATE.md 확인
         const stateCandidates = ["docs/STATE.md", "STATE.md"];
         let foundStateRel = null;
         for (const rel of stateCandidates) {
@@ -2123,74 +2892,79 @@ export function collectProjectBrief(options = {}, deps = {}) {
             "--",
             foundStateRel,
           ]);
-          const stateCommit = stateCommitRes.ok ? stateCommitRes.stdout.trim() : "";
-          if (!stateCommit) {
-            stateWatermarkInfo.stateWatermark = "UNTRACKED";
-            stateWatermarkInfo.warning = `${foundStateRel}가 아직 Git 커밋에 기록되지 않았습니다.`;
+          if (!stateCommitRes.ok) {
+            // Minor 4: Git 로그 조회 실패를 UNTRACKED로 오표기하지 않고 UNKNOWN + unknownSources 기록
+            stateWatermarkInfo.stateWatermark = "UNKNOWN";
+            stateWatermarkInfo.warning = `${foundStateRel} Git 로그 조회에 실패했습니다.`;
+            unknownSources.push({
+              source: "git.state_log",
+              reason: stateCommitRes.error || "STATE.md git log 조회 실패",
+            });
           } else {
-            stateWatermarkInfo.stateCommit = stateCommit.slice(0, 12);
-            const revCountRes = runCommand(gitBin, [
-              "-C",
-              targetRepoPath,
-              "rev-list",
-              "--count",
-              `${stateCommit}..HEAD`,
-            ]);
-            const behind = revCountRes.ok ? Number.parseInt(revCountRes.stdout.trim(), 10) : Number.NaN;
-            if (Number.isInteger(behind) && behind >= 0) {
-              stateWatermarkInfo.behindCommits = behind;
-              if (behind > STATE_DRIFT_MAX_COMMITS) {
-                stateWatermarkInfo.stateWatermark = "STALE";
-                stateWatermarkInfo.warning = `${foundStateRel}가 HEAD보다 ${behind}커밋 뒤처져 있습니다(허용 상한 ${STATE_DRIFT_MAX_COMMITS}커밋 초과 — 거짓 기억 주입 주의).`;
-              } else {
-                stateWatermarkInfo.stateWatermark = "FRESH";
-              }
+            const stateCommit = stateCommitRes.stdout.trim();
+            if (!stateCommit) {
+              stateWatermarkInfo.stateWatermark = "UNTRACKED";
+              stateWatermarkInfo.warning = `${foundStateRel}가 아직 Git 커밋에 기록되지 않았습니다.`;
             } else {
-              stateWatermarkInfo.stateWatermark = "UNKNOWN";
-              stateWatermarkInfo.warning = "STATE.md 커밋 지연 수 계산에 실패했습니다.";
+              stateWatermarkInfo.stateCommit = stateCommit.slice(0, 12);
+              const revCountRes = runCommand(gitBin, [
+                "-C",
+                targetRepoPath,
+                "rev-list",
+                "--count",
+                `${stateCommit}..HEAD`,
+              ]);
+              const behind = revCountRes.ok ? Number.parseInt(revCountRes.stdout.trim(), 10) : Number.NaN;
+              if (Number.isInteger(behind) && behind >= 0) {
+                stateWatermarkInfo.behindCommits = behind;
+                if (behind > STATE_DRIFT_MAX_COMMITS) {
+                  stateWatermarkInfo.stateWatermark = "STALE";
+                  stateWatermarkInfo.warning = `${foundStateRel}가 HEAD보다 ${behind}커밋 뒤처져 있습니다(허용 상한 ${STATE_DRIFT_MAX_COMMITS}커밋 초과 — 거짓 기억 주입 주의).`;
+                } else {
+                  stateWatermarkInfo.stateWatermark = "FRESH";
+                }
+              } else {
+                stateWatermarkInfo.stateWatermark = "UNKNOWN";
+                stateWatermarkInfo.warning = "STATE.md 커밋 지연 수 계산에 실패했습니다.";
+                unknownSources.push({
+                  source: "git.state_rev_list",
+                  reason: revCountRes.error || "git rev-list --count 실패",
+                });
+              }
             }
           }
         }
       } else {
         gitSummary.error = branchRes.error || headRes.error || "Git 저장소 조회 실패";
+        unknownSources.push({
+          source: "git.rev_parse",
+          reason: gitSummary.error,
+        });
       }
 
-      // .project-atlas 연계 (<= 2KB, hardGate 최우선)
+      // .project-atlas 연계 (최종 직렬화 JSON <= 2048B, hardGate 우선, dataNotice·omittedHardGates 보존)
       const atlasDir = path.join(targetRepoPath, ".project-atlas");
       if (existsSync(path.join(atlasDir, "meta.json"))) {
         try {
-          const slice = queryAtlas(atlasDir, {
-            maxBytes: DEFAULT_QUERY_MAX_BYTES,
-            compact: true,
-          });
-          const serializedBytes = Buffer.byteLength(JSON.stringify(slice), "utf8");
-          atlasSummary = {
-            available: true,
-            projectId: slice.projectId,
-            basis: slice.basis,
-            bytes: serializedBytes,
-            truncated: slice.truncated,
-            hardGateNodes: (slice.nodes ?? []).filter((n) => n.hardGate),
-            nodes: slice.nodes ?? [],
-            decisions: slice.decisions ?? [],
-          };
+          atlasSummary = buildCompactAtlasSummary(atlasDir, DEFAULT_QUERY_MAX_BYTES);
         } catch (err) {
-          atlasSummary = {
-            available: false,
-            error: err instanceof Error ? err.message : String(err),
-          };
+          const reason = err instanceof Error ? err.message : String(err);
+          atlasSummary = { available: false, error: reason };
+          unknownSources.push({ source: "project-atlas", reason });
         }
       }
     } else {
       gitSummary.error = "저장소 경로가 심볼릭 링크이거나 디렉터리가 아닙니다.";
+      unknownSources.push({ source: "git.repo_path", reason: gitSummary.error });
     }
   } else {
     gitSummary.error = targetRepoPath
       ? `로컬 저장소 경로가 존재하지 않습니다: ${targetRepoPath}`
       : "등록된 로컬 저장소 경로가 없습니다(--repo-path로 지정 가능).";
+    unknownSources.push({ source: "git.repo_path", reason: gitSummary.error });
   }
 
-  // GitHub 열린 PR/이슈 요약 (오프라인 시 unknown)
+  // GitHub 열린 PR/이슈 요약 (오프라인 시 unknown, 온라인 빈 출력·한도 절단 Fail-Closed)
   /** @type {Record<string, any>} */
   let githubSummary;
   const isRemoteGithubRepo =
@@ -2200,6 +2974,7 @@ export function collectProjectBrief(options = {}, deps = {}) {
     githubSummary = {
       status: "unknown",
       offline,
+      truncated: false,
       reason: offline
         ? "오프라인 모드(--offline)로 GitHub 조회 생략"
         : "GitHub 원격 owner/repo 식별자가 없어 조회 생략",
@@ -2218,7 +2993,7 @@ export function collectProjectBrief(options = {}, deps = {}) {
       "--state",
       "open",
       "--limit",
-      "100",
+      String(ghLimit),
       "--json",
       "number,title,author,labels,createdAt,isDraft",
     ]);
@@ -2230,43 +3005,50 @@ export function collectProjectBrief(options = {}, deps = {}) {
       "--state",
       "open",
       "--limit",
-      "100",
+      String(ghLimit),
       "--json",
       "number,title,labels,createdAt",
     ]);
 
+    const parsedPrs = parseGhJsonArrayOutput(prRes, "gh pr list", ghLimit);
+    const parsedIssues = parseGhJsonArrayOutput(issueRes, "gh issue list", ghLimit);
+    /** @type {string[]} */
+    const ghErrors = [];
     let prs = null;
     let issues = null;
-    const ghErrors = [];
+    let ghTruncated = false;
 
-    if (prRes.ok) {
-      try {
-        const parsed = JSON.parse(prRes.stdout || "[]");
-        if (Array.isArray(parsed)) prs = parsed;
-        else ghErrors.push("gh pr list 응답 형식 오류");
-      } catch (err) {
-        ghErrors.push(`gh pr list 파싱 실패: ${err instanceof Error ? err.message : String(err)}`);
-      }
+    if (!parsedPrs.ok) {
+      ghErrors.push(parsedPrs.error);
+      unknownSources.push({ source: "gh.pr.list", target: resolved.canonicalRepoKey, reason: parsedPrs.error });
     } else {
-      ghErrors.push(`gh pr list 실패: ${prRes.error || "unknown"}`);
+      prs = parsedPrs.items;
+      if (parsedPrs.truncated) {
+        ghTruncated = true;
+        const msg = `PR 조회 결과가 상한(${ghLimit}건)에 도달해 절단 가능성이 있습니다(Fail-Closed).`;
+        ghErrors.push(msg);
+        unknownSources.push({ source: "gh.pr.list", target: resolved.canonicalRepoKey, reason: msg });
+      }
     }
 
-    if (issueRes.ok) {
-      try {
-        const parsed = JSON.parse(issueRes.stdout || "[]");
-        if (Array.isArray(parsed)) issues = parsed;
-        else ghErrors.push("gh issue list 응답 형식 오류");
-      } catch (err) {
-        ghErrors.push(`gh issue list 파싱 실패: ${err instanceof Error ? err.message : String(err)}`);
-      }
+    if (!parsedIssues.ok) {
+      ghErrors.push(parsedIssues.error);
+      unknownSources.push({ source: "gh.issue.list", target: resolved.canonicalRepoKey, reason: parsedIssues.error });
     } else {
-      ghErrors.push(`gh issue list 실패: ${issueRes.error || "unknown"}`);
+      issues = parsedIssues.items;
+      if (parsedIssues.truncated) {
+        ghTruncated = true;
+        const msg = `이슈 조회 결과가 상한(${ghLimit}건)에 도달해 절단 가능성이 있습니다(Fail-Closed).`;
+        ghErrors.push(msg);
+        unknownSources.push({ source: "gh.issue.list", target: resolved.canonicalRepoKey, reason: msg });
+      }
     }
 
     const secPrs = Array.isArray(prs) ? prs.filter(isSecurityPr) : [];
     githubSummary = {
       status: ghErrors.length === 0 ? "ok" : "unknown",
       offline: false,
+      truncated: ghTruncated,
       errors: ghErrors,
       openPrCount: Array.isArray(prs) ? prs.length : null,
       openIssueCount: Array.isArray(issues) ? issues.length : null,
@@ -2288,12 +3070,15 @@ export function collectProjectBrief(options = {}, deps = {}) {
     };
   }
 
+  const complete = unknownSources.length === 0;
   const rawBrief = {
-    ok: true,
-    exitCode: 0,
+    ok: complete,
+    complete,
+    exitCode: complete ? 0 : 2,
     schemaVersion: SCHEMA_VERSION,
     generatedAt: new Date(nowMs).toISOString(),
     redacted: redact,
+    unknownSources,
     project: {
       slug: resolved.slug,
       canonicalRepoKey: resolved.canonicalRepoKey,
@@ -2321,15 +3106,23 @@ export function renderBriefMarkdown(brief, options = {}) {
   const shouldRedact = options.redact !== false;
   const safe = (v) => (shouldRedact ? redactSensitiveText(v) : String(v ?? ""));
 
-  if (!brief.ok) {
+  if (!brief.project) {
     return `# 프로젝트 브리핑 오류\n\n- 오류(${safe(brief.errorCode)}): ${safe(brief.error)}\n`;
   }
 
   const lines = [
     `# 프로젝트 브리핑: ${safe(brief.project.canonicalRepoKey)}`,
     "",
-    `- 노출 계층: ${brief.project.exposure} (보안 경보 노출=${brief.project.securityVisible ? "유지" : "접힘"}) | 경로: ${safe(brief.project.repoPath ?? "미지정")}`,
+    `- 완전 조회: ${brief.complete ? "예" : "아니오(Fail-Closed)"} | 노출 계층: ${brief.project.exposure} (보안 경보 노출=${brief.project.securityVisible ? "유지" : "접힘"}) | 경로: ${safe(brief.project.repoPath ?? "미지정")}`,
   ];
+
+  if (Array.isArray(brief.unknownSources) && brief.unknownSources.length > 0) {
+    lines.push("- [UNKNOWN] 미확인 소스:");
+    for (const u of brief.unknownSources) {
+      const target = u.target ? ` (${safe(u.target)})` : "";
+      lines.push(`  - ${safe(u.source)}${target}: ${safe(u.reason)}`);
+    }
+  }
 
   if (brief.git.available) {
     lines.push(
@@ -2353,10 +3146,11 @@ export function renderBriefMarkdown(brief, options = {}) {
   }
 
   if (brief.atlas.available) {
+    const hgNodes = (brief.atlas.nodes ?? []).filter((n) => n.hardGate);
     lines.push(
-      `- .project-atlas: ${safe(brief.atlas.projectId)} (${brief.atlas.bytes}B, Hard Gate ${brief.atlas.hardGateNodes.length}개)`
+      `- .project-atlas: ${safe(brief.atlas.projectId)} (${brief.atlas.bytes}B, Hard Gate ${hgNodes.length}개)`
     );
-    for (const hg of brief.atlas.hardGateNodes) {
+    for (const hg of hgNodes) {
       lines.push(`  - [Hard Gate] ${safe(hg.id)}: ${safe(hg.oneLine)}`);
     }
   } else {
@@ -2379,7 +3173,7 @@ export function renderBriefMarkdown(brief, options = {}) {
  * OS 외부 일일 Dead-Man's Switch(`watchdog`)를 실행하고 종료 코드 계약(`0`/`1`/`2`)을 판정한다.
  * - `0`: 치명·경고 경보 0건 & 조회 완전(`complete: true`)
  * - `1`: 경보 필요(영수증 failed/stale/missing, dispatch_failed, False Green, Live-Exposed 보안 PR 방치, 장기 Needs you 등)
- * - `2`: 소스 조회 실패·파싱 오류 등 불완전 검사(Fail-Closed — 절대 `0` 반환 금지)
+ * - `2`: 소스 조회 실패·파싱/스키마 오류 등 불완전 검사(Fail-Closed — 절대 `0` 반환 금지)
  *
  * @param {Parameters<typeof collectFleetDigest>[0]} [options]
  * @param {Parameters<typeof collectFleetDigest>[1]} [deps]
@@ -2413,7 +3207,7 @@ export function runWatchdog(options = {}, deps = {}) {
   } else {
     exitCode = 0;
     status = "OK";
-    summary = `정상: 자동화·영수증·전 봇 관제 경보 0건이며 전체 소스를 완전 조회했습니다.`;
+    summary = "정상: 자동화·영수증·전 봇 관제 경보 0건이며 전체 소스를 완전 조회했습니다.";
   }
 
   if (redact) {
@@ -2442,8 +3236,8 @@ const HELP_TEXT = `사용법: fleet-digest <subcommand> [options]
 하위 명령:
   digest     [--format json|md] [--offline] [--heartbeats-dir <dir>] [--portfolio <file>] [--expected-jobs <csv>] [--no-redact] [--compact]
   brief      --repo <slug-or-owner/repo> [--require-explicit] [--repo-path <path>] [--offline] [--portfolio <file>] [--format json|md] [--no-redact] [--compact]
-  heartbeat  write --job <id> --exit-code <n> --sla-hours <h> [--fail-count <n>] [--status ok|failed|skipped] [--summary <text>] [--source <text>] [--automation-id <id>] [--heartbeats-dir <dir>] [--compact]
-  heartbeat  check [--expected-jobs <csv>] [--heartbeats-dir <dir>] [--compact]
+  heartbeat  write --job <id> --exit-code <n> --sla-hours <h> [--fail-count <n>] [--status ok|failed|skipped] [--summary <text>] [--source <text>] [--automation-id <id>] [--timestamp <ISO>] [--heartbeats-dir <dir>] [--compact]
+  heartbeat  check [--expected-jobs <csv>] [--heartbeats-dir <dir>] [--no-redact] [--compact]
   watchdog   [--expected-jobs <csv>] [--heartbeats-dir <dir>] [--portfolio <file>] [--offline] [--format md|json] [--no-redact] [--compact]
 `;
 
@@ -2470,11 +3264,11 @@ const SUBCOMMAND_FLAGS = Object.freeze({
       "--timestamp",
       "--heartbeats-dir",
     ],
-    bool: ["--compact", "-h", "--help"],
+    bool: ["--no-redact", "--compact", "-h", "--help"],
   },
   "heartbeat:check": {
     value: ["--expected-jobs", "--heartbeats-dir"],
-    bool: ["--compact", "-h", "--help"],
+    bool: ["--no-redact", "--compact", "-h", "--help"],
   },
   watchdog: {
     value: ["--expected-jobs", "--heartbeats-dir", "--portfolio", "--format"],
@@ -2547,6 +3341,18 @@ function parseFlags(tokens, spec) {
 }
 
 /**
+ * CLI 인자 오류 객체를 생성한다 (`exitCode: 2`).
+ * @param {string} message
+ * @param {string} [code]
+ */
+function createCliArgError(message, code = "INVALID_CLI_ARGS") {
+  const err = new Error(message);
+  err.code = code;
+  err.exitCode = 2;
+  return err;
+}
+
+/**
  * JSON 출력 포맷터.
  * @param {unknown} obj
  * @param {boolean} compact
@@ -2561,7 +3367,7 @@ function formatJson(obj, compact) {
  *
  * @param {string[]} argv
  * @param {{ stdout?: (line: string) => void, stderr?: (line: string) => void }} [io]
- * @param {Parameters<typeof collectFleetDigest>[1] & { homeDir?: string }} [deps]
+ * @param {Parameters<typeof collectFleetDigest>[1] & { homeDir?: string, orcaBin?: string, ghBin?: string, gitBin?: string }} [deps]
  * @returns {number} 종료 코드
  */
 export function runCli(argv, io = {}, deps = {}) {
@@ -2587,9 +3393,11 @@ export function runCli(argv, io = {}, deps = {}) {
   )[commandKey];
   if (!spec) {
     errOut(
-      sub === "heartbeat"
-        ? `알 수 없는 heartbeat 하위 명령입니다('${subAction}'): 'heartbeat write' 또는 'heartbeat check'를 사용하세요.`
-        : `알 수 없는 하위 명령입니다: ${sub}\n\n${HELP_TEXT.trimEnd()}`
+      redactSensitiveText(
+        sub === "heartbeat"
+          ? `알 수 없는 heartbeat 하위 명령입니다('${subAction}'): 'heartbeat write' 또는 'heartbeat check'를 사용하세요.`
+          : `알 수 없는 하위 명령입니다: ${sub}\n\n${HELP_TEXT.trimEnd()}`
+      )
     );
     return 2;
   }
@@ -2598,7 +3406,7 @@ export function runCli(argv, io = {}, deps = {}) {
   try {
     flags = parseFlags(rest, spec);
   } catch (err) {
-    errOut(err instanceof Error ? err.message : String(err));
+    errOut(redactSensitiveText(err instanceof Error ? err.message : String(err)));
     return 2;
   }
 
@@ -2608,22 +3416,50 @@ export function runCli(argv, io = {}, deps = {}) {
   }
 
   const compact = flags.has("--compact");
+  const redact = !flags.has("--no-redact");
 
   try {
     if (sub === "heartbeat") {
       if (subAction === "write") {
         const job = flags.last("--job");
-        if (!job) {
-          throw new Error("heartbeat write 필수 옵션 누락: --job <id>");
+        if (job === undefined || !job.trim()) {
+          throw createCliArgError("heartbeat write 필수 옵션 누락 또는 빈 값: --job <id>");
         }
         const exitCodeRaw = flags.last("--exit-code");
+        if (exitCodeRaw === undefined || !exitCodeRaw.trim()) {
+          throw createCliArgError("heartbeat write 필수 옵션 누락 또는 빈 값: --exit-code <n>");
+        }
+        const exitCodeNum = Number(exitCodeRaw.trim());
+        if (!Number.isInteger(exitCodeNum)) {
+          throw createCliArgError("heartbeat write --exit-code는 정수여야 합니다.");
+        }
+
         const slaHoursRaw = flags.last("--sla-hours");
+        if (slaHoursRaw === undefined || !slaHoursRaw.trim()) {
+          throw createCliArgError("heartbeat write 필수 옵션 누락 또는 빈 값: --sla-hours <h>");
+        }
+        const slaHoursNum = Number(slaHoursRaw.trim());
+        if (!Number.isFinite(slaHoursNum) || slaHoursNum <= 0) {
+          throw createCliArgError("heartbeat write --sla-hours는 0보다 큰 숫자여야 합니다.");
+        }
+
         const failCountRaw = flags.last("--fail-count");
+        let failCountNum = 0;
+        if (failCountRaw !== undefined) {
+          if (!failCountRaw.trim()) {
+            throw createCliArgError("heartbeat write --fail-count 값이 비어 있습니다.");
+          }
+          failCountNum = Number(failCountRaw.trim());
+          if (!Number.isInteger(failCountNum) || failCountNum < 0) {
+            throw createCliArgError("heartbeat write --fail-count는 0 이상의 정수여야 합니다.");
+          }
+        }
+
         const res = writeHeartbeatReceipt({
           jobId: job,
-          exitCode: exitCodeRaw !== undefined ? Number(exitCodeRaw) : 0,
-          slaHours: slaHoursRaw !== undefined ? Number(slaHoursRaw) : 24,
-          failCount: failCountRaw !== undefined ? Number(failCountRaw) : 0,
+          exitCode: exitCodeNum,
+          slaHours: slaHoursNum,
+          failCount: failCountNum,
           status: /** @type {any} */ (flags.last("--status")),
           summary: flags.last("--summary", ""),
           source: flags.last("--source", "cli"),
@@ -2633,7 +3469,7 @@ export function runCli(argv, io = {}, deps = {}) {
           homeDir: deps.homeDir,
           now: deps.now,
         });
-        out(formatJson(res, compact));
+        out(formatJson(redactDeep(res, redact), compact));
         return 0;
       }
 
@@ -2642,10 +3478,11 @@ export function runCli(argv, io = {}, deps = {}) {
           expectedJobs: flags.listCsv("--expected-jobs"),
           heartbeatsDir: flags.last("--heartbeats-dir"),
           homeDir: deps.homeDir,
+          redact,
           now: deps.now,
         });
         out(formatJson(res, compact));
-        if (res.errors.length > 0) return 2;
+        if (res.hasParseErrors) return 2;
         return res.hasAlerts ? 1 : 0;
       }
     }
@@ -2653,9 +3490,8 @@ export function runCli(argv, io = {}, deps = {}) {
     if (sub === "digest") {
       const format = (flags.last("--format", "json") || "json").toLowerCase();
       if (format !== "json" && format !== "md") {
-        throw new Error(`유효하지 않은 --format 값입니다(json|md): '${format}'`);
+        throw createCliArgError(`유효하지 않은 --format 값입니다(json|md): '${format}'`);
       }
-      const redact = !flags.has("--no-redact");
       const topNRaw = flags.last("--top-n");
       const digest = collectFleetDigest(
         {
@@ -2683,9 +3519,8 @@ export function runCli(argv, io = {}, deps = {}) {
     if (sub === "brief") {
       const format = (flags.last("--format", "json") || "json").toLowerCase();
       if (format !== "json" && format !== "md") {
-        throw new Error(`유효하지 않은 --format 값입니다(json|md): '${format}'`);
+        throw createCliArgError(`유효하지 않은 --format 값입니다(json|md): '${format}'`);
       }
-      const redact = !flags.has("--no-redact");
       const topNRaw = flags.last("--top-n");
       const brief = collectProjectBrief(
         {
@@ -2697,6 +3532,7 @@ export function runCli(argv, io = {}, deps = {}) {
           redact,
           gitBin: deps.gitBin,
           ghBin: deps.ghBin,
+          homeDir: deps.homeDir,
           now: deps.now,
         },
         deps
@@ -2713,9 +3549,8 @@ export function runCli(argv, io = {}, deps = {}) {
       const explicitFormat = flags.last("--format");
       const format = (explicitFormat || (compact ? "json" : "md")).toLowerCase();
       if (format !== "json" && format !== "md") {
-        throw new Error(`유효하지 않은 --format 값입니다(md|json): '${format}'`);
+        throw createCliArgError(`유효하지 않은 --format 값입니다(md|json): '${format}'`);
       }
-      const redact = !flags.has("--no-redact");
       const wd = runWatchdog(
         {
           expectedJobs: flags.listCsv("--expected-jobs"),
@@ -2763,16 +3598,25 @@ export function runCli(argv, io = {}, deps = {}) {
 
     return 2;
   } catch (err) {
+    // Major 8 + Minor 4: 오류 메시지 기본 마스킹 및 watchdog/digest/brief 미처리 예외 exit 2(Fail-Closed)
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const safeMsg = redact ? redactSensitiveText(rawMsg) : rawMsg;
     errOut(
       formatJson(
         {
           ok: false,
-          error: err instanceof Error ? err.message : String(err),
+          error: safeMsg,
           code: /** @type {any} */ (err)?.code ?? "RUNTIME_ERROR",
         },
         compact
       )
     );
+    if (typeof /** @type {any} */ (err)?.exitCode === "number") {
+      return /** @type {any} */ (err).exitCode;
+    }
+    if (sub === "watchdog" || sub === "digest" || sub === "brief") {
+      return 2;
+    }
     return 1;
   }
 }
