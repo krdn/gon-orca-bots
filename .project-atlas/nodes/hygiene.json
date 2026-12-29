@@ -10,7 +10,9 @@
       "group": "hygiene",
       "layer": "core",
       "paths": [
-        "src/context-hygiene.mjs"
+        "src/context-hygiene.mjs",
+        "src/fleet-digest.mjs",
+        "profiles/live-exposed-portfolio.json"
       ],
       "status": "active",
       "riskClass": "medium",
