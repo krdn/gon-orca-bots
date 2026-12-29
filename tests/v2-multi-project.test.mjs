@@ -1,17 +1,20 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 import { appendDecisionLog } from "../src/arbiter-eval.mjs";
 import { runDecisionGate } from "../src/decision-gate.mjs";
 import {
+  DEFAULT_HOME_DIR,
   GENERIC_FLEET_BOTS,
   GON_STOCK03_FLEET_BOTS,
   GON_STOCK03_KIS_LOCK_PATH,
   GON_STOCK03_REGULAR_OPS_BOTS,
+  REGISTERED_PROJECTS,
   SHARED_FLEET_BOTS,
   buildSafeExecEnv,
   resolveProjectContext,
@@ -912,4 +915,255 @@ test("v2-9. Q4 역할 분담(dev-* 개발 라우팅 vs 정기 작업 전용 봇 
     ),
     "coordinator:gon-stock03-orchestrator"
   );
+});
+
+test("v2-10. ai-dev-atlas 레지스트리 경로 정합성·동적 스캔 복구 및 SPA UI 라우팅 회귀 방지를 검증한다", async () => {
+  // 1) 정식 레지스트리 엔트리가 실제 저장소 경로(~/dev/apps/ai-dev-atlas)와 기존 메타데이터를 유지하는지 검증
+  const atlasReg = REGISTERED_PROJECTS["ai-dev-atlas"];
+  assert.ok(atlasReg);
+  assert.equal(atlasReg.canonicalRepoKey, "krdn/ai-dev-atlas");
+  assert.equal(atlasReg.repoPath, path.join(DEFAULT_HOME_DIR, "dev/apps/ai-dev-atlas"));
+  if (!process.env.GON_ORCA_BOTS_HOME) {
+    assert.equal(atlasReg.repoPath, path.join(os.homedir(), "dev/apps/ai-dev-atlas"));
+  }
+  assert.equal(atlasReg.workspaceRoot, path.join(DEFAULT_HOME_DIR, "orca/workspaces/ai-dev-atlas"));
+  assert.equal(atlasReg.builtinProfile, "minimal-3bot");
+  assert.equal(atlasReg.exclusiveLockPath, null);
+
+  const tmpRaw = await mkdtemp(path.join(os.tmpdir(), "v2-ai-dev-atlas-"));
+  const tmpRoot = await realpath(tmpRaw);
+  const atlasUiRule = "^src/(?:(?:App|main)\\.tsx|styles/.+\\.css)$";
+
+  try {
+    const atlasPkgJson = JSON.stringify({
+      name: "ai-dev-atlas",
+      private: true,
+      type: "module",
+      dependencies: { react: "^19.1.0", "react-dom": "^19.1.0" },
+      devDependencies: { vite: "^6.4.6", vitest: "^5.1.2", typescript: "^5.8.3" },
+      scripts: {
+        typecheck: "tsc --noEmit",
+        test: "vitest run",
+        build: "tsc --noEmit && vite build",
+      },
+    });
+
+    // 격리 임시 홈 디렉터리 구조(<tmpHome>/dev/apps/ai-dev-atlas)로 CLI resolve 종단 간 검증 (CI 결정론 보장)
+    const tmpHome = path.join(tmpRoot, "home");
+    const homeAtlasDir = path.join(tmpHome, "dev/apps/ai-dev-atlas");
+    await mkdir(path.join(homeAtlasDir, "src/styles"), { recursive: true });
+    await writeFile(path.join(homeAtlasDir, "package.json"), atlasPkgJson, "utf8");
+
+    const registryCli = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "..",
+      "src",
+      "project-registry.mjs"
+    );
+    const cliProc = spawnSync(
+      process.execPath,
+      [registryCli, "resolve", "--state", JSON.stringify({ repo: "krdn/ai-dev-atlas" }), "--compact"],
+      {
+        encoding: "utf8",
+        env: { ...process.env, GON_ORCA_BOTS_HOME: tmpHome },
+      }
+    );
+    assert.equal(cliProc.status, 0, cliProc.stderr);
+    const cliResolved = JSON.parse(cliProc.stdout);
+    assert.equal(cliResolved.ok, true);
+    assert.equal(cliResolved.canonicalRepoKey, "krdn/ai-dev-atlas");
+    assert.equal(cliResolved.repoPath, homeAtlasDir);
+    assert.ok(cliResolved.scannedProfile);
+    assert.deepEqual(cliResolved.scannedProfile.detectedStacks, ["node-ts", "web-ui"]);
+    assert.ok(cliResolved.scannedProfile.pathRules.ui.includes(atlasUiRule));
+    for (const scriptName of ["typecheck", "test", "build"]) {
+      const cmd = cliResolved.scannedProfile.verifyCommands.find(
+        (c) => c.id === `node:root:${scriptName}`
+      );
+      assert.ok(cmd, `CLI resolve 결과에 ${scriptName} 검증 명령이 누락되었습니다.`);
+      assert.equal(cmd.cwd, homeAtlasDir);
+      assert.deepEqual(cmd.argv, ["npm", "run", scriptName]);
+    }
+
+    // 2) 격리 픽스처 디렉터리(git origin=krdn/ai-dev-atlas)로 scanProjectDirectory / resolveProjectContext 검증
+    const atlasDir = path.join(tmpRoot, "krdn-fixture", "ai-dev-atlas");
+    await mkdir(path.join(atlasDir, "src/styles"), { recursive: true });
+    await writeFile(path.join(atlasDir, "package.json"), atlasPkgJson, "utf8");
+    spawnSync("git", ["init", "-b", "main"], { cwd: atlasDir });
+    spawnSync("git", ["remote", "add", "origin", "https://github.com/krdn/ai-dev-atlas.git"], {
+      cwd: atlasDir,
+    });
+
+    const scanned = scanProjectDirectory(atlasDir, {
+      canonicalRepoKey: "krdn/ai-dev-atlas",
+      enforceTrustedRoot: true,
+      trustedRoots: [tmpRoot],
+    });
+    assert.equal(scanned.canonicalRepoKey, "krdn/ai-dev-atlas");
+    assert.deepEqual(scanned.detectedStacks, ["node-ts", "web-ui"]);
+    assert.equal(scanned.bots.ui, GENERIC_FLEET_BOTS.ui);
+    assert.ok(scanned.pathRules.ui.includes(atlasUiRule));
+    for (const scriptName of ["typecheck", "test", "build"]) {
+      const cmd = scanned.verifyCommands.find((c) => c.id === `node:root:${scriptName}`);
+      assert.ok(cmd, `scanProjectDirectory 결과에 ${scriptName} 검증 명령이 누락되었습니다.`);
+      assert.equal(cmd.cwd, atlasDir);
+      assert.deepEqual(cmd.argv, ["npm", "run", scriptName]);
+    }
+
+    const resolved = resolveProjectContext(
+      { repoPath: atlasDir },
+      { allowDynamicScan: true, enforceTrustedRoot: true, trustedRoots: [tmpRoot] }
+    );
+    assert.equal(resolved.ok, true);
+    assert.equal(resolved.canonicalRepoKey, "krdn/ai-dev-atlas");
+    assert.equal(resolved.repoPath, atlasDir);
+    assert.ok(resolved.scannedProfile);
+    assert.deepEqual(resolved.scannedProfile.detectedStacks, ["node-ts", "web-ui"]);
+    assert.equal(resolved.scannedProfile.verifyCommands.length, 3);
+    assert.ok(
+      resolved.scannedProfile.verifyCommands.every((cmd) => cmd.cwd === atlasDir),
+      "모든 검증 명령의 cwd가 픽스처 저장소 루트와 일치해야 합니다."
+    );
+
+    // 3) triage-router: krdn/ai-dev-atlas의 pr_opened / pr_pushed 라우팅 및 우선순위 검증
+    const triageOpts = {
+      trustedRoots: [tmpRoot],
+      jevBin: "/nonexistent/jev",
+      useModelAdvisor: false,
+    };
+
+    const uiFiles = [
+      "src/App.tsx",
+      "src/main.tsx",
+      "src/styles/app.css",
+      "src/styles/ontology.css",
+      "src/styles/new.css",
+      "src/styles/theme.css",
+    ];
+    const coreFiles = [
+      { file: "scripts/weekly-refresh-check.mjs", expectedDomain: "backend_general" },
+      { file: "vite.config.ts", expectedDomain: "security_infra_db" },
+      { file: ".github/workflows/ci.yml", expectedDomain: "backend_general" },
+      { file: "package.json", expectedDomain: "backend_general" },
+      { file: "tests/ontology.test.ts", expectedDomain: "backend_general" },
+    ];
+    const docsFiles = ["README.md", "docs/OPERATIONS.md"];
+
+    for (const event of ["pr_opened", "pr_pushed"]) {
+      for (const file of uiFiles) {
+        const res = runTriage({ repoPath: atlasDir, event, files: [file] }, triageOpts);
+        assert.equal(res.ok, true, `${event} ${file}`);
+        assert.equal(res.canonicalRepoKey, "krdn/ai-dev-atlas");
+        assert.equal(res.fileClassification?.domain, "ui_ux_frontend", `${event} ${file}`);
+        assert.equal(res.decision.targetBot, "bot:dev-ui", `${event} ${file}`);
+        assert.equal(res.decision.useOrcaBrowser, true, `${event} ${file}`);
+      }
+
+      for (const { file, expectedDomain } of coreFiles) {
+        const res = runTriage({ repoPath: atlasDir, event, files: [file] }, triageOpts);
+        assert.equal(res.ok, true, `${event} ${file}`);
+        assert.equal(res.canonicalRepoKey, "krdn/ai-dev-atlas");
+        assert.equal(res.fileClassification?.domain, expectedDomain, `${event} ${file}`);
+        assert.equal(res.decision.targetBot, "bot:dev-core", `${event} ${file}`);
+        assert.equal(res.decision.useOrcaBrowser, false, `${event} ${file}`);
+      }
+
+      for (const file of docsFiles) {
+        const res = runTriage({ repoPath: atlasDir, event, files: [file] }, triageOpts);
+        assert.equal(res.ok, true, `${event} ${file}`);
+        assert.equal(res.fileClassification?.domain, "docs_chore", `${event} ${file}`);
+        assert.equal(res.decision.action, "DISPATCH_LIGHTWEIGHT", `${event} ${file}`);
+        assert.equal(res.decision.targetBot, "bot:dev-core", `${event} ${file}`);
+        assert.equal(res.decision.useOrcaBrowser, false, `${event} ${file}`);
+      }
+
+      // 혼합 변경(UI + 백엔드 스크립트) -> 상위 도메인(bot:dev-core, useOrcaBrowser: false) 우선
+      const mixed = runTriage(
+        {
+          repoPath: atlasDir,
+          event,
+          files: ["src/App.tsx", "scripts/weekly-refresh-check.mjs"],
+        },
+        triageOpts
+      );
+      assert.equal(mixed.ok, true);
+      assert.equal(mixed.fileClassification?.domain, "backend_general");
+      assert.equal(mixed.decision.targetBot, "bot:dev-core");
+      assert.equal(mixed.decision.useOrcaBrowser, false);
+
+      // Rename 경로 우선순위: old/foo.ts -> src/App.tsx 및 src/App.tsx -> scripts/bar.ts 모두 backend_general 유지
+      const renameIntoUi = runTriage(
+        {
+          repoPath: atlasDir,
+          event,
+          files: [{ filename: "src/App.tsx", previous_filename: "old/foo.ts" }],
+        },
+        triageOpts
+      );
+      assert.equal(renameIntoUi.ok, true);
+      assert.equal(renameIntoUi.fileClassification?.domain, "backend_general");
+      assert.equal(renameIntoUi.decision.targetBot, "bot:dev-core");
+      assert.equal(renameIntoUi.decision.useOrcaBrowser, false);
+
+      const renameOutOfUi = runTriage(
+        {
+          repoPath: atlasDir,
+          event,
+          files: [{ filename: "scripts/bar.ts", previous_filename: "src/App.tsx" }],
+        },
+        triageOpts
+      );
+      assert.equal(renameOutOfUi.ok, true);
+      assert.equal(renameOutOfUi.fileClassification?.domain, "backend_general");
+      assert.equal(renameOutOfUi.decision.targetBot, "bot:dev-core");
+      assert.equal(renameOutOfUi.decision.useOrcaBrowser, false);
+    }
+
+    // 4) 동명 타 조직 저장소(other-org/ai-dev-atlas)에는 krdn/ai-dev-atlas 전용 UI 규칙이 누수되지 않음
+    const foreignDir = path.join(tmpRoot, "foreign-fixture", "ai-dev-atlas");
+    await mkdir(path.join(foreignDir, "src/styles"), { recursive: true });
+    await writeFile(path.join(foreignDir, "package.json"), atlasPkgJson, "utf8");
+
+    const foreignScanned = scanProjectDirectory(foreignDir, {
+      canonicalRepoKey: "other-org/ai-dev-atlas",
+      enforceTrustedRoot: true,
+      trustedRoots: [tmpRoot],
+    });
+    assert.equal(foreignScanned.canonicalRepoKey, "other-org/ai-dev-atlas");
+    assert.equal(foreignScanned.pathRules.ui.includes(atlasUiRule), false);
+
+    for (const file of ["src/App.tsx", "src/main.tsx", "src/styles/app.css", "src/styles/ontology.css"]) {
+      const foreignRes = runTriage(
+        {
+          repo: "other-org/ai-dev-atlas",
+          repoPath: foreignDir,
+          event: "pr_opened",
+          files: [file],
+        },
+        triageOpts
+      );
+      assert.equal(foreignRes.ok, true, `other-org ${file}`);
+      assert.equal(foreignRes.canonicalRepoKey, "other-org/ai-dev-atlas");
+      assert.equal(foreignRes.decision.targetBot, "bot:dev-core", `other-org ${file}`);
+      assert.equal(foreignRes.decision.useOrcaBrowser, false, `other-org ${file}`);
+    }
+
+    // 5) React/Web UI 의존성이 없는 저장소에서는 krdn/ai-dev-atlas 키라도 전용 UI 규칙이 주입되지 않음
+    const nonUiDir = path.join(tmpRoot, "non-ui-fixture", "ai-dev-atlas");
+    await mkdir(nonUiDir, { recursive: true });
+    await writeFile(
+      path.join(nonUiDir, "package.json"),
+      JSON.stringify({ name: "ai-dev-atlas-cli", scripts: { test: "node --test" } }),
+      "utf8"
+    );
+    const nonUiScanned = scanProjectDirectory(nonUiDir, {
+      canonicalRepoKey: "krdn/ai-dev-atlas",
+      enforceTrustedRoot: true,
+      trustedRoots: [tmpRoot],
+    });
+    assert.equal(nonUiScanned.bots.ui, null);
+    assert.equal(nonUiScanned.pathRules.ui.includes(atlasUiRule), false);
+  } finally {
+    await rm(tmpRaw, { recursive: true, force: true });
+  }
 });
