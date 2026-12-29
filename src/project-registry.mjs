@@ -139,7 +139,7 @@ export const REGISTERED_PROJECTS = Object.freeze({
     slug: "ai-dev-atlas",
     canonicalRepoKey: "krdn/ai-dev-atlas",
     builtinProfile: "minimal-3bot",
-    repoPath: path.join(DEFAULT_HOME_DIR, "orca/projects/ai-dev-atlas"),
+    repoPath: path.join(DEFAULT_HOME_DIR, "dev/apps/ai-dev-atlas"),
     workspaceRoot: path.join(DEFAULT_HOME_DIR, "orca/workspaces/ai-dev-atlas"),
     exclusiveLockPath: null,
     aliases: Object.freeze(["ai-dev-atlas", "krdn/ai-dev-atlas"]),
@@ -661,6 +661,12 @@ export function scanProjectDirectory(repoPath, options = {}) {
     "(^|/)index\\.html$",
     "(^|/)playwright\\.config\\.",
   ];
+  const normalizedCanonicalRepoKey =
+    typeof canonicalRepoKey === "string" ? canonicalRepoKey.trim().toLowerCase() : "";
+  if (hasReactOrWebUi && normalizedCanonicalRepoKey === "krdn/ai-dev-atlas") {
+    // krdn/ai-dev-atlas 동적 스캔 활성 시 SPA 루트 엔트리(App/main.tsx) 및 src/styles/*.css UI 라우팅 회귀 방지
+    uiRules.push("^src/(?:(?:App|main)\\.tsx|styles/.+\\.css)$");
+  }
   /** @type {string[]} */
   const designAuditRules = [
     "(^|/)(?:docker-compose.*|compose.*)\\.ya?ml$",
