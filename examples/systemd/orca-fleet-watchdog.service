@@ -1,0 +1,21 @@
+[Unit]
+Description=Orca Fleet Fail-Closed Watchdog (Dead-Man's Switch)
+Documentation=https://github.com/krdn/gon-orca-bots
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# 일일 단발성 외부 감시 실행 (종료 코드: 0=정상, 1=경보 필요, 2=조회 불완전 Fail-Closed)
+Type=oneshot
+Environment=TZ=Asia/Seoul
+Environment=ORCA_CLI_COMMAND=%h/.local/bin/orca-ide
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/env node %h/.local/opt/gon-orca-bots/fleet-digest.mjs watchdog --compact
+StandardOutput=journal
+StandardError=journal
+TimeoutStartSec=180
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

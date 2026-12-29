@@ -1,0 +1,22 @@
+{
+  "id": "evt-pending-fleet-digest-control-plane",
+  "pr": "pending",
+  "commitSha": null,
+  "date": "2026-12-29",
+  "milestoneId": "m7-project-atlas-pr-a",
+  "type": "feature",
+  "status": "in_progress",
+  "affectedNodes": [
+    "bot-dev-orchestrator",
+    "bot-orca-optimizer",
+    "context-hygiene-linter"
+  ],
+  "decisionRefs": [],
+  "easy": {
+    "oneLine": "Fail-Closed 통합 관제(fleet-digest·하트비트·프로젝트 브리프·Live-Exposed·watchdog) 구현",
+    "why": "거짓 초록 차단, 전 봇 Needs you 집계, 2축 포트폴리오 보안 보호, STATE 드리프트 워터마크 및 OS 외부 Dead-Man Switch를 0-토큰으로 통합하기 위함",
+    "impact": "신규 관제 모듈(src/fleet-digest.mjs), 2축 포트폴리오 설정 및 systemd 워치독 템플릿이 추가됩니다."
+  },
+  "before": "",
+  "after": ""
+}

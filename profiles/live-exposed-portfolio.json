@@ -1,0 +1,62 @@
+{
+  "schemaVersion": 1,
+  "profile": "live-exposed-portfolio",
+  "description": "2축 멀티프로젝트 포트폴리오 정책(축 1: 운영 노출도 exposure · 축 2: 코딩 활성도 codingPolicy). 홈 서버 및 로컬 PC 상시 런타임 저장소는 커밋 휴면 기간과 무관하게 보안 경보·Dependabot·Compose FAIL 숨김을 영구 금지한다.",
+  "exposure": {
+    "live-exposed": {
+      "label": "홈 서버 상시 운영 저장소",
+      "suppressSecurityAlerts": false,
+      "repos": [
+        "krdn/gon-stock03",
+        "krdn/home-krdn",
+        "krdn/home",
+        "krdn/gonsai2",
+        "krdn/sms-insights",
+        "krdn/voice-recognition",
+        "krdn/gons-dashboard",
+        "krdn/news-sentiment-analyzer2",
+        "krdn/cli-proxy-api",
+        "krdn/scrapecraft",
+        "krdn/ai-afterschool-ex",
+        "krdn/ai-afterschool-fsd"
+      ]
+    },
+    "local-runtime": {
+      "label": "로컬 PC 상시 DB·컨테이너 구동 저장소",
+      "suppressSecurityAlerts": false,
+      "repos": [
+        "krdn/gon-ai-talent-forge",
+        "krdn/ai-afterschool",
+        "krdn/ai-model-setup",
+        "krdn/ai-news-analyzer"
+      ]
+    },
+    "static-public": {
+      "label": "정적 공개 웹 저장소",
+      "suppressSecurityAlerts": false,
+      "repos": [
+        "krdn/ai-dev-atlas"
+      ]
+    },
+    "non-runtime": {
+      "label": "도구·라이브러리·인프라 저장소",
+      "suppressSecurityAlerts": true,
+      "repos": [
+        "krdn/gon-orca-bots",
+        "krdn/orca-chat-tts",
+        "krdn/gon-alpha-forge",
+        "krdn/decepticon-defense",
+        "krdn/gon-github-workflow"
+      ]
+    }
+  },
+  "codingPolicy": {
+    "activeFeatureSoftCap": 2,
+    "hotfixFastLaneSoftCap": 1,
+    "lruAutoFoldDays": 14,
+    "activeRepos": [
+      "krdn/gon-stock03",
+      "krdn/ai-dev-atlas"
+    ]
+  }
+}

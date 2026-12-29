@@ -1,0 +1,13 @@
+[Unit]
+Description=Orca Fleet Fail-Closed Watchdog Daily Timer (08:30 Asia/Seoul)
+Documentation=https://github.com/krdn/gon-orca-bots
+
+[Timer]
+# 매일 08:30:00 Asia/Seoul 고정 시간대 기준 실행
+OnCalendar=*-*-* 08:30:00 Asia/Seoul
+Persistent=true
+RandomizedDelaySec=60s
+Unit=orca-fleet-watchdog.service
+
+[Install]
+WantedBy=timers.target
