@@ -1290,7 +1290,9 @@ test("er-8. [R2 M1·M2 회귀] finding 하위 필드의 상위 신뢰 조건 덮
       { expectedRepo: "krdn/gon-stock03" }
     );
     assert.equal(optConflict.ok, false);
-    assert.equal(optConflict.verdict, "INVALID_EXECUTABLE_REVIEW");
+    assert.equal(optConflict.errorCode, "CALLER_TRUST_CONTEXT_CONFLICT");
+    assert.equal(optConflict.executableReviewAccepted, false);
+    assert.equal(optConflict.citationVerified, false);
 
     // 2) M2: verify-findings CLI가 repoPath, policyPath, enforceAllModels를 API와 동일하게 적용
     const runSyncCli = (argv) => {
@@ -2300,6 +2302,182 @@ test("er-12. [R4-1·R4-2·R4-3·R4-4·Minor m5 bwrap 회귀] CLI/호출자 신�
           `${tc.label}: failedChecks=${JSON.stringify(acc.failedChecks)}`
         );
       }
+    }
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("er-13. [R5 M1·M2·m1 회귀] 무결함(findings:[]) 상위 신뢰 3필드 충돌 즉시 차단, options.allowedRepositories:null 복원 차단, 내부 request 신뢰 옵션 9종 일괄 거부를 검증한다", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "gon-er-13-"));
+  const repoDir = path.join(tmpDir, "repo");
+  mkdirSync(repoDir, { recursive: true });
+  try {
+    initGitRepo(repoDir);
+    writeFileSync(
+      path.join(repoDir, "package.json"),
+      JSON.stringify({ name: "er13-demo", version: "1.0.0" }, null, 2) + "\n",
+      "utf8"
+    );
+    const oid = commitAll(repoDir, "init er-13");
+
+    const runAuditCli = (argv) => {
+      let stdout = "";
+      let stderr = "";
+      const code = auditDispatchMain(argv, {
+        stdout: (s) => { stdout += s; },
+        stderr: (s) => { stderr += s; },
+      });
+      return { code, stdout, stderr, json: JSON.parse(stdout) };
+    };
+    const runExecCli = async (argv) => {
+      let stdout = "";
+      let stderr = "";
+      const code = await execReviewCliMain(argv, {
+        stdout: (s) => { stdout += s; },
+        stderr: (s) => { stderr += s; },
+      });
+      return { code, stdout, stderr, json: JSON.parse(stdout) };
+    };
+
+    // 1) R5 M1: 실행 증거가 없는 무결함(findings: []) 제출에서도 expectedRepo / isCrossRepository / trustedAuthor 충돌을 무조건 거부
+    const zeroFindingCases = [
+      {
+        label: "repo conflict",
+        inner: { expectedRepo: "krdn/gon-stock03" },
+        caller: { expectedRepo: "krdn/gon-orca-bots" },
+      },
+      {
+        label: "isCrossRepository conflict",
+        inner: { isCrossRepository: true },
+        caller: { isCrossRepository: false },
+      },
+      {
+        label: "trustedAuthor conflict",
+        inner: { trustedAuthor: false },
+        caller: { trustedAuthor: true },
+      },
+    ];
+    for (const tc of zeroFindingCases) {
+      const innerPayload = {
+        reviewerModel: "gpt-6.3-astra",
+        expectedHeadRefOid: oid,
+        findings: [],
+        ...tc.inner,
+      };
+      // API 직접 호출
+      const apiRes = verifyAuditFindings(innerPayload, tc.caller);
+      assert.equal(apiRes.ok, false, `API ${tc.label}: ok=false 필수`);
+      assert.equal(apiRes.errorCode, "CALLER_TRUST_CONTEXT_CONFLICT");
+      assert.equal(apiRes.citationVerified, false);
+      assert.equal(apiRes.executableReviewAccepted, false);
+
+      // CLI 바깥 래퍼
+      const cliOuter = runAuditCli([
+        "verify-findings",
+        "--json",
+        JSON.stringify({ payload: innerPayload, ...tc.caller }),
+        "--compact",
+      ]);
+      assert.equal(cliOuter.code, 1, `CLI outer ${tc.label}: exit=1 필수`);
+      assert.equal(cliOuter.json.ok, false);
+      assert.equal(cliOuter.json.errorCode, "CALLER_TRUST_CONTEXT_CONFLICT");
+      assert.equal(cliOuter.json.citationVerified, false);
+      assert.equal(cliOuter.json.executableReviewAccepted, false);
+
+      // CLI options 객체
+      const cliOpts = runAuditCli([
+        "verify-findings",
+        "--json",
+        JSON.stringify({ payload: innerPayload, options: tc.caller }),
+        "--compact",
+      ]);
+      assert.equal(cliOpts.code, 1, `CLI options ${tc.label}: exit=1 필수`);
+      assert.equal(cliOpts.json.ok, false);
+      assert.equal(cliOpts.json.errorCode, "CALLER_TRUST_CONTEXT_CONFLICT");
+      assert.equal(cliOpts.json.citationVerified, false);
+      assert.equal(cliOpts.json.executableReviewAccepted, false);
+    }
+
+    // 2) R5 M2: options.allowedRepositories: null이 ??에 삼켜져 기본 정책 SSOT로 복원되지 않고 전 CLI가 Fail-Closed 거부
+    const chmodRun = await runExecutableReview(
+      {
+        repo: "krdn/gon-orca-bots",
+        repoPath: repoDir,
+        headRefOid: oid,
+        risk: "high",
+        isCrossRepository: false,
+        trustedAuthor: true,
+        target: "package.json:2",
+        argv: [process.execPath, "-e", "console.error('DEFECT_REPRODUCED'); process.exit(1);"],
+      },
+      { sandboxMode: "chmod-ro" }
+    );
+    assert.equal(chmodRun.ok, true);
+
+    const nullAllowPayload = {
+      evidence: chmodRun.evidence,
+      expectation: { expectedHeadRefOid: oid, expectedRepo: "krdn/gon-orca-bots" },
+      options: { allowedRepositories: null },
+    };
+    const auditVerifyNull = runAuditCli(["verify-executable-review", "--json", JSON.stringify(nullAllowPayload), "--compact"]);
+    assert.equal(auditVerifyNull.code, 1);
+    assert.equal(auditVerifyNull.json.ok, false);
+    assert.equal(auditVerifyNull.json.accepted, false);
+    assert.ok(auditVerifyNull.json.failedChecks.includes("repo_not_in_allowlist"));
+
+    const execVerifyNull = await runExecCli(["verify", "--json", JSON.stringify(nullAllowPayload), "--compact"]);
+    assert.equal(execVerifyNull.code, 1);
+    assert.equal(execVerifyNull.json.ok, false);
+    assert.equal(execVerifyNull.json.accepted, false);
+    assert.ok(execVerifyNull.json.failedChecks.includes("repo_not_in_allowlist"));
+
+    // 3) R5 m1: 감싼 prepare / executable-gate의 내부 request에 신뢰 옵션 9종을 넣으면 18건 모두 명시 거부
+    const nineTrustedOptions = {
+      policyPath: "/tmp/fake-policy.json",
+      allowedRepositories: ["krdn/gon-orca-bots"],
+      repoPath: repoDir,
+      enforceAllModels: true,
+      requireExpectedHeadRefOid: true,
+      requireExecutableReview: true,
+      requireKernelSandbox: true,
+      expectedCanonicalDigestSha256: "a".repeat(64),
+      trustedEvidenceDigests: ["a".repeat(64)],
+    };
+    const basePrepareReq = {
+      repo: "krdn/gon-orca-bots",
+      risk: "high",
+      isCrossRepository: false,
+      trustedAuthor: true,
+      executableReview: true,
+      authorAgent: "antigravity|gemini-4-neon-xhigh",
+      codex: { planType: "plus", weeklyFraction: 0.8, fiveHourFraction: 0.8 },
+    };
+    const baseGateReq = {
+      repo: "krdn/gon-orca-bots",
+      risk: "high",
+      isCrossRepository: false,
+      trustedAuthor: true,
+    };
+    for (const [k, v] of Object.entries(nineTrustedOptions)) {
+      const prepRes = runAuditCli([
+        "prepare",
+        "--json",
+        JSON.stringify({ request: { ...basePrepareReq, [k]: v } }),
+        "--compact",
+      ]);
+      assert.equal(prepRes.code, 1, `prepare inner ${k}: exit=1 필수`);
+      assert.equal(prepRes.json.code, "INVALID_CLI_OPTIONS");
+
+      const gateRes = runAuditCli([
+        "executable-gate",
+        "--json",
+        JSON.stringify({ request: { ...baseGateReq, [k]: v } }),
+        "--compact",
+      ]);
+      assert.equal(gateRes.code, 1, `executable-gate inner ${k}: exit=1 필수`);
+      assert.equal(gateRes.json.allowed, false);
+      assert.equal(gateRes.json.code, "INVALID_CLI_OPTIONS");
     }
   } finally {
     await rm(tmpDir, { recursive: true, force: true });

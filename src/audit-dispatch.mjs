@@ -1026,7 +1026,9 @@ export function verifyAuditFindings(payload, options = {}) {
       unverifiedNitCount: 0,
       downgradedCount: 0,
       citationVerified: false,
+      executableReviewAccepted: false,
       findings: [],
+      ...extra,
     });
 
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
@@ -1112,11 +1114,11 @@ export function verifyAuditFindings(payload, options = {}) {
   const requireExecutableReview = rec.requireExecutableReview === true || safeOptions.requireExecutableReview === true;
   const requireKernelSandbox = rec.requireKernelSandbox === true || safeOptions.requireKernelSandbox === true;
 
-  // M1: 신뢰된 호출자 옵션(options)을 페이로드(rec)보다 우선하고, 상·하위 신뢰 조건 충돌을 모두 감지한다.
-  const hasOptRepo = safeOptions.expectedRepo !== undefined && safeOptions.expectedRepo !== null;
-  const hasRecRepo = rec.expectedRepo !== undefined && rec.expectedRepo !== null;
-  const normOptRepo = hasOptRepo ? normalizeRepoKey(safeOptions.expectedRepo) : null;
-  const normRecRepo = hasRecRepo ? normalizeRepoKey(rec.expectedRepo) : null;
+  // M1·R5-M1: 신뢰된 호출자 옵션(options)을 페이로드(rec)보다 우선하고, 상·하위 신뢰 조건 충돌 및 비정상 타입/null을 모두 감지한다.
+  const hasOptRepo = safeOptions.expectedRepo !== undefined;
+  const hasRecRepo = rec.expectedRepo !== undefined;
+  const normOptRepo = hasOptRepo && typeof safeOptions.expectedRepo === "string" ? normalizeRepoKey(safeOptions.expectedRepo) : null;
+  const normRecRepo = hasRecRepo && typeof rec.expectedRepo === "string" ? normalizeRepoKey(rec.expectedRepo) : null;
   const callerRepoConflict =
     (hasOptRepo && !normOptRepo) ||
     (hasRecRepo && !normRecRepo) ||
@@ -1125,12 +1127,18 @@ export function verifyAuditFindings(payload, options = {}) {
 
   const hasOptCross = safeOptions.isCrossRepository !== undefined;
   const hasRecCross = rec.isCrossRepository !== undefined;
-  const callerCrossConflict = hasOptCross && hasRecCross && safeOptions.isCrossRepository !== rec.isCrossRepository;
+  const callerCrossConflict =
+    (hasOptCross && typeof safeOptions.isCrossRepository !== "boolean") ||
+    (hasRecCross && typeof rec.isCrossRepository !== "boolean") ||
+    (hasOptCross && hasRecCross && safeOptions.isCrossRepository !== rec.isCrossRepository);
   const callerIsCrossRepository = hasOptCross ? safeOptions.isCrossRepository : rec.isCrossRepository;
 
   const hasOptTrusted = safeOptions.trustedAuthor !== undefined;
   const hasRecTrusted = rec.trustedAuthor !== undefined;
-  const callerTrustedConflict = hasOptTrusted && hasRecTrusted && safeOptions.trustedAuthor !== rec.trustedAuthor;
+  const callerTrustedConflict =
+    (hasOptTrusted && typeof safeOptions.trustedAuthor !== "boolean") ||
+    (hasRecTrusted && typeof rec.trustedAuthor !== "boolean") ||
+    (hasOptTrusted && hasRecTrusted && safeOptions.trustedAuthor !== rec.trustedAuthor);
   const callerTrustedAuthor = hasOptTrusted ? safeOptions.trustedAuthor : rec.trustedAuthor;
 
   // 1) findings 배열 및 각 항목의 필수 severity 엄격 검증
@@ -1205,6 +1213,23 @@ export function verifyAuditFindings(payload, options = {}) {
       "CALLER_TRUST_CONTEXT_CONFLICT",
       `호출자 기대 expectedHeadRefOid(${optOid})와 페이로드 expectedHeadRefOid(${recOid})가 충돌합니다.`,
       { reviewerModel: reviewerModel || null, appliesCitationGuard }
+    );
+  }
+  // R5-M1: 실행 증거 유무(findings: [] 포함)와 무관하게 상위 신뢰 3필드(expectedRepo/isCrossRepository/trustedAuthor) 충돌·오염 시 즉시 Fail-Closed 거부
+  const callerTrustConflicts = [];
+  if (callerRepoConflict) callerTrustConflicts.push("caller_expected_repo_conflict");
+  if (callerCrossConflict) callerTrustConflicts.push("caller_is_cross_repository_conflict");
+  if (callerTrustedConflict) callerTrustConflicts.push("caller_trusted_author_conflict");
+  if (callerTrustConflicts.length > 0) {
+    return buildInvalid(
+      "CALLER_TRUST_CONTEXT_CONFLICT",
+      `호출자 상위 신뢰 컨텍스트와 페이로드 신뢰 조건이 충돌합니다(${callerTrustConflicts.join(", ")}).`,
+      {
+        reviewerModel: reviewerModel || null,
+        appliesCitationGuard,
+        executableReviewAccepted: false,
+        failedChecks: callerTrustConflicts,
+      }
     );
   }
   const expectedOid = optOid ?? recOid ?? null;
@@ -1930,9 +1955,40 @@ function loadJsonPayloadArg(args) {
   return { payload: JSON.parse(raw), compact };
 }
 
+/** 비신뢰 내부 `request`/`payload` 객체에서 일괄 거부할 신뢰 호출자 전용 옵션 9종(R4-4·R5-m1) */
+const FORBIDDEN_INNER_TRUSTED_OPTIONS = Object.freeze([
+  "policyPath",
+  "allowedRepositories",
+  "repoPath",
+  "enforceAllModels",
+  "requireExpectedHeadRefOid",
+  "requireExecutableReview",
+  "requireKernelSandbox",
+  "expectedCanonicalDigestSha256",
+  "trustedEvidenceDigests",
+]);
+
 /**
- * CLI 래퍼 입력(`{ request, options, ... }`)에서 신뢰 호출자 옵션과 내부 요청을 일관 분리한다(R4-3·R4-4·Minor R3-4).
- * - 내부 `request` 안의 `policyPath`/`allowedRepositories` 지정은 차단한다.
+ * `options`와 바깥 `payload`에서 키 존재 여부(`Object.hasOwn`) 기준으로 값을 추출한다(R5-M2).
+ * `??` 연산자로 명시적 `null`이 삼켜져 기본 정책으로 복원되는 것을 원천 방지한다.
+ * @param {Record<string, unknown>} optObj
+ * @param {unknown} outerObj
+ * @param {string} key
+ * @param {boolean} [allowOuter]
+ */
+function pickCliOption(optObj, outerObj, key, allowOuter = true) {
+  if (isPlainAuditObject(optObj) && Object.hasOwn(optObj, key) && optObj[key] !== undefined) {
+    return optObj[key];
+  }
+  if (allowOuter && isPlainAuditObject(outerObj) && Object.hasOwn(outerObj, key) && outerObj[key] !== undefined) {
+    return outerObj[key];
+  }
+  return undefined;
+}
+
+/**
+ * CLI 래퍼 입력(`{ request, options, ... }`)에서 신뢰 호출자 옵션과 내부 요청을 일관 분리한다(R4-3·R4-4·Minor R3-4·R5-m1).
+ * - 내부 `request` 안의 신뢰 호출자 전용 옵션 9종 지정을 모두 명시 거부한다.
  * - 혼합 래퍼(`{ request: J, priorAdjudicationAttempts: 1 }`)의 바깥 `priorAdjudicationAttempts`를 누락 없이 검사·전파한다.
  * @param {unknown} payload
  * @param {{ propagatePriorAttempts?: boolean }} [cfg]
@@ -1952,12 +2008,12 @@ function extractWrappedCliRequest(payload, cfg = {}) {
   const baseReq = hasWrappedReq ? { ...payload.request } : payload;
 
   if (hasWrappedReq) {
-    for (const forbiddenInner of ["policyPath", "allowedRepositories"]) {
+    for (const forbiddenInner of FORBIDDEN_INNER_TRUSTED_OPTIONS) {
       if (baseReq[forbiddenInner] !== undefined) {
         return {
           ok: false,
           code: "INVALID_CLI_OPTIONS",
-          reason: `비신뢰 내부 request에서 ${forbiddenInner}를 지정할 수 없습니다.`,
+          reason: `비신뢰 내부 request에서 신뢰 옵션(${forbiddenInner})을 지정할 수 없습니다.`,
         };
       }
     }
@@ -1986,13 +2042,20 @@ function extractWrappedCliRequest(payload, cfg = {}) {
   /** @type {Record<string, unknown>} */
   const cliOptions = {};
   for (const key of ["policyPath", "allowedRepositories", "asOfMs", "worktreePath", "evidenceSnapshots"]) {
-    const hasOpt = optObj[key] !== undefined;
-    const hasOuter = payload[key] !== undefined;
+    const hasOpt = Object.hasOwn(optObj, key) && optObj[key] !== undefined;
+    const hasOuter = Object.hasOwn(payload, key) && payload[key] !== undefined;
     if (hasOpt && hasOuter && !valuesEqual(optObj[key], payload[key])) {
       return {
         ok: false,
         code: "INVALID_CLI_OPTIONS",
         reason: `CLI 옵션(${key})이 options와 바깥 입력 간 충돌합니다.`,
+      };
+    }
+    if (key !== "allowedRepositories" && ((hasOpt && optObj[key] === null) || (hasOuter && payload[key] === null))) {
+      return {
+        ok: false,
+        code: "INVALID_CLI_OPTIONS",
+        reason: `CLI 옵션(${key})에 null을 지정할 수 없습니다.`,
       };
     }
     if (hasOpt) cliOptions[key] = optObj[key];
@@ -2285,30 +2348,44 @@ export function main(argv = process.argv.slice(2), options = {}) {
         const optObj = isPlainAuditObject(payload?.options) ? payload.options : {};
         const valsEq = (a, b) =>
           Array.isArray(a) && Array.isArray(b) ? a.length === b.length && a.every((v, i) => v === b[i]) : a === b;
-        let conflictKey = null;
-        for (const k of ["repoPath", "worktreePath", "policyPath", "expectedPacketBindingSha256", "trustedPacketBindings"]) {
+        let optErr = null;
+        for (const k of [
+          "repoPath",
+          "worktreePath",
+          "policyPath",
+          "allowedRepositories",
+          "expectedPacketBindingSha256",
+          "trustedPacketBindings",
+        ]) {
           if (optObj[k] !== undefined && payload?.[k] !== undefined && !valsEq(optObj[k], payload[k])) {
-            conflictKey = k;
+            optErr = `verify-fact-adjudication CLI 옵션(${k})이 options와 바깥 입력 간 충돌합니다.`;
+            break;
+          }
+          if (k !== "allowedRepositories" && (optObj[k] === null || payload?.[k] === null)) {
+            optErr = `verify-fact-adjudication CLI 옵션(${k})에 null을 지정할 수 없습니다.`;
             break;
           }
         }
-        if (conflictKey) {
+        if (optErr) {
           result = redactDeep({
             ok: false,
             verification: {
               ok: false,
               verified: false,
               code: "INVALID_CLI_OPTIONS",
-              reason: `verify-fact-adjudication CLI 옵션(${conflictKey})이 options와 바깥 입력 간 충돌합니다.`,
+              reason: optErr,
             },
             decision: { ok: false, blocking: true, code: "INVALID_CLI_OPTIONS", watchPrAction: "BLOCKED_FAIL_CLOSED" },
           });
         } else {
+          const pickedRepoPath = pickCliOption(optObj, payload, "repoPath");
+          const pickedWorktreePath = pickCliOption(optObj, payload, "worktreePath");
           const verifyOpts = {
-            repoPath: optObj.repoPath ?? payload?.repoPath ?? optObj.worktreePath ?? payload?.worktreePath,
-            policyPath: optObj.policyPath ?? payload?.policyPath,
-            expectedPacketBindingSha256: optObj.expectedPacketBindingSha256 ?? payload?.expectedPacketBindingSha256,
-            trustedPacketBindings: optObj.trustedPacketBindings ?? payload?.trustedPacketBindings,
+            repoPath: pickedRepoPath !== undefined ? pickedRepoPath : pickedWorktreePath,
+            policyPath: pickCliOption(optObj, payload, "policyPath"),
+            allowedRepositories: pickCliOption(optObj, payload, "allowedRepositories"),
+            expectedPacketBindingSha256: pickCliOption(optObj, payload, "expectedPacketBindingSha256"),
+            trustedPacketBindings: pickCliOption(optObj, payload, "trustedPacketBindings"),
           };
           const verification = verifyFactAdjudicationResult(payload.prepared, payload.judgeOutput, verifyOpts);
           const decision = applyFactAdjudicationDecision(payload.prepared, verification, payload.watchPrState, verifyOpts);
@@ -2408,15 +2485,36 @@ export function main(argv = process.argv.slice(2), options = {}) {
         }
       }
       if (!result) {
-        result = acceptExecutableReviewResult(payload.evidence ?? payload, payload.expectation ?? payload, {
-          policyPath: optObj.policyPath ?? payload.policyPath,
-          allowedRepositories: optObj.allowedRepositories ?? payload.allowedRepositories,
-          requireKernelSandbox: optObj.requireKernelSandbox ?? payload.requireKernelSandbox,
-          expectedCanonicalDigestSha256:
-            optObj.expectedCanonicalDigestSha256 ?? (hasWrappedEv ? payload.expectedCanonicalDigestSha256 : undefined),
-          trustedEvidenceDigests:
-            optObj.trustedEvidenceDigests ?? (hasWrappedEv ? payload.trustedEvidenceDigests : undefined),
-        });
+        const nullRejectedKey = ["policyPath", "requireKernelSandbox", "expectedCanonicalDigestSha256", "trustedEvidenceDigests"].find(
+          (k) => optObj[k] === null || (hasWrappedEv && payload[k] === null)
+        );
+        if (nullRejectedKey) {
+          result = redactDeep({
+            ok: false,
+            schema: EXECUTABLE_REVIEW_VALIDATION_SCHEMA,
+            accepted: false,
+            code: "INVALID_CLI_OPTIONS",
+            reason: `verify-executable-review CLI 옵션(${nullRejectedKey})에 null을 지정할 수 없습니다.`,
+            failedChecks: ["invalid_cli_options"],
+            evidenceDigestSha256: null,
+            repo: null,
+            headRefOid: null,
+            fileLine: null,
+          });
+        } else {
+          // R5-M2: Object.hasOwn 기반 pickCliOption을 사용해 options.allowedRepositories: null 등이 ??로 삼켜지지 않게 전달
+          result = acceptExecutableReviewResult(
+            Object.hasOwn(payload, "evidence") ? payload.evidence : payload,
+            Object.hasOwn(payload, "expectation") ? payload.expectation : payload,
+            {
+              policyPath: pickCliOption(optObj, payload, "policyPath"),
+              allowedRepositories: pickCliOption(optObj, payload, "allowedRepositories"),
+              requireKernelSandbox: pickCliOption(optObj, payload, "requireKernelSandbox"),
+              expectedCanonicalDigestSha256: pickCliOption(optObj, payload, "expectedCanonicalDigestSha256", hasWrappedEv),
+              trustedEvidenceDigests: pickCliOption(optObj, payload, "trustedEvidenceDigests", hasWrappedEv),
+            }
+          );
+        }
       }
     } else {
       writeErr(`알 수 없는 서브커맨드입니다: ${sub}\n`);

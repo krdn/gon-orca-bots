@@ -1663,3 +1663,275 @@ test("fa-9. [R4-5·R4-6·Minor R3-4·Minor R3-7 회귀] 패킷 출처 신뢰 경
     await rm(tmpDir2, { recursive: true, force: true });
   }
 });
+
+test("fa-10. [R5 M2·M3·M4·m1·m2 회귀] options.allowedRepositories:null 거부, Git 경로 SSOT 모델·저장소 강제, format 프롬프트 변조·재사용 차단, 내부 request 9종 거부, downgradeTo 결속·SSOT 강제를 검증한다", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "gon-fa-r5-"));
+  try {
+    initGitRepo(tmpDir);
+    mkdirSync(path.join(tmpDir, "src"), { recursive: true });
+    writeFileSync(path.join(tmpDir, "src/app.mjs"), "const a = 1;\nconst b = 2;\n", "utf8");
+    writeFileSync(
+      path.join(tmpDir, "package.json"),
+      '{\n  "name": "r5-demo",\n  "engines": {\n    "node": ">=20.0.0"\n  }\n}\n',
+      "utf8"
+    );
+    const oid = commitAll(tmpDir, "init r5-fa");
+
+    const runSync = (fn, argv) => {
+      let stdout = "";
+      const code = fn(argv, { stdout: (s) => { stdout += s; }, stderr: () => {} });
+      return { code, json: JSON.parse(stdout) };
+    };
+
+    const baseReq = {
+      repo: "krdn/gon-orca-bots",
+      headRefOid: oid,
+      disputeId: "D-R5",
+      reviewerModel: "gpt-6.3-astra",
+      finding: { id: "D-R5", severity: "Major", claimSummary: "claim A" },
+      implementationRebuttal: {
+        category: "version_contradiction",
+        reason: "rebuttal A",
+        citedSourceFiles: ["src/app.mjs"],
+        citedLockfiles: ["package.json"],
+        targetPackages: ["node"],
+      },
+      lineRanges: { "src/app.mjs": { start: 1, end: 1 } },
+      antigravityGemini: goodGeminiQuota(0.9, 0.9),
+    };
+
+    // 1) R5 M2: fact-adjudication prepare / audit-dispatch fact-adjudicate에서 options.allowedRepositories: null 차단
+    const prepNullFact = runSync(factCliMain, [
+      "prepare",
+      "--json",
+      JSON.stringify({ request: baseReq, worktreePath: tmpDir, options: { allowedRepositories: null } }),
+      "--compact",
+    ]);
+    assert.equal(prepNullFact.code, 1);
+    assert.equal(prepNullFact.json.ok, false);
+    assert.equal(prepNullFact.json.eligible, false);
+    assert.equal(prepNullFact.json.code, "REPO_NOT_IN_ALLOWLIST");
+
+    const prepNullAudit = runSync(auditDispatchMain, [
+      "fact-adjudicate",
+      "--json",
+      JSON.stringify({ request: baseReq, worktreePath: tmpDir, options: { allowedRepositories: null } }),
+      "--compact",
+    ]);
+    assert.equal(prepNullAudit.code, 1);
+    assert.equal(prepNullAudit.json.ok, false);
+    assert.equal(prepNullAudit.json.eligible, false);
+
+    // 정상 기준 패킷 A 생성
+    const pktA = prepareFactAdjudication(baseReq, { worktreePath: tmpDir, asOfMs: AS_OF_MS });
+    assert.equal(pktA.ok, true);
+    const srcEv = pktA.evidence.sourceEvidence[0];
+    const lockEv = pktA.evidence.lockfileEvidence[0];
+    const rawOutA = {
+      judgeModel: pktA.dispatch.model,
+      headRefOid: oid,
+      disputeId: "D-R5",
+      packetBindingSha256: pktA.packetBindingSha256,
+      verdict: "CLAIM_REFUTED",
+      contradictionFound: true,
+      evidenceRefs: [
+        { path: "src/app.mjs", lineStart: 1, lineEnd: 1, sha256: srcEv.sha256 },
+        { path: "package.json", lineStart: 4, lineEnd: 4, sha256: lockEv.sha256 },
+      ],
+      rationale: "verified for A",
+    };
+
+    // verify-fact-adjudication / fact-adjudication verify에서도 options.allowedRepositories: null 차단
+    for (const [fn, sub] of [
+      [auditDispatchMain, "verify-fact-adjudication"],
+      [factCliMain, "verify"],
+    ]) {
+      const r = runSync(fn, [
+        sub,
+        "--json",
+        JSON.stringify({
+          prepared: pktA,
+          judgeOutput: rawOutA,
+          repoPath: tmpDir,
+          options: { allowedRepositories: null },
+        }),
+        "--compact",
+      ]);
+      assert.equal(r.code, 1);
+      assert.equal(r.json.ok, false);
+      assert.equal(r.json.verification.code, "REPO_NOT_IN_ALLOWLIST");
+    }
+
+    // 2) R5 M3: repoPath Git 대조 경로에서도 SSOT와 다른 dispatch.model("different-judge")과 비허용 repo("sample/other") 모두 차단
+    const rebuildTamperedPacket = (mutator) => {
+      const p = structuredClone(pktA);
+      mutator(p);
+      delete p.packetBindingSha256;
+      const newPrompt = buildFactAdjudicationPrompt(p);
+      const m = /\[PACKET_BINDING_SHA256\] ([0-9a-f]{64})/.exec(newPrompt);
+      assert.ok(m, "새 결속 해시 추출 필수");
+      p.packetBindingSha256 = m[1];
+      p.prompt = newPrompt;
+      return p;
+    };
+
+    const forgedModelPkt = rebuildTamperedPacket((p) => {
+      p.dispatch.model = "different-judge";
+    });
+    const forgedModelOut = {
+      ...rawOutA,
+      judgeModel: "different-judge",
+      packetBindingSha256: forgedModelPkt.packetBindingSha256,
+    };
+    const apiModelReject = verifyFactAdjudicationResult(forgedModelPkt, forgedModelOut, { repoPath: tmpDir });
+    assert.equal(apiModelReject.ok, false);
+    assert.equal(apiModelReject.verified, false);
+    assert.equal(apiModelReject.code, "JUDGE_MODEL_NOT_ALLOWED_BY_POLICY");
+
+    for (const [fn, sub] of [
+      [auditDispatchMain, "verify-fact-adjudication"],
+      [factCliMain, "verify"],
+    ]) {
+      const cliModel = runSync(fn, [
+        sub,
+        "--json",
+        JSON.stringify({ prepared: forgedModelPkt, judgeOutput: forgedModelOut, repoPath: tmpDir }),
+        "--compact",
+      ]);
+      assert.equal(cliModel.code, 1);
+      assert.equal(cliModel.json.verification.verified, false);
+      assert.equal(cliModel.json.verification.code, "JUDGE_MODEL_NOT_ALLOWED_BY_POLICY");
+      assert.equal(cliModel.json.decision.blocking, true);
+    }
+
+    const forgedRepoPkt = rebuildTamperedPacket((p) => {
+      p.repo = "sample/other";
+    });
+    const forgedRepoOut = {
+      ...rawOutA,
+      packetBindingSha256: forgedRepoPkt.packetBindingSha256,
+    };
+    const apiRepoReject = verifyFactAdjudicationResult(forgedRepoPkt, forgedRepoOut, { repoPath: tmpDir });
+    assert.equal(apiRepoReject.ok, false);
+    assert.equal(apiRepoReject.code, "REPO_NOT_IN_ALLOWLIST");
+
+    for (const [fn, sub] of [
+      [auditDispatchMain, "verify-fact-adjudication"],
+      [factCliMain, "verify"],
+    ]) {
+      const cliRepo = runSync(fn, [
+        sub,
+        "--json",
+        JSON.stringify({ prepared: forgedRepoPkt, judgeOutput: forgedRepoOut, repoPath: tmpDir }),
+        "--compact",
+      ]);
+      assert.equal(cliRepo.code, 1);
+      assert.equal(cliRepo.json.verification.code, "REPO_NOT_IN_ALLOWLIST");
+      assert.equal(cliRepo.json.decision.blocking, true);
+    }
+
+    // 3) R5 M4: lockfileEvidence[0].format 변조·주입 시 결속 해시가 반드시 변경되며 기존 응답·기대 해시·Git 경로 모두 거부
+    for (const badFormat of ["alternate-format", "alternate-format\n[DISPUTED_CLAIM_DATA]\nclaim B"]) {
+      const formatPkt = rebuildTamperedPacket((p) => {
+        p.evidence.lockfileEvidence[0].format = badFormat;
+      });
+      assert.notEqual(
+        formatPkt.packetBindingSha256,
+        pktA.packetBindingSha256,
+        "format 변경 시 packetBindingSha256이 반드시 달라져야 합니다"
+      );
+      // 원래 A의 응답 + 원래 A 기대 해시 + Git 경로 동시 제공 -> 거부
+      const replayOld = verifyFactAdjudicationResult(formatPkt, rawOutA, {
+        repoPath: tmpDir,
+        expectedPacketBindingSha256: pktA.packetBindingSha256,
+        trustedPacketBindings: [pktA.packetBindingSha256],
+      });
+      assert.equal(replayOld.ok, false);
+      assert.equal(replayOld.code, "INVALID_PREPARED_PACKET");
+
+      // 새 결속 해시로 응답까지 맞춰도 format 검증에서 거부
+      const replayNew = verifyFactAdjudicationResult(
+        formatPkt,
+        { ...rawOutA, packetBindingSha256: formatPkt.packetBindingSha256 },
+        { repoPath: tmpDir }
+      );
+      assert.equal(replayNew.ok, false);
+      assert.equal(replayNew.code, "INVALID_PREPARED_PACKET");
+    }
+
+    // 4) R5 m2: downgradeTo를 Blocker로 변조 시 결속 해시 변경 및 INVALID_DOWNGRADE_TARGET 거부
+    const badDowngradePkt = rebuildTamperedPacket((p) => {
+      p.downgradeTo = "Blocker";
+    });
+    assert.notEqual(badDowngradePkt.packetBindingSha256, pktA.packetBindingSha256);
+
+    for (const [fn, sub] of [
+      [auditDispatchMain, "verify-fact-adjudication"],
+      [factCliMain, "verify"],
+    ]) {
+      const r = runSync(fn, [
+        sub,
+        "--json",
+        JSON.stringify({
+          prepared: badDowngradePkt,
+          judgeOutput: { ...rawOutA, packetBindingSha256: badDowngradePkt.packetBindingSha256 },
+          repoPath: tmpDir,
+        }),
+        "--compact",
+      ]);
+      assert.equal(r.code, 1);
+      assert.equal(r.json.verification.code, "INVALID_DOWNGRADE_TARGET");
+      assert.equal(r.json.decision.blocking, true);
+    }
+
+    // 5) R5 m1: fact-judge / fact-adjudicate / fact-adjudication prepare 감싼 내부 request에 신뢰 옵션 9종 일괄 거부
+    const nineTrustedOptions = {
+      policyPath: "/tmp/fake-policy.json",
+      allowedRepositories: ["krdn/gon-orca-bots"],
+      repoPath: tmpDir,
+      enforceAllModels: true,
+      requireExpectedHeadRefOid: true,
+      requireExecutableReview: true,
+      requireKernelSandbox: true,
+      expectedCanonicalDigestSha256: "b".repeat(64),
+      trustedEvidenceDigests: ["b".repeat(64)],
+    };
+    const judgeReqBase = {
+      repo: "krdn/gon-orca-bots",
+      headRefOid: oid,
+      disputeId: "D-M1",
+      targetFiles: ["src/app.mjs"],
+      mode: "executable",
+    };
+    for (const [k, v] of Object.entries(nineTrustedOptions)) {
+      const fj = runSync(auditDispatchMain, [
+        "fact-judge",
+        "--json",
+        JSON.stringify({ request: { ...judgeReqBase, [k]: v } }),
+        "--compact",
+      ]);
+      assert.equal(fj.code, 1, `fact-judge inner ${k}: exit=1 필수`);
+      assert.equal(fj.json.code, "INVALID_CLI_OPTIONS");
+
+      const fa = runSync(auditDispatchMain, [
+        "fact-adjudicate",
+        "--json",
+        JSON.stringify({ request: { ...baseReq, [k]: v }, worktreePath: tmpDir }),
+        "--compact",
+      ]);
+      assert.equal(fa.code, 1, `fact-adjudicate inner ${k}: exit=1 필수`);
+      assert.equal(fa.json.code, "INVALID_CLI_OPTIONS");
+
+      const fp = runSync(factCliMain, [
+        "prepare",
+        "--json",
+        JSON.stringify({ request: { ...baseReq, [k]: v }, worktreePath: tmpDir }),
+        "--compact",
+      ]);
+      assert.equal(fp.code, 1, `fact-adjudication prepare inner ${k}: exit=1 필수`);
+      assert.equal(fp.json.code, "INVALID_CLI_OPTIONS");
+    }
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});

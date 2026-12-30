@@ -2160,11 +2160,30 @@ export async function main(argv = process.argv.slice(2), options = {}) {
     const { payload, compact } = loadJsonPayloadArg(argv.slice(1));
     let result;
     if (sub === "run") {
-      result = await runExecutableReview(payload.request ?? payload, {
-        policyPath: payload.policyPath,
-        sandboxMode: payload.sandboxMode,
-        requireKernelSandbox: payload.requireKernelSandbox,
-      });
+      if (isPlainObject(payload) && payload.options !== undefined && !isPlainObject(payload.options)) {
+        result = redactDeep({
+          ok: false,
+          code: "INVALID_CLI_OPTIONS",
+          reason: "run CLI 입력의 options 필드는 객체여야 합니다.",
+          evidence: null,
+        });
+      } else {
+        const optObj = isPlainObject(payload?.options) ? payload.options : {};
+        const pickRunOpt = (k) => {
+          if (Object.hasOwn(optObj, k) && optObj[k] !== undefined) return optObj[k];
+          if (isPlainObject(payload) && Object.hasOwn(payload, k) && payload[k] !== undefined) return payload[k];
+          return undefined;
+        };
+        result = await runExecutableReview(
+          isPlainObject(payload) && Object.hasOwn(payload, "request") ? payload.request : payload,
+          {
+            policyPath: pickRunOpt("policyPath"),
+            allowedRepositories: pickRunOpt("allowedRepositories"),
+            sandboxMode: pickRunOpt("sandboxMode"),
+            requireKernelSandbox: pickRunOpt("requireKernelSandbox"),
+          }
+        );
+      }
     } else if (sub === "verify") {
       const hasWrappedEvidence = isPlainObject(payload) && payload.evidence !== undefined;
       if (isPlainObject(payload) && payload.options !== undefined && !isPlainObject(payload.options)) {
@@ -2242,15 +2261,43 @@ export async function main(argv = process.argv.slice(2), options = {}) {
         }
       }
       if (!result) {
-        result = validateExecutableReviewResult(payload.evidence ?? payload, payload.expectation ?? payload, {
-          policyPath: optObj.policyPath ?? payload.policyPath,
-          allowedRepositories: optObj.allowedRepositories ?? payload.allowedRepositories,
-          requireKernelSandbox: optObj.requireKernelSandbox ?? payload.requireKernelSandbox,
-          expectedCanonicalDigestSha256:
-            optObj.expectedCanonicalDigestSha256 ?? (hasWrappedEvidence ? payload.expectedCanonicalDigestSha256 : undefined),
-          trustedEvidenceDigests:
-            optObj.trustedEvidenceDigests ?? (hasWrappedEvidence ? payload.trustedEvidenceDigests : undefined),
-        });
+        const pickCliOpt = (k, allowOuter = true) => {
+          if (isPlainObject(optObj) && Object.hasOwn(optObj, k) && optObj[k] !== undefined) return optObj[k];
+          if (allowOuter && isPlainObject(payload) && Object.hasOwn(payload, k) && payload[k] !== undefined) {
+            return payload[k];
+          }
+          return undefined;
+        };
+        const nullRejectedKey = ["policyPath", "requireKernelSandbox", "expectedCanonicalDigestSha256", "trustedEvidenceDigests"].find(
+          (k) => optObj[k] === null || (hasWrappedEvidence && payload[k] === null)
+        );
+        if (nullRejectedKey) {
+          result = redactDeep({
+            ok: false,
+            schema: EXECUTABLE_REVIEW_VALIDATION_SCHEMA,
+            accepted: false,
+            code: "INVALID_CLI_OPTIONS",
+            reason: `verify CLI 옵션(${nullRejectedKey})에 null을 지정할 수 없습니다.`,
+            failedChecks: ["invalid_cli_options"],
+            evidenceDigestSha256: null,
+            repo: null,
+            headRefOid: null,
+            fileLine: null,
+          });
+        } else {
+          // R5-M2: Object.hasOwn 기반 선택으로 options.allowedRepositories: null 등이 ??에 삼켜지지 않게 유지
+          result = validateExecutableReviewResult(
+            Object.hasOwn(payload, "evidence") ? payload.evidence : payload,
+            Object.hasOwn(payload, "expectation") ? payload.expectation : payload,
+            {
+              policyPath: pickCliOpt("policyPath"),
+              allowedRepositories: pickCliOpt("allowedRepositories"),
+              requireKernelSandbox: pickCliOpt("requireKernelSandbox"),
+              expectedCanonicalDigestSha256: pickCliOpt("expectedCanonicalDigestSha256", hasWrappedEvidence),
+              trustedEvidenceDigests: pickCliOpt("trustedEvidenceDigests", hasWrappedEvidence),
+            }
+          );
+        }
       }
     } else {
       writeErr(`알 수 없는 서브커맨드입니다: ${sub}\n`);
