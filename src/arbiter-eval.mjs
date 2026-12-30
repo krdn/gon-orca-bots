@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { realpathSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, realpathSync } from "node:fs";
 /**
  * 전 프로젝트 공용 판단 봇(decision-arbiter) Stage 3: 결정론적 합의 판정기 & 감사 로그 기록기.
  *
@@ -12,6 +12,30 @@ import { realpathSync } from "node:fs";
 import { appendFile, mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+
+/** 원장 기록 시 보존할 최상위 메타데이터 화이트리스트 */
+export const DECISION_LOG_META_KEYS = Object.freeze([
+  "caseId",
+  "case_id",
+  "project",
+  "repo",
+  "repoNamespace",
+  "canonicalRepoKey",
+  "policyVersion",
+  "sourceBot",
+  "sourceMessageId",
+  "sourceItemId",
+  "itemId",
+  "subject",
+  "advisoryOnly",
+  "prNumber",
+  "headSha",
+  "patchId",
+  "prs",
+  "riskClass",
+  "sameFamilyFallback",
+  "reviewerFamily",
+]);
 
 const TIER_RANK = Object.freeze({
   TIER_0: 0,
@@ -283,6 +307,57 @@ export async function appendDecisionLog(logDir, record, now = new Date()) {
   return filePath;
 }
 
+/**
+ * 결정 감사 로그를 월별 JSONL 파일(`YYYY-MM.jsonl`)에 동기 추가 기록한다(심볼릭 링크 차단).
+ * @param {string} logDir - 로그 디렉터리 경로
+ * @param {Record<string, unknown>} record - 기록할 결정 객체(비밀값 제외)
+ * @param {Date} [now] - 기준 시각(테스트 주입용)
+ * @returns {string} 기록된 파일 경로
+ */
+export function appendDecisionLogSync(logDir, record, now = new Date()) {
+  const resolvedDir = path.resolve(logDir);
+  if (existsSync(resolvedDir)) {
+    const dirStat = lstatSync(resolvedDir);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      throw new Error(`보안 차단: 원장 디렉터리가 심볼릭 링크이거나 디렉터리가 아닙니다: ${resolvedDir}`);
+    }
+  } else {
+    mkdirSync(resolvedDir, { recursive: true });
+  }
+  const effectiveNow = now instanceof Date && Number.isFinite(now.getTime()) ? now : new Date();
+  const kst = new Date(effectiveNow.getTime() + 9 * 60 * 60 * 1000);
+  const ym = kst.toISOString().slice(0, 7);
+  const filePath = path.join(resolvedDir, `${ym}.jsonl`);
+  if (existsSync(filePath) && lstatSync(filePath).isSymbolicLink()) {
+    throw new Error(`보안 차단: 원장 파일이 심볼릭 링크입니다: ${filePath}`);
+  }
+  const line = `${JSON.stringify({ loggedAtKst: `${kst.toISOString().slice(0, 19)}+09:00`, ...record })}\n`;
+  appendFileSync(filePath, line, "utf8");
+  return filePath;
+}
+
+/**
+ * 입력 패킷에서 원장 기록용 메타데이터 화이트리스트 필드를 추출한다.
+ * @param {Record<string, any>} parsed
+ * @returns {Record<string, unknown>}
+ */
+export function extractDecisionLogMeta(parsed) {
+  /** @type {Record<string, unknown>} */
+  const meta = {};
+  if (!parsed || typeof parsed !== "object") return meta;
+  for (const k of DECISION_LOG_META_KEYS) {
+    if (parsed[k] !== undefined) meta[k] = parsed[k];
+  }
+  if (
+    meta.reviewerFamily === undefined &&
+    typeof parsed.heteroAudit?.reviewerFamily === "string" &&
+    parsed.heteroAudit.reviewerFamily.trim()
+  ) {
+    meta.reviewerFamily = parsed.heteroAudit.reviewerFamily.trim().toLowerCase();
+  }
+  return meta;
+}
+
 async function main() {
   const args = process.argv.slice(2);
   if (args.includes("-h") || args.includes("--help")) {
@@ -308,28 +383,7 @@ async function main() {
   const verdict = evaluatePanel(parsed);
 
   if (appendLogDir) {
-    const meta = {};
-    for (const k of [
-      "caseId",
-      "case_id",
-      "project",
-      "repo",
-      "repoNamespace",
-      "canonicalRepoKey",
-      "policyVersion",
-      "sourceBot",
-      "sourceMessageId",
-      "sourceItemId",
-      "itemId",
-      "subject",
-      "advisoryOnly",
-      "prNumber",
-      "headSha",
-      "patchId",
-      "prs",
-    ]) {
-      if (parsed[k] !== undefined) meta[k] = parsed[k];
-    }
+    const meta = extractDecisionLogMeta(parsed);
     await appendDecisionLog(appendLogDir, { ...meta, stage3: verdict });
   }
 

@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import {
   collectFleetDigest,
   collectProjectBrief,
+  computeAutomationCadenceMs,
   DEFAULT_ORCA_CLI_BIN,
   defaultRunCommand,
   detectSecretPatterns,
@@ -1793,6 +1794,154 @@ test("18. [R2 Major 10 · Major 11 · Minor 4 회귀] brief repo/path 충돌 차
     assert.equal(throwOut.join("\n").includes("leakedCrashToken99"), false);
     assert.ok(throwOut.join("\n").includes("[REDACTED_IP]"));
     assert.ok(throwOut.join("\n").includes("[REDACTED_SECRET]"));
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("19. [Wave 1A] 활성 scheduled never_run False-Green 차단(미도래 advisory vs 롤오버 초과·nextRunAt 초과 alert vs 타임스탬프 누락 Fail-Closed), schedule stale 및 HEARTBEAT_UNLINKED를 검증한다", async () => {
+  const HOUR_MS = 3_600_000;
+  const DAY_MS = 24 * HOUR_MS;
+
+  // 0) 주기(cadenceMs) 산출 단위 검증
+  assert.equal(computeAutomationCadenceMs({ rrule: "FREQ=HOURLY;INTERVAL=2" }), 2 * HOUR_MS);
+  assert.equal(computeAutomationCadenceMs({ rrule: "FREQ=DAILY;BYHOUR=8" }), DAY_MS);
+  assert.equal(computeAutomationCadenceMs({ rrule: "FREQ=DAILY;INTERVAL=3" }), 3 * DAY_MS);
+  assert.equal(computeAutomationCadenceMs({ rrule: "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=8" }), 72 * HOUR_MS);
+  assert.equal(computeAutomationCadenceMs({ rrule: "FREQ=DAILY;BYDAY=MO..FR" }), 72 * HOUR_MS);
+  assert.equal(computeAutomationCadenceMs({ cron: "25 8 * * 1-5" }), 72 * HOUR_MS);
+  assert.equal(computeAutomationCadenceMs({ rrule: "FREQ=WEEKLY;BYDAY=SA;BYHOUR=9" }), 7 * DAY_MS);
+  assert.equal(computeAutomationCadenceMs({ rrule: "FREQ=MONTHLY;BYMONTHDAY=1" }), 32 * DAY_MS);
+  assert.equal(computeAutomationCadenceMs({ rrule: "UNKNOWN_SYNTAX" }), 7 * DAY_MS);
+
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "gon-fleet-wave1a-"));
+  const hbDir = path.join(tmpDir, "heartbeats");
+  try {
+    await mkdir(hbDir, { recursive: true });
+
+    const makeRunner = (automations, runs = []) =>
+      createMockRunner((cmd, args) => {
+        if (cmd === "orca" && args[0] === "automations" && args[1] === "list") {
+          return { ok: true, stdout: JSON.stringify({ ok: true, result: { automations } }) };
+        }
+        if (cmd === "orca" && args[0] === "automations" && args[1] === "runs") {
+          return { ok: true, stdout: JSON.stringify({ ok: true, result: { runs, nextCursor: null } }) };
+        }
+        if (cmd === "orca" && args[0] === "bot" && args[1] === "list") {
+          return { ok: true, stdout: JSON.stringify({ ok: true, result: { bots: [], unreachable: [] } }) };
+        }
+        return { ok: false, error: "unexpected" };
+      });
+
+    // ① 생성 직후 첫 토요일 미도래 never_run -> advisory(AUTOMATION_PENDING_FIRST_RUN), alert 0건, watchdog exit 0
+    const pendingRunner = makeRunner([
+      {
+        id: "weekly-sat-new",
+        name: "주간 토요일 신규 감사",
+        enabled: true,
+        rrule: "FREQ=WEEKLY;BYDAY=SA;BYHOUR=9",
+        createdAt: new Date(FIXED_NOW_MS - 3 * HOUR_MS).toISOString(),
+        nextRunAt: new Date(FIXED_NOW_MS + 4 * DAY_MS).toISOString(),
+      },
+    ]);
+    const wdPending = runWatchdog(
+      { heartbeatsDir: hbDir, offline: true, now: FIXED_NOW_MS },
+      { runCommand: pendingRunner }
+    );
+    assert.equal(wdPending.exitCode, 0);
+    assert.equal(wdPending.complete, true);
+    assert.equal(wdPending.alerts.length, 0);
+    assert.equal(wdPending.digest.automations.scheduled[0].effectiveStatus, "PENDING_FIRST_RUN");
+    assert.ok(wdPending.advisories.some((a) => a.code === "AUTOMATION_PENDING_FIRST_RUN"));
+    assert.ok(wdPending.advisories.some((a) => a.code === "HEARTBEAT_UNLINKED"));
+
+    // ② 조건 B(롤오버 함정 방어): nextRunAt은 미래로 롤오버됐으나 dtstart/createdAt이 1주기+유예 초과한 never_run -> alert(AUTOMATION_NEVER_RUN)
+    const rolloverRunner = makeRunner([
+      {
+        id: "daily-rollover-missed",
+        name: "일일 롤오버 누락 작업",
+        enabled: true,
+        rrule: "FREQ=DAILY;BYHOUR=8",
+        dtstart: new Date(FIXED_NOW_MS - 40 * HOUR_MS).toISOString(), // 40h > 24h + 12h(36h)
+        nextRunAt: new Date(FIXED_NOW_MS + 8 * HOUR_MS).toISOString(), // 미래 시각으로 롤오버됨
+      },
+    ]);
+    const wdRollover = runWatchdog(
+      { heartbeatsDir: hbDir, offline: true, now: FIXED_NOW_MS },
+      { runCommand: rolloverRunner }
+    );
+    assert.equal(wdRollover.exitCode, 1);
+    assert.equal(wdRollover.complete, true);
+    assert.equal(wdRollover.digest.automations.scheduled[0].effectiveStatus, "NEVER_RUN_OVERDUE");
+    const rolloverAlert = wdRollover.alerts.find((a) => a.code === "AUTOMATION_NEVER_RUN");
+    assert.ok(rolloverAlert);
+    assert.equal(rolloverAlert.severity, "high");
+
+    // ③ 조건 A(스케줄러 정지): dtstart는 1주기 이내이나 nextRunAt + graceMs(12h) 초과 -> alert(AUTOMATION_NEVER_RUN)
+    const stoppedRunner = makeRunner([
+      {
+        id: "weekly-next-overdue",
+        name: "주간 예정 시각 초과 작업",
+        enabled: true,
+        rrule: "FREQ=WEEKLY;BYDAY=SA;BYHOUR=9",
+        createdAt: new Date(FIXED_NOW_MS - 2 * DAY_MS).toISOString(), // 2d < 7d + 12h
+        nextRunAt: new Date(FIXED_NOW_MS - 13 * HOUR_MS).toISOString(), // 13h > 12h grace
+      },
+    ]);
+    const wdStopped = runWatchdog(
+      { heartbeatsDir: hbDir, offline: true, now: FIXED_NOW_MS },
+      { runCommand: stoppedRunner }
+    );
+    assert.equal(wdStopped.exitCode, 1);
+    assert.equal(wdStopped.complete, true);
+    assert.equal(wdStopped.digest.automations.scheduled[0].effectiveStatus, "NEVER_RUN_OVERDUE");
+    assert.ok(wdStopped.alerts.some((a) => a.code === "AUTOMATION_NEVER_RUN" && a.severity === "high"));
+
+    // ④ 타임스탬프 필드 모두 누락/파싱 불가 시 Fail-Closed -> unknownSources, complete=false, exit 2
+    const missingTsRunner = makeRunner([
+      {
+        id: "never-run-no-ts",
+        name: "타임스탬프 누락 작업",
+        enabled: true,
+        rrule: "FREQ=DAILY",
+      },
+    ]);
+    const wdMissingTs = runWatchdog(
+      { heartbeatsDir: hbDir, offline: true, now: FIXED_NOW_MS },
+      { runCommand: missingTsRunner }
+    );
+    assert.equal(wdMissingTs.exitCode, 2);
+    assert.equal(wdMissingTs.complete, false);
+    assert.equal(wdMissingTs.digest.automations.scheduled[0].effectiveStatus, "NEVER_RUN_UNKNOWN");
+    assert.ok(wdMissingTs.unknownSources.some((u) => u.source === "orca.automations.schedule"));
+
+    // ⑤ 활성 scheduled 자동화 마지막 실행이 cadenceMs + graceMs 이상 지연 -> AUTOMATION_SCHEDULE_STALE 경보
+    const staleRunRunner = makeRunner(
+      [
+        {
+          id: "weekday-stale",
+          name: "평일 정기 점검 지연",
+          enabled: true,
+          rrule: "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=8",
+        },
+      ],
+      [
+        {
+          id: "run-old",
+          automationId: "weekday-stale",
+          status: "completed",
+          startedAt: FIXED_NOW_MS - 90 * HOUR_MS, // 90h >= 72h + 12h(84h)
+        },
+      ]
+    );
+    const wdStale = runWatchdog(
+      { heartbeatsDir: hbDir, offline: true, now: FIXED_NOW_MS },
+      { runCommand: staleRunRunner }
+    );
+    assert.equal(wdStale.exitCode, 1);
+    assert.equal(wdStale.complete, true);
+    assert.equal(wdStale.digest.automations.scheduled[0].effectiveStatus, "SCHEDULE_STALE");
+    assert.ok(wdStale.alerts.some((a) => a.code === "AUTOMATION_SCHEDULE_STALE" && a.severity === "high"));
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }

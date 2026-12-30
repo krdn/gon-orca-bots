@@ -16,6 +16,7 @@ import {
   parseAntigravitySessionDir,
   parseClaudeSessionFile,
   parseCodexSessionFile,
+  readTranscriptRoleHeaderSync,
   runTokenAudit,
 } from "../src/token-audit.mjs";
 
@@ -1018,6 +1019,156 @@ test("12. [PR #35 R2 하드닝] cwdDirectPrefixes 비정상 원소 Fail-Closed �
     const elapsedMs = performance.now() - started;
     assert.equal(role, "other:antigravity");
     assert.ok(elapsedMs < 100, `선형 정규식 응답 시간 초과: ${elapsedMs.toFixed(2)}ms`);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("13. [Wave 1A] 30KB 초과 프롬프트 뒤쪽 dispatched worker 마커 절단 회귀 방지, Track A 광범위 오분류 차단 및 신규 3봇(twin-steward·security-warden·해결사) 분류를 검증한다", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "token-audit-wave1a-"));
+  try {
+    // 1) 30KB 초과 프롬프트 앞쪽에 Track A, 32KB 뒤에 "You are a dispatched Orca worker"가 위치한 세션
+    const sessDir = path.join(tmpDir, "sess-over-30kb-worker");
+    const logDir = path.join(sessDir, ".system_generated/logs");
+    await mkdir(logDir, { recursive: true });
+    const recentIso = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+    const longPadding = "A".repeat(32 * 1024);
+    const fullContent = [
+      "사전 컨텍스트 요약: Track A 조건부 단락 및 감사 규약 참조.",
+      longPadding,
+      "You are a dispatched Orca worker.",
+      "Your task ID is: task_wave1a_30kb",
+      "대상 저장소: krdn/gon-orca-bots 모듈 개선을 수행하라.",
+    ].join("\n");
+
+    const truncatedTranscript = [
+      JSON.stringify({
+        step_index: 0,
+        type: "USER_INPUT",
+        created_at: recentIso,
+        content: fullContent.slice(0, 4000),
+        truncated_fields: ["content"],
+      }),
+      JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        created_at: recentIso,
+        model: "gemini-4-neon-xhigh",
+        input_tokens: 4000,
+        cache_read_tokens: 10000,
+        output_tokens: 500,
+      }),
+    ];
+    const fullTranscript = [
+      JSON.stringify({
+        step_index: 0,
+        type: "USER_INPUT",
+        created_at: recentIso,
+        content: fullContent,
+      }),
+      truncatedTranscript[1],
+      // 후속 GENERIC 도구 출력에 코디네이터 시그니처가 들어 있어도 헤더로 섞이지 않아야 함
+      JSON.stringify({
+        step_index: 2,
+        type: "GENERIC",
+        created_at: recentIso,
+        content: "Command Working Directory: /home/gon/.orca/bots/decision-arbiter\nto bot:decision-arbiter",
+      }),
+    ];
+    await writeFile(path.join(logDir, "transcript.jsonl"), truncatedTranscript.join("\n"), "utf8");
+    await writeFile(path.join(logDir, "transcript_full.jsonl"), fullTranscript.join("\n"), "utf8");
+
+    const extractedHead = readTranscriptRoleHeaderSync(path.join(logDir, "transcript_full.jsonl"));
+    assert.ok(extractedHead.includes("You are a dispatched Orca worker"));
+    assert.equal(extractedHead.includes("to bot:decision-arbiter"), false);
+
+    const parsed = parseAntigravitySessionDir(sessDir);
+    assert.ok(parsed);
+    assert.equal(parsed.role, "worker:gon-orca-bots-ag");
+    assert.notEqual(parsed.role, "coordinator:decision-arbiter");
+    assert.equal(parsed.turns, 1);
+    assert.equal(parsed.effectiveTokens, 5500);
+
+    // 2) SYSTEM_MESSAGE(line 0) + 32KB USER_INPUT(line 1) 조합도 정확히 워커로 분류
+    const sessSysDir = path.join(tmpDir, "sess-sys-then-user");
+    const logSysDir = path.join(sessSysDir, ".system_generated/logs");
+    await mkdir(logSysDir, { recursive: true });
+    await writeFile(
+      path.join(logSysDir, "transcript.jsonl"),
+      [
+        JSON.stringify({ step_index: 0, type: "SYSTEM_MESSAGE", created_at: recentIso, content: "system init" }),
+        JSON.stringify({
+          step_index: 1,
+          type: "USER_INPUT",
+          created_at: recentIso,
+          content: "Track A 체크...",
+          truncated_fields: ["content"],
+        }),
+        truncatedTranscript[1],
+      ].join("\n"),
+      "utf8"
+    );
+    await writeFile(
+      path.join(logSysDir, "transcript_full.jsonl"),
+      [
+        JSON.stringify({ step_index: 0, type: "SYSTEM_MESSAGE", created_at: recentIso, content: "system init" }),
+        JSON.stringify({
+          step_index: 1,
+          type: "USER_INPUT",
+          created_at: recentIso,
+          content: `Track A 참고\n${"B".repeat(31 * 1024)}\nYou are a dispatched Orca worker.\nPR diff 독립 교차 감사 수행`,
+        }),
+        truncatedTranscript[1],
+      ].join("\n"),
+      "utf8"
+    );
+    const parsedSys = parseAntigravitySessionDir(sessSysDir);
+    assert.ok(parsedSys);
+    assert.equal(parsedSys.role, "worker:dev-reviewer");
+
+    // 3) 단독 "Track A" 문구만 있는 일반 프롬프트는 coordinator:decision-arbiter로 오분류되지 않음
+    assert.equal(
+      classifyAntigravityRole("오늘 Track A 구조 정리 초안을 검토해 줘."),
+      "other:antigravity"
+    );
+    assert.equal(
+      classifyAntigravityRole("orca orchestration send --to bot:decision-arbiter --chat new"),
+      "coordinator:decision-arbiter"
+    );
+    assert.equal(
+      classifyAntigravityRole("# decision-arbiter\n사안 심사를 시작한다."),
+      "coordinator:decision-arbiter"
+    );
+
+    // 4) 신규 3봇 규칙 분류 검증 (twin-steward · security-warden · bot/해결사)
+    assert.equal(
+      classifyAntigravityRole("orca orchestration send --to bot:twin-steward --chat new"),
+      "coordinator:twin-steward"
+    );
+    assert.equal(
+      classifyAntigravityRole("# twin-steward\n3D 디지털 트윈 드리프트 점검"),
+      "coordinator:twin-steward"
+    );
+    assert.equal(
+      classifyAntigravityRole("orca orchestration send --to bot:security-warden --chat new"),
+      "coordinator:security-warden"
+    );
+    assert.equal(
+      classifyAntigravityRole("# security-warden\n호스트 보안 감사 수행"),
+      "coordinator:security-warden"
+    );
+    assert.equal(
+      classifyAntigravityRole('From dev-orchestrator to "bot:해결사": 장애 원인 파악'),
+      "coordinator:bot"
+    );
+    assert.equal(
+      classifyAntigravityRole("orca orchestration send --to bot:해결사 --chat new"),
+      "coordinator:bot"
+    );
+    assert.equal(
+      classifyAntigravityRole("# 해결사\n긴급 디버깅 착수"),
+      "coordinator:bot"
+    );
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }

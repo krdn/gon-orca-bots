@@ -90,10 +90,28 @@
       ]
     },
     {
-      "role": "coordinator:gon-stock03-reviewer",
+      "role": "coordinator:twin-steward",
       "anyPatterns": [
-        "krdn/gon-stock03에 새 PR이 열렸다",
-        "gon-stock03-reviewer"
+        "to bot:twin-steward",
+        "to \"bot:twin-steward\"",
+        "# twin-steward"
+      ]
+    },
+    {
+      "role": "coordinator:security-warden",
+      "anyPatterns": [
+        "to bot:security-warden",
+        "to \"bot:security-warden\"",
+        "# security-warden"
+      ]
+    },
+    {
+      "role": "coordinator:bot",
+      "anyPatterns": [
+        "to \"bot:해결사\"",
+        "to bot:해결사",
+        "bot:해결사",
+        "# 해결사"
       ]
     },
     {
@@ -107,16 +125,11 @@
       "role": "coordinator:decision-arbiter",
       "anyPatterns": [
         "to bot:decision-arbiter",
-        "Track A",
+        "to \"bot:decision-arbiter\"",
+        "# decision-arbiter",
         "2인 블라인드 설계 심사",
         "TIER_1 2인 블라인드",
         "TIER_2 2인 블라인드"
-      ]
-    },
-    {
-      "role": "coordinator:gon-stock03-orchestrator",
-      "anyPatterns": [
-        "to bot:gon-stock03-orchestrator"
       ]
     },
     {
