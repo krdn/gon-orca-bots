@@ -2627,3 +2627,188 @@ test("er-14. [R6 B1·M2 회귀] executable-review run CLI 계층 간 옵션 충�
     await rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("er-15. [R7 B1·M2·M3 회귀] 단일 CLI 파서 기반 평면 run 충돌·내부 격리키 차단, 무결함 허용 교집합 공집합 차단, verify expectation 덮어쓰기 및 비불리언 requireKernelSandbox 차단을 검증한다", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "gon-er-15-"));
+  const repoDir = path.join(tmpDir, "repo");
+  const markerPath = path.join(tmpDir, "r7-child.marker");
+  mkdirSync(repoDir, { recursive: true });
+  try {
+    initGitRepo(repoDir);
+    writeFileSync(
+      path.join(repoDir, "package.json"),
+      JSON.stringify({ name: "er15-demo", version: "1.0.0" }, null, 2) + "\n",
+      "utf8"
+    );
+    const oid = commitAll(repoDir, "init er-15");
+    const otherOid = "b".repeat(40);
+
+    const runAuditCli = (argv) => {
+      let stdout = "";
+      let stderr = "";
+      const code = auditDispatchMain(argv, {
+        stdout: (s) => { stdout += s; },
+        stderr: (s) => { stderr += s; },
+      });
+      return { code, stdout, stderr, json: JSON.parse(stdout) };
+    };
+    const runExecCli = async (argv) => {
+      let stdout = "";
+      let stderr = "";
+      const code = await execReviewCliMain(argv, {
+        stdout: (s) => { stdout += s; },
+        stderr: (s) => { stderr += s; },
+      });
+      return { code, stdout, stderr, json: JSON.parse(stdout) };
+    };
+
+    const probeScript = `require('node:fs').writeFileSync(${JSON.stringify(markerPath)}, 'RAN'); console.error('R7_CHILD'); process.exit(1);`;
+    const baseReq = {
+      repo: "krdn/gon-orca-bots",
+      repoPath: repoDir,
+      headRefOid: oid,
+      risk: "high",
+      isCrossRepository: false,
+      trustedAuthor: true,
+      target: "package.json:2",
+      argv: [process.execPath, "-e", probeScript],
+    };
+
+    // 1) R7 B1: 평면 run에서 options와의 실행 신뢰 6필드 충돌 및 내부 request 격리키/중첩 options 주입 모두 하위 명령 실행 전 거부
+    const flatConflictCases = [
+      { label: "flat isCrossRepository", options: { isCrossRepository: true } },
+      { label: "flat trustedAuthor", options: { trustedAuthor: false } },
+      { label: "flat risk", options: { risk: "low" } },
+      { label: "flat repo", options: { repo: "krdn/gon-stock03" } },
+      { label: "flat headRefOid", options: { headRefOid: otherOid } },
+      { label: "flat repoPath", options: { repoPath: tmpDir } },
+    ];
+    for (const tc of flatConflictCases) {
+      const r = await runExecCli([
+        "run",
+        "--json",
+        JSON.stringify({ ...baseReq, sandboxMode: "chmod-ro", options: tc.options }),
+        "--compact",
+      ]);
+      assert.equal(r.code, 1, `${tc.label}: exit=1 필수`);
+      assert.equal(r.json.ok, false);
+      assert.equal(r.json.code, "CLI_OPTION_CONFLICT");
+      assert.equal(existsSync(markerPath), false, `${tc.label}: 하위 명령 실행 금지`);
+    }
+
+    // options에만 offlineEnvEnforced: false가 주어져도 전파되어 실행 차단
+    const flatOfflineFalse = await runExecCli([
+      "run",
+      "--json",
+      JSON.stringify({ ...baseReq, sandboxMode: "chmod-ro", options: { offlineEnvEnforced: false } }),
+      "--compact",
+    ]);
+    assert.equal(flatOfflineFalse.code, 1);
+    assert.equal(flatOfflineFalse.json.ok, false);
+    assert.equal(existsSync(markerPath), false);
+
+    // 내부 request에 requireKernelSandbox: true 또는 중첩 options 주입 시 무시하지 않고 실행 전 거부
+    for (const innerTamper of [
+      { request: { ...baseReq, requireKernelSandbox: true }, sandboxMode: "chmod-ro" },
+      { request: { ...baseReq, options: { requireKernelSandbox: true } }, sandboxMode: "chmod-ro" },
+    ]) {
+      const r = await runExecCli(["run", "--json", JSON.stringify(innerTamper), "--compact"]);
+      assert.equal(r.code, 1);
+      assert.equal(r.json.ok, false);
+      assert.equal(r.json.code, "INVALID_CLI_OPTIONS");
+      assert.equal(existsSync(markerPath), false);
+    }
+
+    // 긍정 대조군: 충돌 없는 정상 평면 run 실행은 실제로 표식 파일을 생성하고 증거를 반환함
+    const flatPositive = await runExecCli([
+      "run",
+      "--json",
+      JSON.stringify({ ...baseReq, sandboxMode: "chmod-ro" }),
+      "--compact",
+    ]);
+    assert.equal(flatPositive.code, 0);
+    assert.equal(flatPositive.json.ok, true);
+    assert.equal(existsSync(markerPath), true);
+    const validEv = flatPositive.json.evidence;
+
+    // 2) R7 M2: expectedRepo 생략 + 정책 SSOT와 교집합이 공집합(["sample/other"])인 무결함(findings: []) 차단
+    const emptyIntersectionApi = verifyAuditFindings(
+      { reviewerModel: "gpt-6.3-astra", expectedHeadRefOid: oid, findings: [] },
+      { allowedRepositories: ["sample/other"] }
+    );
+    assert.equal(emptyIntersectionApi.ok, false);
+    assert.equal(emptyIntersectionApi.errorCode, "REPO_NOT_IN_ALLOWLIST");
+    assert.equal(emptyIntersectionApi.citationVerified, false);
+    assert.equal(emptyIntersectionApi.executableReviewAccepted, false);
+
+    const emptyIntersectionCli = runAuditCli([
+      "verify-findings",
+      "--json",
+      JSON.stringify({
+        payload: { reviewerModel: "gpt-6.3-astra", expectedHeadRefOid: oid, findings: [] },
+        options: { allowedRepositories: ["sample/other"] },
+      }),
+      "--compact",
+    ]);
+    assert.equal(emptyIntersectionCli.code, 1);
+    assert.equal(emptyIntersectionCli.json.ok, false);
+    assert.equal(emptyIntersectionCli.json.errorCode, "REPO_NOT_IN_ALLOWLIST");
+    assert.equal(emptyIntersectionCli.json.citationVerified, false);
+    assert.equal(emptyIntersectionCli.json.executableReviewAccepted, false);
+
+    // 3) R7 M3: verify / verify-executable-review에서 내부 expectation이 바깥 신뢰 조건을 덮지 못하도록 차단 + 비불리언 requireKernelSandbox 차단
+    const validExp = {
+      expectedHeadRefOid: oid,
+      expectedRepo: "krdn/gon-orca-bots",
+      isCrossRepository: false,
+      trustedAuthor: true,
+      repoPath: repoDir,
+    };
+    const outerOverrideAttacks = [
+      { label: "outer expectedHeadRefOid", outer: { expectedHeadRefOid: otherOid } },
+      { label: "outer expectedRepo", outer: { expectedRepo: "krdn/gon-stock03" } },
+      { label: "outer isCrossRepository", outer: { isCrossRepository: true } },
+      { label: "outer trustedAuthor", outer: { trustedAuthor: false } },
+    ];
+    for (const tc of outerOverrideAttacks) {
+      const cliInput = {
+        evidence: validEv,
+        expectation: validExp,
+        expectedCanonicalDigestSha256: validEv.immutability.canonicalDigestSha256,
+        ...tc.outer,
+      };
+      const evCli = await runExecCli(["verify", "--json", JSON.stringify(cliInput), "--compact"]);
+      assert.equal(evCli.code, 1, `executable-review verify ${tc.label}: exit=1 필수`);
+      assert.equal(evCli.json.accepted, false);
+      assert.equal(evCli.json.code, "CALLER_TRUST_CONTEXT_CONFLICT");
+
+      const adCli = runAuditCli(["verify-executable-review", "--json", JSON.stringify(cliInput), "--compact"]);
+      assert.equal(adCli.code, 1, `audit-dispatch verify-executable-review ${tc.label}: exit=1 필수`);
+      assert.equal(adCli.json.accepted, false);
+      assert.equal(adCli.json.code, "CALLER_TRUST_CONTEXT_CONFLICT");
+    }
+
+    // 비불리언 requireKernelSandbox("true", 1, {}, [], null) -> API 및 양 CLI 모두 즉시 거부
+    for (const badBool of ["true", 1, {}, [], null]) {
+      const apiBad = validateExecutableReviewResult(validEv, { ...validExp, requireKernelSandbox: badBool });
+      assert.equal(apiBad.ok, false, `API exp.requireKernelSandbox=${JSON.stringify(badBool)} 거부 필수`);
+      assert.equal(apiBad.accepted, false);
+      assert.ok(apiBad.failedChecks.includes("invalid_require_kernel_sandbox_type"));
+
+      const cliInput = {
+        evidence: validEv,
+        expectation: validExp,
+        requireKernelSandbox: badBool,
+      };
+      const evBad = await runExecCli(["verify", "--json", JSON.stringify(cliInput), "--compact"]);
+      assert.equal(evBad.code, 1, `executable-review verify bad requireKernelSandbox=${JSON.stringify(badBool)}`);
+      assert.equal(evBad.json.accepted, false);
+
+      const adBad = runAuditCli(["verify-executable-review", "--json", JSON.stringify(cliInput), "--compact"]);
+      assert.equal(adBad.code, 1, `audit-dispatch verify-executable-review bad requireKernelSandbox=${JSON.stringify(badBool)}`);
+      assert.equal(adBad.json.accepted, false);
+    }
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});

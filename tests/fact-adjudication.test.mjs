@@ -28,11 +28,14 @@ const AS_OF_MS = Date.parse("2026-12-26T15:00:00+09:00");
 const FUTURE_RESET = "2027-01-01T00:00:00Z";
 const PAST_RESET = "2026-12-25T00:00:00Z";
 
-function initGitRepo(dir) {
+function initGitRepo(dir, { originUrl = "https://github.com/krdn/gon-orca-bots.git" } = {}) {
   execFileSync("git", ["init", "-q"], { cwd: dir });
   execFileSync("git", ["config", "user.name", "Test User"], { cwd: dir });
   execFileSync("git", ["config", "user.email", "test@localhost"], { cwd: dir });
   execFileSync("git", ["config", "commit.gpgsign", "false"], { cwd: dir });
+  if (originUrl) {
+    execFileSync("git", ["remote", "add", "origin", originUrl], { cwd: dir });
+  }
 }
 
 function commitAll(dir, msg) {
@@ -1940,7 +1943,6 @@ test("fa-11. [R6 M1·m1 회귀] scope·dispute·finding.fileLine↔evidence 상�
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), "gon-fa-r6-"));
   try {
     initGitRepo(tmpDir);
-    execFileSync("git", ["remote", "add", "origin", "https://github.com/krdn/gon-orca-bots.git"], { cwd: tmpDir });
     mkdirSync(path.join(tmpDir, "src"), { recursive: true });
     writeFileSync(path.join(tmpDir, "src/audit-dispatch.mjs"), "export const A = 1;\n", "utf8");
     writeFileSync(path.join(tmpDir, "src/executable-review.mjs"), "export const B = 2;\n", "utf8");
@@ -2164,5 +2166,201 @@ test("fa-11. [R6 M1·m1 회귀] scope·dispute·finding.fileLine↔evidence 상�
     assert.equal(validCtl.json.decision.watchPrAction, "DISMISS_DISPUTED_CLAIM");
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("fa-12. [R7 M1·M4 회귀] finding.id 누락/null/비문자열 및 finding.fileLine 객체/비문자열 변조 차단, 비표준 미러·미설정 origin 저장소 Fail-Closed 차단을 검증한다", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "gon-fa-r7-"));
+  const mirrorDir = await mkdtemp(path.join(os.tmpdir(), "gon-fa-r7-mirror-"));
+  const noOriginDir = await mkdtemp(path.join(os.tmpdir(), "gon-fa-r7-noorigin-"));
+  try {
+    const setupRepo = (dir, originUrl) => {
+      initGitRepo(dir, { originUrl });
+      mkdirSync(path.join(dir, "src"), { recursive: true });
+      writeFileSync(path.join(dir, "src/audit-dispatch.mjs"), "export const A = 1;\n", "utf8");
+      writeFileSync(
+        path.join(dir, "package.json"),
+        '{\n  "name": "r7-demo",\n  "engines": {\n    "node": ">=20.0.0"\n  }\n}\n',
+        "utf8"
+      );
+      return commitAll(dir, "init r7-fa");
+    };
+
+    const oid = setupRepo(tmpDir, "https://github.com/krdn/gon-orca-bots.git");
+    const mirrorOid = setupRepo(mirrorDir, "https://example.invalid/krdn/gon-orca-bots.git");
+    const noOriginOid = setupRepo(noOriginDir, null);
+
+    const runSync = (fn, argv) => {
+      let stdout = "";
+      const code = fn(argv, { stdout: (s) => { stdout += s; }, stderr: () => {} });
+      return { code, json: JSON.parse(stdout) };
+    };
+
+    const makeReq = (headOid, fileLine) => ({
+      repo: "krdn/gon-orca-bots",
+      headRefOid: headOid,
+      disputeId: "D1",
+      reviewerModel: "gpt-6.3-astra",
+      finding: {
+        id: "D1",
+        severity: "Major",
+        claimSummary: "claim A",
+        ...(fileLine !== undefined ? { fileLine } : {}),
+      },
+      implementationRebuttal: {
+        category: "version_contradiction",
+        reason: "rebuttal A",
+        citedSourceFiles: ["src/audit-dispatch.mjs"],
+        citedLockfiles: ["package.json"],
+        targetPackages: ["node"],
+      },
+      lineRanges: { "src/audit-dispatch.mjs": { start: 1, end: 1 } },
+      antigravityGemini: goodGeminiQuota(0.9, 0.9),
+    });
+
+    const rebuildPacket = (base, mutator) => {
+      const p = structuredClone(base);
+      mutator(p);
+      delete p.packetBindingSha256;
+      const newPrompt = buildFactAdjudicationPrompt(p);
+      const m = /\[PACKET_BINDING_SHA256\] ([0-9a-f]{64})/.exec(newPrompt);
+      assert.ok(m);
+      p.packetBindingSha256 = m[1];
+      p.prompt = newPrompt;
+      return p;
+    };
+
+    const makeOut = (pkt) => ({
+      judgeModel: pkt.dispatch.model,
+      headRefOid: pkt.headRefOid,
+      disputeId: pkt.disputeId,
+      packetBindingSha256: pkt.packetBindingSha256,
+      verdict: "CLAIM_REFUTED",
+      contradictionFound: true,
+      evidenceRefs: [
+        { path: "src/audit-dispatch.mjs", lineStart: 1, lineEnd: 1, sha256: pkt.evidence.sourceEvidence[0].sha256 },
+        { path: "package.json", lineStart: 4, lineEnd: 4, sha256: pkt.evidence.lockfileEvidence[0].sha256 },
+      ],
+      rationale: "refuted",
+    });
+
+    const pktWithFl = prepareFactAdjudication(makeReq(oid, "src/audit-dispatch.mjs:1"), {
+      worktreePath: tmpDir,
+      asOfMs: AS_OF_MS,
+    });
+    const pktNullFl = prepareFactAdjudication(makeReq(oid, undefined), {
+      worktreePath: tmpDir,
+      asOfMs: AS_OF_MS,
+    });
+    assert.equal(pktWithFl.ok, true);
+    assert.equal(pktNullFl.ok, true);
+    assert.equal(pktNullFl.finding.fileLine, null);
+
+    // 1) R7 M1a: finding.id 삭제/null/비문자열 변조 후 재계산 -> API 및 양 CLI 모두 PACKET_SCOPE_EVIDENCE_MISMATCH 거부
+    for (const badIdCase of [
+      { label: "deleted finding.id", mut: (p) => { delete p.finding.id; } },
+      { label: "null finding.id", mut: (p) => { p.finding.id = null; } },
+      { label: "number finding.id", mut: (p) => { p.finding.id = 123; } },
+    ]) {
+      const tampered = rebuildPacket(pktWithFl, badIdCase.mut);
+      const out = makeOut(tampered);
+      const apiRes = verifyFactAdjudicationResult(tampered, out, {
+        repoPath: tmpDir,
+        expectedRepo: "krdn/gon-orca-bots",
+        expectedHeadRefOid: oid,
+        expectedDisputeId: "D1",
+        expectedFindingFileLine: "src/audit-dispatch.mjs:1",
+      });
+      assert.equal(apiRes.ok, false, `${badIdCase.label}: API 거부 필수`);
+      assert.equal(apiRes.code, "PACKET_SCOPE_EVIDENCE_MISMATCH");
+
+      for (const [fn, sub] of [
+        [auditDispatchMain, "verify-fact-adjudication"],
+        [factCliMain, "verify"],
+      ]) {
+        const cli = runSync(fn, [
+          sub,
+          "--json",
+          JSON.stringify({ prepared: tampered, judgeOutput: out, repoPath: tmpDir }),
+          "--compact",
+        ]);
+        assert.equal(cli.code, 1, `${badIdCase.label}: CLI exit=1 필수`);
+        assert.equal(cli.json.verification.code, "PACKET_SCOPE_EVIDENCE_MISMATCH");
+        assert.equal(cli.json.decision.blocking, true);
+      }
+    }
+
+    // 2) R7 M1b: finding.fileLine이 null인 패킷을 객체/배열/숫자/빈 문자열로 변조 -> 결속 해시 변경 및 PACKET_SCOPE_EVIDENCE_MISMATCH 거부
+    for (const badFl of [{ file: "src/executable-review.mjs", line: 1 }, ["src/audit-dispatch.mjs:1"], 42, "   "]) {
+      const tampered = structuredClone(pktNullFl);
+      tampered.finding.fileLine = badFl;
+      // 원래 해시·응답 그대로 전달해도 거부
+      const apiSameDigest = verifyFactAdjudicationResult(tampered, makeOut(pktNullFl), {
+        repoPath: tmpDir,
+        expectedPacketBindingSha256: pktNullFl.packetBindingSha256,
+      });
+      assert.equal(apiSameDigest.ok, false, `bad fileLine ${JSON.stringify(badFl)} 거부 필수`);
+      assert.equal(apiSameDigest.code, "PACKET_SCOPE_EVIDENCE_MISMATCH");
+
+      // 결속 해시까지 재계산해도 거부
+      const rebuilt = rebuildPacket(pktNullFl, (p) => { p.finding.fileLine = badFl; });
+      assert.notEqual(rebuilt.packetBindingSha256, pktNullFl.packetBindingSha256);
+      const cliBadFl = runSync(auditDispatchMain, [
+        "verify-fact-adjudication",
+        "--json",
+        JSON.stringify({ prepared: rebuilt, judgeOutput: makeOut(rebuilt), repoPath: tmpDir }),
+        "--compact",
+      ]);
+      assert.equal(cliBadFl.code, 1);
+      assert.equal(cliBadFl.json.verification.code, "PACKET_SCOPE_EVIDENCE_MISMATCH");
+    }
+
+    // 3) R7 M4: 비표준 미러 origin(example.invalid) 및 origin 미설정 저장소 -> LIVE_GIT_ORIGIN_UNVERIFIABLE 거부
+    const pktMirror = prepareFactAdjudication(makeReq(mirrorOid, "src/audit-dispatch.mjs:1"), {
+      worktreePath: mirrorDir,
+      asOfMs: AS_OF_MS,
+    });
+    const pktMirrorStock03 = rebuildPacket(pktMirror, (p) => { p.repo = "krdn/gon-stock03"; });
+    for (const [label, pkt, dir] of [
+      ["mirror stock03 spoof", pktMirrorStock03, mirrorDir],
+      ["mirror same repo", pktMirror, mirrorDir],
+    ]) {
+      const out = makeOut(pkt);
+      const apiRes = verifyFactAdjudicationResult(pkt, out, { repoPath: dir });
+      assert.equal(apiRes.ok, false, `${label}: API 거부 필수`);
+      assert.equal(apiRes.code, "LIVE_GIT_ORIGIN_UNVERIFIABLE");
+
+      for (const [fn, sub] of [
+        [auditDispatchMain, "verify-fact-adjudication"],
+        [factCliMain, "verify"],
+      ]) {
+        const cli = runSync(fn, [
+          sub,
+          "--json",
+          JSON.stringify({ prepared: pkt, judgeOutput: out, repoPath: dir }),
+          "--compact",
+        ]);
+        assert.equal(cli.code, 1, `${label}: CLI exit=1 필수`);
+        assert.equal(cli.json.verification.code, "LIVE_GIT_ORIGIN_UNVERIFIABLE");
+        assert.equal(cli.json.decision.blocking, true);
+      }
+    }
+
+    const pktNoOrigin = prepareFactAdjudication(makeReq(noOriginOid, "src/audit-dispatch.mjs:1"), {
+      worktreePath: noOriginDir,
+      asOfMs: AS_OF_MS,
+    });
+    const noOriginRes = verifyFactAdjudicationResult(pktNoOrigin, makeOut(pktNoOrigin), { repoPath: noOriginDir });
+    assert.equal(noOriginRes.ok, false);
+    assert.equal(noOriginRes.code, "LIVE_GIT_ORIGIN_UNVERIFIABLE");
+
+    // 대조군: 정상 GitHub origin 저장소는 통과
+    const goodRes = verifyFactAdjudicationResult(pktWithFl, makeOut(pktWithFl), { repoPath: tmpDir });
+    assert.equal(goodRes.ok, true);
+    assert.equal(goodRes.verified, true);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+    await rm(mirrorDir, { recursive: true, force: true });
+    await rm(noOriginDir, { recursive: true, force: true });
   }
 });

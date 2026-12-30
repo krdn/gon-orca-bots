@@ -8562,6 +8562,260 @@ export async function main(argv = process.argv.slice(2), options = {}) {
   }
 }
 
+/**
+ * 비신뢰 내부 `request`/`payload` 객체에서 일괄 금지할 신뢰 호출자 전용 옵션 9종(R4-4·R5-m1·R7).
+ */
+export const CLI_FORBIDDEN_INNER_TRUSTED_OPTIONS = Object.freeze([
+  "policyPath",
+  "allowedRepositories",
+  "repoPath",
+  "enforceAllModels",
+  "requireExpectedHeadRefOid",
+  "requireExecutableReview",
+  "requireKernelSandbox",
+  "expectedCanonicalDigestSha256",
+  "trustedEvidenceDigests",
+]);
+
+/**
+ * CLI 전 계층에서 존재 시 엄격 불리언(`typeof v === "boolean"`)만 허용하는 신뢰/격리 키(R7).
+ */
+export const CLI_STRICT_BOOLEAN_KEYS = Object.freeze([
+  "requireKernelSandbox",
+  "isCrossRepository",
+  "trustedAuthor",
+  "requireExpectedHeadRefOid",
+  "enforceAllModels",
+  "requireExecutableReview",
+  "consumesWatchPrRetry",
+  "offlineEnvEnforced",
+  "requireDefectReproduced",
+]);
+
+/**
+ * `audit-dispatch` · `executable-review` · `fact-adjudication` 전 CLI 서브커맨드가 공유하는
+ * 단일 엄격 CLI 엔벨로프 파서(R7).
+ *
+ * 강제 불변식:
+ * 1. `options`·`innerKey`·`secondaryInnerKey` 존재 시 평문 객체 검증.
+ * 2. 지정된 불리언 신뢰 키(`booleanKeys`)는 모든 계층에서 엄격 `typeof v === "boolean"`만 허용(문자열·숫자·null·객체 즉시 차단).
+ * 3. 신뢰 다이제스트 키(`digestKeys`)의 평면 최상위·내부 객체 주입 차단(`UNTRUSTED_DIGEST_INJECTION`) 및 `options`↔바깥 충돌 차단(`TRUSTED_DIGESTS_CONFLICT`).
+ * 4. 비신뢰 내부 객체(`inner` / `secondary`)의 금지 옵션(`forbiddenInnerKeys` / `forbiddenSecondaryKeys`) 즉시 차단.
+ * 5. `Object.hasOwn` 기반 계층 추출(`??` null 삼킴 원천 차단) 및 `optionKeys`/`contextKeys`의 전 계층(평면 포함 `outer`↔`options`↔`inner`↔`secondary`) 충돌 즉시 Fail-Closed 거부.
+ *
+ * @param {unknown} payload
+ * @param {{
+ *   innerKey?: string | null,
+ *   requirePlainInner?: boolean,
+ *   secondaryInnerKey?: string | null,
+ *   optionKeys?: readonly string[],
+ *   allowNullOptionKeys?: readonly string[],
+ *   digestKeys?: readonly string[],
+ *   forbiddenInnerKeys?: readonly string[],
+ *   forbiddenSecondaryKeys?: readonly string[],
+ *   contextKeys?: readonly string[],
+ *   booleanKeys?: readonly string[],
+ *   invalidCode?: string,
+ *   innerInvalidCode?: string,
+ *   conflictCode?: string,
+ *   contextConflictCode?: string,
+ *   normalizeKey?: (key: string, val: unknown) => unknown,
+ * }} [spec]
+ */
+export function parseStrictCliEnvelope(payload, spec = {}) {
+  const invalidCode = spec.invalidCode || "INVALID_CLI_OPTIONS";
+  const innerInvalidCode = spec.innerInvalidCode || "INVALID_REQUEST";
+  const conflictCode = spec.conflictCode || "CLI_OPTION_CONFLICT";
+  const contextConflictCode = spec.contextConflictCode || conflictCode;
+  const allowNullSet = new Set(spec.allowNullOptionKeys || []);
+  const booleanSet = new Set(spec.booleanKeys || []);
+  const norm = typeof spec.normalizeKey === "function" ? spec.normalizeKey : (_k, v) => v;
+
+  const valsEq = (a, b) => {
+    if (Array.isArray(a) && Array.isArray(b)) {
+      return a.length === b.length && a.every((v, idx) => v === b[idx]);
+    }
+    return a === b;
+  };
+
+  if (!isPlainPolicyObject(payload)) {
+    return {
+      ok: true,
+      hasInner: false,
+      hasSecondary: false,
+      target: payload,
+      secondary: null,
+      cliOptions: {},
+      mergedContext: {},
+    };
+  }
+
+  if (Object.hasOwn(payload, "options") && payload.options !== undefined && !isPlainPolicyObject(payload.options)) {
+    return { ok: false, code: invalidCode, reason: "CLI 입력의 options 필드는 객체여야 합니다." };
+  }
+  const optObj = isPlainPolicyObject(payload.options) ? payload.options : {};
+
+  const innerKey = spec.innerKey || null;
+  const hasInner = Boolean(innerKey && Object.hasOwn(payload, innerKey) && payload[innerKey] !== undefined);
+  if (hasInner && spec.requirePlainInner !== false && !isPlainPolicyObject(payload[innerKey])) {
+    return { ok: false, code: innerInvalidCode, reason: `CLI 입력의 ${innerKey} 필드는 객체여야 합니다.` };
+  }
+  const innerObj = hasInner && isPlainPolicyObject(payload[innerKey]) ? payload[innerKey] : null;
+  const target = hasInner ? payload[innerKey] : payload;
+
+  const secondaryKey = spec.secondaryInnerKey || null;
+  const hasSecondary = Boolean(secondaryKey && Object.hasOwn(payload, secondaryKey) && payload[secondaryKey] !== undefined);
+  if (hasSecondary && !isPlainPolicyObject(payload[secondaryKey])) {
+    return { ok: false, code: invalidCode, reason: `CLI 입력의 ${secondaryKey} 필드는 객체여야 합니다.` };
+  }
+  const secondaryObj = hasSecondary ? payload[secondaryKey] : null;
+
+  // 1) 비신뢰 내부 객체 금지 키 검사 (inner / secondary)
+  if (innerObj && Array.isArray(spec.forbiddenInnerKeys)) {
+    for (const k of spec.forbiddenInnerKeys) {
+      if (Object.hasOwn(innerObj, k) && innerObj[k] !== undefined) {
+        return {
+          ok: false,
+          code: invalidCode,
+          reason: `비신뢰 내부 ${innerKey}에서 신뢰 옵션(${k})을 지정할 수 없습니다.`,
+        };
+      }
+    }
+  }
+  if (secondaryObj && Array.isArray(spec.forbiddenSecondaryKeys)) {
+    for (const k of spec.forbiddenSecondaryKeys) {
+      if (Object.hasOwn(secondaryObj, k) && secondaryObj[k] !== undefined) {
+        return {
+          ok: false,
+          code: invalidCode,
+          reason: `내부 ${secondaryKey}에서 신뢰 옵션(${k})을 지정할 수 없습니다.`,
+        };
+      }
+    }
+  }
+
+  // 2) 전 계층 엄격 불리언 타입 검사
+  if (booleanSet.size > 0) {
+    const layers = [
+      { name: "options", obj: optObj },
+      { name: "outer", obj: payload },
+    ];
+    if (innerObj) layers.push({ name: innerKey, obj: innerObj });
+    if (secondaryObj) layers.push({ name: secondaryKey, obj: secondaryObj });
+    for (const key of booleanSet) {
+      for (const layer of layers) {
+        if (Object.hasOwn(layer.obj, key) && layer.obj[key] !== undefined && typeof layer.obj[key] !== "boolean") {
+          return {
+            ok: false,
+            code: invalidCode,
+            reason: `CLI 신뢰 옵션(${layer.name}.${key})은 엄격한 boolean이어야 합니다.`,
+          };
+        }
+      }
+    }
+  }
+
+  /** @type {Record<string, unknown>} */
+  const cliOptions = {};
+
+  // 3) 신뢰 다이제스트 키 검사(평면 최상위·내부 주입 차단 + options↔바깥 충돌 차단)
+  if (Array.isArray(spec.digestKeys)) {
+    for (const k of spec.digestKeys) {
+      if (innerObj && Object.hasOwn(innerObj, k) && innerObj[k] !== undefined) {
+        return {
+          ok: false,
+          code: "UNTRUSTED_DIGEST_INJECTION",
+          reason: `비신뢰 내부 ${innerKey}에서 ${k}를 지정할 수 없습니다.`,
+        };
+      }
+      if (!hasInner && Object.hasOwn(payload, k) && payload[k] !== undefined) {
+        return {
+          ok: false,
+          code: "UNTRUSTED_DIGEST_INJECTION",
+          reason: `평면 비신뢰 입력 최상위에서 ${k}를 지정할 수 없습니다(분리된 options 또는 래퍼 계층 필수).`,
+        };
+      }
+      const hasOpt = Object.hasOwn(optObj, k) && optObj[k] !== undefined;
+      const hasOuter = hasInner && Object.hasOwn(payload, k) && payload[k] !== undefined;
+      if ((hasOpt && optObj[k] === null) || (hasOuter && payload[k] === null)) {
+        return { ok: false, code: invalidCode, reason: `CLI 옵션(${k})에 null을 지정할 수 없습니다.` };
+      }
+      if (hasOpt && hasOuter && !valsEq(optObj[k], payload[k])) {
+        return {
+          ok: false,
+          code: "TRUSTED_DIGESTS_CONFLICT",
+          reason: `CLI 신뢰 다이제스트(${k})가 options와 바깥 입력 간 충돌합니다.`,
+        };
+      }
+      if (hasOpt) cliOptions[k] = optObj[k];
+      else if (hasOuter) cliOptions[k] = payload[k];
+    }
+  }
+
+  // 4) 신뢰 호출자 옵션 키 검사(options ↔ outer 충돌 및 null 차단, Object.hasOwn 유지)
+  if (Array.isArray(spec.optionKeys)) {
+    for (const k of spec.optionKeys) {
+      const hasOpt = Object.hasOwn(optObj, k) && optObj[k] !== undefined;
+      const hasOuter = Object.hasOwn(payload, k) && payload[k] !== undefined;
+      if (hasOpt && hasOuter && !valsEq(norm(k, optObj[k]), norm(k, payload[k]))) {
+        return {
+          ok: false,
+          code: conflictCode,
+          reason: `CLI 신뢰 옵션(${k})이 options와 바깥 입력 간 충돌합니다.`,
+        };
+      }
+      if (!allowNullSet.has(k) && ((hasOpt && optObj[k] === null) || (hasOuter && payload[k] === null))) {
+        return { ok: false, code: invalidCode, reason: `CLI 옵션(${k})에 null을 지정할 수 없습니다.` };
+      }
+      if (hasOpt) cliOptions[k] = optObj[k];
+      else if (hasOuter) cliOptions[k] = payload[k];
+    }
+  }
+
+  // 5) 전 계층 실행/신뢰 컨텍스트 충돌 검사 (평면 outer↔options 포함, wrapped outer↔options↔inner↔secondary 전수 대조)
+  /** @type {Record<string, unknown>} */
+  const mergedContext = {};
+  if (Array.isArray(spec.contextKeys)) {
+    for (const k of spec.contextKeys) {
+      /** @type {Array<{ src: string, raw: unknown, normalized: unknown }>} */
+      const entries = [];
+      if (Object.hasOwn(optObj, k) && optObj[k] !== undefined) {
+        entries.push({ src: "options", raw: optObj[k], normalized: norm(k, optObj[k]) });
+      }
+      if (Object.hasOwn(payload, k) && payload[k] !== undefined) {
+        entries.push({ src: "outer", raw: payload[k], normalized: norm(k, payload[k]) });
+      }
+      if (innerObj && Object.hasOwn(innerObj, k) && innerObj[k] !== undefined) {
+        entries.push({ src: innerKey, raw: innerObj[k], normalized: norm(k, innerObj[k]) });
+      }
+      if (secondaryObj && Object.hasOwn(secondaryObj, k) && secondaryObj[k] !== undefined) {
+        entries.push({ src: secondaryKey, raw: secondaryObj[k], normalized: norm(k, secondaryObj[k]) });
+      }
+      if (entries.length === 0) continue;
+      for (let i = 1; i < entries.length; i += 1) {
+        if (!valsEq(entries[0].normalized, entries[i].normalized)) {
+          return {
+            ok: false,
+            code: contextConflictCode,
+            reason: `CLI 신뢰 컨텍스트(${k})가 계층 간 충돌합니다(${entries[0].src} vs ${entries[i].src}).`,
+          };
+        }
+      }
+      mergedContext[k] = entries[0].raw;
+    }
+  }
+
+  return {
+    ok: true,
+    hasInner,
+    hasSecondary,
+    target,
+    secondary: secondaryObj,
+    cliOptions,
+    mergedContext,
+  };
+}
+
 const isDirectEntry = (() => {
   if (typeof process.argv[1] !== "string" || !process.argv[1]) return false;
   try {

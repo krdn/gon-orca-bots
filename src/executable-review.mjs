@@ -42,6 +42,7 @@ import { pathToFileURL } from "node:url";
 import {
   DEFAULT_MODEL_POLICY,
   loadModelPolicy,
+  parseStrictCliEnvelope,
   redactDeep,
   redactText,
   validateModelPolicyStructure,
@@ -1963,6 +1964,24 @@ export function validateExecutableReviewResult(evidence, expectation = {}, optio
   if (exec.readOnlyWorktree !== true) failedChecks.push("read_only_worktree_required");
   if (exec.worktreeCleanAfter !== true) failedChecks.push("worktree_not_clean_after_exec");
   if (!VALID_SANDBOX_MODES.has(exec.sandboxMode)) failedChecks.push("invalid_sandbox_mode");
+  // R7 M3: requireKernelSandbox 엄격 불리언 검증 및 expectation↔options 불일치 차단
+  const hasExpKernel = exp.requireKernelSandbox !== undefined;
+  const hasOptKernel = options.requireKernelSandbox !== undefined;
+  if (
+    (hasExpKernel && typeof exp.requireKernelSandbox !== "boolean") ||
+    (hasOptKernel && typeof options.requireKernelSandbox !== "boolean")
+  ) {
+    failedChecks.push("invalid_require_kernel_sandbox_type");
+  }
+  if (
+    hasExpKernel &&
+    hasOptKernel &&
+    typeof exp.requireKernelSandbox === "boolean" &&
+    typeof options.requireKernelSandbox === "boolean" &&
+    exp.requireKernelSandbox !== options.requireKernelSandbox
+  ) {
+    failedChecks.push("caller_trust_context_conflict");
+  }
   const requireKernelSandbox = exp.requireKernelSandbox === true || options.requireKernelSandbox === true;
   if (requireKernelSandbox) {
     if (exec.sandboxMode !== "bwrap-ro") {
@@ -2160,219 +2179,106 @@ export async function main(argv = process.argv.slice(2), options = {}) {
     const { payload, compact } = loadJsonPayloadArg(argv.slice(1));
     let result;
     if (sub === "run") {
-      if (isPlainObject(payload) && payload.options !== undefined && !isPlainObject(payload.options)) {
+      // R7 B1: 단일 엄격 CLI 엔벨로프 파서로 평면·래퍼 모두에서 options/outer/request 간 신뢰·격리 옵션 충돌 및 금지 키를 실행 전 차단
+      const env = parseStrictCliEnvelope(payload, {
+        innerKey: "request",
+        optionKeys: ["policyPath", "allowedRepositories", "sandboxMode", "requireKernelSandbox"],
+        allowNullOptionKeys: ["allowedRepositories"],
+        forbiddenInnerKeys: [
+          "policyPath",
+          "allowedRepositories",
+          "sandboxMode",
+          "requireKernelSandbox",
+          "enforceAllModels",
+          "requireExpectedHeadRefOid",
+          "requireExecutableReview",
+          "expectedCanonicalDigestSha256",
+          "trustedEvidenceDigests",
+          "options",
+        ],
+        contextKeys: ["repoPath", "headRefOid", "repo", "isCrossRepository", "trustedAuthor", "risk", "offlineEnvEnforced"],
+        booleanKeys: ["requireKernelSandbox", "isCrossRepository", "trustedAuthor", "offlineEnvEnforced"],
+        invalidCode: "INVALID_CLI_OPTIONS",
+        innerInvalidCode: "INVALID_REQUEST",
+        conflictCode: "CLI_OPTION_CONFLICT",
+        contextConflictCode: "CLI_OPTION_CONFLICT",
+        normalizeKey: (k, v) => {
+          if (k === "repo" && typeof v === "string") return normalizeExecRepoKey(v);
+          if (k === "headRefOid" && typeof v === "string") return v.trim().toLowerCase();
+          return v;
+        },
+      });
+      if (!env.ok) {
         result = redactDeep({
           ok: false,
-          code: "INVALID_CLI_OPTIONS",
-          reason: "run CLI 입력의 options 필드는 객체여야 합니다.",
-          evidence: null,
-        });
-      } else if (isPlainObject(payload) && payload.request !== undefined && !isPlainObject(payload.request)) {
-        result = redactDeep({
-          ok: false,
-          code: "INVALID_REQUEST",
-          reason: "run CLI 입력의 request 필드는 객체여야 합니다.",
+          code: env.code,
+          reason: env.reason,
           evidence: null,
         });
       } else {
-        const hasWrappedReq = isPlainObject(payload) && Object.hasOwn(payload, "request");
-        const reqObj = hasWrappedReq ? payload.request : payload;
-        const optObj = isPlainObject(payload?.options) ? payload.options : {};
-        const valsEq = (a, b) =>
-          Array.isArray(a) && Array.isArray(b) ? a.length === b.length && a.every((v, i) => v === b[i]) : a === b;
-        const pickRunOpt = (k) => {
-          if (Object.hasOwn(optObj, k) && optObj[k] !== undefined) return optObj[k];
-          if (isPlainObject(payload) && Object.hasOwn(payload, k) && payload[k] !== undefined) return payload[k];
-          return undefined;
-        };
-
-        // R6 B1: run CLI 실행 전 바깥 payload · options · 내부 request 간 모든 신뢰/격리 옵션 충돌을 감지해 하위 명령 실행 전 Fail-Closed 거부
-        let conflictReason = null;
-        let invalidOptReason = null;
-        const runOptKeys = ["policyPath", "allowedRepositories", "sandboxMode", "requireKernelSandbox"];
-        for (const k of runOptKeys) {
-          const hasOpt = Object.hasOwn(optObj, k) && optObj[k] !== undefined;
-          const hasOuter = isPlainObject(payload) && Object.hasOwn(payload, k) && payload[k] !== undefined;
-          const hasInner = hasWrappedReq && isPlainObject(reqObj) && Object.hasOwn(reqObj, k) && reqObj[k] !== undefined;
-          if (hasOpt && hasOuter && !valsEq(optObj[k], payload[k])) {
-            conflictReason = `run CLI 신뢰 옵션(${k})이 바깥 입력과 options 간 충돌합니다.`;
-            break;
-          }
-          if (hasInner) {
-            if ((hasOpt && !valsEq(optObj[k], reqObj[k])) || (hasOuter && !valsEq(payload[k], reqObj[k]))) {
-              conflictReason = `run CLI 신뢰 옵션(${k})이 내부 request와 상위 계층 간 충돌합니다.`;
-              break;
-            }
-            if (k === "policyPath" || k === "allowedRepositories") {
-              invalidOptReason = `비신뢰 내부 request에서 신뢰 옵션(${k})을 지정할 수 없습니다.`;
-              break;
-            }
-          }
-          if (k !== "allowedRepositories" && ((hasOpt && optObj[k] === null) || (hasOuter && payload[k] === null))) {
-            invalidOptReason = `run CLI 옵션(${k})에 null을 지정할 수 없습니다.`;
-            break;
-          }
-        }
-        // 바깥/options와 내부 request 간 핵심 실행 컨텍스트(repoPath/headRefOid/repo/isCrossRepository/trustedAuthor/risk) 충돌도 차단
-        if (!conflictReason && !invalidOptReason && isPlainObject(payload)) {
-          const trustCtxKeys = ["repoPath", "headRefOid", "repo", "isCrossRepository", "trustedAuthor", "risk"];
-          for (const k of trustCtxKeys) {
-            const hasOpt = Object.hasOwn(optObj, k) && optObj[k] !== undefined;
-            const hasOuter = hasWrappedReq && Object.hasOwn(payload, k) && payload[k] !== undefined;
-            const hasInner = hasWrappedReq && isPlainObject(reqObj) && Object.hasOwn(reqObj, k) && reqObj[k] !== undefined;
-            const norm = (v) => {
-              if (k === "repo" && typeof v === "string") return normalizeExecRepoKey(v);
-              if (k === "headRefOid" && typeof v === "string") return v.trim().toLowerCase();
-              return v;
-            };
-            const vals = [];
-            if (hasOpt) vals.push(norm(optObj[k]));
-            if (hasOuter) vals.push(norm(payload[k]));
-            if (hasInner) vals.push(norm(reqObj[k]));
-            if (vals.length >= 2 && vals.some((v) => !valsEq(v, vals[0]))) {
-              conflictReason = `run CLI 실행 컨텍스트(${k})가 계층 간 충돌합니다.`;
-              break;
-            }
-          }
-        }
-
-        if (conflictReason) {
-          result = redactDeep({
-            ok: false,
-            code: "CLI_OPTION_CONFLICT",
-            reason: conflictReason,
-            evidence: null,
-          });
-        } else if (invalidOptReason) {
-          result = redactDeep({
-            ok: false,
-            code: "INVALID_CLI_OPTIONS",
-            reason: invalidOptReason,
-            evidence: null,
-          });
-        } else {
-          result = await runExecutableReview(reqObj, {
-            policyPath: pickRunOpt("policyPath"),
-            allowedRepositories: pickRunOpt("allowedRepositories"),
-            sandboxMode: pickRunOpt("sandboxMode"),
-            requireKernelSandbox: pickRunOpt("requireKernelSandbox"),
-          });
-        }
+        const effectiveReq = isPlainObject(env.target) ? { ...env.target, ...env.mergedContext } : env.target;
+        result = await runExecutableReview(effectiveReq, {
+          policyPath: env.cliOptions.policyPath,
+          allowedRepositories: env.cliOptions.allowedRepositories,
+          sandboxMode: env.cliOptions.sandboxMode,
+          requireKernelSandbox: env.cliOptions.requireKernelSandbox,
+        });
       }
     } else if (sub === "verify") {
-      const hasWrappedEvidence = isPlainObject(payload) && payload.evidence !== undefined;
-      if (isPlainObject(payload) && payload.options !== undefined && !isPlainObject(payload.options)) {
+      // R7 M3: 단일 엄격 CLI 엔벨로프 파서로 바깥 신뢰 조건 ↔ options ↔ expectation 충돌·덮어쓰기·비불리언 requireKernelSandbox 원천 차단
+      const env = parseStrictCliEnvelope(payload, {
+        innerKey: "evidence",
+        requirePlainInner: false,
+        secondaryInnerKey: "expectation",
+        optionKeys: ["policyPath", "allowedRepositories", "requireKernelSandbox"],
+        allowNullOptionKeys: ["allowedRepositories"],
+        digestKeys: ["expectedCanonicalDigestSha256", "trustedEvidenceDigests"],
+        forbiddenSecondaryKeys: ["policyPath", "allowedRepositories", "options"],
+        contextKeys: [
+          "expectedHeadRefOid",
+          "expectedRepo",
+          "isCrossRepository",
+          "trustedAuthor",
+          "repoPath",
+          "expectedSandboxMode",
+          "expectedExitCode",
+          "expectedAssertionMessage",
+          "requireDefectReproduced",
+          "requireKernelSandbox",
+        ],
+        booleanKeys: ["requireKernelSandbox", "isCrossRepository", "trustedAuthor", "requireDefectReproduced"],
+        invalidCode: "INVALID_CLI_OPTIONS",
+        conflictCode: "INVALID_CLI_OPTIONS",
+        contextConflictCode: "CALLER_TRUST_CONTEXT_CONFLICT",
+        normalizeKey: (k, v) => {
+          if (k === "expectedRepo" && typeof v === "string") return normalizeExecRepoKey(v);
+          if (k === "expectedHeadRefOid" && typeof v === "string") return v.trim().toLowerCase();
+          return v;
+        },
+      });
+      if (!env.ok) {
         result = redactDeep({
           ok: false,
           schema: EXECUTABLE_REVIEW_VALIDATION_SCHEMA,
           accepted: false,
-          code: "INVALID_CLI_OPTIONS",
-          reason: "verify CLI 입력의 options 필드는 객체여야 합니다.",
-          failedChecks: ["invalid_cli_options"],
+          code: env.code,
+          reason: env.reason,
+          failedChecks: [env.code.toLowerCase()],
           evidenceDigestSha256: null,
           repo: null,
           headRefOid: null,
           fileLine: null,
         });
-      }
-      const optObj = isPlainObject(payload?.options) ? payload.options : {};
-      // R4-1: 평면 비신뢰 증거 입력 최상위에 신뢰 다이제스트를 직접 주입하는 경로 차단 + options/바깥 충돌 거부
-      if (!result && !hasWrappedEvidence && isPlainObject(payload)) {
-        if (payload.expectedCanonicalDigestSha256 !== undefined || payload.trustedEvidenceDigests !== undefined) {
-          result = redactDeep({
-            ok: false,
-            schema: EXECUTABLE_REVIEW_VALIDATION_SCHEMA,
-            accepted: false,
-            code: "UNTRUSTED_DIGEST_INJECTION",
-            reason: "평면 비신뢰 증거 입력에서는 expectedCanonicalDigestSha256/trustedEvidenceDigests를 지정할 수 없습니다.",
-            failedChecks: ["untrusted_digest_injection"],
-            evidenceDigestSha256: null,
-            repo: null,
-            headRefOid: null,
-            fileLine: null,
-          });
-        }
-      }
-      if (!result && isPlainObject(payload)) {
-        const valsEq = (a, b) =>
-          Array.isArray(a) && Array.isArray(b)
-            ? a.length === b.length && a.every((v, i) => v === b[i])
-            : a === b;
-        for (const k of ["expectedCanonicalDigestSha256", "trustedEvidenceDigests"]) {
-          if (hasWrappedEvidence && optObj[k] !== undefined && payload[k] !== undefined && !valsEq(optObj[k], payload[k])) {
-            result = redactDeep({
-              ok: false,
-              schema: EXECUTABLE_REVIEW_VALIDATION_SCHEMA,
-              accepted: false,
-              code: "TRUSTED_DIGESTS_CONFLICT",
-              reason: `verify CLI 신뢰 다이제스트(${k})가 options와 바깥 입력 간 충돌합니다.`,
-              failedChecks: ["trusted_digests_conflict"],
-              evidenceDigestSha256: null,
-              repo: null,
-              headRefOid: null,
-              fileLine: null,
-            });
-            break;
-          }
-        }
-        if (!result) {
-          for (const k of ["policyPath", "allowedRepositories", "requireKernelSandbox"]) {
-            if (optObj[k] !== undefined && payload[k] !== undefined && !valsEq(optObj[k], payload[k])) {
-              result = redactDeep({
-                ok: false,
-                schema: EXECUTABLE_REVIEW_VALIDATION_SCHEMA,
-                accepted: false,
-                code: "INVALID_CLI_OPTIONS",
-                reason: `verify CLI 옵션(${k})이 options와 바깥 입력 간 충돌합니다.`,
-                failedChecks: ["invalid_cli_options"],
-                evidenceDigestSha256: null,
-                repo: null,
-                headRefOid: null,
-                fileLine: null,
-              });
-              break;
-            }
-          }
-        }
-      }
-      if (!result) {
-        const pickCliOpt = (k, allowOuter = true) => {
-          if (isPlainObject(optObj) && Object.hasOwn(optObj, k) && optObj[k] !== undefined) return optObj[k];
-          if (allowOuter && isPlainObject(payload) && Object.hasOwn(payload, k) && payload[k] !== undefined) {
-            return payload[k];
-          }
-          return undefined;
-        };
-        const nullRejectedKey = ["policyPath", "requireKernelSandbox", "expectedCanonicalDigestSha256", "trustedEvidenceDigests"].find(
-          (k) => optObj[k] === null || (hasWrappedEvidence && payload[k] === null)
-        );
-        if (nullRejectedKey) {
-          result = redactDeep({
-            ok: false,
-            schema: EXECUTABLE_REVIEW_VALIDATION_SCHEMA,
-            accepted: false,
-            code: "INVALID_CLI_OPTIONS",
-            reason: `verify CLI 옵션(${nullRejectedKey})에 null을 지정할 수 없습니다.`,
-            failedChecks: ["invalid_cli_options"],
-            evidenceDigestSha256: null,
-            repo: null,
-            headRefOid: null,
-            fileLine: null,
-          });
-        } else {
-          // R5-M2: Object.hasOwn 기반 선택으로 options.allowedRepositories: null 등이 ??에 삼켜지지 않게 유지
-          result = validateExecutableReviewResult(
-            Object.hasOwn(payload, "evidence") ? payload.evidence : payload,
-            Object.hasOwn(payload, "expectation") ? payload.expectation : payload,
-            {
-              policyPath: pickCliOpt("policyPath"),
-              allowedRepositories: pickCliOpt("allowedRepositories"),
-              requireKernelSandbox: pickCliOpt("requireKernelSandbox"),
-              expectedCanonicalDigestSha256: pickCliOpt("expectedCanonicalDigestSha256", hasWrappedEvidence),
-              trustedEvidenceDigests: pickCliOpt("trustedEvidenceDigests", hasWrappedEvidence),
-            }
-          );
-        }
+      } else {
+        const baseExp = env.hasSecondary ? env.secondary : isPlainObject(payload) ? payload : {};
+        const effectiveExp = isPlainObject(baseExp) ? { ...baseExp, ...env.mergedContext } : baseExp;
+        result = validateExecutableReviewResult(env.target, effectiveExp, {
+          policyPath: env.cliOptions.policyPath,
+          allowedRepositories: env.cliOptions.allowedRepositories,
+          requireKernelSandbox: env.cliOptions.requireKernelSandbox,
+          expectedCanonicalDigestSha256: env.cliOptions.expectedCanonicalDigestSha256,
+          trustedEvidenceDigests: env.cliOptions.trustedEvidenceDigests,
+        });
       }
     } else {
       writeErr(`알 수 없는 서브커맨드입니다: ${sub}\n`);
