@@ -21,6 +21,7 @@ import {
   verifyImmutableExecutableEvidence,
 } from "../src/audit-dispatch.mjs";
 import { main as execReviewCliMain } from "../src/executable-review.mjs";
+import { DEFAULT_MODEL_POLICY } from "../src/model-advisor.mjs";
 import { createBwrapBackend } from "../src/sandbox-runtime.mjs";
 
 function initGitRepo(dir, { originUrl = "https://github.com/krdn/gon-orca-bots.git" } = {}) {
@@ -1889,6 +1890,417 @@ test("er-11. [R3 Minor M9·Minor m5 회귀] 워크트리 잠금/변조 조기반
     });
     assert.equal(truncatedAccept.accepted, false);
     assert.ok(truncatedAccept.failedChecks.includes("truncated_output_unverifiable_repro"));
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("er-12. [R4-1·R4-2·R4-3·R4-4·Minor m5 bwrap 회귀] CLI/호출자 신뢰 경계 근본 분리(trustedEvidenceDigests 충돌·평면 주입 차단, 바깥 expectedHeadRefOid 강제, allowedRepositories 교집합 축소, 내부 policyPath 차단) 및 bwrap 절단 신호 전파를 검증한다", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "gon-er-12-"));
+  const repoDir = path.join(tmpDir, "repo");
+  mkdirSync(repoDir, { recursive: true });
+  try {
+    initGitRepo(repoDir);
+    writeFileSync(
+      path.join(repoDir, "package.json"),
+      JSON.stringify({ name: "er12-demo", version: "1.0.0" }, null, 2) + "\n",
+      "utf8"
+    );
+    const oid = commitAll(repoDir, "init er-12");
+    const otherOid = "a".repeat(40);
+
+    const runAuditCli = (argv) => {
+      let stdout = "";
+      let stderr = "";
+      const code = auditDispatchMain(argv, {
+        stdout: (s) => { stdout += s; },
+        stderr: (s) => { stderr += s; },
+      });
+      return { code, stdout, stderr, json: JSON.parse(stdout) };
+    };
+    const runExecCli = async (argv) => {
+      let stdout = "";
+      let stderr = "";
+      const code = await execReviewCliMain(argv, {
+        stdout: (s) => { stdout += s; },
+        stderr: (s) => { stderr += s; },
+      });
+      return { code, stdout, stderr, json: JSON.parse(stdout) };
+    };
+
+    const chmodRun = await runExecutableReview(
+      {
+        repo: "krdn/gon-orca-bots",
+        repoPath: repoDir,
+        headRefOid: oid,
+        risk: "high",
+        isCrossRepository: false,
+        trustedAuthor: true,
+        target: "package.json:2",
+        argv: [process.execPath, "-e", "console.error('DEFECT_REPRODUCED'); process.exit(1);"],
+      },
+      { sandboxMode: "chmod-ro" }
+    );
+    assert.equal(chmodRun.ok, true);
+
+    const forgedBwrapEv = createImmutableExecutableEvidence({
+      ...structuredClone(chmodRun.evidence),
+      execution: {
+        ...structuredClone(chmodRun.evidence.execution),
+        sandboxMode: "bwrap-ro",
+      },
+    });
+    const fakeTrustedDigest = "1".repeat(64);
+    const forgedDigest = forgedBwrapEv.immutability.canonicalDigestSha256;
+
+    // 1) R4-1: expectation.trustedEvidenceDigests vs options/outer trustedEvidenceDigests 충돌 시 우회 차단 + 평면 주입 차단
+    const apiConflict = validateExecutableReviewResult(
+      forgedBwrapEv,
+      {
+        expectedHeadRefOid: oid,
+        expectedRepo: "krdn/gon-orca-bots",
+        requireKernelSandbox: true,
+        trustedEvidenceDigests: [fakeTrustedDigest],
+      },
+      { trustedEvidenceDigests: [forgedDigest] }
+    );
+    assert.equal(apiConflict.ok, false);
+    assert.equal(apiConflict.accepted, false);
+    assert.ok(apiConflict.failedChecks.includes("trusted_digests_conflict"));
+    assert.ok(apiConflict.failedChecks.includes("expected_canonical_digest_mismatch"));
+
+    const verifyCliConflict = await runExecCli([
+      "verify",
+      "--json",
+      JSON.stringify({
+        evidence: forgedBwrapEv,
+        expectation: {
+          expectedHeadRefOid: oid,
+          expectedRepo: "krdn/gon-orca-bots",
+          requireKernelSandbox: true,
+          trustedEvidenceDigests: [fakeTrustedDigest],
+        },
+        trustedEvidenceDigests: [forgedDigest],
+      }),
+      "--compact",
+    ]);
+    assert.equal(verifyCliConflict.code, 1);
+    assert.equal(verifyCliConflict.json.accepted, false);
+    assert.ok(verifyCliConflict.json.failedChecks.includes("trusted_digests_conflict"));
+
+    const auditVerifyEvConflict = runAuditCli([
+      "verify-executable-review",
+      "--json",
+      JSON.stringify({
+        evidence: forgedBwrapEv,
+        expectation: {
+          expectedHeadRefOid: oid,
+          expectedRepo: "krdn/gon-orca-bots",
+          requireKernelSandbox: true,
+          trustedEvidenceDigests: [fakeTrustedDigest],
+        },
+        trustedEvidenceDigests: [forgedDigest],
+      }),
+      "--compact",
+    ]);
+    assert.equal(auditVerifyEvConflict.code, 1);
+    assert.equal(auditVerifyEvConflict.json.accepted, false);
+    assert.ok(auditVerifyEvConflict.json.failedChecks.includes("trusted_digests_conflict"));
+
+    // 평면 verify-findings 최상위 trustedEvidenceDigests / expectedCanonicalDigestSha256 주입 -> UNTRUSTED_DIGEST_INJECTION
+    const flatDigestInject = runAuditCli([
+      "verify-findings",
+      "--json",
+      JSON.stringify({
+        reviewerModel: "gpt-6.3-astra",
+        expectedHeadRefOid: oid,
+        expectedRepo: "krdn/gon-orca-bots",
+        isCrossRepository: false,
+        trustedAuthor: true,
+        requireKernelSandbox: true,
+        trustedEvidenceDigests: [forgedDigest],
+        findings: [
+          {
+            id: "R4-1-FLAT",
+            severity: "Blocker",
+            headRefOid: oid,
+            fileLineDiff: "package.json:2\n+ bad",
+            violatedRule: "R1",
+            executableReviewEvidence: forgedBwrapEv,
+          },
+        ],
+      }),
+      "--compact",
+    ]);
+    assert.equal(flatDigestInject.code, 1);
+    assert.equal(flatDigestInject.json.ok, false);
+    assert.equal(flatDigestInject.json.errorCode, "UNTRUSTED_DIGEST_INJECTION");
+
+    // 2) R4-2: 감싼 verify-findings의 바깥/options expectedHeadRefOid가 내부 payload와 충돌 시 즉시 거부
+    const innerPayloadWithOtherHead = {
+      reviewerModel: "gpt-6.3-astra",
+      expectedHeadRefOid: otherOid,
+      expectedRepo: "krdn/gon-orca-bots",
+      isCrossRepository: false,
+      trustedAuthor: true,
+      findings: [
+        {
+          id: "R4-2-HEAD",
+          severity: "Blocker",
+          headRefOid: otherOid,
+          fileLineDiff: "package.json:2\n+ bad",
+          violatedRule: "R1",
+        },
+      ],
+    };
+    const wrappedHeadConflict = runAuditCli([
+      "verify-findings",
+      "--json",
+      JSON.stringify({
+        payload: innerPayloadWithOtherHead,
+        expectedHeadRefOid: oid,
+        requireExpectedHeadRefOid: true,
+      }),
+      "--compact",
+    ]);
+    assert.equal(wrappedHeadConflict.code, 1);
+    assert.equal(wrappedHeadConflict.json.ok, false);
+    assert.equal(wrappedHeadConflict.json.errorCode, "CALLER_TRUST_CONTEXT_CONFLICT");
+    assert.equal(wrappedHeadConflict.json.blockerCount, 0);
+
+    // payload에 expectedHeadRefOid가 생략되고 options.expectedHeadRefOid=oid가 지정되면 otherOid Blocker는 강등(blockerCount=0)
+    const optHeadDowngraded = runAuditCli([
+      "verify-findings",
+      "--json",
+      JSON.stringify({
+        payload: { ...innerPayloadWithOtherHead, expectedHeadRefOid: undefined },
+        options: { expectedHeadRefOid: oid, requireExpectedHeadRefOid: true },
+      }),
+      "--compact",
+    ]);
+    assert.equal(optHeadDowngraded.code, 0);
+    assert.equal(optHeadDowngraded.json.expectedHeadRefOid, oid);
+    assert.equal(optHeadDowngraded.json.blockerCount, 0);
+    assert.equal(optHeadDowngraded.json.downgradedCount, 1);
+
+    // 증거가 oid 기준인데 바깥 expectedHeadRefOid가 otherOid면 INVALID_EXECUTABLE_REVIEW(exit=1) 거부
+    const outerHeadMismatchEv = runAuditCli([
+      "verify-findings",
+      "--json",
+      JSON.stringify({
+        payload: {
+          reviewerModel: "gpt-6.3-astra",
+          expectedRepo: "krdn/gon-orca-bots",
+          isCrossRepository: false,
+          trustedAuthor: true,
+          findings: [
+            {
+              id: "R4-2-EV-HEAD",
+              severity: "Blocker",
+              headRefOid: oid,
+              fileLineDiff: "package.json:2\n+ bad",
+              violatedRule: "R1",
+              executableReviewEvidence: chmodRun.evidence,
+            },
+          ],
+        },
+        expectedHeadRefOid: otherOid,
+        requireExpectedHeadRefOid: true,
+      }),
+      "--compact",
+    ]);
+    assert.equal(outerHeadMismatchEv.code, 1);
+    assert.equal(outerHeadMismatchEv.json.ok, false);
+    assert.equal(outerHeadMismatchEv.json.verdict, "INVALID_EXECUTABLE_REVIEW");
+    assert.equal(outerHeadMismatchEv.json.executableReviewAccepted, false);
+
+    // 3) R4-3: CLI options.allowedRepositories 축소 제한([] 및 ["krdn/gon-stock03"])이 정책 SSOT와 교집합으로 강제됨
+    for (const narrowList of [[], ["krdn/gon-stock03"]]) {
+      const prepNarrow = runAuditCli([
+        "prepare",
+        "--json",
+        JSON.stringify({
+          request: {
+            repo: "krdn/gon-orca-bots",
+            risk: "high",
+            isCrossRepository: false,
+            trustedAuthor: true,
+            executableReview: true,
+            authorAgent: "antigravity|gemini-4-neon-xhigh",
+            codex: { planType: "plus", weeklyFraction: 0.8, fiveHourFraction: 0.8 },
+          },
+          options: { allowedRepositories: narrowList },
+        }),
+        "--compact",
+      ]);
+      assert.equal(prepNarrow.code, 1);
+      assert.equal(prepNarrow.json.code, "REPO_NOT_IN_ALLOWLIST");
+
+      const gateNarrow = runAuditCli([
+        "executable-gate",
+        "--json",
+        JSON.stringify({
+          request: {
+            repo: "krdn/gon-orca-bots",
+            risk: "high",
+            isCrossRepository: false,
+            trustedAuthor: true,
+          },
+          options: { allowedRepositories: narrowList },
+        }),
+        "--compact",
+      ]);
+      assert.equal(gateNarrow.json.allowed, false);
+      assert.ok(gateNarrow.json.blockedReasons.includes("repo_not_in_allowlist"));
+
+      const verifyNarrow = runAuditCli([
+        "verify-findings",
+        "--json",
+        JSON.stringify({
+          payload: {
+            reviewerModel: "gpt-6.3-astra",
+            expectedHeadRefOid: oid,
+            expectedRepo: "krdn/gon-orca-bots",
+            isCrossRepository: false,
+            trustedAuthor: true,
+            findings: [
+              {
+                id: "R4-3-NARROW",
+                severity: "Blocker",
+                headRefOid: oid,
+                fileLineDiff: "package.json:2\n+ bad",
+                violatedRule: "R1",
+                executableReviewEvidence: chmodRun.evidence,
+              },
+            ],
+          },
+          options: { allowedRepositories: narrowList },
+        }),
+        "--compact",
+      ]);
+      assert.equal(verifyNarrow.code, 1);
+      assert.equal(verifyNarrow.json.ok, false);
+      assert.equal(verifyNarrow.json.executableReviewAccepted, false);
+    }
+
+    // 4) R4-4: 감싼 { payload: { ...Q, policyPath: fakePolicy } } 내부에서 정책 파일 바꿔치기로 allowlist 우회 차단
+    const fakePolPath = path.join(tmpDir, "fake-allow-other.json");
+    const fakePol = structuredClone(DEFAULT_MODEL_POLICY);
+    fakePol.allowedRepositories = ["sample/other"];
+    writeFileSync(fakePolPath, JSON.stringify(fakePol), "utf8");
+
+    const foreignEv = createImmutableExecutableEvidence({
+      ...structuredClone(chmodRun.evidence),
+      repo: "sample/other",
+    });
+    const innerPolicySwap = runAuditCli([
+      "verify-findings",
+      "--json",
+      JSON.stringify({
+        payload: {
+          reviewerModel: "gpt-6.3-astra",
+          expectedHeadRefOid: oid,
+          expectedRepo: "sample/other",
+          isCrossRepository: false,
+          trustedAuthor: true,
+          policyPath: fakePolPath,
+          findings: [
+            {
+              id: "R4-4-POL",
+              severity: "Blocker",
+              headRefOid: oid,
+              fileLineDiff: "package.json:2\n+ bad",
+              violatedRule: "R1",
+              executableReviewEvidence: foreignEv,
+            },
+          ],
+        },
+      }),
+      "--compact",
+    ]);
+    assert.equal(innerPolicySwap.code, 1);
+    assert.equal(innerPolicySwap.json.ok, false);
+    assert.equal(innerPolicySwap.json.errorCode, "INVALID_VERIFY_OPTIONS");
+    assert.equal(innerPolicySwap.json.executableReviewAccepted, false);
+
+    // 감싼 prepare 내부 request.policyPath 주입도 동일하게 차단
+    const innerReqPolicySwap = runAuditCli([
+      "prepare",
+      "--json",
+      JSON.stringify({
+        request: {
+          repo: "sample/other",
+          risk: "high",
+          isCrossRepository: false,
+          trustedAuthor: true,
+          executableReview: true,
+          authorAgent: "antigravity|gemini-4-neon-xhigh",
+          codex: { planType: "plus", weeklyFraction: 0.8, fiveHourFraction: 0.8 },
+          policyPath: fakePolPath,
+        },
+      }),
+      "--compact",
+    ]);
+    assert.equal(innerReqPolicySwap.code, 1);
+    assert.equal(innerReqPolicySwap.json.code, "INVALID_CLI_OPTIONS");
+
+    // 5) Minor m5 (bwrap 절단 신호 전파): bwrap 경로에서도 10B/20B 절단 시 stderrTruncated=true 및 reproducedDefect=false 강제
+    const bwrapProbe = await createBwrapBackend().probe();
+    if (bwrapProbe.available) {
+      const bwrapCases = [
+        {
+          label: "bwrap node --test missing 10B",
+          argv: [process.execPath, "--test", "missing-test-pr43.mjs"],
+          maxOutputBytes: 10,
+        },
+        {
+          label: "bwrap node missing file 20B",
+          argv: [process.execPath, "./missing-test-pr43.mjs"],
+          maxOutputBytes: 20,
+        },
+        {
+          label: "bwrap generic truncated stderr 20B",
+          argv: [process.execPath, "-e", "console.error('X'.repeat(300)); process.exit(1);"],
+          maxOutputBytes: 20,
+        },
+      ];
+      for (const tc of bwrapCases) {
+        const res = await runExecutableReview(
+          {
+            repo: "krdn/gon-orca-bots",
+            repoPath: repoDir,
+            headRefOid: oid,
+            risk: "high",
+            isCrossRepository: false,
+            trustedAuthor: true,
+            target: "package.json:2",
+            argv: tc.argv,
+            maxOutputBytes: tc.maxOutputBytes,
+          },
+          { sandboxMode: "bwrap", requireKernelSandbox: true }
+        );
+        assert.equal(res.ok, true, `${tc.label}: ok=true 필수`);
+        assert.equal(res.sandboxMode, "bwrap-ro", `${tc.label}: bwrap-ro 필수`);
+        assert.equal(
+          res.evidence.execution.stderrTruncated || res.evidence.execution.stdoutTruncated,
+          true,
+          `${tc.label}: 절단 플래그 전파 필수`
+        );
+        assert.equal(res.reproducedDefect, false, `${tc.label}: 절단 시 결함 재현 오판 금지`);
+        const acc = acceptExecutableReviewResult(res.evidence, {
+          expectedHeadRefOid: oid,
+          expectedRepo: "krdn/gon-orca-bots",
+          requireKernelSandbox: true,
+          repoPath: repoDir,
+        });
+        assert.equal(acc.accepted, false, `${tc.label}: 수락 거부 필수`);
+        assert.ok(
+          acc.failedChecks.includes("truncated_output_unverifiable_repro") ||
+            acc.failedChecks.includes("execution_setup_error"),
+          `${tc.label}: failedChecks=${JSON.stringify(acc.failedChecks)}`
+        );
+      }
+    }
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }

@@ -119,7 +119,8 @@ function resolveEffectiveExecAllowlist(policy, optionsAllowed) {
       .map((r) => normalizeExecRepoKey(r, policy))
       .filter(Boolean)
   );
-  if (!Array.isArray(optionsAllowed)) return policySet;
+  if (optionsAllowed === undefined) return policySet;
+  if (!Array.isArray(optionsAllowed)) return new Set();
   const intersected = new Set();
   for (const r of optionsAllowed) {
     const key = normalizeExecRepoKey(r, policy);
@@ -1530,24 +1531,33 @@ export async function runExecutableReview(request, options = {}) {
 
       const exitCode = typeof execRes?.exitCode === "number" ? execRes.exitCode : null;
       const timedOut = execRes?.timedOut === true;
-      const stdoutTruncated = execRes?.stdoutTruncated === true;
-      const stderrTruncated = execRes?.stderrTruncated === true;
+      const rawTruncated = execRes?.truncated === true;
       const rawStdout = redactText(execRes?.stdout ?? "");
       const rawStderr = redactText(execRes?.stderr ?? "");
+      const stdoutTruncated =
+        execRes?.stdoutTruncated === true ||
+        (rawTruncated && execRes?.stderrTruncated !== true && rawStdout.length > 0);
+      const stderrTruncated =
+        execRes?.stderrTruncated === true ||
+        (rawTruncated && !stdoutTruncated);
+      const anyTruncated = stdoutTruncated || stderrTruncated || rawTruncated;
       const combinedPreview = [
         ...(rawStdout.trim() ? [`[stdout]\n${rawStdout.trimEnd()}`] : []),
         ...(rawStderr.trim() ? [`[stderr]\n${rawStderr.trimEnd()}`] : []),
       ].join("\n");
+      const diagText = typeof execRes?.diagnosticPreview === "string" ? execRes.diagnosticPreview : "";
       const hasExplicitContract = expectedExitCode !== null || expectedAssertionMessage !== null;
-      // m5: 절단 전 탐지된 준비 오류(setupErrorDetected), 패턴 일치, 또는 명시적 기대 단언 없는 절단 출력은 결함 재현으로 오판하지 않는다.
+      // m5: 절단 전 탐지된 준비 오류(setupErrorDetected / diagnosticPreview), 패턴 일치, 또는 명시적 기대 단언 없는 절단 출력은 결함 재현으로 오판하지 않는다.
       const setupError =
         reproMode === "fail_proves_defect" &&
         !hasExplicitContract &&
-        (execRes?.setupErrorDetected === true || isExecutionSetupError(exitCode, combinedPreview));
+        (execRes?.setupErrorDetected === true ||
+          isExecutionSetupError(exitCode, combinedPreview) ||
+          (diagText.length > 0 && isExecutionSetupError(exitCode, diagText)));
       const truncatedUnverifiable =
         reproMode === "fail_proves_defect" &&
         !hasExplicitContract &&
-        (stdoutTruncated || stderrTruncated);
+        anyTruncated;
       const baseRepro =
         !timedOut &&
         exitCode !== null &&
@@ -1887,7 +1897,7 @@ export function validateExecutableReviewResult(evidence, expectation = {}, optio
     }
   }
 
-  // R3-1: 신뢰 실행기 보관 다이제스트(expectedCanonicalDigestSha256 / trustedEvidenceDigests) 대조
+  // R3-1 · R4-1: 신뢰 실행기 보관 다이제스트(expectedCanonicalDigestSha256 / trustedEvidenceDigests) 독립 검증 및 충돌 차단
   const hasExpDigest = exp.expectedCanonicalDigestSha256 !== undefined && exp.expectedCanonicalDigestSha256 !== null;
   const hasOptDigest =
     options.expectedCanonicalDigestSha256 !== undefined && options.expectedCanonicalDigestSha256 !== null;
@@ -1899,22 +1909,50 @@ export function validateExecutableReviewResult(evidence, expectation = {}, optio
     const validExp = !hasExpDigest || (Boolean(expDigest) && SHA256_RE.test(expDigest));
     const validOpt = !hasOptDigest || (Boolean(optDigest) && SHA256_RE.test(optDigest));
     const conflict = hasExpDigest && hasOptDigest && expDigest !== optDigest;
+    if (conflict) {
+      failedChecks.push("trusted_digests_conflict");
+    }
     const targetDigest = optDigest ?? expDigest;
     if (!validExp || !validOpt || conflict || targetDigest !== sealCheck.canonicalDigestSha256) {
       failedChecks.push("expected_canonical_digest_mismatch");
     }
   }
-  const rawTrustedList =
-    options.trustedEvidenceDigests !== undefined ? options.trustedEvidenceDigests : exp.trustedEvidenceDigests;
-  if (rawTrustedList !== undefined && rawTrustedList !== null) {
+
+  const parseTrustedDigestSet = (raw) => {
+    const arr = raw instanceof Set ? [...raw] : raw;
+    if (!Array.isArray(arr) || arr.length === 0) return { ok: false, set: null };
+    const set = new Set();
+    for (const d of arr) {
+      if (typeof d !== "string" || !SHA256_RE.test(d.trim())) return { ok: false, set: null };
+      set.add(d.trim().toLowerCase());
+    }
+    return { ok: true, set };
+  };
+  const hasExpList = exp.trustedEvidenceDigests !== undefined && exp.trustedEvidenceDigests !== null;
+  const hasOptList = options.trustedEvidenceDigests !== undefined && options.trustedEvidenceDigests !== null;
+  if (hasExpList || hasOptList) {
     trustedDigestProvided = true;
-    const arr = rawTrustedList instanceof Set ? [...rawTrustedList] : rawTrustedList;
-    if (
-      !Array.isArray(arr) ||
-      arr.length === 0 ||
-      arr.some((d) => typeof d !== "string" || !SHA256_RE.test(d.trim())) ||
-      !arr.some((d) => d.trim().toLowerCase() === sealCheck.canonicalDigestSha256)
-    ) {
+    const parsedExp = hasExpList ? parseTrustedDigestSet(exp.trustedEvidenceDigests) : null;
+    const parsedOpt = hasOptList ? parseTrustedDigestSet(options.trustedEvidenceDigests) : null;
+    let listMismatch = false;
+    if (hasExpList && (!parsedExp.ok || !parsedExp.set.has(sealCheck.canonicalDigestSha256))) {
+      listMismatch = true;
+    }
+    if (hasOptList && (!parsedOpt.ok || !parsedOpt.set.has(sealCheck.canonicalDigestSha256))) {
+      listMismatch = true;
+    }
+    if (hasExpList && hasOptList) {
+      const setsEqual =
+        parsedExp.ok &&
+        parsedOpt.ok &&
+        parsedExp.set.size === parsedOpt.set.size &&
+        [...parsedExp.set].every((d) => parsedOpt.set.has(d));
+      if (!setsEqual) {
+        failedChecks.push("trusted_digests_conflict");
+        listMismatch = true;
+      }
+    }
+    if (listMismatch && !failedChecks.includes("expected_canonical_digest_mismatch")) {
       failedChecks.push("expected_canonical_digest_mismatch");
     }
   }
@@ -2128,12 +2166,92 @@ export async function main(argv = process.argv.slice(2), options = {}) {
         requireKernelSandbox: payload.requireKernelSandbox,
       });
     } else if (sub === "verify") {
-      result = validateExecutableReviewResult(payload.evidence ?? payload, payload.expectation ?? payload, {
-        policyPath: payload.policyPath,
-        requireKernelSandbox: payload.requireKernelSandbox,
-        expectedCanonicalDigestSha256: payload.expectedCanonicalDigestSha256,
-        trustedEvidenceDigests: payload.trustedEvidenceDigests,
-      });
+      const hasWrappedEvidence = isPlainObject(payload) && payload.evidence !== undefined;
+      if (isPlainObject(payload) && payload.options !== undefined && !isPlainObject(payload.options)) {
+        result = redactDeep({
+          ok: false,
+          schema: EXECUTABLE_REVIEW_VALIDATION_SCHEMA,
+          accepted: false,
+          code: "INVALID_CLI_OPTIONS",
+          reason: "verify CLI 입력의 options 필드는 객체여야 합니다.",
+          failedChecks: ["invalid_cli_options"],
+          evidenceDigestSha256: null,
+          repo: null,
+          headRefOid: null,
+          fileLine: null,
+        });
+      }
+      const optObj = isPlainObject(payload?.options) ? payload.options : {};
+      // R4-1: 평면 비신뢰 증거 입력 최상위에 신뢰 다이제스트를 직접 주입하는 경로 차단 + options/바깥 충돌 거부
+      if (!result && !hasWrappedEvidence && isPlainObject(payload)) {
+        if (payload.expectedCanonicalDigestSha256 !== undefined || payload.trustedEvidenceDigests !== undefined) {
+          result = redactDeep({
+            ok: false,
+            schema: EXECUTABLE_REVIEW_VALIDATION_SCHEMA,
+            accepted: false,
+            code: "UNTRUSTED_DIGEST_INJECTION",
+            reason: "평면 비신뢰 증거 입력에서는 expectedCanonicalDigestSha256/trustedEvidenceDigests를 지정할 수 없습니다.",
+            failedChecks: ["untrusted_digest_injection"],
+            evidenceDigestSha256: null,
+            repo: null,
+            headRefOid: null,
+            fileLine: null,
+          });
+        }
+      }
+      if (!result && isPlainObject(payload)) {
+        const valsEq = (a, b) =>
+          Array.isArray(a) && Array.isArray(b)
+            ? a.length === b.length && a.every((v, i) => v === b[i])
+            : a === b;
+        for (const k of ["expectedCanonicalDigestSha256", "trustedEvidenceDigests"]) {
+          if (hasWrappedEvidence && optObj[k] !== undefined && payload[k] !== undefined && !valsEq(optObj[k], payload[k])) {
+            result = redactDeep({
+              ok: false,
+              schema: EXECUTABLE_REVIEW_VALIDATION_SCHEMA,
+              accepted: false,
+              code: "TRUSTED_DIGESTS_CONFLICT",
+              reason: `verify CLI 신뢰 다이제스트(${k})가 options와 바깥 입력 간 충돌합니다.`,
+              failedChecks: ["trusted_digests_conflict"],
+              evidenceDigestSha256: null,
+              repo: null,
+              headRefOid: null,
+              fileLine: null,
+            });
+            break;
+          }
+        }
+        if (!result) {
+          for (const k of ["policyPath", "allowedRepositories", "requireKernelSandbox"]) {
+            if (optObj[k] !== undefined && payload[k] !== undefined && !valsEq(optObj[k], payload[k])) {
+              result = redactDeep({
+                ok: false,
+                schema: EXECUTABLE_REVIEW_VALIDATION_SCHEMA,
+                accepted: false,
+                code: "INVALID_CLI_OPTIONS",
+                reason: `verify CLI 옵션(${k})이 options와 바깥 입력 간 충돌합니다.`,
+                failedChecks: ["invalid_cli_options"],
+                evidenceDigestSha256: null,
+                repo: null,
+                headRefOid: null,
+                fileLine: null,
+              });
+              break;
+            }
+          }
+        }
+      }
+      if (!result) {
+        result = validateExecutableReviewResult(payload.evidence ?? payload, payload.expectation ?? payload, {
+          policyPath: optObj.policyPath ?? payload.policyPath,
+          allowedRepositories: optObj.allowedRepositories ?? payload.allowedRepositories,
+          requireKernelSandbox: optObj.requireKernelSandbox ?? payload.requireKernelSandbox,
+          expectedCanonicalDigestSha256:
+            optObj.expectedCanonicalDigestSha256 ?? (hasWrappedEvidence ? payload.expectedCanonicalDigestSha256 : undefined),
+          trustedEvidenceDigests:
+            optObj.trustedEvidenceDigests ?? (hasWrappedEvidence ? payload.trustedEvidenceDigests : undefined),
+        });
+      }
     } else {
       writeErr(`알 수 없는 서브커맨드입니다: ${sub}\n`);
       return 2;

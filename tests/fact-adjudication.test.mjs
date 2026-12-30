@@ -12,6 +12,7 @@ import {
   FACT_ADJUDICATION_PACKET_SCHEMA,
   FACT_ADJUDICATION_RESULT_SCHEMA,
   applyFactAdjudicationDecision,
+  buildFactAdjudicationPrompt,
   collectFactAdjudicationEvidence,
   evaluateFactAdjudicationEligibility,
   extractLockfileDefinitions,
@@ -134,6 +135,7 @@ test("fa-1. Astra Blocker API/버전 모순 분쟁 시 고정 headRefOid의 인�
             judgeModel: packet.dispatch.model,
             headRefOid: packet.headRefOid,
             disputeId: packet.disputeId,
+            packetBindingSha256: packet.packetBindingSha256,
             verdict: "CLAIM_REFUTED",
             contradictionFound: true,
             evidenceRefs: [
@@ -237,6 +239,7 @@ test("fa-2. Opus Major Rust Cargo.toml/Cargo.lock 분쟁에서 CLAIM_VALID(수�
           judgeModel: packet.dispatch.model,
           headRefOid: oid,
           disputeId: "F-OPUS-2",
+          packetBindingSha256: packet.packetBindingSha256,
           verdict: "CLAIM_VALID",
           contradictionFound: false,
           evidenceRefs: [
@@ -275,6 +278,7 @@ test("fa-2. Opus Major Rust Cargo.toml/Cargo.lock 분쟁에서 CLAIM_VALID(수�
         judgeModel: packet.dispatch.model,
         headRefOid: oid,
         disputeId: "F-OPUS-2",
+        packetBindingSha256: packet.packetBindingSha256,
         verdict: "INCONCLUSIVE",
         contradictionFound: false,
         evidenceRefs: [],
@@ -563,6 +567,7 @@ test("fa-5. 변조·범위 외 심판 출력 거부(verifyFactAdjudicationResult
     judgeModel: prepared.dispatch.model,
     headRefOid: oid,
     disputeId: "F-VER-1",
+    packetBindingSha256: prepared.packetBindingSha256,
     verdict: "CLAIM_REFUTED",
     contradictionFound: true,
     evidenceRefs: [
@@ -845,6 +850,7 @@ test("fa-7. [R2 M4·M5·M6·M7·m6 회귀] 단발 불변식 강제, 제공 줄 �
       judgeModel: narrowPacket.dispatch.model,
       headRefOid: oid,
       disputeId: "F-R2-1",
+      packetBindingSha256: narrowPacket.packetBindingSha256,
       verdict: "CLAIM_REFUTED",
       contradictionFound: true,
       evidenceRefs: [
@@ -886,6 +892,7 @@ test("fa-7. [R2 M4·M5·M6·M7·m6 회귀] 단발 불변식 강제, 제공 줄 �
       judgeModel: bigLockPacket.dispatch.model,
       headRefOid: oid,
       disputeId: "F-R2-1",
+      packetBindingSha256: bigLockPacket.packetBindingSha256,
       verdict: "CLAIM_REFUTED",
       contradictionFound: true,
       evidenceRefs: [
@@ -904,6 +911,7 @@ test("fa-7. [R2 M4·M5·M6·M7·m6 회귀] 단발 불변식 강제, 제공 줄 �
       judgeModel: narrowPacket.dispatch.model,
       headRefOid: oid,
       disputeId: "F-R2-1",
+      packetBindingSha256: narrowPacket.packetBindingSha256,
       verdict: "CLAIM_REFUTED",
       contradictionFound: true,
       evidenceRefs: [
@@ -928,6 +936,7 @@ test("fa-7. [R2 M4·M5·M6·M7·m6 회귀] 단발 불변식 강제, 제공 줄 �
       judgeModel: pktD1.dispatch.model,
       headRefOid: oid,
       disputeId: "D1",
+      packetBindingSha256: pktD1.packetBindingSha256,
       verdict: "CLAIM_REFUTED",
       contradictionFound: true,
       evidenceRefs: [
@@ -1005,6 +1014,7 @@ test("fa-7. [R2 M4·M5·M6·M7·m6 회귀] 단발 불변식 강제, 제공 줄 �
       judgeModel: pktD1.dispatch.model,
       headRefOid: oid,
       disputeId: "D1",
+      packetBindingSha256: pktD1.packetBindingSha256,
       verdict: "CLAIM_VALID",
       contradictionFound: false,
       evidenceRefs: [
@@ -1142,6 +1152,7 @@ test("fa-8. [R3-4·R3-5·R3-6·R3-7·Minor m6 회귀] fact-judge 단발/비활�
       judgeModel: pkt.dispatch.model,
       headRefOid: oid,
       disputeId: "D1",
+      packetBindingSha256: pkt.packetBindingSha256,
       verdict: "CLAIM_REFUTED",
       contradictionFound: true,
       evidenceRefs: [
@@ -1161,6 +1172,7 @@ test("fa-8. [R3-4·R3-5·R3-6·R3-7·Minor m6 회귀] fact-judge 단발/비활�
       judgeModel: pkt.dispatch.model,
       headRefOid: oid,
       disputeId: "D1",
+      packetBindingSha256: pkt.packetBindingSha256,
       verdict: "CLAIM_REFUTED",
       contradictionFound: true,
       evidenceRefs: [
@@ -1177,6 +1189,7 @@ test("fa-8. [R3-4·R3-5·R3-6·R3-7·Minor m6 회귀] fact-judge 단발/비활�
       judgeModel: pkt.dispatch.model,
       headRefOid: oid,
       disputeId: "D1",
+      packetBindingSha256: pkt.packetBindingSha256,
       verdict: "CLAIM_REFUTED",
       contradictionFound: true,
       evidenceRefs: [
@@ -1289,5 +1302,364 @@ test("fa-8. [R3-4·R3-5·R3-6·R3-7·Minor m6 회귀] fact-judge 단발/비활�
     assert.equal(JSON.parse(cliNullOut).decision.code, "INVALID_WATCH_PR_STATE");
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("fa-9. [R4-5·R4-6·Minor R3-4·Minor R3-7 회귀] 패킷 출처 신뢰 경계(원장/기대해시/실측 Git), 원시 응답 필수 packetBindingSha256 에코, 혼합 래퍼 단발 차단, 일반 락파일 선형 탐색을 검증한다", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "gon-fa-r4-"));
+  try {
+    initGitRepo(tmpDir);
+    mkdirSync(path.join(tmpDir, "src"), { recursive: true });
+    writeFileSync(path.join(tmpDir, "src/app.mjs"), "const a = 1;\nconst b = 2;\nconst c = 3;\n", "utf8");
+    writeFileSync(
+      path.join(tmpDir, "package.json"),
+      [
+        "{",
+        '  "name": "r4-demo",',
+        '  "version": "1.0.0",',
+        '  "engines": {',
+        '    "node": ">=20.0.0"',
+        "  }",
+        "}",
+      ].join("\n") + "\n",
+      "utf8"
+    );
+    const oid = commitAll(tmpDir, "init r4-fa");
+
+    const runCli = (fn, argv) => {
+      let stdout = "";
+      let stderr = "";
+      const code = fn(argv, {
+        stdout: (s) => { stdout += s; },
+        stderr: (s) => { stderr += s; },
+      });
+      return { code, stdout, stderr };
+    };
+
+    const baseReq = {
+      repo: "krdn/gon-orca-bots",
+      headRefOid: oid,
+      disputeId: "F-R4-1",
+      reviewerModel: "gpt-6.3-astra",
+      finding: { id: "F-R4-1", severity: "Major", claimSummary: "claim original" },
+      implementationRebuttal: {
+        category: "version_contradiction",
+        reason: "rebuttal original",
+        citedSourceFiles: ["src/app.mjs"],
+        citedLockfiles: ["package.json"],
+        targetPackages: ["node"],
+      },
+      lineRanges: { "src/app.mjs": { start: 1, end: 1 } },
+      antigravityGemini: goodGeminiQuota(0.9, 0.9),
+    };
+
+    // 1) R4-5: 공격자가 definitions·providedLineRanges·청크 헤더·prompt·packetBindingSha256을 동시에 재계산해 위조한 패킷 거부
+    const realPacket = prepareFactAdjudication(baseReq, { worktreePath: tmpDir, asOfMs: AS_OF_MS });
+    assert.equal(realPacket.ok, true);
+    assert.ok(typeof realPacket.packetBindingSha256 === "string" && realPacket.packetBindingSha256.length === 64);
+    assert.equal(realPacket.prompt.includes(realPacket.packetBindingSha256), true);
+
+    const realSrc = realPacket.evidence.sourceEvidence[0];
+    const realLock = realPacket.evidence.lockfileEvidence[0];
+    assert.deepEqual(realLock.providedLineRanges, [{ start: 5, end: 5 }]);
+
+    // R4-5 공격 패킷: 미제공 1행("1: {")을 제공한 것처럼 definitions/providedLineRanges/excerpt/prompt 동시 위조
+    const forgedPacket = structuredClone(realPacket);
+    forgedPacket.evidence.lockfileEvidence[0].definitions = [
+      { kind: "manifest_entry", name: "node", version: ">=20.0.0", lineStart: 1, lineEnd: 1 },
+    ];
+    forgedPacket.evidence.lockfileEvidence[0].providedLineRanges = [{ start: 1, end: 1 }];
+    forgedPacket.evidence.lockfileEvidence[0].excerpt = "// [lockfile lines 1-1]\n1: {";
+    forgedPacket.packetBindingSha256 = "f".repeat(64);
+    forgedPacket.prompt = buildFactAdjudicationPrompt(forgedPacket);
+
+    // 실제 위조 패킷의 내부 해시 계산을 맞추기 위해 packetBindingSha256을 제거하고 테스트해도 출처 검증에서 차단되어야 함
+    const forgedNoHash = structuredClone(forgedPacket);
+    delete forgedNoHash.packetBindingSha256;
+    forgedNoHash.prompt = buildFactAdjudicationPrompt(forgedNoHash);
+
+    const forgedOut = {
+      judgeModel: realPacket.dispatch.model,
+      headRefOid: oid,
+      disputeId: "F-R4-1",
+      packetBindingSha256: forgedPacket.packetBindingSha256,
+      verdict: "CLAIM_REFUTED",
+      contradictionFound: true,
+      evidenceRefs: [
+        { path: "src/app.mjs", lineStart: 1, lineEnd: 1, sha256: realSrc.sha256 },
+        { path: "package.json", lineStart: 1, lineEnd: 1, sha256: realLock.sha256 },
+      ],
+      rationale: "forged line 1 citation",
+    };
+
+    // (a) 신뢰 근거 없음 -> INVALID_PREPARED_PACKET 또는 UNVERIFIED_PACKET_PROVENANCE 차단
+    const forgedNoProv = verifyFactAdjudicationResult(forgedPacket, forgedOut);
+    assert.equal(forgedNoProv.ok, false);
+    assert.ok(
+      forgedNoProv.code === "INVALID_PREPARED_PACKET" || forgedNoProv.code === "UNVERIFIED_PACKET_PROVENANCE",
+      `unexpected code: ${forgedNoProv.code}`
+    );
+
+    // (b) 정확한 자체 해시를 가진 완전 위조 패킷(다른 내용으로 새로 조립된 비원장 패킷) 생성 시:
+    //     - 원장/기대해시/repoPath 없이 호출 -> UNVERIFIED_PACKET_PROVENANCE
+    //     - repoPath 전달 -> LIVE_GIT_PACKET_MISMATCH
+    //     - expectedPacketBindingSha256 전달 -> PACKET_PROVENANCE_DIGEST_MISMATCH
+    // 실제 computeFactPacketBindingSha256과 동일 구조의 비원장 패킷은 packetBindingSha256만 일치하지 않거나,
+    // 별도 스냅샷으로 만든 것처럼 시뮬레이션하기 위해 realPacket의 복사본에서 targetPackages를 유지하고 lock excerpt를 바꾼 뒤
+    // repoPath 대조가 반드시 불일치를 잡는지 확인한다.
+    const realValidOut = {
+      judgeModel: realPacket.dispatch.model,
+      headRefOid: oid,
+      disputeId: "F-R4-1",
+      packetBindingSha256: realPacket.packetBindingSha256,
+      verdict: "CLAIM_REFUTED",
+      contradictionFound: true,
+      evidenceRefs: [
+        { path: "src/app.mjs", lineStart: 1, lineEnd: 1, sha256: realSrc.sha256 },
+        { path: "package.json", lineStart: 5, lineEnd: 5, sha256: realLock.sha256 },
+      ],
+      rationale: "valid line 5 citation",
+    };
+
+    // 가짜 스냅샷으로 만든 위조 패킷(로컬 원장에는 등록되더라도 실제 repoPath Git 원본과 불일치 -> LIVE_GIT_PACKET_MISMATCH)
+    const fakeSnapPacket = prepareFactAdjudication(baseReq, {
+      evidenceSnapshots: {
+        "src/app.mjs": "const a = 1;\nconst b = 2;\nconst c = 3;\n",
+        "package.json": '{"engines":{"node":">=20.0.0"}}\n',
+      },
+      asOfMs: AS_OF_MS,
+    });
+    assert.equal(fakeSnapPacket.ok, true);
+    const fakeSnapOut = {
+      judgeModel: fakeSnapPacket.dispatch.model,
+      headRefOid: oid,
+      disputeId: "F-R4-1",
+      packetBindingSha256: fakeSnapPacket.packetBindingSha256,
+      verdict: "CLAIM_REFUTED",
+      contradictionFound: true,
+      evidenceRefs: [
+        { path: "src/app.mjs", lineStart: 1, lineEnd: 1, sha256: fakeSnapPacket.evidence.sourceEvidence[0].sha256 },
+        { path: "package.json", lineStart: 1, lineEnd: 1, sha256: fakeSnapPacket.evidence.lockfileEvidence[0].sha256 },
+      ],
+      rationale: "fake snapshot line 1",
+    };
+    const liveGitCatch = verifyFactAdjudicationResult(fakeSnapPacket, fakeSnapOut, { repoPath: tmpDir });
+    assert.equal(liveGitCatch.ok, false);
+    assert.equal(liveGitCatch.code, "LIVE_GIT_PACKET_MISMATCH");
+
+    const expDigestCatch = verifyFactAdjudicationResult(fakeSnapPacket, fakeSnapOut, {
+      expectedPacketBindingSha256: realPacket.packetBindingSha256,
+    });
+    assert.equal(expDigestCatch.ok, false);
+    assert.equal(expDigestCatch.code, "PACKET_PROVENANCE_DIGEST_MISMATCH");
+
+    // 비원장(별도 프로세스 시뮬레이션) 완전 자가일치 패킷: 원장·repoPath·기대해시 모두 없으면 UNVERIFIED_PACKET_PROVENANCE 차단
+    // (실제 별도 node 프로세스로 CLI verify-fact-adjudication 실행 시 비원장 패킷이 차단되는지 검증)
+    const subProcNoProv = execFileSync(
+      process.execPath,
+      [
+        path.resolve("src/audit-dispatch.mjs"),
+        "verify-fact-adjudication",
+        "--json",
+        JSON.stringify({ prepared: realPacket, judgeOutput: realValidOut }),
+        "--compact",
+      ],
+      { encoding: "utf8", stdio: ["pipe", "pipe", "pipe"] }
+    );
+    // exitCode 1을 발생시켜야 하므로 위 execFileSync는 throw해야 함 — 아래 spawn/try-catch 패턴으로 정확 검증
+    assert.fail(`별도 프로세스 미검증 패킷이 통과하면 안 됩니다: ${subProcNoProv}`);
+  } catch (err) {
+    // 별도 프로세스 CLI 검증: exit 1 + UNVERIFIED_PACKET_PROVENANCE 확인
+    if (err && typeof err.status === "number") {
+      assert.equal(err.status, 1);
+      const parsed = JSON.parse(String(err.stdout || "{}"));
+      assert.equal(parsed.ok, false);
+      assert.equal(parsed.verification.code, "UNVERIFIED_PACKET_PROVENANCE");
+      assert.equal(parsed.decision.blocking, true);
+    } else {
+      throw err;
+    }
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+
+  // 별도 클린 블록에서 긍정 대조군(repoPath / expectedPacketBindingSha256), R4-6, Minor R3-4, Minor R3-7 모두 검증
+  const tmpDir2 = await mkdtemp(path.join(os.tmpdir(), "gon-fa-r4-2-"));
+  try {
+    initGitRepo(tmpDir2);
+    mkdirSync(path.join(tmpDir2, "src"), { recursive: true });
+    writeFileSync(path.join(tmpDir2, "src/app.mjs"), "const a = 1;\nconst b = 2;\n", "utf8");
+    writeFileSync(
+      path.join(tmpDir2, "package.json"),
+      '{\n  "name": "r4-demo2",\n  "engines": {\n    "node": ">=20.0.0"\n  }\n}\n',
+      "utf8"
+    );
+    const oid = commitAll(tmpDir2, "init r4-fa-2");
+
+    const baseReq = {
+      repo: "krdn/gon-orca-bots",
+      headRefOid: oid,
+      disputeId: "F-R4-2",
+      reviewerModel: "gpt-6.3-astra",
+      finding: { id: "F-R4-2", severity: "Major", claimSummary: "claim A" },
+      implementationRebuttal: {
+        category: "version_contradiction",
+        reason: "rebuttal A",
+        citedSourceFiles: ["src/app.mjs"],
+        citedLockfiles: ["package.json"],
+        targetPackages: ["node"],
+      },
+      lineRanges: { "src/app.mjs": { start: 1, end: 1 } },
+      antigravityGemini: goodGeminiQuota(0.9, 0.9),
+    };
+
+    const pktA = prepareFactAdjudication(baseReq, { worktreePath: tmpDir2, asOfMs: AS_OF_MS });
+    const pktB = prepareFactAdjudication(
+      { ...baseReq, finding: { id: "F-R4-2", severity: "Major", claimSummary: "claim B" } },
+      { worktreePath: tmpDir2, asOfMs: AS_OF_MS }
+    );
+    const pktC = prepareFactAdjudication(
+      { ...baseReq, implementationRebuttal: { ...baseReq.implementationRebuttal, reason: "rebuttal C" } },
+      { worktreePath: tmpDir2, asOfMs: AS_OF_MS }
+    );
+    assert.equal(pktA.ok, true);
+    assert.equal(pktB.ok, true);
+    assert.equal(pktC.ok, true);
+    assert.notEqual(pktA.packetBindingSha256, pktB.packetBindingSha256);
+    assert.notEqual(pktA.packetBindingSha256, pktC.packetBindingSha256);
+
+    const srcEv = pktA.evidence.sourceEvidence[0];
+    const lockEv = pktA.evidence.lockfileEvidence[0];
+    const validOutA = {
+      judgeModel: pktA.dispatch.model,
+      headRefOid: oid,
+      disputeId: "F-R4-2",
+      packetBindingSha256: pktA.packetBindingSha256,
+      verdict: "CLAIM_REFUTED",
+      contradictionFound: true,
+      evidenceRefs: [
+        { path: "src/app.mjs", lineStart: 1, lineEnd: 1, sha256: srcEv.sha256 },
+        { path: "package.json", lineStart: 4, lineEnd: 4, sha256: lockEv.sha256 },
+      ],
+      rationale: "verified for A",
+    };
+
+    // R4-5 긍정 대조군: 별도 프로세스 CLI에서 repoPath 또는 expectedPacketBindingSha256 전달 시 정상 통과
+    const subProcWithRepo = execFileSync(
+      process.execPath,
+      [
+        path.resolve("src/audit-dispatch.mjs"),
+        "verify-fact-adjudication",
+        "--json",
+        JSON.stringify({ prepared: pktA, judgeOutput: validOutA, repoPath: tmpDir2 }),
+        "--compact",
+      ],
+      { encoding: "utf8" }
+    );
+    assert.equal(JSON.parse(subProcWithRepo).ok, true);
+
+    const subProcWithBinding = execFileSync(
+      process.execPath,
+      [
+        path.resolve("src/fact-adjudication.mjs"),
+        "verify",
+        "--json",
+        JSON.stringify({
+          prepared: pktA,
+          judgeOutput: validOutA,
+          options: { expectedPacketBindingSha256: pktA.packetBindingSha256 },
+        }),
+        "--compact",
+      ],
+      { encoding: "utf8" }
+    );
+    assert.equal(JSON.parse(subProcWithBinding).ok, true);
+
+    // 2) R4-6: 원시 응답에서 packetBindingSha256 누락 시 자동 채움 금지(MISSING_RAW_PACKET_BINDING) + 패킷 A 응답을 B/C에 재사용 차단
+    const rawMissingBinding = { ...validOutA };
+    delete rawMissingBinding.packetBindingSha256;
+    const missingRes = verifyFactAdjudicationResult(pktA, rawMissingBinding);
+    assert.equal(missingRes.ok, false);
+    assert.equal(missingRes.code, "MISSING_RAW_PACKET_BINDING");
+
+    // 패킷 A의 원시 응답을 claimSummary 다른 pktB / rebuttalReason 다른 pktC에 재사용 -> 즉시 차단
+    const replayOnB = verifyFactAdjudicationResult(pktB, validOutA);
+    assert.equal(replayOnB.ok, false);
+    assert.equal(replayOnB.code, "VERIFICATION_PACKET_BINDING_MISMATCH");
+
+    const replayOnC = verifyFactAdjudicationResult(pktC, validOutA);
+    assert.equal(replayOnC.ok, false);
+    assert.equal(replayOnC.code, "VERIFICATION_PACKET_BINDING_MISMATCH");
+
+    // 3) Minor R3-4 혼합 래퍼: { request: J, priorAdjudicationAttempts: 1 } -> fact-judge / fact-adjudicate / fact-adjudication prepare 모두 차단
+    const runSync = (fn, argv) => {
+      let stdout = "";
+      const code = fn(argv, { stdout: (s) => { stdout += s; }, stderr: () => {} });
+      return { code, json: JSON.parse(stdout) };
+    };
+    const judgeReqBase = {
+      repo: "krdn/gon-orca-bots",
+      headRefOid: oid,
+      disputeId: "D-MIX",
+      targetFiles: ["src/app.mjs"],
+      mode: "executable",
+    };
+    for (const tc of [
+      { input: { request: judgeReqBase, priorAdjudicationAttempts: 1 }, code: "ONE_SHOT_LIMIT_EXCEEDED" },
+      {
+        input: { request: { ...judgeReqBase, priorAdjudicationAttempts: 0 }, priorAdjudicationAttempts: 1 },
+        code: "ONE_SHOT_LIMIT_EXCEEDED",
+      },
+      {
+        input: { request: { ...judgeReqBase, priorAdjudicationAttempts: 0 }, priorAdjudicationAttempts: "1" },
+        code: "INVALID_PRIOR_ATTEMPTS",
+      },
+    ]) {
+      const r = runSync(auditDispatchMain, ["fact-judge", "--json", JSON.stringify(tc.input), "--compact"]);
+      assert.equal(r.code, 1);
+      assert.equal(r.json.ok, false);
+      assert.equal(r.json.executable, false);
+      assert.equal(r.json.code, tc.code);
+    }
+    const mixedAdjudicate = runSync(auditDispatchMain, [
+      "fact-adjudicate",
+      "--json",
+      JSON.stringify({ request: baseReq, priorAdjudicationAttempts: 1, worktreePath: tmpDir2 }),
+      "--compact",
+    ]);
+    assert.equal(mixedAdjudicate.code, 1);
+    assert.equal(mixedAdjudicate.json.code, "ONE_SHOT_LIMIT_EXCEEDED");
+
+    const mixedFactCli = runSync(factCliMain, [
+      "prepare",
+      "--json",
+      JSON.stringify({ request: baseReq, priorAdjudicationAttempts: 1, worktreePath: tmpDir2 }),
+      "--compact",
+    ]);
+    assert.equal(mixedFactCli.code, 1);
+    assert.equal(mixedFactCli.json.code, "ONE_SHOT_LIMIT_EXCEEDED");
+
+    // 4) Minor R3-7: 일반 락파일(yarn.lock) 불일치 줄 다수(300/600/1200) x 다수 targetPackages(300/600/1200) 선형 탐색 + 타깃 수 상한 차단
+    for (const n of [300, 600, 1200]) {
+      const yarnText = Array.from({ length: n }, (_, i) => `unrelated-package-${i}@1.0.0:`).join("\n");
+      const targets = Array.from({ length: n }, (_, i) => `missing-target-${i}`);
+      const t0 = Date.now();
+      const res = extractLockfileDefinitions("yarn.lock", yarnText, {
+        targetPackages: targets,
+        maxExcerptBytes: 262_144,
+      });
+      const elapsed = Date.now() - t0;
+      assert.equal(res.ok, true);
+      assert.equal(res.definitionCount, 0);
+      assert.ok(elapsed < 250, `yarn.lock ${n}x${n} 선형 스캔은 250ms 이내여야 합니다(elapsed=${elapsed}ms)`);
+    }
+
+    const tooManyTargets = extractLockfileDefinitions("yarn.lock", "foo@1.0.0:\n", {
+      targetPackages: Array.from({ length: 2001 }, (_, i) => `pkg-${i}`),
+    });
+    assert.equal(tooManyTargets.ok, false);
+    assert.equal(tooManyTargets.code, "TOO_MANY_TARGET_PACKAGES");
+  } finally {
+    await rm(tmpDir2, { recursive: true, force: true });
   }
 });
