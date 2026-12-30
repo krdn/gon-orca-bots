@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { main as auditDispatchMain } from "../src/audit-dispatch.mjs";
+import { buildFactJudgeDispatch, main as auditDispatchMain } from "../src/audit-dispatch.mjs";
 import {
   FACT_ADJUDICATION_DECISION_SCHEMA,
   FACT_ADJUDICATION_PACKET_SCHEMA,
@@ -946,12 +946,12 @@ test("fa-7. [R2 M4·M5·M6·M7·m6 회귀] 단발 불변식 강제, 제공 줄 �
     assert.equal(crossReplayDecision.consumeWatchPrFixAttempt, false);
     assert.equal(crossReplayDecision.watchPrAction, "BLOCKED_FAIL_CLOSED");
 
-    // packetBindingSha256 제거 후에도 disputeId/headRefOid/model 불일치를 재검증으로 차단
+    // packetBindingSha256 제거 시 필수 결속 해시 누락(MISSING_PACKET_BINDING)으로 즉시 차단
     const strippedVerD1 = { ...verD1 };
     delete strippedVerD1.packetBindingSha256;
     const strippedReplay = applyFactAdjudicationDecision(pktD2, strippedVerD1);
     assert.equal(strippedReplay.ok, false);
-    assert.equal(strippedReplay.code, "DISPUTE_ID_MISMATCH");
+    assert.equal(strippedReplay.code, "MISSING_PACKET_BINDING");
     assert.equal(strippedReplay.blocking, true);
 
     // 4) M7: 무필터 대용량 JSON 및 한 줄(minified) JSON 락파일의 사전 상한 차단 및 중복 줄 병합 검증
@@ -1036,6 +1036,257 @@ test("fa-7. [R2 M4·M5·M6·M7·m6 회귀] 단발 불변식 강제, 제공 줄 �
     assert.equal(omittedState.ok, true);
     assert.equal(omittedState.watchPrAction, "PROCEED_WITH_WATCH_PR_FIX");
     assert.equal(omittedState.consumeWatchPrFixAttempt, true);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("fa-8. [R3-4·R3-5·R3-6·R3-7·Minor m6 회귀] fact-judge 단발/비활성 차단, 제공 구간 변조 차단, 결속 해시 필수·rebuttalReason 포함·CLI 덮어쓰기 차단, O(R+D) 선형 병합 및 watchPrState:null 차단을 검증한다", async () => {
+  const oid = "2".repeat(40);
+  const pkgLines = [
+    "{",
+    '  "name": "r3-demo",',
+    '  "version": "1.0.0",',
+    '  "description": "demo",',
+    '  "engines": {',
+    '    "node": ">=20.0.0"',
+    "  }",
+    "}",
+  ].join("\n");
+  const snapshots = {
+    "src/app.mjs": "const line1 = 1;\nconst line2 = 2;\nconst line3 = 3;\n",
+    "package.json": pkgLines,
+  };
+
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "gon-fa-r3-"));
+  try {
+    // 1) R3-4: fact-judge 실행 배정도 priorAdjudicationAttempts>=1, enabled:false, antigravity disabled, oneShot 삭제를 모두 차단
+    const baseJudgeReq = {
+      repo: "krdn/gon-orca-bots",
+      headRefOid: oid,
+      disputeId: "D1",
+      targetFiles: ["src/app.mjs"],
+      mode: "executable",
+    };
+    const priorBlocked = buildFactJudgeDispatch({ ...baseJudgeReq, priorAdjudicationAttempts: 1 });
+    assert.equal(priorBlocked.ok, false);
+    assert.equal(priorBlocked.executable, false);
+    assert.equal(priorBlocked.code, "ONE_SHOT_LIMIT_EXCEEDED");
+
+    const fileCases = [
+      {
+        name: "disabled",
+        mutate: (p) => { p.antiHallucinationGuards.carbonMediumFactJudge.enabled = false; },
+        expectedCode: "FACT_JUDGE_DISABLED_BY_POLICY",
+      },
+      {
+        name: "provider-disabled",
+        mutate: (p) => { p.providers.antigravity = "disabled"; },
+        expectedCode: "ANTIGRAVITY_PROVIDER_DISABLED",
+      },
+      {
+        name: "oneshot-deleted",
+        mutate: (p) => { delete p.antiHallucinationGuards.carbonMediumFactJudge.oneShot; },
+        expectedCode: "FACT_JUDGE_POLICY_INVARIANT_VIOLATION",
+      },
+    ];
+    for (const fc of fileCases) {
+      const pFile = path.join(tmpDir, `pol-${fc.name}.json`);
+      const obj = structuredClone(DEFAULT_MODEL_POLICY);
+      fc.mutate(obj);
+      writeFileSync(pFile, JSON.stringify(obj), "utf8");
+
+      const apiRes = buildFactJudgeDispatch(baseJudgeReq, { policyPath: pFile });
+      assert.equal(apiRes.ok, false, `${fc.name}: API ok=false 필수`);
+      assert.equal(apiRes.executable, false, `${fc.name}: API executable=false 필수`);
+      assert.equal(apiRes.code, fc.expectedCode, `${fc.name}: code 일치 필수`);
+
+      let cliOut = "";
+      const cliCode = auditDispatchMain(
+        ["fact-judge", "--json", JSON.stringify({ request: baseJudgeReq, policyPath: pFile }), "--compact"],
+        { stdout: (s) => { cliOut += s; }, stderr: () => {} }
+      );
+      assert.equal(cliCode, 1, `${fc.name}: CLI exit=1 필수`);
+      assert.equal(JSON.parse(cliOut).executable, false);
+      assert.equal(JSON.parse(cliOut).code, fc.expectedCode);
+    }
+
+    // 2) R3-5: 제공 구간(providedLineRanges) 변조 및 소스 lineEnd 임의 확장 시 실제 발췌·정의·프롬프트 불일치로 차단
+    const baseReq = {
+      repo: "krdn/gon-orca-bots",
+      headRefOid: oid,
+      disputeId: "D1",
+      reviewerModel: "gpt-6.3-astra",
+      finding: { id: "D1", severity: "Major", claimSummary: "claim alpha" },
+      implementationRebuttal: {
+        category: "version_contradiction",
+        reason: "rebuttal alpha",
+        citedSourceFiles: ["src/app.mjs"],
+        citedLockfiles: ["package.json"],
+        targetPackages: ["node"],
+      },
+      lineRanges: { "src/app.mjs": { start: 1, end: 1 } },
+      antigravityGemini: goodGeminiQuota(0.9, 0.9),
+    };
+    const pkt = prepareFactAdjudication(baseReq, { evidenceSnapshots: snapshots, asOfMs: AS_OF_MS });
+    assert.equal(pkt.ok, true);
+    const srcEv = pkt.evidence.sourceEvidence[0];
+    const lockEv = pkt.evidence.lockfileEvidence[0];
+    assert.equal(lockEv.excerptMode, "extracted_definitions");
+    assert.deepEqual(lockEv.providedLineRanges, [{ start: 6, end: 6 }]);
+
+    // 락파일 providedLineRanges만 [{start:1, end:1}]로 변조 -> 1행 인용 시 INVALID_PREPARED_PACKET 거부
+    const tamperedLockRanges = structuredClone(pkt);
+    tamperedLockRanges.evidence.lockfileEvidence[0].providedLineRanges = [{ start: 1, end: 1 }];
+    const lockTamperRes = verifyFactAdjudicationResult(tamperedLockRanges, {
+      judgeModel: pkt.dispatch.model,
+      headRefOid: oid,
+      disputeId: "D1",
+      verdict: "CLAIM_REFUTED",
+      contradictionFound: true,
+      evidenceRefs: [
+        { path: "src/app.mjs", lineStart: 1, lineEnd: 1, sha256: srcEv.sha256 },
+        { path: "package.json", lineStart: 1, lineEnd: 1, sha256: lockEv.sha256 },
+      ],
+      rationale: "tampered lockfile providedLineRanges",
+    });
+    assert.equal(lockTamperRes.ok, false);
+    assert.equal(lockTamperRes.code, "INVALID_PREPARED_PACKET");
+
+    // 소스 providedLineRanges 삭제 + lineEnd를 2로 늘림 -> 2행 인용 시 INVALID_PREPARED_PACKET 거부
+    const tamperedSrcEnd = structuredClone(pkt);
+    delete tamperedSrcEnd.evidence.sourceEvidence[0].providedLineRanges;
+    tamperedSrcEnd.evidence.sourceEvidence[0].lineEnd = 2;
+    const srcTamperRes = verifyFactAdjudicationResult(tamperedSrcEnd, {
+      judgeModel: pkt.dispatch.model,
+      headRefOid: oid,
+      disputeId: "D1",
+      verdict: "CLAIM_REFUTED",
+      contradictionFound: true,
+      evidenceRefs: [
+        { path: "src/app.mjs", lineStart: 2, lineEnd: 2, sha256: srcEv.sha256 },
+        { path: "package.json", lineStart: 6, lineEnd: 6, sha256: lockEv.sha256 },
+      ],
+      rationale: "tampered source lineEnd",
+    });
+    assert.equal(srcTamperRes.ok, false);
+    assert.equal(srcTamperRes.code, "INVALID_PREPARED_PACKET");
+
+    // 3) R3-6: 동일 ID(D1)에서 claimSummary 또는 rebuttalReason만 변경 시 결속 불일치·누락·CLI judgeOutput 재사용 모두 차단
+    const rawOut1 = {
+      judgeModel: pkt.dispatch.model,
+      headRefOid: oid,
+      disputeId: "D1",
+      verdict: "CLAIM_REFUTED",
+      contradictionFound: true,
+      evidenceRefs: [
+        { path: "src/app.mjs", lineStart: 1, lineEnd: 1, sha256: srcEv.sha256 },
+        { path: "package.json", lineStart: 6, lineEnd: 6, sha256: lockEv.sha256 },
+      ],
+      rationale: "verified for alpha",
+    };
+    const ver1 = verifyFactAdjudicationResult(pkt, rawOut1);
+    assert.equal(ver1.ok, true);
+    assert.ok(typeof ver1.packetBindingSha256 === "string" && ver1.packetBindingSha256.length === 64);
+
+    // 같은 ID(D1), claimSummary만 다름
+    const pktDiffClaim = prepareFactAdjudication(
+      { ...baseReq, finding: { id: "D1", severity: "Major", claimSummary: "claim beta" } },
+      { evidenceSnapshots: snapshots, asOfMs: AS_OF_MS }
+    );
+    assert.equal(applyFactAdjudicationDecision(pktDiffClaim, ver1).code, "VERIFICATION_PACKET_BINDING_MISMATCH");
+
+    // 결속 해시 삭제 후 적용 -> MISSING_PACKET_BINDING 거부
+    const ver1NoHash = { ...ver1 };
+    delete ver1NoHash.packetBindingSha256;
+    assert.equal(applyFactAdjudicationDecision(pktDiffClaim, ver1NoHash).code, "MISSING_PACKET_BINDING");
+
+    // CLI verify-fact-adjudication에 ver1을 pktDiffClaim의 judgeOutput으로 전달 -> 기존 해시 덮어쓰기 금지 및 exit=1 거부
+    let cliReplayOut = "";
+    const cliReplayCode = auditDispatchMain(
+      [
+        "verify-fact-adjudication",
+        "--json",
+        JSON.stringify({ prepared: pktDiffClaim, judgeOutput: ver1 }),
+        "--compact",
+      ],
+      { stdout: (s) => { cliReplayOut += s; }, stderr: () => {} }
+    );
+    assert.equal(cliReplayCode, 1);
+    const cliReplayParsed = JSON.parse(cliReplayOut);
+    assert.equal(cliReplayParsed.ok, false);
+    assert.equal(cliReplayParsed.verification.code, "VERIFICATION_PACKET_BINDING_MISMATCH");
+    assert.equal(cliReplayParsed.decision.blocking, true);
+
+    // 같은 ID(D1) + 같은 claimSummary, rebuttalReason만 다름 -> 결속 불일치 차단
+    const pktDiffRebuttal = prepareFactAdjudication(
+      {
+        ...baseReq,
+        implementationRebuttal: { ...baseReq.implementationRebuttal, reason: "different rebuttal beta" },
+      },
+      { evidenceSnapshots: snapshots, asOfMs: AS_OF_MS }
+    );
+    assert.equal(applyFactAdjudicationDecision(pktDiffRebuttal, ver1).code, "VERIFICATION_PACKET_BINDING_MISMATCH");
+
+    // 4) R3-7: 1,200개 분리 구간 락파일 선형 병합 성능·정확성 및 12,000건 합성 yarn.lock 정의 상한 차단
+    const separatedPkgs = {};
+    const allTargets = [];
+    for (let i = 0; i < 1200; i += 1) {
+      const name = `p${i}`;
+      separatedPkgs[`node_modules/${name}`] = { version: "1", more: [1, 2, 3, 4, 5, 6, 7, 8] };
+      allTargets.push(name);
+    }
+    const separatedJson = JSON.stringify({ name: "sep", lockfileVersion: 3, packages: separatedPkgs }, null, 2);
+    const t0 = Date.now();
+    const sepExtracted = extractLockfileDefinitions("package-lock.json", separatedJson, {
+      targetPackages: allTargets,
+      maxExcerptBytes: 262_144,
+    });
+    const elapsedMs = Date.now() - t0;
+    assert.equal(sepExtracted.ok, true);
+    assert.equal(sepExtracted.definitionCount, 1200);
+    assert.equal(sepExtracted.providedLineRanges.length, 1200);
+    assert.ok(elapsedMs < 1500, `1,200개 분리 구간 선형 추출이 신속해야 합니다(elapsed=${elapsedMs}ms)`);
+
+    // 3,000줄 합성 yarn.lock -> 정의 수 상한(2,000) 초과로 조기 Fail-Closed 차단
+    const hugeYarnLock = Array.from({ length: 3000 }, (_, i) => `pkg-match-${i}@1.0.0:`).join("\n");
+    const yarnBlocked = extractLockfileDefinitions("yarn.lock", hugeYarnLock, {
+      targetPackages: ["pkg-match"],
+      maxExcerptBytes: 262_144,
+    });
+    assert.equal(yarnBlocked.ok, false);
+    assert.equal(yarnBlocked.code, "LOCKFILE_TOO_MANY_DEFINITIONS");
+
+    // 5) Minor m6: watchPrState: null 명시 입력 시 0 폴백 금지(API 및 CLI 모두 INVALID_WATCH_PR_STATE 차단)
+    const verValid = verifyFactAdjudicationResult(pkt, {
+      ...rawOut1,
+      verdict: "CLAIM_VALID",
+      contradictionFound: false,
+    });
+    assert.equal(verValid.ok, true);
+
+    const nullStateApi = applyFactAdjudicationDecision(pkt, verValid, null);
+    assert.equal(nullStateApi.ok, false);
+    assert.equal(nullStateApi.code, "INVALID_WATCH_PR_STATE");
+    assert.equal(nullStateApi.blocking, true);
+    assert.equal(nullStateApi.consumeWatchPrFixAttempt, false);
+
+    let cliNullOut = "";
+    const cliNullCode = auditDispatchMain(
+      [
+        "verify-fact-adjudication",
+        "--json",
+        JSON.stringify({
+          prepared: pkt,
+          judgeOutput: { ...rawOut1, verdict: "CLAIM_VALID", contradictionFound: false },
+          watchPrState: null,
+        }),
+        "--compact",
+      ],
+      { stdout: (s) => { cliNullOut += s; }, stderr: () => {} }
+    );
+    assert.equal(cliNullCode, 1);
+    assert.equal(JSON.parse(cliNullOut).decision.code, "INVALID_WATCH_PR_STATE");
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }

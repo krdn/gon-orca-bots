@@ -47,6 +47,29 @@ const SHA256_RE = /^[a-f0-9]{64}$/i;
 const ALLOWED_VERDICTS = new Set(["CLAIM_VALID", "CLAIM_REFUTED", "INCONCLUSIVE"]);
 const MAX_PATH_SEGMENTS = 64;
 const MAX_SEGMENT_LENGTH = 255;
+/** 락파일에서 추출할 수 있는 최대 정의 개수 상한 (R3-7: 패킷 비대화·CPU 방어) */
+const MAX_EXTRACTED_LOCKFILE_DEFINITIONS = 2000;
+
+/**
+ * SSOT 정책 allowlist를 권위 기준으로 고정하고 옵션 allowlist는 교집합(축소)만 허용한다(R3-3).
+ * @param {any} policy
+ * @param {unknown} optionsAllowed
+ * @returns {Set<string>}
+ */
+function resolveEffectiveFactAllowlist(policy, optionsAllowed) {
+  const policySet = new Set(
+    (Array.isArray(policy?.allowedRepositories) ? policy.allowedRepositories : [])
+      .map((r) => normalizeFactRepoKey(r, policy))
+      .filter(Boolean)
+  );
+  if (!Array.isArray(optionsAllowed)) return policySet;
+  const intersected = new Set();
+  for (const r of optionsAllowed) {
+    const key = normalizeFactRepoKey(r, policy);
+    if (key && policySet.has(key)) intersected.add(key);
+  }
+  return intersected;
+}
 
 /** 세그먼트 단위 민감 디렉터리(해당 디렉터리 및 하위 모든 경로 차단: `.secrets/**`, `.git/**` 등) */
 const SENSITIVE_DIRECTORY_SEGMENTS = new Set([".git", ".secrets", ".ssh", ".aws", ".gnupg"]);
@@ -433,7 +456,7 @@ function buildJsonKeyLineIndex(lines) {
 }
 
 /**
- * 1-based 줄 범위 목록을 정규화·정렬하고 겹치거나 인접한 구간을 병합한다(M5·M7).
+ * 1-based 줄 범위 목록을 정규화·정렬하고 겹치거나 인접한 구간을 병합한다(M5·R3-5).
  * @param {Array<{ start: number, end: number }>} ranges
  * @param {number} lineCount
  * @returns {Array<{ start: number, end: number }>}
@@ -459,6 +482,52 @@ function mergeLineRanges(ranges, lineCount) {
     }
   }
   return merged;
+}
+
+/**
+ * 정의 목록을 1회 정렬·단일 선형 스캔(O(D log D) / O(D))으로 겹치거나 인접한 줄 구간으로 병합하면서
+ * 각 구간에 속한 정의 개수와 표시할 선두 라벨(최대 `labelLimit`개)을 동시에 수집한다(R3-7).
+ *
+ * @param {Array<{ name: string, version: string | null, section: string, lineStart: number, lineEnd: number }>} definitions
+ * @param {number} lineCount
+ * @param {number} [labelLimit]
+ * @returns {Array<{ start: number, end: number, totalCount: number, shownLabels: string[] }>}
+ */
+function mergeDefinitionsIntoRanges(definitions, lineCount, labelLimit = 16) {
+  if (!Array.isArray(definitions) || definitions.length === 0) return [];
+  const indexed = [];
+  for (let i = 0; i < definitions.length; i += 1) {
+    const d = definitions[i];
+    if (!d || !Number.isSafeInteger(d.lineStart) || !Number.isSafeInteger(d.lineEnd)) continue;
+    const start = Math.max(1, Math.min(lineCount, d.lineStart));
+    const end = Math.max(start, Math.min(lineCount, d.lineEnd));
+    indexed.push({ start, end, idx: i, def: d });
+  }
+  if (indexed.length === 0) return [];
+  indexed.sort((a, b) => (a.start !== b.start ? a.start - b.start : a.end !== b.end ? a.end - b.end : a.idx - b.idx));
+
+  /** @type {Array<{ start: number, end: number, totalCount: number, shownLabels: string[] }>} */
+  const groups = [];
+  for (let i = 0; i < indexed.length; i += 1) {
+    const item = indexed[i];
+    const label = `${item.def.name}@${item.def.version ?? "unknown"} (${item.def.section})`;
+    const last = groups.length > 0 ? groups[groups.length - 1] : null;
+    if (last && item.start <= last.end + 1) {
+      if (item.end > last.end) last.end = item.end;
+      last.totalCount += 1;
+      if (last.shownLabels.length < labelLimit) {
+        last.shownLabels.push(label);
+      }
+    } else {
+      groups.push({
+        start: item.start,
+        end: item.end,
+        totalCount: 1,
+        shownLabels: [label],
+      });
+    }
+  }
+  return groups;
 }
 
 /**
@@ -503,6 +572,15 @@ export function extractLockfileDefinitions(relPath, rawContent, options = {}) {
 
   /** @type {Array<{ name: string, version: string | null, section: string, lineStart: number, lineEnd: number, raw?: string }>} */
   const definitions = [];
+  let definitionLimitExceeded = false;
+  const pushDefinition = (entry) => {
+    if (definitions.length >= MAX_EXTRACTED_LOCKFILE_DEFINITIONS) {
+      definitionLimitExceeded = true;
+      return false;
+    }
+    definitions.push(entry);
+    return true;
+  };
   let format = "generic_lockfile";
   let parseWarning = null;
 
@@ -524,18 +602,19 @@ export function extractLockfileDefinitions(relPath, rawContent, options = {}) {
             if (!wantFilter || matchesTarget(k) || matchesTarget("engines")) {
               const ln = lookupLine(k);
               const verStr = typeof v === "string" || typeof v === "number" ? String(v) : describeUntrustedValue(v);
-              definitions.push({ name: `engines.${k}`, version: verStr, section: "engines", lineStart: ln, lineEnd: ln });
+              if (!pushDefinition({ name: `engines.${k}`, version: verStr, section: "engines", lineStart: ln, lineEnd: ln })) break;
             }
           }
         }
         for (const sec of ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"]) {
+          if (definitionLimitExceeded) break;
           const map = pkg[sec];
           if (map && typeof map === "object" && !Array.isArray(map)) {
             for (const [name, ver] of Object.entries(map)) {
               if (matchesTarget(name)) {
                 const ln = lookupLine(name);
                 const verStr = typeof ver === "string" || typeof ver === "number" ? String(ver) : describeUntrustedValue(ver);
-                definitions.push({ name, version: verStr, section: sec, lineStart: ln, lineEnd: ln });
+                if (!pushDefinition({ name, version: verStr, section: sec, lineStart: ln, lineEnd: ln })) break;
               }
             }
           }
@@ -562,26 +641,34 @@ export function extractLockfileDefinitions(relPath, rawContent, options = {}) {
                   : pkgKey || "(root)";
             if (matchesTarget(inferredName) || (wantFilter && targetSet.has(pkgKey.toLowerCase()))) {
               const ln = lookupLine(pkgKey);
-              definitions.push({
-                name: inferredName,
-                version: typeof meta.version === "string" ? meta.version : null,
-                section: pkgKey || "root",
-                lineStart: ln,
-                lineEnd: Math.min(lineCount, ln + 8),
-              });
+              if (
+                !pushDefinition({
+                  name: inferredName,
+                  version: typeof meta.version === "string" ? meta.version : null,
+                  section: pkgKey || "root",
+                  lineStart: ln,
+                  lineEnd: Math.min(lineCount, ln + 8),
+                })
+              ) {
+                break;
+              }
             }
           }
         } else if (lock.dependencies && typeof lock.dependencies === "object") {
           for (const [name, meta] of Object.entries(lock.dependencies)) {
             if (matchesTarget(name)) {
               const ln = lookupLine(name);
-              definitions.push({
-                name,
-                version: meta && typeof meta.version === "string" ? meta.version : null,
-                section: "dependencies",
-                lineStart: ln,
-                lineEnd: Math.min(lineCount, ln + 5),
-              });
+              if (
+                !pushDefinition({
+                  name,
+                  version: meta && typeof meta.version === "string" ? meta.version : null,
+                  section: "dependencies",
+                  lineStart: ln,
+                  lineEnd: Math.min(lineCount, ln + 5),
+                })
+              ) {
+                break;
+              }
             }
           }
         }
@@ -597,7 +684,7 @@ export function extractLockfileDefinitions(relPath, rawContent, options = {}) {
     let curVer = null;
     const flushPkg = (endLine) => {
       if (inPkg && curName && matchesTarget(curName)) {
-        definitions.push({
+        pushDefinition({
           name: curName,
           version: curVer,
           section: "package",
@@ -610,6 +697,7 @@ export function extractLockfileDefinitions(relPath, rawContent, options = {}) {
       curVer = null;
     };
     for (let i = 0; i < lines.length; i += 1) {
+      if (definitionLimitExceeded) break;
       const trimmed = lines[i].trim();
       if (trimmed === "[[package]]") {
         flushPkg(Math.max(blockStart, i));
@@ -623,11 +711,12 @@ export function extractLockfileDefinitions(relPath, rawContent, options = {}) {
       const verM = /^version\s*=\s*"([^"]+)"/.exec(trimmed);
       if (verM) curVer = verM[1];
     }
-    flushPkg(lineCount);
+    if (!definitionLimitExceeded) flushPkg(lineCount);
   } else if (baseLower === "cargo.toml") {
     format = "Cargo.toml";
     let currentSection = "root";
     for (let i = 0; i < lines.length; i += 1) {
+      if (definitionLimitExceeded) break;
       const trimmed = lines[i].trim();
       const secM = /^\[([^\]]+)\]/.exec(trimmed);
       if (secM) {
@@ -641,7 +730,7 @@ export function extractLockfileDefinitions(relPath, rawContent, options = {}) {
       const rawVal = kvM[2].trim();
       if (!matchesTarget(name)) continue;
       const verM = /version\s*=\s*"([^"]+)"/.exec(rawVal) || /^"([^"]+)"/.exec(rawVal);
-      definitions.push({
+      pushDefinition({
         name,
         version: verM ? verM[1] : rawVal,
         section: currentSection,
@@ -653,15 +742,16 @@ export function extractLockfileDefinitions(relPath, rawContent, options = {}) {
   } else if (baseLower === "go.mod") {
     format = "go.mod";
     for (let i = 0; i < lines.length; i += 1) {
+      if (definitionLimitExceeded) break;
       const trimmed = lines[i].trim();
       const goM = /^go\s+([0-9.]+)/.exec(trimmed);
       if (goM && (!wantFilter || matchesTarget("go"))) {
-        definitions.push({ name: "go", version: goM[1], section: "toolchain", lineStart: i + 1, lineEnd: i + 1 });
+        pushDefinition({ name: "go", version: goM[1], section: "toolchain", lineStart: i + 1, lineEnd: i + 1 });
         continue;
       }
       const reqM = /^(?:require\s+)?([A-Za-z0-9._/-]+\.[A-Za-z0-9._/-]+)\s+(v[0-9A-Za-z.+_-]+)/.exec(trimmed);
       if (reqM && matchesTarget(reqM[1])) {
-        definitions.push({ name: reqM[1], version: reqM[2], section: "require", lineStart: i + 1, lineEnd: i + 1 });
+        pushDefinition({ name: reqM[1], version: reqM[2], section: "require", lineStart: i + 1, lineEnd: i + 1 });
       }
     }
   } else {
@@ -670,10 +760,11 @@ export function extractLockfileDefinitions(relPath, rawContent, options = {}) {
     if (wantFilter) {
       const lowerTargets = targetPackages.map((p) => ({ orig: p, lower: p.toLowerCase() }));
       for (let i = 0; i < lines.length; i += 1) {
+        if (definitionLimitExceeded) break;
         const lowerLine = lines[i].toLowerCase();
         for (const pkg of lowerTargets) {
           if (lowerLine.includes(pkg.lower)) {
-            definitions.push({
+            pushDefinition({
               name: pkg.orig,
               version: null,
               section: "line_match",
@@ -687,6 +778,14 @@ export function extractLockfileDefinitions(relPath, rawContent, options = {}) {
     }
   }
 
+  if (definitionLimitExceeded) {
+    return {
+      ok: false,
+      code: "LOCKFILE_TOO_MANY_DEFINITIONS",
+      reason: `추출된 락파일 정의 수가 허용 상한(${MAX_EXTRACTED_LOCKFILE_DEFINITIONS})을 초과했습니다: ${safePath}`,
+    };
+  }
+
   let excerpt = "";
   let excerptMode = "full_redacted";
   /** @type {Array<{ start: number, end: number }>} */
@@ -697,33 +796,28 @@ export function extractLockfileDefinitions(relPath, rawContent, options = {}) {
     providedLineRanges = [{ start: 1, end: lineCount }];
   } else if (definitions.length > 0) {
     excerptMode = "extracted_definitions";
-    const mergedRanges = mergeLineRanges(
-      definitions.map((d) => ({ start: d.lineStart, end: d.lineEnd })),
-      lineCount
-    );
-    providedLineRanges = mergedRanges;
+    // R3-7: 단일 선형 병합(O(D log D) / O(D))으로 구간과 선두 라벨을 함께 생성해 O(R*D) .filter() 재검색을 제거한다.
+    const labelLimit = 16;
+    const mergedGroups = mergeDefinitionsIntoRanges(definitions, lineCount, labelLimit);
+    providedLineRanges = mergedGroups.map((g) => ({ start: g.start, end: g.end }));
     const chunks = [];
     const sep = "\n---\n";
     const sepBytes = Buffer.byteLength(sep, "utf8");
     let accumulatedBytes = 0;
 
-    for (let rIdx = 0; rIdx < mergedRanges.length; rIdx += 1) {
-      const range = mergedRanges[rIdx];
-      const rangeDefs = definitions.filter((d) => d.lineStart >= range.start && d.lineEnd <= range.end);
-      const labelLimit = 16;
-      const shownLabels = rangeDefs
-        .slice(0, labelLimit)
-        .map((d) => `${d.name}@${d.version ?? "unknown"} (${d.section})`);
-      if (rangeDefs.length > labelLimit) {
-        shownLabels.push(`... (+${rangeDefs.length - labelLimit} more)`);
-      }
-      const header = `[${safePath}:${range.start}-${range.end}] ${shownLabels.join(", ")}`;
+    for (let rIdx = 0; rIdx < mergedGroups.length; rIdx += 1) {
+      const group = mergedGroups[rIdx];
+      const shownLabels =
+        group.totalCount > labelLimit
+          ? [...group.shownLabels, `... (+${group.totalCount - labelLimit} more)`]
+          : group.shownLabels;
+      const header = `[${safePath}:${group.start}-${group.end}] ${shownLabels.join(", ")}`;
       const prefixBytes = (chunks.length > 0 ? sepBytes : 0) + Buffer.byteLength(header, "utf8") + 1;
 
       // M7: 원문 줄을 슬라이스·복제·레닥션하기 전에 누적 바이트 상한을 사전 검증한다.
       let rawSliceBytes = 0;
-      for (let ln = range.start - 1; ln < range.end && ln < lines.length; ln += 1) {
-        rawSliceBytes += Buffer.byteLength(lines[ln], "utf8") + (ln > range.start - 1 ? 1 : 0);
+      for (let ln = group.start - 1; ln < group.end && ln < lines.length; ln += 1) {
+        rawSliceBytes += Buffer.byteLength(lines[ln], "utf8") + (ln > group.start - 1 ? 1 : 0);
         if (accumulatedBytes + prefixBytes + rawSliceBytes > maxExcerptBytes) {
           return {
             ok: false,
@@ -733,7 +827,7 @@ export function extractLockfileDefinitions(relPath, rawContent, options = {}) {
         }
       }
 
-      const slice = lines.slice(range.start - 1, range.end).join("\n");
+      const slice = lines.slice(group.start - 1, group.end).join("\n");
       const chunk = `${header}\n${redactText(slice)}`;
       const chunkBytes = Buffer.byteLength(chunk, "utf8");
       const addedBytes = (chunks.length > 0 ? sepBytes : 0) + chunkBytes;
@@ -753,6 +847,16 @@ export function extractLockfileDefinitions(relPath, rawContent, options = {}) {
       ok: false,
       code: "LOCKFILE_TOO_LARGE_WITHOUT_MATCHING_PACKAGES",
       reason: `대용량 락파일(${rawByteLen}B > ${maxExcerptBytes}B)에서 targetPackages와 일치하는 정의를 찾지 못했습니다: ${safePath}`,
+    };
+  }
+
+  // R3-7: 직렬화된 정의 메타데이터 자체 크기도 상한으로 제한한다.
+  const serializedDefsBytes = Buffer.byteLength(JSON.stringify(definitions), "utf8");
+  if (serializedDefsBytes > maxExcerptBytes * 2) {
+    return {
+      ok: false,
+      code: "LOCKFILE_EXCERPT_TOO_LARGE",
+      reason: `추출된 락파일 정의 메타데이터 크기(${serializedDefsBytes}B)가 허용 상한(${maxExcerptBytes * 2}B)을 초과했습니다: ${safePath}`,
     };
   }
 
@@ -931,11 +1035,7 @@ export function evaluateFactAdjudicationEligibility(request, options = {}) {
     return buildBlocked("THREE_P_SONNET_RETIRED", "allow3pSonnet: false 정책에 따라 Sonnet 5.5는 영구 금지됩니다.");
   }
 
-  const allowlist = new Set(
-    (Array.isArray(options.allowedRepositories) ? options.allowedRepositories : policy.allowedRepositories || []).map(
-      (r) => normalizeFactRepoKey(r, policy)
-    )
-  );
+  const allowlist = resolveEffectiveFactAllowlist(policy, options.allowedRepositories);
   const repo = normalizeFactRepoKey(request.repo || request.project || "", policy);
   if (!repo || !allowlist.has(repo)) {
     return buildBlocked("REPO_NOT_IN_ALLOWLIST", `허용 저장소(allowlist)에 등록되지 않았습니다: ${repo || "(미지정)"}`, {
@@ -1780,6 +1880,49 @@ function inspectPreparedPacketForVerification(preparedPacket) {
     return { ok: true, ranges: mergeLineRanges(normalized, lineCount) };
   };
 
+  const rangesEqual = (a, b) =>
+    Array.isArray(a) &&
+    Array.isArray(b) &&
+    a.length === b.length &&
+    a.every((r, idx) => r.start === b[idx].start && r.end === b[idx].end);
+
+  const countExcerptLines = (text) => text.replace(/\r\n/g, "\n").split("\n").length;
+
+  /**
+   * `extracted_definitions` 발췌문에서 실제 `[path:start-end]` 청크 헤더와 본문 줄 수를 재파싱해 검증한다(R3-5).
+   * @param {string} cleanPath
+   * @param {string} excerpt
+   * @param {Array<{ start: number, end: number }>} expectedRanges
+   */
+  const verifyExtractedLockfileExcerpt = (cleanPath, excerpt, expectedRanges) => {
+    if (typeof excerpt !== "string" || !excerpt.trim()) return false;
+    const chunks = [];
+    const sepNeedle = `\n---\n[${cleanPath}:`;
+    let cursor = 0;
+    while (cursor <= excerpt.length) {
+      const nextIdx = excerpt.indexOf(sepNeedle, cursor);
+      if (nextIdx === -1) {
+        chunks.push(excerpt.slice(cursor));
+        break;
+      }
+      chunks.push(excerpt.slice(cursor, nextIdx));
+      cursor = nextIdx + "\n---\n".length;
+    }
+    if (chunks.length !== expectedRanges.length) return false;
+    for (let i = 0; i < chunks.length; i += 1) {
+      const chunk = chunks[i];
+      const expected = expectedRanges[i];
+      const firstNl = chunk.indexOf("\n");
+      if (firstNl === -1) return false;
+      const headerLine = chunk.slice(0, firstNl);
+      const expectedPrefix = `[${cleanPath}:${expected.start}-${expected.end}] `;
+      if (!headerLine.startsWith(expectedPrefix)) return false;
+      const bodyText = chunk.slice(firstNl + 1);
+      if (countExcerptLines(bodyText) !== expected.end - expected.start + 1) return false;
+    }
+    return true;
+  };
+
   /** @type {Map<string, { role: "source" | "lockfile", sha256: string, lineCount: number, allowedRanges: Array<{ start: number, end: number }> }>} */
   const fileIndex = new Map();
   const bindingFiles = [];
@@ -1805,23 +1948,36 @@ function inspectPreparedPacketForVerification(preparedPacket) {
     ) {
       return { ok: false, code: "INVALID_PREPARED_PACKET", reason: `sourceEvidence(${cleanPath})의 lineStart..lineEnd 범위가 유효하지 않습니다.` };
     }
-    let allowedRanges = [{ start: s.lineStart, end: s.lineEnd }];
-    if (s.providedLineRanges !== undefined) {
-      const checked = parseStrictRanges(s.providedLineRanges, s.lineCount, `sourceEvidence(${cleanPath})`);
-      if (!checked.ok) {
-        return { ok: false, code: "INVALID_PREPARED_PACKET", reason: checked.reason };
-      }
-      if (checked.ranges.some((r) => r.start < s.lineStart || r.end > s.lineEnd)) {
-        return {
-          ok: false,
-          code: "INVALID_PREPARED_PACKET",
-          reason: `sourceEvidence(${cleanPath})의 providedLineRanges가 실제 발췌 구간(${s.lineStart}-${s.lineEnd})을 초과합니다.`,
-        };
-      }
-      allowedRanges = checked.ranges;
+    // R3-5: 소스 발췌문 실제 줄 수 및 providedLineRanges 일치 강제(제공 구간 임의 삭제/확장 차단)
+    if (typeof s.excerpt !== "string") {
+      return { ok: false, code: "INVALID_PREPARED_PACKET", reason: `sourceEvidence(${cleanPath})의 excerpt가 누락되었습니다.` };
     }
+    const expectedSourceRange = [{ start: s.lineStart, end: s.lineEnd }];
+    const checkedSourceRanges = parseStrictRanges(s.providedLineRanges, s.lineCount, `sourceEvidence(${cleanPath})`);
+    if (!checkedSourceRanges.ok || !rangesEqual(checkedSourceRanges.ranges, expectedSourceRange)) {
+      return {
+        ok: false,
+        code: "INVALID_PREPARED_PACKET",
+        reason: `sourceEvidence(${cleanPath})의 providedLineRanges가 실제 발췌 구간(${s.lineStart}-${s.lineEnd})과 일치하지 않습니다.`,
+      };
+    }
+    if (countExcerptLines(s.excerpt) !== s.lineEnd - s.lineStart + 1) {
+      return {
+        ok: false,
+        code: "INVALID_PREPARED_PACKET",
+        reason: `sourceEvidence(${cleanPath})의 실제 발췌 줄 수가 선언 구간(${s.lineStart}-${s.lineEnd})과 일치하지 않습니다.`,
+      };
+    }
+    const allowedRanges = expectedSourceRange;
     fileIndex.set(cleanPath, { role: "source", sha256: sha, lineCount: s.lineCount, allowedRanges });
-    bindingFiles.push({ role: "source", path: cleanPath, sha256: sha, lineCount: s.lineCount, allowedRanges });
+    bindingFiles.push({
+      role: "source",
+      path: cleanPath,
+      sha256: sha,
+      lineCount: s.lineCount,
+      allowedRanges,
+      excerptSha256: sha256Hex(s.excerpt),
+    });
   }
 
   for (const lf of lockfileList) {
@@ -1840,38 +1996,105 @@ function inspectPreparedPacketForVerification(preparedPacket) {
     if (excerptMode !== "full_redacted" && excerptMode !== "extracted_definitions") {
       return { ok: false, code: "INVALID_PREPARED_PACKET", reason: `lockfileEvidence(${cleanPath})의 excerptMode가 유효하지 않습니다.` };
     }
+    if (typeof lf.excerpt !== "string") {
+      return { ok: false, code: "INVALID_PREPARED_PACKET", reason: `lockfileEvidence(${cleanPath})의 excerpt가 누락되었습니다.` };
+    }
     let allowedRanges;
     if (excerptMode === "full_redacted") {
-      if (lf.providedLineRanges !== undefined) {
-        const checked = parseStrictRanges(lf.providedLineRanges, lf.lineCount, `lockfileEvidence(${cleanPath})`);
-        if (!checked.ok) {
-          return { ok: false, code: "INVALID_PREPARED_PACKET", reason: checked.reason };
-        }
-        allowedRanges = checked.ranges;
-      } else {
-        allowedRanges = [{ start: 1, end: lf.lineCount }];
+      const fullRange = [{ start: 1, end: lf.lineCount }];
+      const checkedProvided = parseStrictRanges(lf.providedLineRanges, lf.lineCount, `lockfileEvidence(${cleanPath})`);
+      if (!checkedProvided.ok || !rangesEqual(checkedProvided.ranges, fullRange)) {
+        return {
+          ok: false,
+          code: "INVALID_PREPARED_PACKET",
+          reason: `lockfileEvidence(${cleanPath})의 providedLineRanges가 full_redacted 구간(1-${lf.lineCount})과 일치하지 않습니다.`,
+        };
       }
+      if (countExcerptLines(lf.excerpt) !== lf.lineCount) {
+        return {
+          ok: false,
+          code: "INVALID_PREPARED_PACKET",
+          reason: `lockfileEvidence(${cleanPath})의 실제 발췌 줄 수가 lineCount(${lf.lineCount})와 일치하지 않습니다.`,
+        };
+      }
+      allowedRanges = fullRange;
     } else {
-      const rawRangeSource = lf.providedLineRanges !== undefined ? lf.providedLineRanges : lf.definitions;
-      const checked = parseStrictRanges(rawRangeSource, lf.lineCount, `lockfileEvidence(${cleanPath})`);
-      if (!checked.ok) {
-        return { ok: false, code: "INVALID_PREPARED_PACKET", reason: checked.reason };
+      // R3-5: 제출된 providedLineRanges만 신뢰하지 않고 definitions 재계산 구간·실제 발췌 청크 헤더/줄 수와 3중 대조한다.
+      const checkedDefs = parseStrictRanges(lf.definitions, lf.lineCount, `lockfileEvidence(${cleanPath}).definitions`);
+      if (!checkedDefs.ok) {
+        return { ok: false, code: "INVALID_PREPARED_PACKET", reason: checkedDefs.reason };
       }
-      allowedRanges = checked.ranges;
+      const checkedProvided = parseStrictRanges(lf.providedLineRanges, lf.lineCount, `lockfileEvidence(${cleanPath})`);
+      if (!checkedProvided.ok || !rangesEqual(checkedProvided.ranges, checkedDefs.ranges)) {
+        return {
+          ok: false,
+          code: "INVALID_PREPARED_PACKET",
+          reason: `lockfileEvidence(${cleanPath})의 providedLineRanges가 실제 추출된 definitions 구간과 일치하지 않습니다.`,
+        };
+      }
+      if (!verifyExtractedLockfileExcerpt(cleanPath, lf.excerpt, checkedDefs.ranges)) {
+        return {
+          ok: false,
+          code: "INVALID_PREPARED_PACKET",
+          reason: `lockfileEvidence(${cleanPath})의 실제 발췌 청크 헤더·줄 수가 추출 definitions 구간과 일치하지 않습니다.`,
+        };
+      }
+      allowedRanges = checkedDefs.ranges;
     }
     fileIndex.set(cleanPath, { role: "lockfile", sha256: sha, lineCount: lf.lineCount, allowedRanges });
-    bindingFiles.push({ role: "lockfile", path: cleanPath, sha256: sha, lineCount: lf.lineCount, allowedRanges });
+    bindingFiles.push({
+      role: "lockfile",
+      path: cleanPath,
+      sha256: sha,
+      lineCount: lf.lineCount,
+      allowedRanges,
+      excerptSha256: sha256Hex(lf.excerpt),
+    });
+  }
+
+  // R3-5: 심판에게 실제 전달된 프롬프트 원문과 패킷 메타데이터/발췌문의 100% 일치를 검증한다.
+  if (typeof preparedPacket.prompt !== "string" || !preparedPacket.prompt.trim()) {
+    return {
+      ok: false,
+      code: "INVALID_PREPARED_PACKET",
+      reason: "준비 패킷의 심판 프롬프트(prompt)가 누락되었습니다.",
+    };
+  }
+  let expectedPrompt;
+  try {
+    expectedPrompt = redactText(buildFactAdjudicationPrompt(preparedPacket));
+  } catch {
+    return {
+      ok: false,
+      code: "INVALID_PREPARED_PACKET",
+      reason: "준비 패킷에서 심판 프롬프트를 재구성할 수 없습니다.",
+    };
+  }
+  if (preparedPacket.prompt !== expectedPrompt) {
+    return {
+      ok: false,
+      code: "INVALID_PREPARED_PACKET",
+      reason: "준비 패킷의 prompt가 현재 메타데이터·제공 발췌 구간과 일치하지 않습니다(변조 의심).",
+    };
   }
 
   bindingFiles.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : a.role < b.role ? -1 : 1));
+  // R3-6: 분쟁 주장·구현 반박(rebuttalReason/category)·프롬프트·파일 발췌 전체를 결속 해시에 포함한다.
+  const disputeObj = isPlainObject(preparedPacket.dispute) ? preparedPacket.dispute : {};
   const packetBindingSha256 = sha256Hex(
     JSON.stringify({
       repo: safeTrimString(preparedPacket.repo).toLowerCase(),
       headRefOid,
       disputeId,
+      reviewerModel: safeTrimString(preparedPacket.reviewerModel).toLowerCase(),
       judgeModel: judgeModel.toLowerCase(),
       severity: findingSeverity,
       claimSummary: safeTrimString(preparedPacket.finding.claimSummary),
+      findingFileLine: safeTrimString(preparedPacket.finding.fileLine),
+      disputeCategory: safeTrimString(disputeObj.category).toLowerCase(),
+      rebuttalReason: safeTrimString(disputeObj.rebuttalReason),
+      targetPackages: Array.isArray(disputeObj.targetPackages) ? disputeObj.targetPackages : [],
+      promptSha256: sha256Hex(preparedPacket.prompt),
       files: bindingFiles,
     })
   );
@@ -1927,6 +2150,22 @@ export function verifyFactAdjudicationResult(preparedPacket, rawJudgeOutput) {
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     return buildInvalid("INVALID_JUDGE_PAYLOAD", "팩트 심판 출력은 비어 있지 않은 JSON 객체여야 합니다.");
+  }
+
+  // R3-6: 이미 검증된 결과(verified:true) 또는 packetBindingSha256이 포함된 입력은 현재 패킷 해시로 덮어쓰지 않고 엄격 대조한다.
+  if (parsed.packetBindingSha256 !== undefined) {
+    const incomingBinding = safeTrimString(parsed.packetBindingSha256).toLowerCase();
+    if (!SHA256_RE.test(incomingBinding) || incomingBinding !== inspected.packetBindingSha256) {
+      return buildInvalid(
+        "VERIFICATION_PACKET_BINDING_MISMATCH",
+        "입력 심판 결과의 packetBindingSha256이 현재 준비 패킷과 일치하지 않습니다(다른 분쟁·주장 판정 재사용 차단)."
+      );
+    }
+  } else if (parsed.verified === true) {
+    return buildInvalid(
+      "MISSING_PACKET_BINDING",
+      "이미 검증된 심판 결과(verified: true)에는 현재 패킷과 일치하는 packetBindingSha256이 필수입니다."
+    );
   }
 
   const expectedModel = inspected.judgeModel;
@@ -2078,7 +2317,8 @@ export function verifyFactAdjudicationResult(preparedPacket, rawJudgeOutput) {
  * @returns {{ ok: true, attemptsUsed: number, maxAttempts: number } | { ok: false, code: string, reason: string }}
  */
 function parseWatchPrStateSafe(watchPrState) {
-  if (watchPrState === undefined || watchPrState === null) {
+  // Minor m6: 생략(undefined)만 기본값(0/3)을 허용하며 명시적 null은 손상 입력으로 Fail-Closed 차단한다.
+  if (watchPrState === undefined) {
     return { ok: true, attemptsUsed: 0, maxAttempts: 3 };
   }
   if (!isPlainObject(watchPrState)) {
@@ -2198,11 +2438,32 @@ export function applyFactAdjudicationDecision(preparedPacket, verificationResult
     });
   }
 
-  // M6: 검증 결과와 현재 준비 패킷의 분쟁 ID·HEAD·모델·근거 집합 결속을 필수 재검증한다.
-  if (
-    verificationResult.packetBindingSha256 !== undefined &&
-    safeTrimString(verificationResult.packetBindingSha256).toLowerCase() !== inspectedPacket.packetBindingSha256
-  ) {
+  // M6·R3-6: 검증 결과에 packetBindingSha256이 필수 존재하며 현재 준비 패킷 해시와 100% 일치해야 한다.
+  const resultBinding = safeTrimString(verificationResult.packetBindingSha256).toLowerCase();
+  if (!resultBinding || !SHA256_RE.test(resultBinding)) {
+    return redactDeep({
+      ok: false,
+      schema: FACT_ADJUDICATION_DECISION_SCHEMA,
+      decidedBeforeWatchPrFix: true,
+      consumeWatchPrFixAttempt: false,
+      watchPrRetryDelta: 0,
+      attemptsUsedBefore: attemptsUsed,
+      attemptsUsedAfter: attemptsUsed,
+      maxAttempts,
+      watchPrAction: "BLOCKED_FAIL_CLOSED",
+      verdict: "INVALID_RESULT",
+      code: "MISSING_PACKET_BINDING",
+      reason: "팩트 심판 검증 결과에 필수 packetBindingSha256 결속 해시가 누락되어 Fail-Closed로 차단합니다.",
+      repo: preparedPacket.repo,
+      headRefOid: preparedPacket.headRefOid,
+      disputeId: preparedPacket.disputeId,
+      originalSeverity: preparedPacket.finding.severity,
+      resultingSeverity: preparedPacket.finding.severity,
+      blocking: true,
+      dismissedAsHallucination: false,
+    });
+  }
+  if (resultBinding !== inspectedPacket.packetBindingSha256) {
     return redactDeep({
       ok: false,
       schema: FACT_ADJUDICATION_DECISION_SCHEMA,

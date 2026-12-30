@@ -1498,3 +1498,398 @@ test("er-9. [R2 m2·m3·m4·m5 회귀] 중간 조상 심볼릭 링크 차단, �
     await rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("er-10. [R3-1·R3-2·R3-3 회귀] 재봉인 bwrap-ro 사칭 차단, 감싼 CLI 상위 신뢰·null 옵션 충돌 차단, CLI allowedRepositories 확장 차단을 검증한다", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "gon-er-10-"));
+  const repoDir = path.join(tmpDir, "repo");
+  mkdirSync(repoDir, { recursive: true });
+  try {
+    initGitRepo(repoDir);
+    writeFileSync(
+      path.join(repoDir, "package.json"),
+      JSON.stringify({ name: "er10-demo", version: "1.0.0" }, null, 2) + "\n",
+      "utf8"
+    );
+    const oid = commitAll(repoDir, "init er-10");
+
+    const runSyncCli = (argv) => {
+      let stdout = "";
+      let stderr = "";
+      const code = auditDispatchMain(argv, {
+        stdout: (s) => { stdout += s; },
+        stderr: (s) => { stderr += s; },
+      });
+      return { code, stdout, stderr };
+    };
+
+    const chmodRun = await runExecutableReview(
+      {
+        repo: "krdn/gon-orca-bots",
+        repoPath: repoDir,
+        headRefOid: oid,
+        risk: "high",
+        isCrossRepository: false,
+        trustedAuthor: true,
+        target: "package.json:2",
+        argv: [process.execPath, "-e", "console.error('DEFECT_REPRODUCED'); process.exit(1);"],
+      },
+      { sandboxMode: "chmod-ro" }
+    );
+    assert.equal(chmodRun.ok, true);
+    assert.equal(chmodRun.sandboxMode, "chmod-ro-worktree");
+
+    // 1) R3-1: 공개 생성기로 chmod 증거의 sandboxMode만 bwrap-ro로 바꿔 재봉인해도 requireKernelSandbox=true 검증을 절대 통과 못함
+    const forgedBwrapEv = createImmutableExecutableEvidence({
+      ...structuredClone(chmodRun.evidence),
+      execution: {
+        ...structuredClone(chmodRun.evidence.execution),
+        sandboxMode: "bwrap-ro",
+      },
+    });
+    assert.equal(verifyImmutableExecutableEvidence(forgedBwrapEv).ok, true);
+
+    const directReject = acceptExecutableReviewResult(forgedBwrapEv, {
+      expectedHeadRefOid: oid,
+      expectedRepo: "krdn/gon-orca-bots",
+      repoPath: repoDir,
+      requireKernelSandbox: true,
+    });
+    assert.equal(directReject.ok, false);
+    assert.equal(directReject.accepted, false);
+    assert.ok(directReject.failedChecks.includes("kernel_sandbox_provenance_unverified"));
+
+    const forgedFindingsPayload = {
+      reviewerModel: "gpt-6.3-astra",
+      expectedHeadRefOid: oid,
+      expectedRepo: "krdn/gon-orca-bots",
+      isCrossRepository: false,
+      trustedAuthor: true,
+      requireKernelSandbox: true,
+      repoPath: repoDir,
+      findings: [
+        {
+          id: "R3-1-FORGED",
+          severity: "Blocker",
+          headRefOid: oid,
+          fileLineDiff: "package.json:2\n+ bad",
+          violatedRule: "R1",
+          executableReviewEvidence: forgedBwrapEv,
+        },
+      ],
+    };
+    const cliForgedBwrap = runSyncCli(["verify-findings", "--json", JSON.stringify(forgedFindingsPayload), "--compact"]);
+    assert.equal(cliForgedBwrap.code, 1);
+    const cliForgedParsed = JSON.parse(cliForgedBwrap.stdout);
+    assert.equal(cliForgedParsed.ok, false);
+    assert.equal(cliForgedParsed.executableReviewAccepted, false);
+    assert.equal(cliForgedParsed.verifiedExecutableReviewCount, 0);
+
+    // 원래 chmod digest를 expectedCanonicalDigestSha256로 전달해도 verify-findings에서 불일치 거부
+    const cliDigestMismatch = runSyncCli([
+      "verify-findings",
+      "--json",
+      JSON.stringify({
+        payload: forgedFindingsPayload,
+        options: {
+          repoPath: repoDir,
+          requireKernelSandbox: true,
+          expectedCanonicalDigestSha256: chmodRun.evidence.immutability.canonicalDigestSha256,
+        },
+      }),
+      "--compact",
+    ]);
+    assert.equal(cliDigestMismatch.code, 1);
+    assert.equal(JSON.parse(cliDigestMismatch.stdout).ok, false);
+
+    // 대조군: bwrap 가용 시 실제 커널 실행 증거 + 신뢰 다이제스트 전달은 verify-findings에서 정상 수락
+    const bwrapProbe = await createBwrapBackend().probe();
+    if (bwrapProbe.available) {
+      const bwrapRun = await runExecutableReview(
+        {
+          repo: "krdn/gon-orca-bots",
+          repoPath: repoDir,
+          headRefOid: oid,
+          risk: "high",
+          isCrossRepository: false,
+          trustedAuthor: true,
+          target: "package.json:2",
+          argv: [process.execPath, "-e", "console.error('DEFECT_REPRODUCED'); process.exit(1);"],
+        },
+        { sandboxMode: "bwrap", requireKernelSandbox: true }
+      );
+      assert.equal(bwrapRun.ok, true);
+      const cliBwrapOk = runSyncCli([
+        "verify-findings",
+        "--json",
+        JSON.stringify({
+          payload: {
+            reviewerModel: "gpt-6.3-astra",
+            expectedHeadRefOid: oid,
+            expectedRepo: "krdn/gon-orca-bots",
+            isCrossRepository: false,
+            trustedAuthor: true,
+            findings: [
+              {
+                id: "R3-1-REAL",
+                severity: "Blocker",
+                headRefOid: oid,
+                fileLineDiff: "package.json:2\n+ bad",
+                violatedRule: "R1",
+                executableReviewEvidence: bwrapRun.evidence,
+              },
+            ],
+          },
+          options: {
+            repoPath: repoDir,
+            requireKernelSandbox: true,
+            expectedCanonicalDigestSha256: bwrapRun.evidence.immutability.canonicalDigestSha256,
+          },
+        }),
+        "--compact",
+      ]);
+      assert.equal(cliBwrapOk.code, 0);
+      assert.equal(JSON.parse(cliBwrapOk.stdout).verifiedExecutableReviewCount, 1);
+    }
+
+    // 2) R3-2: 감싼 CLI 입력({payload: P, expectedRepo, isCrossRepository, trustedAuthor})의 바깥 신뢰 3필드 강제 및 options.repoPath:null 거부
+    const baseFindingPayload = {
+      reviewerModel: "gpt-6.3-astra",
+      expectedHeadRefOid: oid,
+      expectedRepo: "krdn/gon-orca-bots",
+      isCrossRepository: false,
+      trustedAuthor: true,
+      findings: [
+        {
+          id: "R3-2-OK",
+          severity: "Blocker",
+          headRefOid: oid,
+          fileLineDiff: "package.json:2\n+ bad",
+          violatedRule: "R1",
+          executableReviewEvidence: chmodRun.evidence,
+        },
+      ],
+    };
+    const wrappedTrustAttacks = [
+      { label: "outer expectedRepo", input: { payload: baseFindingPayload, expectedRepo: "krdn/gon-stock03" } },
+      { label: "outer isCrossRepository", input: { payload: baseFindingPayload, isCrossRepository: true } },
+      { label: "outer trustedAuthor", input: { payload: baseFindingPayload, trustedAuthor: false } },
+      {
+        label: "outer all 3 trust fields",
+        input: {
+          payload: baseFindingPayload,
+          expectedRepo: "krdn/gon-stock03",
+          isCrossRepository: true,
+          trustedAuthor: false,
+        },
+      },
+    ];
+    for (const tc of wrappedTrustAttacks) {
+      const res = runSyncCli(["verify-findings", "--json", JSON.stringify(tc.input), "--compact"]);
+      assert.equal(res.code, 1, `${tc.label}: exit=1 필수`);
+      const parsed = JSON.parse(res.stdout);
+      assert.equal(parsed.ok, false, `${tc.label}: ok=false 필수`);
+      assert.equal(parsed.executableReviewAccepted, false, `${tc.label}: accepted=false 필수`);
+    }
+
+    // {payload: {...P, repoPath}} 내부 repoPath 및 outer repoPath + options.repoPath:null 덮어쓰기 모두 거부
+    const badBlobEv = createImmutableExecutableEvidence({
+      ...structuredClone(chmodRun.evidence),
+      target: { ...structuredClone(chmodRun.evidence.target), blobOid: "0".repeat(40) },
+    });
+    const badBlobInner = {
+      ...baseFindingPayload,
+      repoPath: repoDir,
+      findings: [{ ...baseFindingPayload.findings[0], executableReviewEvidence: badBlobEv }],
+    };
+    const wrappedInnerRepoPath = runSyncCli([
+      "verify-findings",
+      "--json",
+      JSON.stringify({ payload: badBlobInner }),
+      "--compact",
+    ]);
+    assert.equal(wrappedInnerRepoPath.code, 1);
+    assert.equal(JSON.parse(wrappedInnerRepoPath.stdout).ok, false);
+
+    const nullOverrideRepoPath = runSyncCli([
+      "verify-findings",
+      "--json",
+      JSON.stringify({
+        payload: { ...baseFindingPayload, findings: [{ ...baseFindingPayload.findings[0], executableReviewEvidence: badBlobEv }] },
+        repoPath: repoDir,
+        options: { repoPath: null },
+      }),
+      "--compact",
+    ]);
+    assert.equal(nullOverrideRepoPath.code, 1);
+    assert.equal(JSON.parse(nullOverrideRepoPath.stdout).errorCode, "INVALID_VERIFY_OPTIONS");
+
+    // 3) R3-3: CLI 입력의 allowedRepositories로 정책 SSOT 허용 저장소 확장 원천 차단
+    const cliPrepareExpand = runSyncCli([
+      "prepare",
+      "--json",
+      JSON.stringify({
+        repo: "sample/other",
+        risk: "high",
+        isCrossRepository: false,
+        trustedAuthor: true,
+        executableReview: true,
+        authorAgent: "antigravity|gemini-4-neon-xhigh",
+        codex: { planType: "plus", weeklyFraction: 0.8, fiveHourFraction: 0.8 },
+        allowedRepositories: ["sample/other"],
+      }),
+      "--compact",
+    ]);
+    assert.equal(cliPrepareExpand.code, 1);
+    assert.equal(JSON.parse(cliPrepareExpand.stdout).code, "REPO_NOT_IN_ALLOWLIST");
+
+    const cliGateExpand = runSyncCli([
+      "executable-gate",
+      "--json",
+      JSON.stringify({
+        repo: "sample/not-allowed",
+        risk: "high",
+        isCrossRepository: false,
+        trustedAuthor: true,
+        allowedRepositories: ["sample/not-allowed"],
+      }),
+      "--compact",
+    ]);
+    const cliGateParsed = JSON.parse(cliGateExpand.stdout);
+    assert.equal(cliGateParsed.allowed, false);
+    assert.ok(cliGateParsed.blockedReasons.includes("repo_not_in_allowlist"));
+
+    const foreignRepoEv = createImmutableExecutableEvidence({
+      ...structuredClone(chmodRun.evidence),
+      repo: "sample/not-allowed",
+    });
+    const cliVerifyExpand = runSyncCli([
+      "verify-findings",
+      "--json",
+      JSON.stringify({
+        reviewerModel: "gpt-6.3-astra",
+        expectedHeadRefOid: oid,
+        expectedRepo: "sample/not-allowed",
+        isCrossRepository: false,
+        trustedAuthor: true,
+        allowedRepositories: ["sample/not-allowed"],
+        findings: [
+          {
+            id: "R3-3-FOREIGN",
+            severity: "Blocker",
+            headRefOid: oid,
+            fileLineDiff: "package.json:2\n+ bad",
+            violatedRule: "R1",
+            executableReviewEvidence: foreignRepoEv,
+          },
+        ],
+      }),
+      "--compact",
+    ]);
+    assert.equal(cliVerifyExpand.code, 1);
+    assert.equal(JSON.parse(cliVerifyExpand.stdout).executableReviewAccepted, false);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("er-11. [R3 Minor M9·Minor m5 회귀] 워크트리 잠금/변조 조기반환/예외 경로의 잔여 등록 보고 및 node --test 부재·절단 출력 준비오류 분리를 검증한다", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "gon-er-11-"));
+  const repoDir = path.join(tmpDir, "repo");
+  mkdirSync(repoDir, { recursive: true });
+  try {
+    initGitRepo(repoDir);
+    writeFileSync(
+      path.join(repoDir, "package.json"),
+      JSON.stringify({ name: "er11-demo", version: "1.0.0" }, null, 2) + "\n",
+      "utf8"
+    );
+    const oid = commitAll(repoDir, "init er-11");
+
+    const baseReq = {
+      repo: "krdn/gon-orca-bots",
+      repoPath: repoDir,
+      headRefOid: oid,
+      risk: "high",
+      isCrossRepository: false,
+      trustedAuthor: true,
+      target: "package.json:2",
+      argv: [process.execPath, "-e", "console.error('err'); process.exit(1);"],
+    };
+
+    // 1) Minor M9: 워크트리 잠금으로 remove 실패 시 정상·변조 조기반환·예외 3경로 모두 cleanupFailed 및 leftoverWorktreeAdminDir 보고
+    const lockWorktree = (wtDir) => {
+      execFileSync("git", ["worktree", "lock", wtDir], { cwd: repoDir });
+    };
+
+    // (a) 정상 본문 후 정리 실패 -> 디렉터리는 삭제됐지만 .git/worktrees/* 등록 잔존 구분 보고
+    const lockNormal = await runExecutableReview(baseReq, {
+      executor: async ({ worktreeDir }) => {
+        lockWorktree(worktreeDir);
+        return { exitCode: 1, stderr: "DEFECT_REPRODUCED" };
+      },
+    });
+    assert.equal(lockNormal.ok, false);
+    assert.equal(lockNormal.code, "WORKTREE_CLEANUP_FAILED");
+    assert.equal(lockNormal.cleanupFailed, true);
+    assert.equal(lockNormal.leftoverWorktreeDir, null);
+    assert.ok(lockNormal.leftoverWorktreeAdminDir && existsSync(lockNormal.leftoverWorktreeAdminDir));
+
+    // (b) 워크트리 변조 조기 반환 경로에서도 cleanupFailed와 잔여 등록 누락 없이 보고
+    const lockMutated = await runExecutableReview(baseReq, {
+      executor: async ({ worktreeDir }) => {
+        lockWorktree(worktreeDir);
+        execFileSync("chmod", ["u+w", worktreeDir]);
+        writeFileSync(path.join(worktreeDir, "dirty.txt"), "mutated", "utf8");
+        return { exitCode: 1, stderr: "mutated" };
+      },
+    });
+    assert.equal(lockMutated.ok, false);
+    assert.equal(lockMutated.code, "WORKTREE_MUTATION_DETECTED");
+    assert.equal(lockMutated.cleanupFailed, true);
+    assert.ok(lockMutated.leftoverWorktreeAdminDir && existsSync(lockMutated.leftoverWorktreeAdminDir));
+
+    // (c) 예외 경로에서도 WORKTREE_CLEANUP_FAILED와 잔여 등록 보고
+    const lockThrown = await runExecutableReview(baseReq, {
+      executor: async ({ worktreeDir }) => {
+        lockWorktree(worktreeDir);
+        throw new Error("injected executor crash");
+      },
+    });
+    assert.equal(lockThrown.ok, false);
+    assert.equal(lockThrown.code, "WORKTREE_CLEANUP_FAILED");
+    assert.equal(lockThrown.cleanupFailed, true);
+    assert.ok(lockThrown.leftoverWorktreeAdminDir && existsSync(lockThrown.leftoverWorktreeAdminDir));
+    assert.ok(String(lockThrown.originalError || "").includes("injected executor crash"));
+
+    // 2) Minor m5: `node --test missing-test-pr43.mjs` (Could not find) 및 maxOutputBytes:20 절단 출력의 결함 재현 오판 차단
+    const nodeTestMissing = await runExecutableReview(
+      { ...baseReq, argv: [process.execPath, "--test", "missing-test-pr43.mjs"] },
+      { sandboxMode: "chmod-ro" }
+    );
+    assert.equal(nodeTestMissing.ok, true);
+    assert.equal(nodeTestMissing.evidence.execution.exitCode, 1);
+    assert.equal(nodeTestMissing.reproducedDefect, false);
+    const nodeTestMissingAccept = acceptExecutableReviewResult(nodeTestMissing.evidence, {
+      expectedHeadRefOid: oid,
+      expectedRepo: "krdn/gon-orca-bots",
+    });
+    assert.equal(nodeTestMissingAccept.accepted, false);
+    assert.ok(nodeTestMissingAccept.failedChecks.includes("execution_setup_error"));
+
+    const truncatedMissing = await runExecutableReview(
+      { ...baseReq, argv: [process.execPath, "./missing-test-pr43.mjs"], maxOutputBytes: 20 },
+      { sandboxMode: "chmod-ro" }
+    );
+    assert.equal(truncatedMissing.ok, true);
+    assert.equal(truncatedMissing.evidence.execution.stderrTruncated, true);
+    assert.equal(truncatedMissing.reproducedDefect, false);
+    const truncatedAccept = acceptExecutableReviewResult(truncatedMissing.evidence, {
+      expectedHeadRefOid: oid,
+      expectedRepo: "krdn/gon-orca-bots",
+    });
+    assert.equal(truncatedAccept.accepted, false);
+    assert.ok(truncatedAccept.failedChecks.includes("truncated_output_unverifiable_repro"));
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});

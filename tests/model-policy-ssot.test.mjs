@@ -1630,3 +1630,69 @@ test("p1-15. [R2 M8·m1 회귀] Tier 1 퇴출 모델/비허용 agent 주입 거�
     await rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("p1-16. [R3 Minor M8·Minor m1 회귀] 직접 CLI 생성기의 claude Sonnet/비허용 agent 차단, evaluateAntigravityTier 비허용 agent 차단, 파일 tier1Codex 누락 구조화 거부를 검증한다", async () => {
+  // 1) Minor M8: 직접 CLI 생성기 호출에서 agent:"claude" + Sonnet 및 agent:"other" + Astra 모두 빈 배열 차단
+  assert.deepEqual(
+    buildWorkerCliArgs({ agent: "claude", model: "claude-sonnet-5-5-high", effort: "high" }),
+    []
+  );
+  assert.deepEqual(
+    buildBotSetCliArgs({ agent: "claude", model: "claude-sonnet-5-5-high", effort: "high" }),
+    []
+  );
+  assert.deepEqual(
+    buildWorkerCliArgs({ agent: "other", model: "gpt-6.3-astra", effort: "high" }),
+    []
+  );
+  assert.deepEqual(
+    buildBotSetCliArgs({ agent: "other", model: "gpt-6.3-astra", effort: "high" }),
+    []
+  );
+
+  // evaluateAntigravityTier에서 green.fact_judge.agent="other" 주입 시 autoInvokeBlocked=true + policyInvalid=true
+  const badAgentTier = evaluateAntigravityTier({
+    weeklyFraction: 0.85,
+    burst5hFraction: 0.85,
+    role: "fact_judge",
+    policy: {
+      antigravityUltra: {
+        roles: {
+          green: {
+            fact_judge: { agent: "other", model: "gemini-4-carbon-medium", effort: "medium" },
+          },
+        },
+      },
+    },
+  });
+  assert.equal(badAgentTier.autoInvokeBlocked, true);
+  assert.equal(badAgentTier.roleModel, null);
+  assert.equal(badAgentTier.effectiveTier, "critical");
+  assert.equal(badAgentTier.policyInvalid, true);
+  assert.equal(badAgentTier.reason, "malformed_model_policy");
+
+  // 2) Minor m1: 정책 파일에서 reviewLadder.tier1Codex 삭제 시 loadModelPolicy 및 prepareAuditDispatch가 TypeError 없이 구조화 거부
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "p1-16-m1-"));
+  try {
+    const missingTier1File = path.join(tmpDir, "missing-tier1.json");
+    const polObj = structuredClone(DEFAULT_MODEL_POLICY);
+    delete polObj.reviewLadder.tier1Codex;
+    writeFileSync(missingTier1File, JSON.stringify(polObj), "utf8");
+
+    assert.throws(() => loadModelPolicy(missingTier1File), (err) => err?.code === "INVALID_MODEL_POLICY");
+
+    const dispatchRes = prepareAuditDispatch(
+      {
+        repo: "krdn/gon-orca-bots",
+        risk: "high",
+        authorAgent: "antigravity|gemini-4-neon-xhigh",
+        codex: { planType: "plus", weeklyFraction: 0.8, fiveHourFraction: 0.8 },
+      },
+      { policyPath: missingTier1File }
+    );
+    assert.equal(dispatchRes.ok, false);
+    assert.equal(dispatchRes.code, "MALFORMED_MODEL_POLICY");
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});

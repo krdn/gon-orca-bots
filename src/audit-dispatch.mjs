@@ -104,7 +104,29 @@ export const DEFAULT_DISPATCH_TIMEOUT_MS = 600_000;
 
 const HEX_OID_RE = /^[a-f0-9]{7,40}$/i;
 const FULL_HEX_OID_RE = /^[a-f0-9]{40}$/i;
+const SHA256_RE = /^[a-f0-9]{64}$/i;
 const FILE_LINE_REF_RE = /(?:^|[\s(`"'[])([A-Za-z0-9_./-]+\.[A-Za-z0-9_+-]+):(\d{1,10})(?:-(\d{1,10}))?(?=$|[\s)`"',;\]])/m;
+
+/**
+ * SSOT 정책 allowlist를 권위 기준으로 고정하고, 옵션 `allowedRepositories`는 정책과의 교집합(축소)만 허용한다(R3-3).
+ * @param {any} policy
+ * @param {unknown} optionsAllowed
+ * @returns {Set<string>}
+ */
+function resolveEffectiveAuditAllowlist(policy, optionsAllowed) {
+  const policySet = new Set(
+    (Array.isArray(policy?.allowedRepositories) ? policy.allowedRepositories : [])
+      .map(normalizeRepoKey)
+      .filter(Boolean)
+  );
+  if (!Array.isArray(optionsAllowed)) return policySet;
+  const intersected = new Set();
+  for (const r of optionsAllowed) {
+    const key = normalizeRepoKey(r);
+    if (key && policySet.has(key)) intersected.add(key);
+  }
+  return intersected;
+}
 
 /**
  * 일반 plain object 여부를 판별한다.
@@ -406,12 +428,8 @@ export function prepareAuditDispatch(request, options = {}) {
   const task = request.task === "decision_panel" ? "decision_panel" : "pr_review";
   const risk = request.risk === "high" ? "high" : "standard";
 
-  // 1) 허용 저장소 allowlist 검사 (Fail-Closed)
-  const allowlist = new Set(
-    (Array.isArray(options.allowedRepositories) ? options.allowedRepositories : policy.allowedRepositories || []).map(
-      normalizeRepoKey
-    )
-  );
+  // 1) 허용 저장소 allowlist 검사 (Fail-Closed · R3-3: 정책 allowlist 권위 기준 교집합 고정)
+  const allowlist = resolveEffectiveAuditAllowlist(policy, options.allowedRepositories);
   const normalizedRepo = normalizeRepoKey(request.repo || request.project || "");
   if (!normalizedRepo || !allowlist.has(normalizedRepo)) {
     return buildBlockedDispatch(
@@ -664,7 +682,12 @@ export function prepareAuditDispatch(request, options = {}) {
   }
 
   // 8) 1순위: Codex Plus/Pro gpt-6.3-astra (weekly > 0.20 AND 5h > 0.20 두 창 실측 필수, 미확인/만료 시 Fail-Closed)
-  const tier1Cfg = policy.reviewLadder.tier1Codex;
+  const tier1Cfg = policy.reviewLadder?.tier1Codex;
+  if (!isPlainAuditObject(tier1Cfg)) {
+    return buildBlockedDispatch("MALFORMED_MODEL_POLICY", "policy.reviewLadder.tier1Codex 섹션이 누락되었거나 손상되었습니다.", {
+      repo: normalizedRepo,
+    });
+  }
   const codexWeekly = parseValidFraction(request.codex?.weeklyFraction);
   const codex5h = parseValidFraction(request.codex?.fiveHourFraction);
   const codexPlanType =
@@ -998,17 +1021,41 @@ export function verifyAuditFindings(payload, options = {}) {
   const safeOptions = isPlainAuditObject(options) ? options : {};
   if (
     safeOptions.repoPath !== undefined &&
-    safeOptions.repoPath !== null &&
     (typeof safeOptions.repoPath !== "string" || !safeOptions.repoPath.trim())
   ) {
     return buildInvalid("INVALID_VERIFY_OPTIONS", "options.repoPath는 비어 있지 않은 문자열이어야 합니다.");
   }
   if (
     safeOptions.policyPath !== undefined &&
-    safeOptions.policyPath !== null &&
     (typeof safeOptions.policyPath !== "string" || !safeOptions.policyPath.trim())
   ) {
     return buildInvalid("INVALID_VERIFY_OPTIONS", "options.policyPath는 비어 있지 않은 문자열이어야 합니다.");
+  }
+  if (
+    safeOptions.expectedCanonicalDigestSha256 !== undefined &&
+    (typeof safeOptions.expectedCanonicalDigestSha256 !== "string" ||
+      !SHA256_RE.test(safeOptions.expectedCanonicalDigestSha256.trim()))
+  ) {
+    return buildInvalid(
+      "INVALID_VERIFY_OPTIONS",
+      "options.expectedCanonicalDigestSha256는 64자 16진수 SHA-256 문자열이어야 합니다."
+    );
+  }
+  if (safeOptions.trustedEvidenceDigests !== undefined) {
+    const rawDigests =
+      safeOptions.trustedEvidenceDigests instanceof Set
+        ? [...safeOptions.trustedEvidenceDigests]
+        : safeOptions.trustedEvidenceDigests;
+    if (
+      !Array.isArray(rawDigests) ||
+      rawDigests.length === 0 ||
+      rawDigests.some((d) => typeof d !== "string" || !SHA256_RE.test(d.trim()))
+    ) {
+      return buildInvalid(
+        "INVALID_VERIFY_OPTIONS",
+        "options.trustedEvidenceDigests는 64자 16진수 SHA-256 비어 있지 않은 배열이어야 합니다."
+      );
+    }
   }
   for (const boolOpt of [
     "enforceAllModels",
@@ -1148,6 +1195,8 @@ export function verifyAuditFindings(payload, options = {}) {
         trustedAuthor: callerTrustedAuthor,
         requireDefectReproduced: true,
         requireKernelSandbox,
+        expectedCanonicalDigestSha256: safeOptions.expectedCanonicalDigestSha256,
+        trustedEvidenceDigests: safeOptions.trustedEvidenceDigests,
         repoPath: safeOptions.repoPath,
       },
       { policy, allowedRepositories: safeOptions.allowedRepositories }
@@ -1236,7 +1285,7 @@ export function verifyAuditFindings(payload, options = {}) {
     let executableReviewFailed = false;
     const hasExecEvidence = f.executableReviewEvidence !== undefined && f.executableReviewEvidence !== null;
     if (hasExecEvidence) {
-      // M1: 하위 finding 필드(f.repo / f.isCrossRepository / f.trustedAuthor)가 상위 신뢰 조건을 절대 덮어쓰지 못하도록 차단
+      // M1·R3-1: 하위 finding 필드가 상위 신뢰 조건을 덮어쓰지 못하도록 차단하고 신뢰 다이제스트 기대값을 전달한다.
       const execVal = acceptExecutableReviewResult(
         f.executableReviewEvidence,
         {
@@ -1249,6 +1298,8 @@ export function verifyAuditFindings(payload, options = {}) {
           expectedLineEnd: boundLineEnd ?? undefined,
           requireDefectReproduced: true,
           requireKernelSandbox,
+          expectedCanonicalDigestSha256: safeOptions.expectedCanonicalDigestSha256,
+          trustedEvidenceDigests: safeOptions.trustedEvidenceDigests,
           repoPath: safeOptions.repoPath,
         },
         { policy, allowedRepositories: safeOptions.allowedRepositories }
@@ -1460,22 +1511,17 @@ export function buildFactJudgeDispatch(request = {}, options = {}) {
     });
   }
   const policy = resolvedPolicy.policy;
-  const allowlist = new Set(
-    (Array.isArray(options.allowedRepositories) ? options.allowedRepositories : policy.allowedRepositories || []).map(
-      normalizeRepoKey
-    )
-  );
+  const allowlist = resolveEffectiveAuditAllowlist(policy, options.allowedRepositories);
   const mode = req.mode === "preview" ? "preview" : "executable";
-  const cfg = policy.antiHallucinationGuards?.carbonMediumFactJudge || ANTI_HALLUCINATION_GUARDS.carbonMediumFactJudge;
-  if (cfg.oneShot === false || (cfg.maxRetries !== undefined && cfg.maxRetries !== 0) || cfg.readOnly === false || cfg.consumesWatchPrRetry === true) {
-    return redactDeep({
+  const buildBlockedJudge = (code, extraReasons = []) =>
+    redactDeep({
       ok: false,
       schema: FACT_JUDGE_DISPATCH_SCHEMA,
       mode,
       executable: false,
       blocked: true,
-      code: "FACT_JUDGE_POLICY_INVARIANT_VIOLATION",
-      reasons: ["fact_judge_policy_invariant_violation"],
+      code,
+      reasons: extraReasons.length > 0 ? extraReasons : [code.toLowerCase()],
       repo: null,
       headRefOid: null,
       disputeId: null,
@@ -1483,6 +1529,28 @@ export function buildFactJudgeDispatch(request = {}, options = {}) {
       targetFiles: [],
       lockfiles: [],
     });
+
+  const cfg = policy.antiHallucinationGuards?.carbonMediumFactJudge;
+  if (!isPlainAuditObject(cfg)) {
+    return buildBlockedJudge("MALFORMED_MODEL_POLICY");
+  }
+  // R3-4: fact-judge 실행 배정 경로도 enabled / antigravity provider / 단발·읽기 전용 불변식 / priorAttempts를 전수 검증한다.
+  if (cfg.oneShot !== true || cfg.maxRetries !== 0 || cfg.readOnly !== true || cfg.consumesWatchPrRetry !== false) {
+    return buildBlockedJudge("FACT_JUDGE_POLICY_INVARIANT_VIOLATION");
+  }
+  if (cfg.enabled !== true) {
+    return buildBlockedJudge("FACT_JUDGE_DISABLED_BY_POLICY");
+  }
+  if (policy?.providers?.antigravity !== "enabled") {
+    return buildBlockedJudge("ANTIGRAVITY_PROVIDER_DISABLED");
+  }
+  if (req.priorAdjudicationAttempts !== undefined) {
+    if (!Number.isInteger(req.priorAdjudicationAttempts) || req.priorAdjudicationAttempts < 0) {
+      return buildBlockedJudge("INVALID_PRIOR_ATTEMPTS");
+    }
+    if (req.priorAdjudicationAttempts !== 0) {
+      return buildBlockedJudge("ONE_SHOT_LIMIT_EXCEEDED");
+    }
   }
   const timeoutMs = Number.isInteger(cfg.timeoutMs) && cfg.timeoutMs > 0 ? cfg.timeoutMs : DEFAULT_DISPATCH_TIMEOUT_MS;
   const validatedCli = validateAndBuildFinalDispatchCli({
@@ -1495,21 +1563,7 @@ export function buildFactJudgeDispatch(request = {}, options = {}) {
     policy,
   });
   if (!validatedCli.ok) {
-    return redactDeep({
-      ok: false,
-      schema: FACT_JUDGE_DISPATCH_SCHEMA,
-      mode,
-      executable: false,
-      blocked: true,
-      code: validatedCli.code,
-      reasons: [validatedCli.code.toLowerCase()],
-      repo: null,
-      headRefOid: null,
-      disputeId: null,
-      disputedFindingId: null,
-      targetFiles: [],
-      lockfiles: [],
-    });
+    return buildBlockedJudge(validatedCli.code);
   }
   const { cliArgs, botSetCliArgs } = validatedCli;
 
@@ -1692,11 +1746,7 @@ export function evaluateExecutableReviewGate(request = {}, options = {}) {
   }
   const policy = resolvedPolicy.policy;
   const execCfg = policy.antiHallucinationGuards?.highRiskExecutableReview || {};
-  const allowlist = new Set(
-    (Array.isArray(options.allowedRepositories) ? options.allowedRepositories : policy.allowedRepositories || []).map(
-      normalizeRepoKey
-    )
-  );
+  const allowlist = resolveEffectiveAuditAllowlist(policy, options.allowedRepositories);
   const repo = normalizeRepoKey(request.repo || "");
   /** @type {string[]} */
   const reasons = [];
@@ -1821,18 +1871,44 @@ function loadJsonPayloadArg(args) {
 }
 
 /**
- * `verify-findings` CLI 페이로드에서 검증 옵션을 명시적으로 추출한다(M2: CLI와 API 옵션 동등성 보장).
+ * `verify-findings` CLI 페이로드에서 검증 옵션과 상위 신뢰 조건을 정규화·충돌 검사하여 추출한다(M2·R3-1·R3-2·R3-3).
+ * - 감싼 형식(`{ payload: P, expectedRepo, isCrossRepository, trustedAuthor, ... }`)의 바깥 신뢰 3필드를 최우선 강제한다.
+ * - `options`와 바깥/안쪽 옵션 충돌 및 `options.repoPath: null` 같은 무효 덮어쓰기를 Fail-Closed 거부한다.
+ * - CLI 입력의 `allowedRepositories`는 정책 allowlist를 확장하지 않도록 교집합(축소) 경계로만 적용된다.
  * @param {unknown} payload
  */
 function extractVerifyFindingsCliInput(payload) {
   if (!isPlainAuditObject(payload)) {
-    return { targetPayload: payload, verifyOptions: {} };
+    return { ok: true, targetPayload: payload, verifyOptions: {} };
+  }
+  if (payload.payload !== undefined && !isPlainAuditObject(payload.payload)) {
+    return {
+      ok: false,
+      code: "INVALID_VERIFY_OPTIONS",
+      reason: "verify-findings CLI 입력의 payload 필드는 객체여야 합니다.",
+    };
+  }
+  if (payload.options !== undefined && !isPlainAuditObject(payload.options)) {
+    return {
+      ok: false,
+      code: "INVALID_VERIFY_OPTIONS",
+      reason: "verify-findings CLI 입력의 options 필드는 객체여야 합니다.",
+    };
   }
   const hasWrapped = isPlainAuditObject(payload.payload);
   const targetPayload = hasWrapped ? payload.payload : payload;
   const explicitOpts = isPlainAuditObject(payload.options) ? payload.options : {};
   /** @type {Record<string, unknown>} */
   const verifyOptions = {};
+
+  const valuesEqual = (a, b) => {
+    if (Array.isArray(a) && Array.isArray(b)) {
+      return a.length === b.length && a.every((v, idx) => v === b[idx]);
+    }
+    return a === b;
+  };
+
+  // 일반 검증 옵션: options / 바깥 래퍼 / 안쪽 payload 전 계층에서 추출하되 충돌 또는 명시적 null 덮어쓰기 시 Fail-Closed
   for (const key of [
     "repoPath",
     "policyPath",
@@ -1840,15 +1916,75 @@ function extractVerifyFindingsCliInput(payload) {
     "requireExpectedHeadRefOid",
     "requireExecutableReview",
     "requireKernelSandbox",
-    "allowedRepositories",
   ]) {
-    if (explicitOpts[key] !== undefined) verifyOptions[key] = explicitOpts[key];
-    else if (payload[key] !== undefined) verifyOptions[key] = payload[key];
+    const candidates = [];
+    if (explicitOpts[key] !== undefined) candidates.push({ src: "options", val: explicitOpts[key] });
+    if (payload[key] !== undefined) candidates.push({ src: "outer", val: payload[key] });
+    if (hasWrapped && targetPayload[key] !== undefined) candidates.push({ src: "payload", val: targetPayload[key] });
+    if (candidates.length === 0) continue;
+    for (const c of candidates) {
+      if (c.val === null) {
+        return {
+          ok: false,
+          code: "INVALID_VERIFY_OPTIONS",
+          reason: `verify-findings CLI 옵션(${c.src}.${key})에 null을 지정할 수 없습니다.`,
+        };
+      }
+    }
+    for (let i = 1; i < candidates.length; i += 1) {
+      if (!valuesEqual(candidates[0].val, candidates[i].val)) {
+        return {
+          ok: false,
+          code: "INVALID_VERIFY_OPTIONS",
+          reason: `verify-findings CLI 옵션(${key})이 계층 간 충돌합니다(${candidates[0].src} vs ${candidates[i].src}).`,
+        };
+      }
+    }
+    verifyOptions[key] = candidates[0].val;
   }
+
+  // R3-1: 신뢰 다이제스트 기대값은 신뢰 계층(options / 바깥 래퍼)에서만 수락하며 안쪽 비신뢰 payload에서는 거부
+  for (const digestKey of ["expectedCanonicalDigestSha256", "trustedEvidenceDigests"]) {
+    if (hasWrapped && targetPayload[digestKey] !== undefined) {
+      return {
+        ok: false,
+        code: "INVALID_VERIFY_OPTIONS",
+        reason: `비신뢰 내부 payload에서 ${digestKey}를 지정할 수 없습니다.`,
+      };
+    }
+    const hasOpt = explicitOpts[digestKey] !== undefined;
+    const hasOuter = payload[digestKey] !== undefined;
+    if (hasOpt && hasOuter && !valuesEqual(explicitOpts[digestKey], payload[digestKey])) {
+      return {
+        ok: false,
+        code: "INVALID_VERIFY_OPTIONS",
+        reason: `verify-findings CLI 신뢰 다이제스트(${digestKey})가 options와 바깥 입력 간 충돌합니다.`,
+      };
+    }
+    if (hasOpt) verifyOptions[digestKey] = explicitOpts[digestKey];
+    else if (hasOuter) verifyOptions[digestKey] = payload[digestKey];
+  }
+
+  // R3-2: 상위 신뢰 3필드(expectedRepo / isCrossRepository / trustedAuthor) — 래퍼 바깥 필드와 options를 모두 최우선 반영
   for (const trustKey of ["expectedRepo", "isCrossRepository", "trustedAuthor"]) {
-    if (explicitOpts[trustKey] !== undefined) verifyOptions[trustKey] = explicitOpts[trustKey];
+    const hasOpt = explicitOpts[trustKey] !== undefined;
+    const hasOuter = hasWrapped && payload[trustKey] !== undefined;
+    if (hasOpt && hasOuter) {
+      const a = trustKey === "expectedRepo" ? normalizeRepoKey(explicitOpts[trustKey]) : explicitOpts[trustKey];
+      const b = trustKey === "expectedRepo" ? normalizeRepoKey(payload[trustKey]) : payload[trustKey];
+      if (a !== b) {
+        return {
+          ok: false,
+          code: "CALLER_TRUST_CONTEXT_CONFLICT",
+          reason: `verify-findings CLI 상위 신뢰 조건(${trustKey})이 options와 바깥 래퍼 간 충돌합니다.`,
+        };
+      }
+    }
+    if (hasOpt) verifyOptions[trustKey] = explicitOpts[trustKey];
+    else if (hasOuter) verifyOptions[trustKey] = payload[trustKey];
   }
-  return { targetPayload, verifyOptions };
+
+  return { ok: true, targetPayload, verifyOptions };
 }
 
 /**
@@ -1884,19 +2020,38 @@ export function main(argv = process.argv.slice(2), options = {}) {
   try {
     const { payload, compact } = loadJsonPayloadArg(argv.slice(1));
     let result;
+    // R3-3: CLI 입력 JSON은 정책 SSOT의 allowedRepositories를 절대 확장할 수 없다(options.allowedRepositories 미전달).
     if (sub === "prepare") {
       result = prepareAuditDispatch(payload.request ?? payload, {
         policyPath: payload.policyPath,
-        allowedRepositories: payload.allowedRepositories,
         asOfMs: payload.asOfMs,
       });
     } else if (sub === "verify-findings") {
-      const { targetPayload, verifyOptions } = extractVerifyFindingsCliInput(payload);
-      result = verifyAuditFindings(targetPayload, verifyOptions);
+      const extracted = extractVerifyFindingsCliInput(payload);
+      if (!extracted.ok) {
+        result = redactDeep({
+          ok: false,
+          schema: AUDIT_FINDINGS_VERIFICATION_SCHEMA,
+          reviewerModel: null,
+          expectedHeadRefOid: null,
+          appliesCitationGuard: true,
+          verdict: "INVALID_INPUT",
+          errorCode: extracted.code,
+          error: extracted.reason,
+          blockerCount: 0,
+          majorCount: 0,
+          unverifiedNitCount: 0,
+          downgradedCount: 0,
+          citationVerified: false,
+          executableReviewAccepted: false,
+          findings: [],
+        });
+      } else {
+        result = verifyAuditFindings(extracted.targetPayload, extracted.verifyOptions);
+      }
     } else if (sub === "fact-judge") {
       result = buildFactJudgeDispatch(payload.request ?? payload, {
         policyPath: payload.policyPath,
-        allowedRepositories: payload.allowedRepositories,
       });
     } else if (sub === "fact-adjudicate") {
       result = prepareFactAdjudication(payload.request ?? payload, {
@@ -1911,13 +2066,13 @@ export function main(argv = process.argv.slice(2), options = {}) {
     } else if (sub === "executable-gate") {
       result = evaluateExecutableReviewGate(payload.request ?? payload, {
         policyPath: payload.policyPath,
-        allowedRepositories: payload.allowedRepositories,
       });
     } else if (sub === "verify-executable-review") {
       result = acceptExecutableReviewResult(payload.evidence ?? payload, payload.expectation ?? payload, {
         policyPath: payload.policyPath,
-        allowedRepositories: payload.allowedRepositories,
         requireKernelSandbox: payload.requireKernelSandbox,
+        expectedCanonicalDigestSha256: payload.expectedCanonicalDigestSha256,
+        trustedEvidenceDigests: payload.trustedEvidenceDigests,
       });
     } else {
       writeErr(`알 수 없는 서브커맨드입니다: ${sub}\n`);

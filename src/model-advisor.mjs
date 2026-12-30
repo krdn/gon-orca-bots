@@ -248,8 +248,78 @@ export function validateModelPolicyStructure(rawPolicy, options = {}) {
   if (!isPlain(rawPolicy)) {
     return { ok: false, reason: "model policy는 평문 객체여야 합니다." };
   }
-  if (options.requireSchema && rawPolicy.schema !== MODEL_POLICY_SCHEMA) {
-    return { ok: false, reason: `model-policy.json 스키마(${MODEL_POLICY_SCHEMA})가 유효하지 않습니다.` };
+  if (options.requireSchema) {
+    if (rawPolicy.schema !== MODEL_POLICY_SCHEMA) {
+      return { ok: false, reason: `model-policy.json 스키마(${MODEL_POLICY_SCHEMA})가 유효하지 않습니다.` };
+    }
+    // Minor m1: 전체 정책 파일 로드 시 필수 최상위·중첩 섹션 누락을 즉시 구조화 거부한다.
+    if (rawPolicy.allowedRepositories === undefined) {
+      return { ok: false, reason: "policy.allowedRepositories는 필수입니다." };
+    }
+    if (!isPlain(rawPolicy.providers) || !isNonEmptyStr(rawPolicy.providers.antigravity)) {
+      return { ok: false, reason: "policy.providers.antigravity는 필수입니다." };
+    }
+    if (!isPlain(rawPolicy.guardrails)) {
+      return { ok: false, reason: "policy.guardrails는 필수 객체입니다." };
+    }
+    if (!isPlain(rawPolicy.reviewLadder)) {
+      return { ok: false, reason: "policy.reviewLadder는 필수 객체입니다." };
+    }
+    for (const tierKey of ["tier1Codex", "tier2ThreePOpus", "tier3GeminiFallback"]) {
+      if (!isPlain(rawPolicy.reviewLadder[tierKey])) {
+        return { ok: false, reason: `policy.reviewLadder.${tierKey}는 필수 객체입니다.` };
+      }
+    }
+    const reqT1 = rawPolicy.reviewLadder.tier1Codex;
+    if (
+      !isNonEmptyStr(reqT1.agent) ||
+      !isNonEmptyStr(reqT1.model) ||
+      !isNonEmptyStr(reqT1.defaultEffort) ||
+      !isNonEmptyStrArr(reqT1.allowedPlanTypes) ||
+      !isUnitFrac(reqT1.minWeeklyExclusive) ||
+      !isUnitFrac(reqT1.min5hExclusive)
+    ) {
+      return { ok: false, reason: "policy.reviewLadder.tier1Codex의 필수 필드가 누락되었거나 유효하지 않습니다." };
+    }
+    const reqT2 = rawPolicy.reviewLadder.tier2ThreePOpus;
+    if (
+      !isNonEmptyStr(reqT2.agent) ||
+      !isNonEmptyStr(reqT2.model) ||
+      !isNonEmptyStr(reqT2.effort) ||
+      !isUnitFrac(reqT2.min3pWeeklyInclusive) ||
+      !isUnitFrac(reqT2.min3p5hInclusive) ||
+      !isUnitFrac(reqT2.hardCircuitBreakerBelowWeekly)
+    ) {
+      return { ok: false, reason: "policy.reviewLadder.tier2ThreePOpus의 필수 필드가 누락되었거나 유효하지 않습니다." };
+    }
+    const reqT3 = rawPolicy.reviewLadder.tier3GeminiFallback;
+    if (
+      !isNonEmptyStr(reqT3.agent) ||
+      !isNonEmptyStr(reqT3.defaultModel) ||
+      !isNonEmptyStr(reqT3.defaultEffort) ||
+      !isNonEmptyStr(reqT3.invertedModelGreen) ||
+      !isNonEmptyStr(reqT3.invertedEffortGreen) ||
+      !isNonEmptyStr(reqT3.invertedModelDegraded) ||
+      !isNonEmptyStr(reqT3.invertedEffortDegraded) ||
+      !isUnitFrac(reqT3.invertedDegradeBelow5h)
+    ) {
+      return { ok: false, reason: "policy.reviewLadder.tier3GeminiFallback의 필수 필드가 누락되었거나 유효하지 않습니다." };
+    }
+    if (!isPlain(rawPolicy.antiHallucinationGuards)) {
+      return { ok: false, reason: "policy.antiHallucinationGuards는 필수 객체입니다." };
+    }
+    for (const guardKey of ["citationOrDowngrade", "carbonMediumFactJudge", "highRiskExecutableReview"]) {
+      if (!isPlain(rawPolicy.antiHallucinationGuards[guardKey])) {
+        return { ok: false, reason: `policy.antiHallucinationGuards.${guardKey}는 필수 객체입니다.` };
+      }
+    }
+    if (
+      !isPlain(rawPolicy.antigravityUltra) ||
+      !isPlain(rawPolicy.antigravityUltra.thresholds) ||
+      !isPlain(rawPolicy.antigravityUltra.roles)
+    ) {
+      return { ok: false, reason: "policy.antigravityUltra(thresholds/roles)는 필수 객체입니다." };
+    }
   }
   if (rawPolicy.allowedRepositories !== undefined && !isNonEmptyStrArr(rawPolicy.allowedRepositories)) {
     return { ok: false, reason: "policy.allowedRepositories는 비어 있지 않은 문자열 배열이어야 합니다." };
@@ -5127,7 +5197,7 @@ export function evaluateAntigravityTier(params = {}) {
       const rModel = safePolicyTrim(rawRoleCandidate.model);
       const rBotModel = safePolicyTrim(rawRoleCandidate.botModel) || null;
       const rEffort = safePolicyTrim(rawRoleCandidate.effort) || null;
-      if (!rAgent || !rModel) {
+      if (!rAgent || !rModel || rAgent.toLowerCase() !== "antigravity") {
         roleBlockReason = "malformed_model_policy";
       } else if (isRetiredSonnetModel(rModel) || isRetiredSonnetModel(rBotModel)) {
         roleBlockReason = "retired_sonnet_forbidden";
@@ -5142,15 +5212,21 @@ export function evaluateAntigravityTier(params = {}) {
     }
   }
 
-  const effectiveAutoInvokeBlocked = autoInvokeBlocked || Boolean(roleBlockReason);
-  const effectiveReason = roleBlockReason || reason;
-
-  const cliArgs = roleSpec
+  let cliArgs = roleSpec
     ? buildWorkerCliArgs({ agent: roleSpec.agent, model: roleSpec.model, effort: roleSpec.effort, policy })
     : [];
-  const botSetCliArgs = roleSpec
+  let botSetCliArgs = roleSpec
     ? buildBotSetCliArgs({ agent: roleSpec.agent, model: roleSpec.model, effort: roleSpec.effort, policy })
     : [];
+  if (roleSpec && (cliArgs.length === 0 || botSetCliArgs.length === 0)) {
+    roleBlockReason = "malformed_model_policy";
+    roleSpec = null;
+    cliArgs = [];
+    botSetCliArgs = [];
+  }
+
+  const effectiveAutoInvokeBlocked = autoInvokeBlocked || Boolean(roleBlockReason);
+  const effectiveReason = roleBlockReason || reason;
 
   return {
     effectiveTier: roleBlockReason ? "critical" : effectiveTier,
@@ -5313,14 +5389,19 @@ export function buildWorkerCliArgs(worker) {
       : {};
   const agySyntax = { ...defaultAgySyntax, ...rawAgySyntax };
 
+  const ALLOWED_CLI_AGENTS = new Set(["antigravity", "codex", "claude", "opencode"]);
   const agent = safePolicyTrim(worker.agent);
   const agentLower = agent.toLowerCase();
   let model = safePolicyTrim(worker.model);
   const effort = safePolicyTrim(worker.effort) || null;
-  if (!agent || !model) return [];
+  if (!agent || !model || !ALLOWED_CLI_AGENTS.has(agentLower)) return [];
 
-  // 퇴출 claude-sonnet-5-5*는 직접 로컬 claude CLI 재가입 하위 호환을 제외한 모든 에이전트(antigravity/codex 등)에서 무조건 차단 (M8)
-  if (agentLower !== "claude" && isRetiredSonnetModel(model)) {
+  // 퇴출 claude-sonnet-5-5*는 명시적 내부 로컬 Claude CLI 재가입 호환 플래그(allowLocalClaudeCompat) 외 모든 호출에서 무조건 차단 (Minor M8)
+  const allowDirectLocalClaude =
+    worker.allowLocalClaudeCompat === true &&
+    agentLower === "claude" &&
+    model.toLowerCase() === "claude-sonnet-5-5";
+  if (isRetiredSonnetModel(model) && !allowDirectLocalClaude) {
     return [];
   }
 
@@ -5383,14 +5464,19 @@ export function buildBotSetCliArgs(worker) {
       ? worker.policy.cliSyntax.antigravity.botSet.modelIdMap
       : null;
 
+  const ALLOWED_CLI_AGENTS = new Set(["antigravity", "codex", "claude", "opencode"]);
   const agent = safePolicyTrim(worker.agent);
   const agentLower = agent.toLowerCase();
   const rawModel = safePolicyTrim(worker.model);
   const rawEffort = safePolicyTrim(worker.effort) || null;
-  if (!agent || !rawModel) return [];
+  if (!agent || !rawModel || !ALLOWED_CLI_AGENTS.has(agentLower)) return [];
 
-  // 퇴출 claude-sonnet-5-5*는 직접 로컬 claude CLI 재가입 하위 호환을 제외한 모든 에이전트에서 무조건 차단 (M8)
-  if (agentLower !== "claude" && isRetiredSonnetModel(rawModel)) {
+  // 퇴출 claude-sonnet-5-5*는 명시적 내부 로컬 Claude CLI 재가입 호환 플래그(allowLocalClaudeCompat) 외 모든 호출에서 무조건 차단 (Minor M8)
+  const allowDirectLocalClaude =
+    worker.allowLocalClaudeCompat === true &&
+    agentLower === "claude" &&
+    rawModel.toLowerCase() === "claude-sonnet-5-5";
+  if (isRetiredSonnetModel(rawModel) && !allowDirectLocalClaude) {
     return [];
   }
 
@@ -5925,6 +6011,10 @@ function makeCandidate(spec) {
     spec.useG1Credits === false ||
     (String(spec.agent || "").trim().toLowerCase() === "antigravity" &&
       String(spec.family || "").trim().toLowerCase() === "anthropic");
+  const allowLocalClaudeCompat =
+    String(spec.provider || "").trim().toLowerCase() === "claude" &&
+    String(spec.agent || "").trim().toLowerCase() === "claude" &&
+    String(spec.model || "").trim().toLowerCase() === "claude-sonnet-5-5";
   const cliArgs = buildWorkerCliArgs({
     agent: spec.agent,
     model: spec.model,
@@ -5933,11 +6023,13 @@ function makeCandidate(spec) {
     is3p,
     quotaBucket: spec.quotaBucket ?? null,
     useG1Credits: is3p ? false : null,
+    allowLocalClaudeCompat,
   });
   const botSetCliArgs = buildBotSetCliArgs({
     agent: spec.agent,
     model: spec.model,
     effort: spec.effort,
+    allowLocalClaudeCompat,
   });
   const candidate = {
     provider: spec.provider,
