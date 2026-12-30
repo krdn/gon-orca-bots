@@ -2812,3 +2812,180 @@ test("er-15. [R7 B1·M2·M3 회귀] 단일 CLI 파서 기반 평면 run 충돌·
     await rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("er-16. [R8 A1·A2·Minor 1·2·4 회귀] prepare/executable-gate 계층 신뢰 충돌 차단, verify 기대 파일·행 덮어쓰기 차단, requireKernelSandbox 충돌 코드 일관화·전 CLI 불리언 강제, 비문자열/공백 repoPath 차단을 검증한다", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "gon-er-16-"));
+  const repoDir = path.join(tmpDir, "repo");
+  mkdirSync(repoDir, { recursive: true });
+  try {
+    initGitRepo(repoDir);
+    writeFileSync(
+      path.join(repoDir, "package.json"),
+      JSON.stringify({ name: "er16-demo", version: "1.0.0" }, null, 2) + "\n",
+      "utf8"
+    );
+    const oid = commitAll(repoDir, "init er-16");
+
+    const runAuditCli = (argv) => {
+      let stdout = "";
+      let stderr = "";
+      const code = auditDispatchMain(argv, {
+        stdout: (s) => { stdout += s; },
+        stderr: (s) => { stderr += s; },
+      });
+      return { code, stdout, stderr, json: JSON.parse(stdout) };
+    };
+    const runExecCli = async (argv) => {
+      let stdout = "";
+      let stderr = "";
+      const code = await execReviewCliMain(argv, {
+        stdout: (s) => { stdout += s; },
+        stderr: (s) => { stderr += s; },
+      });
+      return { code, stdout, stderr, json: JSON.parse(stdout) };
+    };
+
+    // 1) R8 Major A1: prepare / executable-gate에서 바깥·options의 포크/비신뢰/비오프라인/저위험/타저장소 조건이 무시되지 않음
+    const gateBase = {
+      repo: "krdn/gon-orca-bots",
+      risk: "high",
+      isCrossRepository: false,
+      trustedAuthor: true,
+    };
+    const prepBase = {
+      ...gateBase,
+      headRefOid: oid,
+      executableReview: true,
+      authorAgent: "antigravity|gemini-4-neon-high",
+      codex: { planType: "plus", weeklyFraction: 0.8, fiveHourFraction: 0.8 },
+    };
+
+    const a1Overrides = [
+      { isCrossRepository: true },
+      { trustedAuthor: false },
+      { offlineEnvEnforced: false },
+      { risk: "standard" },
+      { repo: "sample/other" },
+    ];
+    for (const ov of a1Overrides) {
+      const shapes = [
+        (base) => ({ request: base, ...ov }),
+        (base) => ({ request: base, options: ov }),
+        (base) => ({ ...base, options: ov }),
+      ];
+      for (const mk of shapes) {
+        const pRes = runAuditCli(["prepare", "--json", JSON.stringify(mk(prepBase)), "--compact"]);
+        assert.equal(pRes.code, 1, `prepare A1 ${JSON.stringify(ov)}: exit=1 필수`);
+        assert.equal(pRes.json.ok, false);
+
+        const gRes = runAuditCli(["executable-gate", "--json", JSON.stringify(mk(gateBase)), "--compact"]);
+        assert.equal(gRes.json.allowed, false, `executable-gate A1 ${JSON.stringify(ov)}: allowed=false 필수`);
+      }
+    }
+
+    // 2) R8 Major A2: verify / verify-executable-review에서 빈 expectation:{} 또는 반대 값 추가 시 바깥 expectedFile/Line/Start/End 유지·충돌 차단
+    const runRes = await runExecutableReview(
+      {
+        repo: "krdn/gon-orca-bots",
+        repoPath: repoDir,
+        headRefOid: oid,
+        risk: "high",
+        isCrossRepository: false,
+        trustedAuthor: true,
+        target: "package.json:2",
+        argv: [process.execPath, "-e", "console.error('R8_CHILD'); process.exit(1);"],
+      },
+      { sandboxMode: "chmod-ro" }
+    );
+    assert.equal(runRes.ok, true);
+    const ev = runRes.evidence;
+    const baseOuter = {
+      evidence: ev,
+      expectedCanonicalDigestSha256: ev.immutability.canonicalDigestSha256,
+      expectedHeadRefOid: oid,
+      expectedRepo: "krdn/gon-orca-bots",
+      isCrossRepository: false,
+      trustedAuthor: true,
+      repoPath: repoDir,
+    };
+
+    const a2Cases = [
+      { label: "expectedFile empty exp", outer: { expectedFile: "src/audit-dispatch.mjs" }, exp: {} },
+      { label: "expectedLine empty exp", outer: { expectedLine: 3 }, exp: {} },
+      { label: "expectedLineStart/End 3-4 empty exp", outer: { expectedLineStart: 3, expectedLineEnd: 4 }, exp: {} },
+      { label: "expectedLineStart/End 1-1 empty exp", outer: { expectedLineStart: 1, expectedLineEnd: 1 }, exp: {} },
+      {
+        label: "expectedFile conflict",
+        outer: { expectedFile: "src/audit-dispatch.mjs" },
+        exp: { expectedFile: "package.json" },
+      },
+      { label: "expectedLine conflict", outer: { expectedLine: 3 }, exp: { expectedLine: 2 } },
+      { label: "expectedLineStart conflict", outer: { expectedLineStart: 3 }, exp: { expectedLineStart: 2 } },
+    ];
+    for (const tc of a2Cases) {
+      const input = { ...baseOuter, ...tc.outer, expectation: tc.exp };
+      const eRes = await runExecCli(["verify", "--json", JSON.stringify(input), "--compact"]);
+      assert.equal(eRes.code, 1, `exec verify A2 ${tc.label}: exit=1 필수`);
+      assert.equal(eRes.json.accepted, false);
+
+      const aRes = runAuditCli(["verify-executable-review", "--json", JSON.stringify(input), "--compact"]);
+      assert.equal(aRes.code, 1, `audit verify-executable-review A2 ${tc.label}: exit=1 필수`);
+      assert.equal(aRes.json.accepted, false);
+    }
+
+    // 3) R8 Minor 1: outer.requireKernelSandbox=true vs options.requireKernelSandbox=false -> CALLER_TRUST_CONTEXT_CONFLICT 일관 반환
+    const m1Input = {
+      ...baseOuter,
+      expectation: {},
+      requireKernelSandbox: true,
+      options: { requireKernelSandbox: false },
+    };
+    const m1Exec = await runExecCli(["verify", "--json", JSON.stringify(m1Input), "--compact"]);
+    assert.equal(m1Exec.code, 1);
+    assert.equal(m1Exec.json.code, "CALLER_TRUST_CONTEXT_CONFLICT");
+
+    const m1Audit = runAuditCli(["verify-executable-review", "--json", JSON.stringify(m1Input), "--compact"]);
+    assert.equal(m1Audit.code, 1);
+    assert.equal(m1Audit.json.code, "CALLER_TRUST_CONTEXT_CONFLICT");
+
+    // 4) R8 Minor 2: 전 CLI에서 options.requireKernelSandbox: "true" 등 비불리언 차단
+    for (const [sub, req] of [
+      ["prepare", prepBase],
+      ["executable-gate", gateBase],
+    ]) {
+      const r = runAuditCli([
+        sub,
+        "--json",
+        JSON.stringify({ request: req, options: { requireKernelSandbox: "true" } }),
+        "--compact",
+      ]);
+      assert.equal(r.code, 1, `${sub} bad boolean requireKernelSandbox: exit=1 필수`);
+      assert.equal(r.json.code, "INVALID_CLI_OPTIONS");
+    }
+
+    // 5) R8 Minor 4: repoPath가 배열·객체·숫자·빈 문자열·공백이면 API 및 양 CLI 모두 즉시 Fail-Closed 거부
+    for (const badRepoPath of [[], {}, 1, "", "   "]) {
+      const apiBad = validateExecutableReviewResult(ev, {
+        expectedHeadRefOid: oid,
+        expectedRepo: "krdn/gon-orca-bots",
+        repoPath: badRepoPath,
+      });
+      assert.equal(apiBad.ok, false, `API bad repoPath=${JSON.stringify(badRepoPath)} 거부 필수`);
+      assert.equal(apiBad.accepted, false);
+      assert.ok(apiBad.failedChecks.includes("invalid_repo_path"));
+
+      const cliInput = { ...baseOuter, repoPath: badRepoPath, expectation: {} };
+      const eBad = await runExecCli(["verify", "--json", JSON.stringify(cliInput), "--compact"]);
+      assert.equal(eBad.code, 1, `exec verify bad repoPath=${JSON.stringify(badRepoPath)}`);
+      assert.equal(eBad.json.accepted, false);
+      assert.equal(eBad.json.code, "INVALID_CLI_OPTIONS");
+
+      const aBad = runAuditCli(["verify-executable-review", "--json", JSON.stringify(cliInput), "--compact"]);
+      assert.equal(aBad.code, 1, `audit verify-executable-review bad repoPath=${JSON.stringify(badRepoPath)}`);
+      assert.equal(aBad.json.accepted, false);
+      assert.equal(aBad.json.code, "INVALID_CLI_OPTIONS");
+    }
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -1868,8 +1868,10 @@ export function validateExecutableReviewResult(evidence, expectation = {}, optio
     }
   }
 
-  // 선택적 로컬 Git 실측 교차 검증 (repoPath 제공 시 — M3: blobOid·fileSha256·lineCount·실제 발췌문 모두 엄격 대조)
-  if (typeof exp.repoPath === "string" && exp.repoPath.trim() && parsedFromFields.ok && FULL_HEX_OID_RE.test(evOid)) {
+  // 선택적 로컬 Git 실측 교차 검증 (repoPath 제공 시 — M3·R8 Minor 4: 잘못된 타입/공백 repoPath 거부 + blobOid·fileSha256·lineCount·발췌문 대조)
+  if (exp.repoPath !== undefined && (typeof exp.repoPath !== "string" || !exp.repoPath.trim())) {
+    failedChecks.push("invalid_repo_path");
+  } else if (typeof exp.repoPath === "string" && exp.repoPath.trim() && parsedFromFields.ok && FULL_HEX_OID_RE.test(evOid)) {
     try {
       const git = createHardenedGit(exp.repoPath.trim());
       const liveTarget = readPinnedTargetFile(git, evOid, parsedFromFields, cfg.maxTargetFileBytes);
@@ -2237,6 +2239,10 @@ export async function main(argv = process.argv.slice(2), options = {}) {
         contextKeys: [
           "expectedHeadRefOid",
           "expectedRepo",
+          "expectedFile",
+          "expectedLine",
+          "expectedLineStart",
+          "expectedLineEnd",
           "isCrossRepository",
           "trustedAuthor",
           "repoPath",

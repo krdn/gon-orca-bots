@@ -2364,3 +2364,151 @@ test("fa-12. [R7 M1·M4 회귀] finding.id 누락/null/비문자열 및 finding.
     await rm(noOriginDir, { recursive: true, force: true });
   }
 });
+
+test("fa-13. [R8 A3·Minor 2·Minor 3 회귀] repoPath↔worktreePath 별칭 경로 충돌 거부, 전 팩트 CLI 비불리언 차단, options.priorAdjudicationAttempts 충돌·단발 차단을 검증한다", async () => {
+  const repoA = await mkdtemp(path.join(os.tmpdir(), "gon-fa-r8-a-"));
+  const repoB = await mkdtemp(path.join(os.tmpdir(), "gon-fa-r8-b-"));
+  try {
+    const setupRepo = (dir, originUrl) => {
+      initGitRepo(dir, { originUrl });
+      mkdirSync(path.join(dir, "src"), { recursive: true });
+      writeFileSync(path.join(dir, "src/audit-dispatch.mjs"), "export const A = 1;\n", "utf8");
+      writeFileSync(
+        path.join(dir, "package.json"),
+        '{\n  "name": "r8-demo",\n  "engines": {\n    "node": ">=20.0.0"\n  }\n}\n',
+        "utf8"
+      );
+      return commitAll(dir, "init r8-fa");
+    };
+
+    const oid = setupRepo(repoA, "https://github.com/krdn/gon-orca-bots.git");
+    setupRepo(repoB, "https://github.com/krdn/gon-stock03.git");
+
+    const runSync = (fn, argv) => {
+      let stdout = "";
+      const code = fn(argv, { stdout: (s) => { stdout += s; }, stderr: () => {} });
+      return { code, json: JSON.parse(stdout) };
+    };
+
+    const baseReq = {
+      repo: "krdn/gon-orca-bots",
+      headRefOid: oid,
+      disputeId: "D1",
+      reviewerModel: "gpt-6.3-astra",
+      finding: { id: "D1", severity: "Major", claimSummary: "claim A", fileLine: "src/audit-dispatch.mjs:1" },
+      implementationRebuttal: {
+        category: "version_contradiction",
+        reason: "rebuttal A",
+        citedSourceFiles: ["src/audit-dispatch.mjs"],
+        citedLockfiles: ["package.json"],
+        targetPackages: ["node"],
+      },
+      lineRanges: { "src/audit-dispatch.mjs": { start: 1, end: 1 } },
+      antigravityGemini: goodGeminiQuota(0.9, 0.9),
+    };
+
+    const pktA = prepareFactAdjudication(baseReq, { worktreePath: repoA, asOfMs: AS_OF_MS });
+    assert.equal(pktA.ok, true);
+    const outA = {
+      judgeModel: pktA.dispatch.model,
+      headRefOid: oid,
+      disputeId: "D1",
+      packetBindingSha256: pktA.packetBindingSha256,
+      verdict: "CLAIM_REFUTED",
+      contradictionFound: true,
+      evidenceRefs: [
+        { path: "src/audit-dispatch.mjs", lineStart: 1, lineEnd: 1, sha256: pktA.evidence.sourceEvidence[0].sha256 },
+        { path: "package.json", lineStart: 4, lineEnd: 4, sha256: pktA.evidence.lockfileEvidence[0].sha256 },
+      ],
+      rationale: "refuted",
+    };
+
+    // 1) R8 Major A3: worktreePath: repoB + options.repoPath: repoA (서로 다른 경로) -> API 및 양 CLI 모두 CLI_OPTION_CONFLICT 거부
+    const apiAliasConflict = verifyFactAdjudicationResult(pktA, outA, { repoPath: repoA, worktreePath: repoB });
+    assert.equal(apiAliasConflict.ok, false);
+    assert.equal(apiAliasConflict.code, "CLI_OPTION_CONFLICT");
+
+    for (const [fn, sub] of [
+      [auditDispatchMain, "verify-fact-adjudication"],
+      [factCliMain, "verify"],
+    ]) {
+      const cliConflict = runSync(fn, [
+        sub,
+        "--json",
+        JSON.stringify({ prepared: pktA, judgeOutput: outA, worktreePath: repoB, options: { repoPath: repoA } }),
+        "--compact",
+      ]);
+      assert.equal(cliConflict.code, 1, `${sub} A3 alias conflict: exit=1 필수`);
+      assert.equal(cliConflict.json.ok, false);
+      assert.equal(cliConflict.json.verification.code, "CLI_OPTION_CONFLICT");
+      assert.equal(cliConflict.json.decision.blocking, true);
+
+      // 동일 경로 대조군 -> 통과
+      const cliSame = runSync(fn, [
+        sub,
+        "--json",
+        JSON.stringify({ prepared: pktA, judgeOutput: outA, worktreePath: repoA, options: { repoPath: repoA } }),
+        "--compact",
+      ]);
+      assert.equal(cliSame.code, 0, `${sub} A3 same path control: exit=0 필수`);
+      assert.equal(cliSame.json.ok, true);
+    }
+
+    // 2) R8 Minor 2: 전 팩트 CLI에서 options.requireKernelSandbox: "true" 비불리언 차단
+    const judgeReqBase = {
+      repo: "krdn/gon-orca-bots",
+      headRefOid: oid,
+      disputeId: "D1",
+      targetFiles: ["src/audit-dispatch.mjs"],
+      mode: "executable",
+    };
+    for (const [fn, sub, body] of [
+      [auditDispatchMain, "fact-judge", { request: judgeReqBase, options: { requireKernelSandbox: "true" } }],
+      [auditDispatchMain, "fact-adjudicate", { request: baseReq, worktreePath: repoA, options: { requireKernelSandbox: "true" } }],
+      [factCliMain, "prepare", { request: baseReq, worktreePath: repoA, options: { requireKernelSandbox: "true" } }],
+      [auditDispatchMain, "verify-fact-adjudication", { prepared: pktA, judgeOutput: outA, repoPath: repoA, options: { requireKernelSandbox: "true" } }],
+      [factCliMain, "verify", { prepared: pktA, judgeOutput: outA, repoPath: repoA, options: { requireKernelSandbox: "true" } }],
+    ]) {
+      const r = runSync(fn, [sub, "--json", JSON.stringify(body), "--compact"]);
+      assert.equal(r.code, 1, `${sub} bad boolean requireKernelSandbox: exit=1 필수`);
+      const code = r.json.code || r.json.verification?.code;
+      assert.equal(code, "INVALID_CLI_OPTIONS");
+    }
+
+    // 3) R8 Minor 3: request.priorAdjudicationAttempts=0 + options.priorAdjudicationAttempts=1 충돌 차단 및 생략 시 ONE_SHOT_LIMIT_EXCEEDED 차단
+    for (const [fn, sub, req, extra] of [
+      [auditDispatchMain, "fact-judge", judgeReqBase, {}],
+      [auditDispatchMain, "fact-adjudicate", baseReq, { worktreePath: repoA }],
+      [factCliMain, "prepare", baseReq, { worktreePath: repoA }],
+    ]) {
+      const conflictRes = runSync(fn, [
+        sub,
+        "--json",
+        JSON.stringify({
+          request: { ...req, priorAdjudicationAttempts: 0 },
+          ...extra,
+          options: { priorAdjudicationAttempts: 1 },
+        }),
+        "--compact",
+      ]);
+      assert.equal(conflictRes.code, 1, `${sub} options.priorAdjudicationAttempts conflict: exit=1 필수`);
+      assert.equal(conflictRes.json.code, "CLI_OPTION_CONFLICT");
+
+      const oneShotRes = runSync(fn, [
+        sub,
+        "--json",
+        JSON.stringify({
+          request: req,
+          ...extra,
+          options: { priorAdjudicationAttempts: 1 },
+        }),
+        "--compact",
+      ]);
+      assert.equal(oneShotRes.code, 1, `${sub} options.priorAdjudicationAttempts=1: exit=1 필수`);
+      assert.equal(oneShotRes.json.code, "ONE_SHOT_LIMIT_EXCEEDED");
+    }
+  } finally {
+    await rm(repoA, { recursive: true, force: true });
+    await rm(repoB, { recursive: true, force: true });
+  }
+});

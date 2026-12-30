@@ -12,9 +12,9 @@
   ],
   "decisionRefs": [],
   "easy": {
-    "oneLine": "Phase 2 P1 Carbon-Medium 단발 팩트 심판 및 고위험 Executable Review 격리 실행·불변 증거 검증 도입 및 단일 CLI 파서·R7 보완 반영",
+    "oneLine": "Phase 2 P1 Carbon-Medium 단발 팩트 심판 및 고위험 Executable Review 격리 실행·불변 증거 검증 도입 및 단일 CLI 파서 인자 정합화(R8)",
     "why": "분쟁 블로커를 watch-pr 수정 전 인용 소스·락파일로 단발 판정하고 고위험 PR 재현 증거를 Fail-Closed 검증하기 위함",
-    "impact": "단일 엄격 CLI 엔벨로프 파서로 계층 충돌·엄격 불리언을 통합하고 무결함 공집합 allowlist, finding 필수 스키마, GitHub origin 검증을 강제합니다."
+    "impact": "단일 엄격 CLI 엔벨로프 파서 호출부(배정 컨텍스트, 기대 파일·행, repoPath/worktreePath 별칭 충돌, 기본 불리언·경로 타입 검증)를 일원화합니다."
   },
   "before": "",
   "after": ""

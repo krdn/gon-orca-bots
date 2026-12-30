@@ -2714,6 +2714,26 @@ function verifyPreparedPacketProvenance(preparedPacket, inspected, options = {})
     safeOpts.expectedPacketBindingSha256 !== undefined && safeOpts.expectedPacketBindingSha256 !== null;
   const hasTrustedList =
     safeOpts.trustedPacketBindings !== undefined && safeOpts.trustedPacketBindings !== null;
+  // R8 Major A3 · Minor 4: repoPath와 worktreePath가 동시 지정되고 서로 다른 경로를 가리키거나 비문자열/공백이면 Fail-Closed 차단
+  const hasRawRepoPath = safeOpts.repoPath !== undefined && safeOpts.repoPath !== null;
+  const hasRawWorktreePath = safeOpts.worktreePath !== undefined && safeOpts.worktreePath !== null;
+  if (hasRawRepoPath && (typeof safeOpts.repoPath !== "string" || !safeOpts.repoPath.trim())) {
+    return { ok: false, code: "INVALID_CLI_OPTIONS", reason: "repoPath는 비어 있지 않은 문자열이어야 합니다." };
+  }
+  if (hasRawWorktreePath && (typeof safeOpts.worktreePath !== "string" || !safeOpts.worktreePath.trim())) {
+    return { ok: false, code: "INVALID_CLI_OPTIONS", reason: "worktreePath는 비어 있지 않은 문자열이어야 합니다." };
+  }
+  if (
+    hasRawRepoPath &&
+    hasRawWorktreePath &&
+    path.resolve(safeOpts.repoPath.trim()) !== path.resolve(safeOpts.worktreePath.trim())
+  ) {
+    return {
+      ok: false,
+      code: "CLI_OPTION_CONFLICT",
+      reason: "repoPath와 worktreePath가 서로 다른 저장소 경로를 가리켜 충돌합니다.",
+    };
+  }
   const liveRepoPath = safeTrimString(safeOpts.repoPath || safeOpts.worktreePath);
   const hasLiveRepo = liveRepoPath.length > 0;
 
@@ -3557,8 +3577,26 @@ export function main(argv = process.argv.slice(2), options = {}) {
         });
       } else {
         const reqObj = env.hasInner && isPlainObject(env.target) ? { ...env.target } : env.target;
-        if (env.hasInner && isPlainObject(reqObj) && isPlainObject(payload)) {
-          if (Object.hasOwn(payload, "priorAdjudicationAttempts") && payload.priorAdjudicationAttempts !== undefined) {
+        let priorConflict = null;
+        if (isPlainObject(reqObj) && isPlainObject(payload)) {
+          const optObj = isPlainObject(payload.options) ? payload.options : {};
+          const hasOptPrior =
+            Object.hasOwn(optObj, "priorAdjudicationAttempts") && optObj.priorAdjudicationAttempts !== undefined;
+          const hasOuterPrior =
+            env.hasInner &&
+            Object.hasOwn(payload, "priorAdjudicationAttempts") &&
+            payload.priorAdjudicationAttempts !== undefined;
+          if (hasOptPrior) {
+            const optPrior = optObj.priorAdjudicationAttempts;
+            if (reqObj.priorAdjudicationAttempts !== undefined && reqObj.priorAdjudicationAttempts !== optPrior) {
+              priorConflict = "options.priorAdjudicationAttempts가 요청 priorAdjudicationAttempts와 충돌합니다.";
+            } else if (hasOuterPrior && payload.priorAdjudicationAttempts !== optPrior) {
+              priorConflict = "options.priorAdjudicationAttempts가 바깥 priorAdjudicationAttempts와 충돌합니다.";
+            } else {
+              reqObj.priorAdjudicationAttempts = optPrior;
+            }
+          }
+          if (!priorConflict && hasOuterPrior) {
             const outerPrior = payload.priorAdjudicationAttempts;
             const innerPrior = reqObj.priorAdjudicationAttempts;
             if (innerPrior === undefined || outerPrior !== 0) {
@@ -3566,12 +3604,23 @@ export function main(argv = process.argv.slice(2), options = {}) {
             }
           }
         }
-        result = prepareFactAdjudication(reqObj, {
-          worktreePath: env.cliOptions.worktreePath,
-          evidenceSnapshots: env.cliOptions.evidenceSnapshots,
-          policyPath: env.cliOptions.policyPath,
-          allowedRepositories: env.cliOptions.allowedRepositories,
-        });
+        result = priorConflict
+          ? redactDeep({
+              ok: false,
+              schema: FACT_ADJUDICATION_PACKET_SCHEMA,
+              eligible: false,
+              blocked: true,
+              code: "CLI_OPTION_CONFLICT",
+              reason: priorConflict,
+              evidence: null,
+              prompt: null,
+            })
+          : prepareFactAdjudication(reqObj, {
+              worktreePath: env.cliOptions.worktreePath,
+              evidenceSnapshots: env.cliOptions.evidenceSnapshots,
+              policyPath: env.cliOptions.policyPath,
+              allowedRepositories: env.cliOptions.allowedRepositories,
+            });
       }
     } else if (sub === "verify") {
       const env = parseStrictCliEnvelope(payload, {
@@ -3588,6 +3637,8 @@ export function main(argv = process.argv.slice(2), options = {}) {
           "expectedFindingFileLine",
         ],
         allowNullOptionKeys: ["allowedRepositories"],
+        aliasPairs: [["repoPath", "worktreePath"]],
+        aliasConflictCode: "CLI_OPTION_CONFLICT",
         invalidCode: "INVALID_CLI_OPTIONS",
         conflictCode: "INVALID_CLI_OPTIONS",
         normalizeKey: (k, v) => {

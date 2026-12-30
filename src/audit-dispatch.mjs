@@ -1984,7 +1984,7 @@ function loadJsonPayloadArg(args) {
 }
 
 /**
- * 단일 엄격 CLI 엔벨로프 파서(`parseStrictCliEnvelope`)로 `{ request, options, ... }` 입력을 분리한다(R7).
+ * 단일 엄격 CLI 엔벨로프 파서(`parseStrictCliEnvelope`)로 `{ request, options, ... }` 입력을 분리한다(R7·R8 A1·Minor 3).
  * @param {unknown} payload
  * @param {{ propagatePriorAttempts?: boolean }} [cfg]
  */
@@ -1994,17 +1994,46 @@ function extractWrappedCliRequest(payload, cfg = {}) {
     optionKeys: ["policyPath", "allowedRepositories", "asOfMs", "worktreePath", "evidenceSnapshots"],
     allowNullOptionKeys: ["allowedRepositories"],
     forbiddenInnerKeys: [...CLI_FORBIDDEN_INNER_TRUSTED_OPTIONS, "options"],
+    contextKeys: ["repo", "headRefOid", "risk", "isCrossRepository", "trustedAuthor", "offlineEnvEnforced"],
     booleanKeys: ["isCrossRepository", "trustedAuthor", "offlineEnvEnforced"],
     invalidCode: "INVALID_CLI_OPTIONS",
     innerInvalidCode: "INVALID_REQUEST",
     conflictCode: "INVALID_CLI_OPTIONS",
+    contextConflictCode: "CLI_OPTION_CONFLICT",
+    normalizeKey: (k, v) => {
+      if (k === "repo" && typeof v === "string") return normalizeRepoKey(v);
+      if (k === "headRefOid" && typeof v === "string") return v.trim().toLowerCase();
+      return v;
+    },
   });
   if (!env.ok) {
     return { ok: false, code: env.code, reason: env.reason };
   }
-  const baseReq = env.hasInner && isPlainAuditObject(env.target) ? { ...env.target } : env.target;
-  if (env.hasInner && isPlainAuditObject(baseReq) && cfg.propagatePriorAttempts && isPlainAuditObject(payload)) {
-    if (Object.hasOwn(payload, "priorAdjudicationAttempts") && payload.priorAdjudicationAttempts !== undefined) {
+  const baseReq = isPlainAuditObject(env.target) ? { ...env.target, ...env.mergedContext } : env.target;
+  if (isPlainAuditObject(baseReq) && cfg.propagatePriorAttempts && isPlainAuditObject(payload)) {
+    const optObj = isPlainAuditObject(payload.options) ? payload.options : {};
+    const hasOptPrior = Object.hasOwn(optObj, "priorAdjudicationAttempts") && optObj.priorAdjudicationAttempts !== undefined;
+    const hasOuterPrior = env.hasInner && Object.hasOwn(payload, "priorAdjudicationAttempts") && payload.priorAdjudicationAttempts !== undefined;
+    // R8 Minor 3: options.priorAdjudicationAttempts 충돌·무시 차단
+    if (hasOptPrior) {
+      const optPrior = optObj.priorAdjudicationAttempts;
+      if (baseReq.priorAdjudicationAttempts !== undefined && baseReq.priorAdjudicationAttempts !== optPrior) {
+        return {
+          ok: false,
+          code: "CLI_OPTION_CONFLICT",
+          reason: "options.priorAdjudicationAttempts가 요청 priorAdjudicationAttempts와 충돌합니다.",
+        };
+      }
+      if (hasOuterPrior && payload.priorAdjudicationAttempts !== optPrior) {
+        return {
+          ok: false,
+          code: "CLI_OPTION_CONFLICT",
+          reason: "options.priorAdjudicationAttempts가 바깥 priorAdjudicationAttempts와 충돌합니다.",
+        };
+      }
+      baseReq.priorAdjudicationAttempts = optPrior;
+    }
+    if (hasOuterPrior) {
       const outerPrior = payload.priorAdjudicationAttempts;
       const innerPrior = baseReq.priorAdjudicationAttempts;
       if (innerPrior === undefined) {
@@ -2202,6 +2231,8 @@ export function main(argv = process.argv.slice(2), options = {}) {
           "expectedFindingFileLine",
         ],
         allowNullOptionKeys: ["allowedRepositories"],
+        aliasPairs: [["repoPath", "worktreePath"]],
+        aliasConflictCode: "CLI_OPTION_CONFLICT",
         invalidCode: "INVALID_CLI_OPTIONS",
         conflictCode: "INVALID_CLI_OPTIONS",
         normalizeKey: (k, v) => {
@@ -2263,6 +2294,10 @@ export function main(argv = process.argv.slice(2), options = {}) {
         contextKeys: [
           "expectedHeadRefOid",
           "expectedRepo",
+          "expectedFile",
+          "expectedLine",
+          "expectedLineStart",
+          "expectedLineEnd",
           "isCrossRepository",
           "trustedAuthor",
           "repoPath",

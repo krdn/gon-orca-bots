@@ -8615,10 +8615,13 @@ export const CLI_STRICT_BOOLEAN_KEYS = Object.freeze([
  *   forbiddenSecondaryKeys?: readonly string[],
  *   contextKeys?: readonly string[],
  *   booleanKeys?: readonly string[],
+ *   nonEmptyStringKeys?: readonly string[],
+ *   aliasPairs?: readonly [string, string][],
  *   invalidCode?: string,
  *   innerInvalidCode?: string,
  *   conflictCode?: string,
  *   contextConflictCode?: string,
+ *   aliasConflictCode?: string,
  *   normalizeKey?: (key: string, val: unknown) => unknown,
  * }} [spec]
  */
@@ -8627,8 +8630,15 @@ export function parseStrictCliEnvelope(payload, spec = {}) {
   const innerInvalidCode = spec.innerInvalidCode || "INVALID_REQUEST";
   const conflictCode = spec.conflictCode || "CLI_OPTION_CONFLICT";
   const contextConflictCode = spec.contextConflictCode || conflictCode;
+  const aliasConflictCode = spec.aliasConflictCode || "CLI_OPTION_CONFLICT";
   const allowNullSet = new Set(spec.allowNullOptionKeys || []);
-  const booleanSet = new Set(spec.booleanKeys || []);
+  // R8 Minor 2: CLI_STRICT_BOOLEAN_KEYS를 전 CLI 기본 불리언 검증 목록으로 자동 적용
+  const booleanSet = new Set([...CLI_STRICT_BOOLEAN_KEYS, ...(spec.booleanKeys || [])]);
+  // R8 Minor 4: repoPath/worktreePath 존재 시 비어 있지 않은 문자열만 허용
+  const nonEmptyStringSet = new Set(
+    spec.nonEmptyStringKeys !== undefined ? spec.nonEmptyStringKeys : ["repoPath", "worktreePath"]
+  );
+  const contextKeySet = new Set(spec.contextKeys || []);
   const norm = typeof spec.normalizeKey === "function" ? spec.normalizeKey : (_k, v) => v;
 
   const valsEq = (a, b) => {
@@ -8694,14 +8704,15 @@ export function parseStrictCliEnvelope(payload, spec = {}) {
     }
   }
 
-  // 2) 전 계층 엄격 불리언 타입 검사
+  // 2) 전 계층 엄격 원시 타입 검사 (불리언 신뢰 키 + 비어 있지 않은 경로 문자열 키)
+  const layers = [
+    { name: "options", obj: optObj },
+    { name: "outer", obj: payload },
+  ];
+  if (innerObj) layers.push({ name: innerKey, obj: innerObj });
+  if (secondaryObj) layers.push({ name: secondaryKey, obj: secondaryObj });
+
   if (booleanSet.size > 0) {
-    const layers = [
-      { name: "options", obj: optObj },
-      { name: "outer", obj: payload },
-    ];
-    if (innerObj) layers.push({ name: innerKey, obj: innerObj });
-    if (secondaryObj) layers.push({ name: secondaryKey, obj: secondaryObj });
     for (const key of booleanSet) {
       for (const layer of layers) {
         if (Object.hasOwn(layer.obj, key) && layer.obj[key] !== undefined && typeof layer.obj[key] !== "boolean") {
@@ -8709,6 +8720,23 @@ export function parseStrictCliEnvelope(payload, spec = {}) {
             ok: false,
             code: invalidCode,
             reason: `CLI 신뢰 옵션(${layer.name}.${key})은 엄격한 boolean이어야 합니다.`,
+          };
+        }
+      }
+    }
+  }
+  if (nonEmptyStringSet.size > 0) {
+    for (const key of nonEmptyStringSet) {
+      for (const layer of layers) {
+        if (
+          Object.hasOwn(layer.obj, key) &&
+          layer.obj[key] !== undefined &&
+          (typeof layer.obj[key] !== "string" || !layer.obj[key].trim())
+        ) {
+          return {
+            ok: false,
+            code: invalidCode,
+            reason: `CLI 경로 옵션(${layer.name}.${key})은 비어 있지 않은 문자열이어야 합니다.`,
           };
         }
       }
@@ -8752,7 +8780,7 @@ export function parseStrictCliEnvelope(payload, spec = {}) {
     }
   }
 
-  // 4) 신뢰 호출자 옵션 키 검사(options ↔ outer 충돌 및 null 차단, Object.hasOwn 유지)
+  // 4) 신뢰 호출자 옵션 키 검사(options ↔ outer 충돌 및 null 차단, Object.hasOwn 유지; R8 Minor 1: contextKey 충돌은 contextConflictCode 일관 반환)
   if (Array.isArray(spec.optionKeys)) {
     for (const k of spec.optionKeys) {
       const hasOpt = Object.hasOwn(optObj, k) && optObj[k] !== undefined;
@@ -8760,7 +8788,7 @@ export function parseStrictCliEnvelope(payload, spec = {}) {
       if (hasOpt && hasOuter && !valsEq(norm(k, optObj[k]), norm(k, payload[k]))) {
         return {
           ok: false,
-          code: conflictCode,
+          code: contextKeySet.has(k) ? contextConflictCode : conflictCode,
           reason: `CLI 신뢰 옵션(${k})이 options와 바깥 입력 간 충돌합니다.`,
         };
       }
@@ -8802,6 +8830,33 @@ export function parseStrictCliEnvelope(payload, spec = {}) {
         }
       }
       mergedContext[k] = entries[0].raw;
+    }
+  }
+
+  // 6) R8 Major A3: 별칭 경로 쌍(예: repoPath ↔ worktreePath)이 동시 지정되고 실제 경로가 다르면 충돌 거부
+  if (Array.isArray(spec.aliasPairs)) {
+    for (const [keyA, keyB] of spec.aliasPairs) {
+      const valA = Object.hasOwn(cliOptions, keyA)
+        ? cliOptions[keyA]
+        : Object.hasOwn(mergedContext, keyA)
+          ? mergedContext[keyA]
+          : undefined;
+      const valB = Object.hasOwn(cliOptions, keyB)
+        ? cliOptions[keyB]
+        : Object.hasOwn(mergedContext, keyB)
+          ? mergedContext[keyB]
+          : undefined;
+      if (valA !== undefined && valB !== undefined) {
+        const normA = typeof valA === "string" ? path.resolve(valA.trim()) : valA;
+        const normB = typeof valB === "string" ? path.resolve(valB.trim()) : valB;
+        if (!valsEq(normA, normB)) {
+          return {
+            ok: false,
+            code: aliasConflictCode,
+            reason: `CLI 별칭 옵션(${keyA} vs ${keyB})이 서로 다른 경로를 지정해 충돌합니다.`,
+          };
+        }
+      }
     }
   }
 
