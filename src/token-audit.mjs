@@ -45,7 +45,8 @@ export const DEFAULT_DECISIONS_DIR = path.join(
 );
 
 const JSONL_CHUNK_BYTES = 65536;
-const TRANSCRIPT_HEAD_BYTES = 24576;
+const TRANSCRIPT_ROLE_SCAN_MAX_BYTES = 512 * 1024;
+const TRANSCRIPT_ROLE_SCAN_MAX_LINES = 8;
 const CLAUDE_SUBSCRIPTION_ERROR_RE =
   /payment\s+is\s+past\s+due|past\s+due|subscription|authentication[\s_-]*error/i;
 
@@ -90,28 +91,140 @@ function forEachJsonlLineSync(filePath, fn) {
 }
 
 /**
- * 파일 앞부분을 지정 바이트 상한까지만 동기적으로 읽는다.
- * @param {string} filePath
- * @param {number} [maxBytes]
+ * Antigravity JSONL 엔트리에서 역할 분류용 텍스트만 안전하게 추출한다(외부 미노출).
+ * @param {any} obj
+ * @param {string} rawLine
  * @returns {string}
  */
-function readFileHeadSync(filePath, maxBytes = TRANSCRIPT_HEAD_BYTES) {
-  const fd = openSync(filePath, "r");
-  try {
-    const size = Math.max(0, Math.floor(maxBytes));
-    if (size === 0) return "";
-    const buf = Buffer.allocUnsafe(size);
-    let offset = 0;
-    while (offset < size) {
-      const n = readSync(fd, buf, offset, size - offset, null);
-      if (n <= 0) break;
-      offset += n;
+function extractAntigravityRoleText(obj, rawLine = "") {
+  const parts = [];
+  if (typeof obj?.cwd === "string" && obj.cwd.trim()) {
+    parts.push(`Command Working Directory: ${obj.cwd.trim()}`);
+  }
+  if (typeof obj?.system_prompt === "string" && obj.system_prompt.length > 0) {
+    parts.push(obj.system_prompt);
+  }
+  const content = obj?.content;
+  if (typeof content === "string" && content.length > 0) {
+    parts.push(content);
+  } else if (Array.isArray(content)) {
+    for (const item of content) {
+      if (typeof item === "string" && item.length > 0) parts.push(item);
+      else if (item && typeof item.text === "string" && item.text.length > 0) parts.push(item.text);
     }
-    const decoder = new StringDecoder("utf8");
-    return decoder.write(buf.subarray(0, offset)) + decoder.end();
+  }
+  if (parts.length === 0 && rawLine) {
+    parts.push(rawLine);
+  }
+  return parts.join("\n");
+}
+
+/**
+ * `transcript_full.jsonl`에서 메모리 안전 상한(`maxBytes`) 내 스트리밍 라인 탐색으로
+ * 선행 시스템 메시지와 첫 `USER_INPUT` 전체(역할·워커 마커 구간)를 추출한다.
+ * 앞 24KB 단순 절단으로 프롬프트 뒤쪽의 dispatched worker 마커가 잘리는 오분류를 방지한다.
+ *
+ * @param {string} filePath
+ * @param {{ maxBytes?: number, maxLines?: number }} [options]
+ * @returns {string}
+ */
+export function readTranscriptRoleHeaderSync(filePath, options = {}) {
+  const maxBytes =
+    typeof options.maxBytes === "number" && Number.isFinite(options.maxBytes) && options.maxBytes > 0
+      ? Math.floor(options.maxBytes)
+      : TRANSCRIPT_ROLE_SCAN_MAX_BYTES;
+  const maxLines =
+    typeof options.maxLines === "number" && Number.isFinite(options.maxLines) && options.maxLines > 0
+      ? Math.floor(options.maxLines)
+      : TRANSCRIPT_ROLE_SCAN_MAX_LINES;
+
+  const fd = openSync(filePath, "r");
+  const buf = Buffer.allocUnsafe(Math.min(JSONL_CHUNK_BYTES, maxBytes));
+  const decoder = new StringDecoder("utf8");
+  let carry = "";
+  let totalBytesRead = 0;
+  let lineIndex = 0;
+  let foundUserInput = false;
+  let done = false;
+  /** @type {string[]} */
+  const collected = [];
+
+  const handleLine = (rawLine) => {
+    if (!rawLine.trim()) return;
+    let obj = null;
+    try {
+      obj = JSON.parse(rawLine);
+    } catch {
+      obj = null;
+    }
+
+    if (obj && typeof obj === "object") {
+      const t = obj.type;
+      if (t === "USER_INPUT") {
+        collected.push(extractAntigravityRoleText(obj, rawLine));
+        foundUserInput = true;
+        done = true;
+        return;
+      }
+      if (!foundUserInput && (t === "SYSTEM_MESSAGE" || t === "SYSTEM" || t === "SESSION_META" || lineIndex === 0)) {
+        collected.push(extractAntigravityRoleText(obj, rawLine));
+      } else if (foundUserInput) {
+        done = true;
+      }
+    } else if (!foundUserInput) {
+      collected.push(rawLine);
+    }
+
+    lineIndex += 1;
+    if (lineIndex >= maxLines) {
+      done = true;
+    }
+  };
+
+  try {
+    while (!done && totalBytesRead < maxBytes) {
+      const toRead = Math.min(buf.length, maxBytes - totalBytesRead);
+      const bytesRead = readSync(fd, buf, 0, toRead, null);
+      if (bytesRead <= 0) break;
+      totalBytesRead += bytesRead;
+      const combined = carry + decoder.write(buf.subarray(0, bytesRead));
+      let start = 0;
+      let nl = combined.indexOf("\n", start);
+      while (nl !== -1 && !done) {
+        const rawLine =
+          nl > start && combined.charCodeAt(nl - 1) === 13
+            ? combined.slice(start, nl - 1)
+            : combined.slice(start, nl);
+        handleLine(rawLine);
+        start = nl + 1;
+        nl = combined.indexOf("\n", start);
+      }
+      carry = combined.slice(start);
+    }
+
+    if (!done) {
+      const tail = carry + decoder.end();
+      if (tail.length > 0) {
+        const rawLine = tail.endsWith("\r") ? tail.slice(0, -1) : tail;
+        // 상한 절단으로 JSON이 완결되지 못한 경우에도 이스케이프된 마커/봇 주소를 복원해 역할 식별을 유지한다.
+        let parsed = null;
+        try {
+          parsed = JSON.parse(rawLine);
+        } catch {
+          parsed = null;
+        }
+        if (parsed && typeof parsed === "object") {
+          handleLine(rawLine);
+        } else {
+          collected.push(rawLine.replace(/\\"/g, '"').replace(/\\n/g, "\n"));
+        }
+      }
+    }
   } finally {
     closeSync(fd);
   }
+
+  return collected.join("\n");
 }
 
 /**
@@ -386,19 +499,30 @@ export const EMBEDDED_FALLBACK_ROLE_PROFILE = Object.freeze({
       ],
     },
     { role: "coordinator:orca-optimizer", anyPatterns: ["to bot:orca-optimizer", "# orca-optimizer"] },
-    { role: "coordinator:gon-stock03-reviewer", anyPatterns: ["krdn/gon-stock03에 새 PR이 열렸다", "gon-stock03-reviewer"] },
+    {
+      role: "coordinator:twin-steward",
+      anyPatterns: ["to bot:twin-steward", 'to "bot:twin-steward"', "# twin-steward"],
+    },
+    {
+      role: "coordinator:security-warden",
+      anyPatterns: ["to bot:security-warden", 'to "bot:security-warden"', "# security-warden"],
+    },
+    {
+      role: "coordinator:bot",
+      anyPatterns: ['to "bot:해결사"', "to bot:해결사", "bot:해결사", "# 해결사"],
+    },
     { role: "coordinator:bot-2", anyPatterns: ['to "bot:생성봇"', "bot:생성봇"] },
     {
       role: "coordinator:decision-arbiter",
       anyPatterns: [
         "to bot:decision-arbiter",
-        "Track A",
+        'to "bot:decision-arbiter"',
+        "# decision-arbiter",
         "2인 블라인드 설계 심사",
         "TIER_1 2인 블라인드",
         "TIER_2 2인 블라인드",
       ],
     },
-    { role: "coordinator:gon-stock03-orchestrator", anyPatterns: ["to bot:gon-stock03-orchestrator"] },
     {
       role: "coordinator:gon-stock03-analyst",
       anyPatterns: [
@@ -704,6 +828,8 @@ export function parseAntigravitySessionDir(sessionDir, options = {}) {
   let modelSwitchZeroCacheCount = 0;
   let modelSwitchUncachedTokens = 0;
   let headerSample = "";
+  let sawFirstUserInput = false;
+  let headerTruncated = false;
 
   forEachJsonlLineSync(tfPath, (line, lineIndex) => {
     if (!line.trim()) return;
@@ -713,7 +839,26 @@ export function parseAntigravitySessionDir(sessionDir, options = {}) {
     } catch {
       return;
     }
-    if (lineIndex < 3) headerSample += `${line}\n`;
+    if (!sawFirstUserInput) {
+      if (obj?.type === "USER_INPUT") {
+        sawFirstUserInput = true;
+        headerSample += `${extractAntigravityRoleText(obj, line)}\n`;
+        if (Array.isArray(obj?.truncated_fields) && obj.truncated_fields.length > 0) {
+          headerTruncated = true;
+        }
+      } else if (
+        lineIndex < 3 &&
+        (obj?.type === "SYSTEM_MESSAGE" ||
+          obj?.type === "SYSTEM" ||
+          obj?.type === "SESSION_META" ||
+          lineIndex === 0)
+      ) {
+        headerSample += `${extractAntigravityRoleText(obj, line)}\n`;
+        if (Array.isArray(obj?.truncated_fields) && obj.truncated_fields.length > 0) {
+          headerTruncated = true;
+        }
+      }
+    }
 
     const tsMs = parseTimestampMs(obj?.created_at ?? obj?.timestamp);
     if (cutoffMs !== null && tsMs !== null && tsMs < cutoffMs) {
@@ -773,13 +918,14 @@ export function parseAntigravitySessionDir(sessionDir, options = {}) {
 
   if (uncachedInputTokens + cachedInputTokens + outputTokens === 0) return null;
 
-  // Command Working Directory가 truncated_fields로 잘린 경우에만 full의 첫 24KB 헤더만 보조 참조(토큰 이중 합산 없음)
-  if (!headerSample.includes("Command Working Directory:")) {
+  // Command Working Directory 누락 또는 truncated_fields로 첫 USER_INPUT이 잘린 경우
+  // transcript_full.jsonl에서 스트리밍 라인 탐색(메모리 안전 상한)으로 첫 USER_INPUT 전체를 보조 참조(토큰 이중 합산 없음)
+  if (!headerSample.includes("Command Working Directory:") || headerTruncated || !sawFirstUserInput) {
     const fullPath = path.join(sessionDir, ".system_generated/logs/transcript_full.jsonl");
     if (existsSync(fullPath)) {
       try {
-        const head = readFileHeadSync(fullPath, TRANSCRIPT_HEAD_BYTES);
-        headerSample = `${head}\n${headerSample}`;
+        const head = readTranscriptRoleHeaderSync(fullPath);
+        if (head) headerSample = `${head}\n${headerSample}`;
       } catch {
         // 무시
       }

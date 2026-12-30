@@ -14,6 +14,9 @@ import { readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { appendDecisionLogSync } from "./arbiter-eval.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 /** 기본 Jev CLI 경로 (`JEV_BIN` 환경변수 우선, 미지정 시 `~/.local/bin/jev`) */
 export const DEFAULT_JEV_BIN = process.env.JEV_BIN || path.join(os.homedir(), ".local/bin/jev");
@@ -423,6 +426,300 @@ const FAST_TRACK_BLOCKED_RISK_CLASSES = Object.freeze(
   new Set(["kis_order_ledger", "security_infra_db", "critical_core"])
 );
 
+/** 경로 기반 riskClass 판정 안전 상한 (ReDoS·메모리 방어) */
+const MAX_GATE_FILES = 500;
+const MAX_GATE_PATH_LENGTH = 1024;
+const MAX_GATE_PROFILE_BYTES = 256 * 1024;
+
+/** 단독 런타임 배포 시 폴백용 핵심 경로 규칙(profiles/gon-stock03.json · profiles/standard-web-docker.json 동기화) */
+const EMBEDDED_CRITICAL_PATH_PROFILES = Object.freeze({
+  "gon-stock03": Object.freeze({
+    criticalDomainKey: "kis_order_ledger",
+    critical: Object.freeze([
+      "^server/(kis|paper|store|realtime|trading)",
+      "^shared/trading",
+      "^scripts/infisical",
+      "(^|/)\\.secrets(/|$)",
+      "(^|/)vite\\.config\\.",
+    ]),
+  }),
+  "standard-web-docker": Object.freeze({
+    criticalDomainKey: "security_infra_db",
+    critical: Object.freeze([
+      "(^|/)Dockerfile",
+      "(^|/)docker-compose.*\\.ya?ml$",
+      "(^|/)\\.env",
+      "(^|/)\\.secrets(/|$)",
+      "^(?!(.*/)?((README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing)(\\.(mdx?|txt|rst|MDX?|TXT|RST))?|(LICENSE|license|NOTICE|notice|AUTHORS|authors)(\\.(mdx?|rst|MDX?|RST))?)$)(src(/app)?|server|app|api)/(auth|security|payments?|billing)/",
+      "^(?!(.*/)?((README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing)(\\.(mdx?|txt|rst|MDX?|TXT|RST))?|(LICENSE|license|NOTICE|notice|AUTHORS|authors)(\\.(mdx?|rst|MDX?|RST))?)$)prisma/",
+      "^(?!(.*/)?((README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing)(\\.(mdx?|txt|rst|MDX?|TXT|RST))?|(LICENSE|license|NOTICE|notice|AUTHORS|authors)(\\.(mdx?|rst|MDX?|RST))?)$)drizzle/",
+      "(^|/)vite\\.config\\.",
+      "(^|/)next\\.config\\.",
+      "(^|/)(?:docker-)?compose(?:\\.[^/]+)?\\.ya?ml$",
+      "(^|/)migrations/.*\\.sql$",
+      "(^|/)\\.sqlx/",
+      "\\.prisma$",
+      "\\.sql$",
+      "(^|/)build\\.rs$",
+      "^(?!(.*/)?((README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing)(\\.(mdx?|txt|rst|MDX?|TXT|RST))?|(LICENSE|license|NOTICE|notice|AUTHORS|authors)(\\.(mdx?|rst|MDX?|RST))?)$)(?!docs/)(?:.*/)?(?:prisma|drizzle)/",
+      "^(?!(.*/)?((README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing)(\\.(mdx?|txt|rst|MDX?|TXT|RST))?|(LICENSE|license|NOTICE|notice|AUTHORS|authors)(\\.(mdx?|rst|MDX?|RST))?)$)(src|server|app|api)/(db|database|migrations)/",
+      "^(?!(docs/|(((apps|packages)/)?(([^/]+-)?(web|ui|frontend|portal)|client|admin|dashboard|storefront|console|design-[^/]+)/)?(tests/(browser|e2e)|__e2e__|e2e)/))(.*/)?(db|database|migrations)/.*\\.([cm]?[jt]sx?|rs|py|go|json|ya?ml|toml)$",
+      "^(?!(docs/|(((apps|packages)/)?(([^/]+-)?(web|ui|frontend|portal)|client|admin|dashboard|storefront|console|design-[^/]+)/)?(tests/(browser|e2e)|__e2e__|e2e)/))(?!(.*/)?components/.*\\.[jt]sx$)(.*/)?(auth(-[^/]+)?|security)/.*\\.([cm]?[jt]sx?|rs|py|go)$",
+      "^(?!(docs/|(((apps|packages)/)?(([^/]+-)?(web|ui|frontend|portal)|client|admin|dashboard|storefront|console|design-[^/]+)/)?(tests/(browser|e2e)|__e2e__|e2e)/))(?!(.*/)?components/.*\\.[jt]sx$)(.*/)?(rbac|permissions|session)/.*\\.([cm]?[jt]sx?|rs|py|go)$",
+      "^(?!(docs/|(((apps|packages)/)?(([^/]+-)?(web|ui|frontend|portal)|client|admin|dashboard|storefront|console|design-[^/]+)/)?(tests/(browser|e2e)|__e2e__|e2e)/))(?!(.*/)?components/.*\\.[jt]sx$)(.*/)?(payments?|billing)/.*\\.([cm]?[jt]sx?|rs|py|go)$",
+      "^(?!docs/)(?!(?:.*/)?(?:README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing)\\.(?:txt|TXT)$)(?:.*/)?(?:payments?|billing)/.*\\.(?:txt|TXT)$",
+      "^(?!docs/)(?:.*/)?(?:auth(?:-[a-z0-9]+)?|security|payments?|billing|rbac|permissions|session|db|database)/(?:.*/)?(?:[Pp]rompts?|PROMPTS?|ai|agents)/.*\\.(?:mdx?|txt|rst|MDX?|TXT|RST)$",
+      "^(?!(docs/|(((apps|packages)/)?(([^/]+-)?(web|ui|frontend|portal)|client|admin|dashboard|storefront|console|design-[^/]+)/)?(tests/(browser|e2e)|__e2e__|e2e)/))(?!(.*/)?components/)(.*/)?(auth([-.][^/]+)?|authentication|jwt)\\.([cm]?[jt]sx?|rs|py|go)$",
+      "^(?!(docs/|(((apps|packages)/)?(([^/]+-)?(web|ui|frontend|portal)|client|admin|dashboard|storefront|console|design-[^/]+)/)?(tests/(browser|e2e)|__e2e__|e2e)/))(?!(.*/)?components/)(.*/)?(session|permissions|rbac)\\.([cm]?[jt]sx?|rs|py|go)$",
+    ]),
+  }),
+});
+
+/** 순수 문서 경로 판별 정규식 (경로 기반 non-critical derivedRiskClass 분류 보조) */
+const GATE_PURE_DOC_PATH_RE =
+  /^(?!.*(?:^|\/)\.)(?:[^/]*\/)*(?:README|CHANGELOG|CONTRIBUTING|LICENSE|NOTICE|AUTHORS|COPYING|[^/.][^/]*\.(?:md|mdx|markdown|txt|rst|adoc|asciidoc))$/i;
+
+/** UI·온톨로지·브라우저 테스트 경로 판별 정규식 */
+const GATE_UI_ONTOLOGY_PATH_RE =
+  /^(?:src\/|tests\/browser\/|e2e\/|__e2e__\/|ontology\/)|\/ontology(?:\/|$)/i;
+
+/**
+ * 프로젝트 프로파일 JSON에서 `pathRules.critical` 정규식 목록을 안전하게 로드한다(심볼릭 링크·경로 탈출 차단, 내장 폴백 보장).
+ * @param {"gon-stock03" | "standard-web-docker"} profileName
+ * @param {{ profilesDir?: string }} [options]
+ * @returns {{ profileName: string, criticalDomainKey: string, regexes: RegExp[], source: "file" | "embedded_fallback" }}
+ */
+function loadCriticalProfileRules(profileName, options = {}) {
+  const embedded = EMBEDDED_CRITICAL_PATH_PROFILES[profileName];
+  const candidateDirs = options.profilesDir
+    ? [path.resolve(options.profilesDir)]
+    : [
+        path.resolve(__dirname, "..", "profiles"),
+        path.resolve(__dirname, "profiles"),
+        path.resolve(__dirname, "../gon-stock03-bot/profiles"),
+      ];
+
+  for (const dir of candidateDirs) {
+    const candidate = path.join(dir, `${profileName}.json`);
+    try {
+      if (!existsSync(candidate)) continue;
+      const st = lstatSync(candidate);
+      if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_GATE_PROFILE_BYTES) continue;
+      const realDir = realpathSync(dir);
+      const realFile = realpathSync(candidate);
+      const prefix = realDir.endsWith(path.sep) ? realDir : `${realDir}${path.sep}`;
+      if (!realFile.startsWith(prefix)) continue;
+      const parsed = JSON.parse(readFileSync(realFile, "utf8"));
+      const rawPatterns = parsed?.pathRules?.critical;
+      if (!Array.isArray(rawPatterns) || rawPatterns.length === 0) continue;
+      const regexes = rawPatterns.map((p) => new RegExp(String(p)));
+      const criticalDomainKey =
+        typeof parsed.criticalDomainKey === "string" && parsed.criticalDomainKey.trim()
+          ? parsed.criticalDomainKey.trim().toLowerCase()
+          : embedded.criticalDomainKey;
+      return { profileName, criticalDomainKey, regexes, source: "file" };
+    } catch {
+      // 손상된 프로파일은 다음 후보 또는 내장 폴백으로 넘긴다.
+    }
+  }
+
+  return {
+    profileName,
+    criticalDomainKey: embedded.criticalDomainKey,
+    regexes: embedded.critical.map((p) => new RegExp(p)),
+    source: "embedded_fallback",
+  };
+}
+
+/**
+ * 입력 패킷의 변경 파일 목록(`files`)을 프로젝트 프로파일의 `pathRules.critical`과 대조해
+ * Fail-Closed 위험 등급(`derivedRiskClass`, `effectiveRiskClass`, `riskClassOverridden`)을 산출한다.
+ *
+ * - `files`가 미제공이거나 빈 배열이면 기존 보수적 동작을 100% 유지(`provided: false`).
+ * - 핵심 금융·보안 경로가 1개라도 매칭되면 호출자 `riskClass: "standard"` 등을 무시하고
+ *   `kis_order_ledger` 또는 `security_infra_db`로 강제 승격(`riskClassOverridden: true`).
+ * - 비배열·상한 초과·경로 탈출(`..`) 등 비정상 입력도 Fail-Closed로 강제 승격한다.
+ *
+ * @param {unknown} files
+ * @param {{
+ *   project?: unknown,
+ *   repo?: unknown,
+ *   canonicalRepoKey?: unknown,
+ *   callerRiskClass?: unknown,
+ *   profilesDir?: string,
+ * }} [options]
+ * @returns {{
+ *   provided: boolean,
+ *   matchedCritical: boolean,
+ *   matchedCriticalFiles: string[],
+ *   derivedRiskClass: string | null,
+ *   effectiveRiskClass: string | null,
+ *   riskClassOverridden: boolean,
+ *   profileUsed: string | null,
+ *   failClosedReason?: string,
+ * }}
+ */
+export function deriveRiskClassFromFiles(files, options = {}) {
+  const callerRiskNorm =
+    typeof options?.callerRiskClass === "string" && options.callerRiskClass.trim()
+      ? options.callerRiskClass.trim().toLowerCase()
+      : null;
+
+  if (files === undefined || files === null) {
+    return {
+      provided: false,
+      matchedCritical: false,
+      matchedCriticalFiles: [],
+      derivedRiskClass: null,
+      effectiveRiskClass: callerRiskNorm,
+      riskClassOverridden: false,
+      profileUsed: null,
+    };
+  }
+
+  const canonicalProject = normalizeCanonicalProjectKey({
+    project: options?.project,
+    repo: options?.repo,
+    canonicalRepoKey: options?.canonicalRepoKey,
+  });
+  const isStock03 = canonicalProject === "krdn/gon-stock03";
+  const primaryCriticalDomain = isStock03 ? "kis_order_ledger" : "security_infra_db";
+  const primaryProfileName = isStock03 ? "gon-stock03" : "standard-web-docker";
+
+  const buildFailClosedElevation = (reason, marker) => ({
+    provided: true,
+    matchedCritical: true,
+    matchedCriticalFiles: marker ? [marker] : [],
+    derivedRiskClass: primaryCriticalDomain,
+    effectiveRiskClass: primaryCriticalDomain,
+    riskClassOverridden: callerRiskNorm !== primaryCriticalDomain,
+    profileUsed: primaryProfileName,
+    failClosedReason: reason,
+  });
+
+  if (!Array.isArray(files)) {
+    return buildFailClosedElevation("INVALID_FILES_TYPE", "<non-array>");
+  }
+
+  if (files.length === 0) {
+    return {
+      provided: false,
+      matchedCritical: false,
+      matchedCriticalFiles: [],
+      derivedRiskClass: null,
+      effectiveRiskClass: callerRiskNorm,
+      riskClassOverridden: false,
+      profileUsed: null,
+    };
+  }
+
+  if (files.length > MAX_GATE_FILES) {
+    return buildFailClosedElevation("MAX_GATE_FILES_EXCEEDED", `<count:${files.length}>`);
+  }
+
+  /** @type {string[]} */
+  const normalizedPaths = [];
+  for (const item of files) {
+    /** @type {string[]} */
+    const rawCandidates = [];
+    if (typeof item === "string") {
+      rawCandidates.push(item);
+    } else if (item && typeof item === "object" && !Array.isArray(item)) {
+      const obj = /** @type {Record<string, unknown>} */ (item);
+      for (const k of ["path", "filename", "previous_filename", "previousFilename", "oldPath"]) {
+        if (typeof obj[k] === "string") rawCandidates.push(/** @type {string} */ (obj[k]));
+      }
+      if (rawCandidates.length === 0) {
+        return buildFailClosedElevation("INVALID_FILE_ENTRY", "<empty-object>");
+      }
+    } else {
+      return buildFailClosedElevation("INVALID_FILE_ENTRY", "<invalid-element>");
+    }
+
+    for (const raw of rawCandidates) {
+      if (raw.length > MAX_GATE_PATH_LENGTH) {
+        return buildFailClosedElevation("MAX_GATE_PATH_LENGTH_EXCEEDED", `<len:${raw.length}>`);
+      }
+      const cleaned = raw
+        .trim()
+        .replace(/\\/g, "/")
+        .replace(/^(?:\.\/)+/, "")
+        .replace(/^\/+/, "");
+      if (!cleaned) {
+        return buildFailClosedElevation("EMPTY_FILE_PATH", "<empty>");
+      }
+      const norm = path.posix.normalize(cleaned);
+      if (!norm || norm === "." || norm === ".." || norm.startsWith("../")) {
+        return buildFailClosedElevation("PATH_TRAVERSAL_BLOCKED", norm || "<empty>");
+      }
+      normalizedPaths.push(norm);
+      if (normalizedPaths.length > MAX_GATE_FILES) {
+        return buildFailClosedElevation("MAX_GATE_FILES_EXCEEDED", `<count:${normalizedPaths.length}>`);
+      }
+    }
+  }
+
+  const ruleGroups = isStock03
+    ? [
+        loadCriticalProfileRules("gon-stock03", options),
+        loadCriticalProfileRules("standard-web-docker", options),
+      ]
+    : [loadCriticalProfileRules("standard-web-docker", options)];
+
+  /** @type {string[]} */
+  const matchedCriticalFiles = [];
+  /** @type {string | null} */
+  let matchedDomain = null;
+
+  for (const p of normalizedPaths) {
+    for (const grp of ruleGroups) {
+      if (grp.regexes.some((re) => re.test(p))) {
+        if (!matchedCriticalFiles.includes(p)) matchedCriticalFiles.push(p);
+        // gon-stock03 금융 경로(kis_order_ledger) 우선 유지
+        if (!matchedDomain || grp.criticalDomainKey === "kis_order_ledger") {
+          matchedDomain = grp.criticalDomainKey;
+        }
+        break;
+      }
+    }
+  }
+
+  if (matchedCriticalFiles.length > 0 && matchedDomain) {
+    return {
+      provided: true,
+      matchedCritical: true,
+      matchedCriticalFiles,
+      derivedRiskClass: matchedDomain,
+      effectiveRiskClass: matchedDomain,
+      riskClassOverridden: callerRiskNorm !== matchedDomain,
+      profileUsed: primaryProfileName,
+    };
+  }
+
+  // 비금융·비보안 경로만 포함된 경우 결정론적 derivedRiskClass 산출
+  const allDocs = normalizedPaths.every((p) => GATE_PURE_DOC_PATH_RE.test(p));
+  const allUiOrDocs = normalizedPaths.every(
+    (p) => GATE_PURE_DOC_PATH_RE.test(p) || GATE_UI_ONTOLOGY_PATH_RE.test(p)
+  );
+  const derivedRiskClass = allDocs ? "docs_chore" : allUiOrDocs ? "ui_ux_frontend" : "standard";
+
+  // Fail-Closed: 호출자가 명시적으로 고위험 등급을 지정한 경우 파일 경로만으로 하향하지 않는다.
+  const effectiveRiskClass =
+    callerRiskNorm && FAST_TRACK_BLOCKED_RISK_CLASSES.has(callerRiskNorm)
+      ? callerRiskNorm
+      : callerRiskNorm || derivedRiskClass;
+
+  return {
+    provided: true,
+    matchedCritical: false,
+    matchedCriticalFiles: [],
+    derivedRiskClass,
+    effectiveRiskClass,
+    riskClassOverridden: false,
+    profileUsed: primaryProfileName,
+  };
+}
+
 /**
  * `heteroAudit` 객체의 근거 인용 검증(`Citation-or-Downgrade`) 상태를 구조화하여 평가한다.
  * - 정책 면제(`requireEvidenceCitation: false`)와 실제 인용 증명 성공(`citationVerified: true`)을 엄격히 분리한다.
@@ -606,6 +903,11 @@ export function isHeteroAuditCitationSatisfied(auditRec, policyOptions = {}) {
  *   multiPrStackConflict?: unknown,
  *   auditDisagreement?: unknown,
  *   riskClass?: unknown,
+ *   files?: unknown,
+ *   project?: unknown,
+ *   repo?: unknown,
+ *   canonicalRepoKey?: unknown,
+ *   profilesDir?: string,
  *   heteroAudit?: unknown,
  *   entries?: Array<{ prNumber: number, headSha: string, patchId: string }>,
  *   trackAPolicy?: { requireEvidenceCitation?: boolean },
@@ -614,6 +916,9 @@ export function isHeteroAuditCitationSatisfied(auditRec, policyOptions = {}) {
  *   eligible: boolean,
  *   prCount: number,
  *   riskClass: string | null,
+ *   derivedRiskClass: string | null,
+ *   riskClassOverridden: boolean,
+ *   matchedCriticalFiles: string[],
  *   reviewerFamily?: string | null,
  *   citationVerified: boolean,
  *   citationRequired: boolean,
@@ -631,13 +936,30 @@ export function evaluateAdvisoryFastTrackEligibility(params) {
       eligible: false,
       prCount: 0,
       riskClass: null,
+      derivedRiskClass: null,
+      riskClassOverridden: false,
+      matchedCriticalFiles: [],
       citationVerified: false,
       citationRequired: defaultCitationRequired,
       citationStatus: "invalid",
     };
   }
 
-  // 1) 이종 독립 감사 통과 명시 및 4종 안전 플래그 엄격한 명시적 false 확인 (Fail-Closed)
+  // 0) 선택 필드 files가 제공된 경우 프로젝트 프로파일 pathRules.critical과 대조해 Fail-Closed 승격 여부를 먼저 산출
+  const pathRisk = deriveRiskClassFromFiles(params.files, {
+    project: params.project,
+    repo: params.repo,
+    canonicalRepoKey: params.canonicalRepoKey,
+    callerRiskClass: params.riskClass,
+    profilesDir: params.profilesDir,
+  });
+  const riskMetaFields = {
+    derivedRiskClass: pathRisk.derivedRiskClass,
+    riskClassOverridden: pathRisk.riskClassOverridden,
+    matchedCriticalFiles: pathRisk.matchedCriticalFiles,
+  };
+
+  // 1) 이종 독립 감사 통과 명시 및 4종 안전 플래그 엄격한 명시적 false 확인 (Fail-Closed — sameFamilyFallback===true 2인 패널 계약 100% 유지)
   if (
     params.independentHeteroAuditPassed !== true ||
     params.sameFamilyFallback !== false ||
@@ -648,30 +970,33 @@ export function evaluateAdvisoryFastTrackEligibility(params) {
     return {
       eligible: false,
       prCount: 0,
-      riskClass: null,
+      riskClass: pathRisk.effectiveRiskClass,
+      ...riskMetaFields,
       citationVerified: false,
       citationRequired: defaultCitationRequired,
       citationStatus: defaultCitationRequired ? "missing" : "waived_by_policy",
     };
   }
 
-  // 2) 금융·보안 도메인 가드: riskClass 문자열 필수 및 kis_order_ledger / security_infra_db 단락 금지
-  if (typeof params.riskClass !== "string" || !params.riskClass.trim()) {
+  // 2) 금융·보안 도메인 가드: 실효 riskClass 문자열 필수 및 kis_order_ledger / security_infra_db 단락 금지
+  const normalizedRiskClass = pathRisk.effectiveRiskClass;
+  if (!normalizedRiskClass) {
     return {
       eligible: false,
       prCount: 0,
       riskClass: null,
+      ...riskMetaFields,
       citationVerified: false,
       citationRequired: defaultCitationRequired,
       citationStatus: defaultCitationRequired ? "missing" : "waived_by_policy",
     };
   }
-  const normalizedRiskClass = params.riskClass.trim().toLowerCase();
   if (FAST_TRACK_BLOCKED_RISK_CLASSES.has(normalizedRiskClass)) {
     return {
       eligible: false,
       prCount: 0,
       riskClass: normalizedRiskClass,
+      ...riskMetaFields,
       citationVerified: false,
       citationRequired: defaultCitationRequired,
       citationStatus: defaultCitationRequired ? "missing" : "waived_by_policy",
@@ -685,6 +1010,7 @@ export function evaluateAdvisoryFastTrackEligibility(params) {
       eligible: false,
       prCount: entries.length,
       riskClass: normalizedRiskClass,
+      ...riskMetaFields,
       citationVerified: false,
       citationRequired: defaultCitationRequired,
       citationStatus: defaultCitationRequired ? "missing" : "waived_by_policy",
@@ -695,6 +1021,7 @@ export function evaluateAdvisoryFastTrackEligibility(params) {
       eligible: false,
       prCount: entries.length,
       riskClass: normalizedRiskClass,
+      ...riskMetaFields,
       citationVerified: false,
       citationRequired: defaultCitationRequired,
       citationStatus: defaultCitationRequired ? "missing" : "waived_by_policy",
@@ -708,6 +1035,7 @@ export function evaluateAdvisoryFastTrackEligibility(params) {
       eligible: false,
       prCount: entries.length,
       riskClass: normalizedRiskClass,
+      ...riskMetaFields,
       citationVerified: false,
       citationRequired: defaultCitationRequired,
       citationStatus: "invalid",
@@ -734,6 +1062,7 @@ export function evaluateAdvisoryFastTrackEligibility(params) {
       eligible: false,
       prCount: entries.length,
       riskClass: normalizedRiskClass,
+      ...riskMetaFields,
       reviewerFamily: reviewerFamily || null,
       ...citationFields,
     };
@@ -753,6 +1082,7 @@ export function evaluateAdvisoryFastTrackEligibility(params) {
         eligible: false,
         prCount: entries.length,
         riskClass: normalizedRiskClass,
+        ...riskMetaFields,
         reviewerFamily,
         ...citationFields,
       };
@@ -767,6 +1097,7 @@ export function evaluateAdvisoryFastTrackEligibility(params) {
       eligible: false,
       prCount: entries.length,
       riskClass: normalizedRiskClass,
+      ...riskMetaFields,
       reviewerFamily,
       ...citationFields,
     };
@@ -777,6 +1108,7 @@ export function evaluateAdvisoryFastTrackEligibility(params) {
       eligible: false,
       prCount: entries.length,
       riskClass: normalizedRiskClass,
+      ...riskMetaFields,
       reviewerFamily,
       ...citationFields,
     };
@@ -786,6 +1118,7 @@ export function evaluateAdvisoryFastTrackEligibility(params) {
     eligible: true,
     prCount: entries.length,
     riskClass: normalizedRiskClass,
+    ...riskMetaFields,
     reviewerFamily,
     ...citationFields,
   };
@@ -854,9 +1187,21 @@ export function decideGate(answers, options = {}) {
       multiPrStackConflict: options?.multiPrStackConflict,
       auditDisagreement: options?.auditDisagreement,
       riskClass: options?.riskClass,
+      files: options?.files,
+      project: options?.project,
+      repo: options?.repo,
+      canonicalRepoKey: options?.canonicalRepoKey,
+      profilesDir: options?.profilesDir,
       heteroAudit: options?.heteroAudit,
       entries,
     });
+    const pathMeta =
+      fastTrackCheck.derivedRiskClass !== null
+        ? {
+            derivedRiskClass: fastTrackCheck.derivedRiskClass,
+            riskClassOverridden: fastTrackCheck.riskClassOverridden,
+          }
+        : {};
     if (fastTrackCheck.eligible) {
       const citationNote = fastTrackCheck.citationVerified
         ? "지문·근거 인용 일치"
@@ -872,6 +1217,9 @@ export function decideGate(answers, options = {}) {
         runBlindPanel: false,
         devilAdvocateOnly: true,
         panels: null,
+        effectiveRiskClass: fastTrackCheck.riskClass,
+        reviewerFamily: fastTrackCheck.reviewerFamily ?? null,
+        ...pathMeta,
       };
     }
     return {
@@ -879,11 +1227,14 @@ export function decideGate(answers, options = {}) {
       tier: "TIER_2",
       category,
       reason:
-        "Track A 사전 심사(Hard Gate 잠금 유지) — 자동 승인 영구 금지, Gemini 4 (Carbon/Neon) + Codex GPT-6.3-Astra · 무료 3P Claude Opus 5.5 블라인드 권장안과 반대 논거를 요약해 소유자 최종 승인에 회부",
+        fastTrackCheck.riskClassOverridden
+          ? `경로 기반 Fail-Closed 승격(${fastTrackCheck.derivedRiskClass}) 감지 — 호출자 riskClass 무시, Track A 2인 블라인드 패널 필수 유지(소유자 최종 승인 TIER_2 잠금)`
+          : "Track A 사전 심사(Hard Gate 잠금 유지) — 자동 승인 영구 금지, Gemini 4 (Carbon/Neon) + Codex GPT-6.3-Astra · 무료 3P Claude Opus 5.5 블라인드 권장안과 반대 논거를 요약해 소유자 최종 승인에 회부",
       requiresUserApproval: true,
       runBlindPanel: true,
       devilAdvocateOnly: true,
       panels: PANEL_PROFILES,
+      ...pathMeta,
     };
   }
 
@@ -1167,12 +1518,50 @@ export function findCachedAdvisoryDecision(inputState, ledgerPath) {
       const stage3 = rec.stage3 && typeof rec.stage3 === "object" ? rec.stage3 : rec;
       const verdict = stage3.verdict ?? rec.finalVerdict ?? rec.verdict;
       const consensus = stage3.consensus ?? rec.consensus;
-      if (verdict !== "LOCK_OWNER_APPROVAL_ONLY" || consensus !== "UNANIMOUS_2") {
+      const route = rec.route ?? rec.gate?.route ?? null;
+
+      const isUnanimousLocked =
+        verdict === "LOCK_OWNER_APPROVAL_ONLY" && consensus === "UNANIMOUS_2";
+
+      // FAST_TRACK_OWNER_APPROVAL_LOCKED 기록도 동일 PR·지문 캐시 적중으로 인정한다(단, 현재 요청이 고위험 경로·sameFamilyFallback이면 미스).
+      let isFastTrackLocked =
+        (verdict === "FAST_TRACK_OWNER_APPROVAL_LOCKED" ||
+          route === "FAST_TRACK_OWNER_APPROVAL_LOCKED") &&
+        rec.sameFamilyFallback !== true &&
+        !FAST_TRACK_BLOCKED_RISK_CLASSES.has(String(rec.riskClass ?? "").trim().toLowerCase());
+
+      if (isFastTrackLocked) {
+        if (
+          inputState?.sameFamilyFallback === true ||
+          inputState?.destructiveMigration === true ||
+          inputState?.multiPrStackConflict === true ||
+          inputState?.auditDisagreement === true
+        ) {
+          isFastTrackLocked = false;
+        } else {
+          const curPathRisk = deriveRiskClassFromFiles(inputState?.files, {
+            project: target.project,
+            callerRiskClass: inputState?.riskClass,
+          });
+          if (
+            curPathRisk.matchedCritical ||
+            (curPathRisk.effectiveRiskClass &&
+              FAST_TRACK_BLOCKED_RISK_CLASSES.has(curPathRisk.effectiveRiskClass))
+          ) {
+            isFastTrackLocked = false;
+          }
+        }
+      }
+
+      if (!isUnanimousLocked && !isFastTrackLocked) {
         return null;
       }
 
       return {
         cachedFromCaseId: rec.caseId || rec.case_id || null,
+        cachedFromRoute: isFastTrackLocked
+          ? "FAST_TRACK_OWNER_APPROVAL_LOCKED"
+          : "LOCK_OWNER_APPROVAL_ONLY",
         loggedAtKst: rec.loggedAtKst || null,
         recommendedChoice: stage3.recommendedChoice ?? rec.recommendedChoice ?? null,
         mustHaveConditions: stage3.mustHaveConditions ?? rec.mustHaveConditions ?? [],
@@ -1190,7 +1579,15 @@ export function findCachedAdvisoryDecision(inputState, ledgerPath) {
  * 민감 키·PR 범위 검증을 통과하면 외부 Jev 호출을 생략하고(원장 캐시 적중 시 패널 기동도 생략) 즉시 반환한다.
  *
  * @param {string | Record<string, unknown>} inputState
- * @param {{ jevBin?: string, timeoutMs?: number, advisoryOnly?: boolean, ledgerPath?: string }} [options]
+ * @param {{
+ *   jevBin?: string,
+ *   timeoutMs?: number,
+ *   advisoryOnly?: boolean,
+ *   ledgerPath?: string,
+ *   appendLogDir?: string,
+ *   profilesDir?: string,
+ *   now?: Date,
+ * }} [options]
  */
 export function runDecisionGate(inputState, options = {}) {
   const jevBin = options.jevBin ?? DEFAULT_JEV_BIN;
@@ -1203,6 +1600,10 @@ export function runDecisionGate(inputState, options = {}) {
         !Array.isArray(inputState) &&
         inputState.advisoryOnly === true)
   );
+  const appendLogDir =
+    typeof options.appendLogDir === "string" && options.appendLogDir.trim()
+      ? options.appendLogDir.trim()
+      : null;
 
   let payload;
   try {
@@ -1230,8 +1631,10 @@ export function runDecisionGate(inputState, options = {}) {
         ? rawCategory
         : "engineering_priority";
 
-    if (options.ledgerPath) {
-      const cached = findCachedAdvisoryDecision(inputState, options.ledgerPath);
+    // --append-log만 지정한 경우에도 동일 디렉터리 원장을 먼저 조회해 중복 기록(duplicatePrShaCount)을 원천 차단한다.
+    const effectiveLedgerPath = options.ledgerPath || appendLogDir || undefined;
+    if (effectiveLedgerPath) {
+      const cached = findCachedAdvisoryDecision(inputState, effectiveLedgerPath);
       if (cached) {
         return {
           ok: true,
@@ -1240,11 +1643,20 @@ export function runDecisionGate(inputState, options = {}) {
           usage: null,
           judgments: null,
           cachedAdvisory: cached,
+          ...(appendLogDir
+            ? {
+                appendResult: {
+                  written: false,
+                  reason: "cached_advisory_hit",
+                  filePath: null,
+                },
+              }
+            : {}),
           gate: {
             route: "CACHED_ADVISORY_LOCKED",
             tier: "TIER_2",
             category,
-            reason: `동일 PR·버전 지문에 대한 완료된 만장일치 Track A 판정(${cached.cachedFromCaseId || "ledger"}) 재사용 — 패널 워커 재기동 생략, 소유자 사전 승인(TIER_2) 잠금 유지`,
+            reason: `동일 PR·버전 지문에 대한 완료된 Track A 판정(${cached.cachedFromCaseId || "ledger"}) 재사용 — 패널 워커 재기동 및 원장 중복 기록 생략, 소유자 사전 승인(TIER_2) 잠금 유지`,
             requiresUserApproval: true,
             autoApproved: false,
             runBlindPanel: false,
@@ -1265,6 +1677,7 @@ export function runDecisionGate(inputState, options = {}) {
     };
     const readOptOrInput = (key) => (options[key] !== undefined ? options[key] : inputState[key]);
     const riskClass = readOptOrInput("riskClass");
+    const files = readOptOrInput("files");
     const gate = decideGate(syntheticAnswers, {
       advisoryOnly: true,
       independentHeteroAuditPassed: readOptOrInput("independentHeteroAuditPassed"),
@@ -1273,23 +1686,121 @@ export function runDecisionGate(inputState, options = {}) {
       multiPrStackConflict: readOptOrInput("multiPrStackConflict"),
       auditDisagreement: readOptOrInput("auditDisagreement"),
       riskClass,
+      files,
+      project: inputState.project,
+      repo: inputState.repo,
+      canonicalRepoKey: inputState.canonicalRepoKey,
+      profilesDir: options.profilesDir,
       heteroAudit: readOptOrInput("heteroAudit"),
       entries: prRefs.entries,
     });
+    const topPathMeta =
+      gate.derivedRiskClass !== undefined
+        ? {
+            derivedRiskClass: gate.derivedRiskClass,
+            riskClassOverridden: Boolean(gate.riskClassOverridden),
+          }
+        : {};
     if (gate.route === "FAST_TRACK_OWNER_APPROVAL_LOCKED") {
+      const effectiveRiskClass =
+        gate.effectiveRiskClass ||
+        (typeof riskClass === "string" && riskClass.trim() ? riskClass.trim().toLowerCase() : "standard");
+      const reviewerFamily =
+        gate.reviewerFamily ??
+        (typeof inputState?.heteroAudit?.reviewerFamily === "string"
+          ? inputState.heteroAudit.reviewerFamily.trim().toLowerCase()
+          : null);
+
+      /** @type {{ written: boolean, reason: string, filePath: string | null } | undefined} */
+      let appendResult;
+      if (appendLogDir) {
+        // ledgerPath와 appendLogDir가 서로 다른 경우에도 appendLogDir 자체의 중복 행을 한 번 더 차단
+        const alreadyInAppendDir =
+          options.ledgerPath && path.resolve(options.ledgerPath) !== path.resolve(appendLogDir)
+            ? findCachedAdvisoryDecision(inputState, appendLogDir)
+            : null;
+        if (alreadyInAppendDir) {
+          appendResult = {
+            written: false,
+            reason: "cached_advisory_hit",
+            filePath: null,
+          };
+        } else {
+          const canonicalProject = prRefs.project || normalizeCanonicalProjectKey(inputState) || undefined;
+          /** @type {Record<string, unknown>} */
+          const logRecord = {
+            caseId: inputState.caseId || inputState.case_id || `fast-track-pr${prRefs.entries[0]?.prNumber ?? "unknown"}`,
+            ...(canonicalProject ? { project: canonicalProject, canonicalRepoKey: canonicalProject } : {}),
+            advisoryOnly: true,
+            ...(inputState.prNumber !== undefined ? { prNumber: inputState.prNumber } : {}),
+            ...(inputState.headSha !== undefined ? { headSha: inputState.headSha } : {}),
+            ...(inputState.patchId !== undefined ? { patchId: inputState.patchId } : {}),
+            ...(Array.isArray(inputState.prs) ? { prs: inputState.prs } : {}),
+            ...(inputState.subject !== undefined ? { subject: inputState.subject } : {}),
+            ...(inputState.sourceBot !== undefined ? { sourceBot: inputState.sourceBot } : {}),
+            ...(inputState.sourceItemId !== undefined ? { sourceItemId: inputState.sourceItemId } : {}),
+            ...(inputState.itemId !== undefined ? { itemId: inputState.itemId } : {}),
+            riskClass: effectiveRiskClass,
+            ...(gate.derivedRiskClass !== undefined
+              ? {
+                  derivedRiskClass: gate.derivedRiskClass,
+                  riskClassOverridden: Boolean(gate.riskClassOverridden),
+                }
+              : {}),
+            sameFamilyFallback: false,
+            reviewerFamily,
+            route: "FAST_TRACK_OWNER_APPROVAL_LOCKED",
+            gate: {
+              route: gate.route,
+              tier: gate.tier,
+              category: gate.category,
+            },
+            stage3: {
+              verdict: "FAST_TRACK_OWNER_APPROVAL_LOCKED",
+              consensus: "FAST_TRACK_HETERO_AUDIT_PASS",
+              recommendedChoice:
+                typeof inputState.recommendedChoice === "string" && inputState.recommendedChoice.trim()
+                  ? inputState.recommendedChoice.trim()
+                  : "approve_merge",
+              effectiveTier: "TIER_2",
+              autoApproved: false,
+              requiresUserApproval: true,
+              mustHaveConditions: [],
+              counterarguments: [],
+              evidenceGaps: [],
+            },
+          };
+          const filePath = appendDecisionLogSync(appendLogDir, logRecord, options.now);
+          appendResult = {
+            written: true,
+            reason: "fast_track_recorded",
+            filePath,
+          };
+        }
+      }
+
       return {
         ok: true,
         latencyMs: 0,
         model: "deterministic-advisory-fast-track",
         usage: null,
         judgments: null,
+        ...topPathMeta,
         fastTrack: {
           panelSkipped: true,
           independentHeteroAuditPassed: true,
-          riskClass: String(riskClass).trim().toLowerCase(),
+          riskClass: effectiveRiskClass,
+          ...(gate.derivedRiskClass !== undefined
+            ? {
+                derivedRiskClass: gate.derivedRiskClass,
+                riskClassOverridden: Boolean(gate.riskClassOverridden),
+              }
+            : {}),
+          reviewerFamily,
           prCount: prRefs.entries.length,
           skipReason: gate.reason,
         },
+        ...(appendResult ? { appendResult } : {}),
         gate,
       };
     }
@@ -1299,6 +1810,16 @@ export function runDecisionGate(inputState, options = {}) {
       model: "deterministic-advisory-bypass",
       usage: null,
       judgments: null,
+      ...topPathMeta,
+      ...(appendLogDir
+        ? {
+            appendResult: {
+              written: false,
+              reason: "not_fast_track",
+              filePath: null,
+            },
+          }
+        : {}),
       gate,
     };
   }
@@ -1370,7 +1891,7 @@ function parseInput(rawText) {
 
 /** @param {string[]} argv */
 function parseArgs(argv) {
-  /** @type {{ help: boolean, compact: boolean, state?: string, file?: string, ledger?: string }} */
+  /** @type {{ help: boolean, compact: boolean, state?: string, file?: string, ledger?: string, appendLog?: string }} */
   const parsed = { help: false, compact: false };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -1390,6 +1911,16 @@ function parseArgs(argv) {
       const next = argv[++i];
       if (next === undefined) throw new Error("--ledger 값이 필요합니다.");
       parsed.ledger = next;
+      continue;
+    }
+    if (arg.startsWith("--append-log=")) {
+      parsed.appendLog = arg.slice("--append-log=".length);
+      continue;
+    }
+    if (arg === "--append-log") {
+      const next = argv[++i];
+      if (next === undefined) throw new Error("--append-log 값이 필요합니다.");
+      parsed.appendLog = next;
       continue;
     }
     if (arg.startsWith("--state=")) {
@@ -1427,7 +1958,7 @@ async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) {
     console.log(
-      "사용법: decision-gate.mjs [--state <JSON|텍스트> | --file <경로>] [--ledger <원장경로>] [--compact] (미지정 시 stdin)"
+      "사용법: decision-gate.mjs [--state <JSON|텍스트> | --file <경로>] [--ledger <원장경로>] [--append-log <원장디렉터리>] [--compact] (미지정 시 stdin)"
     );
     return;
   }
@@ -1436,7 +1967,10 @@ async function main() {
   else if (typeof args.state === "string") rawText = args.state;
   else if (!process.stdin.isTTY) rawText = await readStdin();
 
-  const result = runDecisionGate(parseInput(rawText), { ledgerPath: args.ledger });
+  const result = runDecisionGate(parseInput(rawText), {
+    ledgerPath: args.ledger,
+    appendLogDir: args.appendLog,
+  });
   console.log(args.compact ? JSON.stringify(result) : JSON.stringify(result, null, 2));
   if (!result.ok) process.exitCode = 1;
 }

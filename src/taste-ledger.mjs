@@ -10,10 +10,11 @@
  * - ID 정규화 & 가중치 클램핑: `foo`와 `taste_foo` 충돌을 막고 가중치를 `[0.1, 3.0]`으로 제한하며 `disabled: true` 삭제 표식을 지원한다.
  */
 
-import {existsSync, readFileSync, realpathSync} from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { appendFile, mkdir } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { normalizeCanonicalProjectKey } from "./decision-gate.mjs";
 
 /** 원장에 절대 기록할 수 없는 민감 키/값 패턴 */
 const FORBIDDEN_SECRET_KEY_RE =
@@ -431,19 +432,226 @@ export function loadMergedTasteRubric(ledgerPath, options = {}) {
   });
 }
 
+/** 결정 게이트 category → Taste 도메인 매핑 */
+const DECISION_CATEGORY_TO_TASTE_DOMAIN = Object.freeze({
+  architecture_tradeoff: "architecture",
+  operational_policy: "operational_policy",
+  product_behavior: "domain_strategy",
+  engineering_priority: "general",
+  low_risk_chore: "general",
+});
+
+/**
+ * 결정 원장 디렉터리(또는 단일 `.jsonl` 파일)에서 `caseId`에 해당하는 최신 결정 레코드를 조회한다.
+ * 최신 월 파일(`YYYY-MM.jsonl`)부터 역순으로 탐색하며 심볼릭 링크 파일은 보안상 건너뛴다.
+ *
+ * @param {string} decisionsDir
+ * @param {string} caseId
+ * @returns {{ record: Record<string, any>, filePath: string } | null}
+ */
+export function findDecisionRecordByCaseId(decisionsDir, caseId) {
+  const targetId = typeof caseId === "string" ? caseId.trim() : "";
+  if (!decisionsDir || !targetId) return null;
+  const resolved = path.resolve(decisionsDir);
+  if (!existsSync(resolved)) return null;
+
+  /** @type {string[]} */
+  let files = [];
+  const st = statSync(resolved);
+  if (st.isDirectory()) {
+    files = readdirSync(resolved)
+      .filter((n) => n.endsWith(".jsonl") && !n.startsWith("."))
+      .sort()
+      .reverse()
+      .map((n) => path.join(resolved, n));
+  } else if (st.isFile()) {
+    files = [resolved];
+  }
+
+  for (const fp of files) {
+    try {
+      const fst = lstatSync(fp);
+      if (fst.isSymbolicLink() || !fst.isFile()) continue;
+      const lines = readFileSync(fp, "utf8").split("\n").reverse();
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        let rec;
+        try {
+          rec = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        const recId = String(rec?.caseId ?? rec?.case_id ?? "").trim();
+        if (recId === targetId) {
+          return { record: rec, filePath: fp };
+        }
+      }
+    } catch {
+      // 손상·접근 불가 파일은 건너뛰고 다음 원장 파일 탐색
+    }
+  }
+  return null;
+}
+
+/**
+ * 결정 원장(`decisions-dir`)에서 `caseId`를 조회해 프로젝트·AI 추천안·소유자 일치 여부(`aligned`)를
+ * 자동 산출하고 민감 정보 차단 가드(`assertSafeTasteEntry`)를 거쳐 Taste 원장에 사후 결과를 기록한다.
+ *
+ * @param {{
+ *   ledgerPath: string,
+ *   decisionsDir: string,
+ *   caseId: string,
+ *   ownerChoice: string,
+ *   domain?: string,
+ *   summary?: string,
+ *   tasteSummary?: string,
+ *   idempotent?: boolean,
+ *   now?: Date,
+ * }} options
+ * @returns {Promise<{
+ *   ok: true,
+ *   skipped: boolean,
+ *   reason?: string,
+ *   caseId: string,
+ *   entry: ReturnType<typeof normalizeTasteEntry>,
+ *   sourceDecisionFile?: string,
+ * }>}
+ */
+export async function recordDecisionOutcome(options) {
+  if (!options || typeof options !== "object") {
+    throw new Error("recordDecisionOutcome 옵션 객체가 필요합니다.");
+  }
+  const ledgerPath = typeof options.ledgerPath === "string" ? options.ledgerPath.trim() : "";
+  const decisionsDir = typeof options.decisionsDir === "string" ? options.decisionsDir.trim() : "";
+  const caseId = typeof options.caseId === "string" ? options.caseId.trim() : "";
+  const ownerChoice = typeof options.ownerChoice === "string" ? options.ownerChoice.trim() : "";
+  const summary =
+    typeof options.summary === "string"
+      ? options.summary.trim()
+      : typeof options.tasteSummary === "string"
+        ? options.tasteSummary.trim()
+        : "";
+  const explicitDomain = typeof options.domain === "string" && options.domain.trim() ? options.domain.trim() : "";
+  const idempotent = Boolean(options.idempotent);
+
+  if (!ledgerPath) throw new Error("--ledger <파일경로> 옵션이 필요합니다.");
+  if (!decisionsDir) throw new Error("--decisions-dir <결정원장디렉터리> 옵션이 필요합니다.");
+  if (!caseId) throw new Error("--case-id <id> 옵션이 필요합니다.");
+  if (!ownerChoice) throw new Error("--owner-choice <선택값> 옵션이 필요합니다.");
+
+  const resolvedLedgerPath = path.resolve(ledgerPath);
+  if (existsSync(resolvedLedgerPath) && lstatSync(resolvedLedgerPath).isSymbolicLink()) {
+    throw new Error(`보안 차단: 심볼릭 링크 Taste 원장에는 기록할 수 없습니다: ${resolvedLedgerPath}`);
+  }
+
+  // 민감 정보·토큰 가드를 중복 확인보다 선행 적용(멱등 모드여도 비밀값 입력은 즉시 거부)
+  assertSafeTasteEntry({
+    caseId,
+    ownerChoice,
+    domain: explicitDomain || undefined,
+    tasteSummary: summary,
+  });
+
+  // 동일 caseId 중복 기록 방지 가드
+  const existingEntries = loadTasteEntries(ledgerPath);
+  const existing = existingEntries.find(
+    (e) => typeof e?.caseId === "string" && e.caseId.trim() === caseId
+  );
+  if (existing) {
+    if (idempotent) {
+      return {
+        ok: true,
+        skipped: true,
+        reason: "duplicate_case_id",
+        caseId,
+        entry: existing,
+      };
+    }
+    const err = new Error(
+      `중복 기록 차단: Taste 원장에 이미 존재하는 caseId입니다('${caseId}'). 중복 건너뛰기는 --idempotent 옵션을 사용하세요.`
+    );
+    err.code = "DUPLICATE_CASE_ID";
+    throw err;
+  }
+
+  const found = findDecisionRecordByCaseId(decisionsDir, caseId);
+  if (!found) {
+    const err = new Error(`결정 원장(${decisionsDir})에서 caseId('${caseId}') 기록을 찾을 수 없습니다.`);
+    err.code = "DECISION_CASE_NOT_FOUND";
+    throw err;
+  }
+
+  const rec = found.record;
+  const canonicalProject = normalizeCanonicalProjectKey(rec) || "global";
+  const stage3 = rec.stage3 && typeof rec.stage3 === "object" ? rec.stage3 : null;
+  const rawRecChoice =
+    stage3?.recommendedChoice ?? rec.recommendedChoice ?? rec.fastTrack?.recommendedChoice ?? null;
+  const agentRecommendedChoice =
+    typeof rawRecChoice === "string" && rawRecChoice.trim() ? rawRecChoice.trim() : null;
+
+  const rawTier = stage3?.effectiveTier ?? rec.gate?.tier ?? rec.tier ?? "TIER_1";
+  const tier = typeof rawTier === "string" && /^TIER_[012]$/.test(rawTier.trim()) ? rawTier.trim() : "TIER_1";
+
+  let resolvedDomain = "general";
+  if (explicitDomain && VALID_TASTE_DOMAINS.has(explicitDomain)) {
+    resolvedDomain = explicitDomain;
+  } else {
+    const rawCat = String(rec.domain ?? rec.gate?.category ?? rec.category ?? "").trim();
+    if (VALID_TASTE_DOMAINS.has(rawCat)) {
+      resolvedDomain = rawCat;
+    } else if (rawCat in DECISION_CATEGORY_TO_TASTE_DOMAIN) {
+      resolvedDomain = DECISION_CATEGORY_TO_TASTE_DOMAIN[rawCat];
+    }
+  }
+
+  const saved = await recordTasteDecision(
+    ledgerPath,
+    {
+      caseId,
+      project: canonicalProject,
+      domain: resolvedDomain,
+      source: "owner",
+      tier,
+      agentRecommendedChoice,
+      ownerChoice,
+      tasteSummary: summary,
+    },
+    options.now
+  );
+
+  return {
+    ok: true,
+    skipped: false,
+    caseId,
+    entry: saved,
+    sourceDecisionFile: found.filePath,
+  };
+}
+
 async function main() {
   const args = process.argv.slice(2);
   if (args.includes("-h") || args.includes("--help") || args.length === 0) {
     console.log(
-      "사용법:\n  taste-ledger.mjs stats --ledger <경로> [--project <이름>] [--exclude-global]\n  taste-ledger.mjs export-jev --ledger <경로> [--project <이름>] [--domain <도메인>]\n  taste-ledger.mjs record --ledger <경로> --entry '<JSON>'"
+      "사용법:\n  taste-ledger.mjs stats --ledger <경로> [--project <이름>] [--exclude-global] [--compact]\n  taste-ledger.mjs export-jev --ledger <경로> [--project <이름>] [--domain <도메인>] [--compact]\n  taste-ledger.mjs record --ledger <경로> --entry '<JSON>' [--compact]\n  taste-ledger.mjs record-outcome --ledger <경로> --decisions-dir <디렉터리> --case-id <id> --owner-choice <선택> [--domain <도메인>] [--summary <요약>] [--idempotent] [--compact]"
     );
     return;
   }
 
   const sub = args[0];
+  const compact = args.includes("--compact");
+  const formatOut = (obj) => (compact ? JSON.stringify(obj) : JSON.stringify(obj, null, 2));
   const getOpt = (flag) => {
-    const idx = args.indexOf(flag);
-    return idx !== -1 && args[idx + 1] ? args[idx + 1] : undefined;
+    const prefix = `${flag}=`;
+    for (let i = 1; i < args.length; i += 1) {
+      const tok = args[i];
+      if (tok === flag) {
+        return args[i + 1] !== undefined ? args[i + 1] : undefined;
+      }
+      if (tok.startsWith(prefix)) {
+        return tok.slice(prefix.length);
+      }
+    }
+    return undefined;
   };
 
   const ledgerPath = getOpt("--ledger");
@@ -455,20 +663,32 @@ async function main() {
     const rawEntry = getOpt("--entry");
     if (!rawEntry) throw new Error("--entry '<JSON>' 옵션이 필요합니다.");
     const saved = await recordTasteDecision(ledgerPath, JSON.parse(rawEntry));
-    console.log(JSON.stringify({ ok: true, entry: saved }, null, 2));
+    console.log(formatOut({ ok: true, entry: saved }));
+    return;
+  }
+
+  if (sub === "record-outcome") {
+    const outcome = await recordDecisionOutcome({
+      ledgerPath,
+      decisionsDir: getOpt("--decisions-dir") || "",
+      caseId: getOpt("--case-id") || "",
+      ownerChoice: getOpt("--owner-choice") || "",
+      domain: getOpt("--domain"),
+      summary: getOpt("--summary"),
+      idempotent: args.includes("--idempotent"),
+    });
+    console.log(formatOut(outcome));
     return;
   }
 
   const entries = loadTasteEntries(ledgerPath);
   if (sub === "stats") {
     console.log(
-      JSON.stringify(
+      formatOut(
         computeAlignmentStats(entries, {
           project: getOpt("--project"),
           excludeGlobalFromEligibility: args.includes("--exclude-global"),
-        }),
-        null,
-        2
+        })
       )
     );
     return;
@@ -476,14 +696,12 @@ async function main() {
   if (sub === "export-jev") {
     const proj = getOpt("--project");
     console.log(
-      JSON.stringify(
+      formatOut(
         buildTasteRubricQuestions(entries, {
           project: proj,
           domain: getOpt("--domain"),
           strictGlobalOnly: !proj,
-        }),
-        null,
-        2
+        })
       )
     );
     return;

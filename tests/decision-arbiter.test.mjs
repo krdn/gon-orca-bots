@@ -1,18 +1,25 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { appendDecisionLog, evaluatePanel, maxTier } from "../src/arbiter-eval.mjs";
+import { fileURLToPath } from "node:url";
+import { appendDecisionLog, evaluatePanel, extractDecisionLogMeta, maxTier } from "../src/arbiter-eval.mjs";
 import {
   buildDecisionPayload,
   buildPanelModelCliArgs,
   decideGate,
+  deriveRiskClassFromFiles,
   evaluateAdvisoryFastTrackEligibility,
   PANEL_PROFILES,
   QUESTIONS,
   runDecisionGate,
 } from "../src/decision-gate.mjs";
+import { auditDecisionLedgers } from "../src/token-audit.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, "..");
 
 /**
  * 테스트용 Jev Stage 1 응답 헬퍼.
@@ -1183,5 +1190,170 @@ test("25. [R3 Major R3-1 & Minor N3 회귀] 손상된 evidenceCitation.missingFi
       assert.equal(res.citationVerified, true);
       assert.equal(res.citationStatus, "verified");
     }
+  }
+});
+
+test("26. [Wave 1A] 경로 기반 Fail-Closed riskClass 강제 승격, 비금융 gon-stock03 단락 + --append-log 멱등 기록(duplicatePrShaCount===0), sameFamilyFallback 2인 패널 불변 및 arbiter-eval 메타 보존을 검증한다", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "decision-gate-wave1a-"));
+  const fixedSha = "9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b";
+  const baseAudit = {
+    reviewerFamily: "openai",
+    verdict: "PASS",
+    blocker: 0,
+    major: 0,
+    auditedHeadSha: fixedSha,
+    citationVerified: true,
+    evidenceCitation: { verified: true, missingFields: [] },
+  };
+  try {
+    // ① gon-stock03 패킷에 server/kis/order.ts 포함 + 호출자 riskClass: "standard" -> 강제 kis_order_ledger 승격 및 FAST_TRACK 차단
+    const kisOverridden = runDecisionGate(
+      {
+        caseId: "stock03-pr501-kis-override",
+        project: "krdn/gon-stock03",
+        advisoryOnly: true,
+        prNumber: 501,
+        headSha: fixedSha,
+        riskClass: "standard",
+        files: ["docs/STATE.md", "server/kis/order.ts"],
+        independentHeteroAuditPassed: true,
+        sameFamilyFallback: false,
+        destructiveMigration: false,
+        multiPrStackConflict: false,
+        auditDisagreement: false,
+        heteroAudit: baseAudit,
+      },
+      { jevBin: "/nonexistent/jev", appendLogDir: tmpDir }
+    );
+    assert.equal(kisOverridden.ok, true);
+    assert.equal(kisOverridden.derivedRiskClass, "kis_order_ledger");
+    assert.equal(kisOverridden.riskClassOverridden, true);
+    assert.equal(kisOverridden.gate.derivedRiskClass, "kis_order_ledger");
+    assert.equal(kisOverridden.gate.riskClassOverridden, true);
+    assert.equal(kisOverridden.gate.route, "RUN_ADVISORY_PANEL_LOCKED");
+    assert.equal(kisOverridden.gate.runBlindPanel, true);
+    assert.equal(kisOverridden.appendResult?.written, false);
+    assert.equal(kisOverridden.appendResult?.reason, "not_fast_track");
+
+    // 표준 웹·Docker 프로젝트에서 Dockerfile 포함 + caller riskClass: "standard" -> security_infra_db 강제 승격
+    const dockerOverride = deriveRiskClassFromFiles(["README.md", "deploy/Dockerfile.prod"], {
+      project: "krdn/ai-dev-atlas",
+      callerRiskClass: "standard",
+    });
+    assert.equal(dockerOverride.derivedRiskClass, "security_infra_db");
+    assert.equal(dockerOverride.effectiveRiskClass, "security_infra_db");
+    assert.equal(dockerOverride.riskClassOverridden, true);
+
+    // ② gon-stock03 순수 docs/STATE.md(비금융·비보안) + 이종 가문 PASS + sameFamilyFallback: false -> FAST_TRACK_OWNER_APPROVAL_LOCKED + --append-log 1회 기록
+    const docsPacket = {
+      caseId: "stock03-pr502-docs-only",
+      project: "krdn/gon-stock03",
+      advisoryOnly: true,
+      prNumber: 502,
+      headSha: fixedSha,
+      files: ["docs/STATE.md", "src/pages/ontology/Overview.tsx", "tests/browser/ontology.spec.ts"],
+      independentHeteroAuditPassed: true,
+      sameFamilyFallback: false,
+      destructiveMigration: false,
+      multiPrStackConflict: false,
+      auditDisagreement: false,
+      heteroAudit: baseAudit,
+    };
+    const cliScript = path.join(REPO_ROOT, "src/decision-gate.mjs");
+    const firstCli = spawnSync(
+      process.execPath,
+      [cliScript, "--append-log", tmpDir, "--compact", "--state", JSON.stringify(docsPacket)],
+      { encoding: "utf8" }
+    );
+    assert.equal(firstCli.status, 0, firstCli.stderr);
+    const firstRes = JSON.parse(firstCli.stdout.trim());
+    assert.equal(firstRes.ok, true);
+    assert.equal(firstRes.gate.route, "FAST_TRACK_OWNER_APPROVAL_LOCKED");
+    assert.equal(firstRes.gate.tier, "TIER_2");
+    assert.equal(firstRes.gate.runBlindPanel, false);
+    assert.equal(firstRes.derivedRiskClass, "ui_ux_frontend");
+    assert.equal(firstRes.riskClassOverridden, false);
+    assert.equal(firstRes.appendResult?.written, true);
+    assert.equal(firstRes.appendResult?.reason, "fast_track_recorded");
+    assert.ok(firstRes.appendResult?.filePath?.endsWith(".jsonl"));
+
+    // ③ 동일 패킷 재실행 -> CACHED_ADVISORY_LOCKED + 중복 행 미기록(duplicatePrShaCount === 0)
+    const secondCli = spawnSync(
+      process.execPath,
+      [cliScript, "--ledger", tmpDir, "--append-log", tmpDir, "--compact", "--state", JSON.stringify(docsPacket)],
+      { encoding: "utf8" }
+    );
+    assert.equal(secondCli.status, 0, secondCli.stderr);
+    const secondRes = JSON.parse(secondCli.stdout.trim());
+    assert.equal(secondRes.ok, true);
+    assert.equal(secondRes.gate.route, "CACHED_ADVISORY_LOCKED");
+    assert.equal(secondRes.gate.runBlindPanel, false);
+    assert.equal(secondRes.cachedAdvisory?.cachedFromRoute, "FAST_TRACK_OWNER_APPROVAL_LOCKED");
+    assert.equal(secondRes.appendResult?.written, false);
+    assert.equal(secondRes.appendResult?.reason, "cached_advisory_hit");
+
+    const ledgerAudit = auditDecisionLedgers(tmpDir);
+    assert.equal(ledgerAudit.totalRecords, 1);
+    assert.equal(ledgerAudit.duplicatePrShaCount, 0);
+
+    // ④ sameFamilyFallback: true 시 순수 문서 경로라도 2인 패널 강제 계약 100% 유지
+    const sameFamBlocked = runDecisionGate(
+      {
+        ...docsPacket,
+        caseId: "stock03-pr503-same-family",
+        prNumber: 503,
+        sameFamilyFallback: true,
+      },
+      { jevBin: "/nonexistent/jev", ledgerPath: tmpDir, appendLogDir: tmpDir }
+    );
+    assert.equal(sameFamBlocked.gate.route, "RUN_ADVISORY_PANEL_LOCKED");
+    assert.equal(sameFamBlocked.gate.runBlindPanel, true);
+    assert.equal(sameFamBlocked.appendResult?.written, false);
+
+    // ⑤ arbiter-eval 원장 메타 화이트리스트에 riskClass · sameFamilyFallback · reviewerFamily 보존 검증
+    const meta = extractDecisionLogMeta({
+      caseId: "arbiter-meta-1",
+      project: "krdn/gon-stock03",
+      riskClass: "kis_order_ledger",
+      sameFamilyFallback: true,
+      reviewerFamily: "google",
+    });
+    assert.equal(meta.riskClass, "kis_order_ledger");
+    assert.equal(meta.sameFamilyFallback, true);
+    assert.equal(meta.reviewerFamily, "google");
+
+    const arbiterDir = await mkdtemp(path.join(os.tmpdir(), "arbiter-meta-cli-"));
+    try {
+      const arbiterCli = path.join(REPO_ROOT, "src/arbiter-eval.mjs");
+      const arbiterInput = {
+        caseId: "arbiter-cli-meta-check",
+        project: "krdn/gon-stock03",
+        advisoryOnly: true,
+        prNumber: 504,
+        headSha: fixedSha,
+        riskClass: "kis_order_ledger",
+        sameFamilyFallback: false,
+        reviewerFamily: "openai",
+        gateTier: "TIER_2",
+        panelA: makePanel("carbon-4", { case_id: "arbiter-cli-meta-check", choice: "approve_merge" }),
+        panelB: makePanel("astra-6.3", { case_id: "arbiter-cli-meta-check", choice: "approve_merge" }),
+      };
+      const evalRes = spawnSync(
+        process.execPath,
+        [arbiterCli, "--append-log", arbiterDir, "--compact"],
+        { input: JSON.stringify(arbiterInput), encoding: "utf8" }
+      );
+      assert.equal(evalRes.status, 0, evalRes.stderr);
+      const kst = new Date(Date.now() + 9 * 60 * 60 * 1000);
+      const ym = kst.toISOString().slice(0, 7);
+      const logged = JSON.parse((await readFile(path.join(arbiterDir, `${ym}.jsonl`), "utf8")).trim());
+      assert.equal(logged.riskClass, "kis_order_ledger");
+      assert.equal(logged.sameFamilyFallback, false);
+      assert.equal(logged.reviewerFamily, "openai");
+    } finally {
+      await rm(arbiterDir, { recursive: true, force: true });
+    }
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
   }
 });

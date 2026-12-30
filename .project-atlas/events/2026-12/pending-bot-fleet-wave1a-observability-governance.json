@@ -1,0 +1,24 @@
+{
+  "id": "evt-pending-bot-fleet-wave1a-observability-governance",
+  "pr": "pending",
+  "commitSha": null,
+  "date": "2026-12-31",
+  "milestoneId": "m7-project-atlas-pr-a",
+  "type": "feature",
+  "status": "in_progress",
+  "affectedNodes": [
+    "bot-dev-orchestrator",
+    "context-hygiene-linter",
+    "decision-committee",
+    "taste-ledger",
+    "token-hygiene-audit"
+  ],
+  "decisionRefs": [],
+  "easy": {
+    "oneLine": "Wave 1A 봇 관계 관측·관제·거버넌스·학습루프 업그레이드",
+    "why": "token-audit 24KB 절단 오분류 교정, fleet-digest never_run 거짓 초록 차단, decision-gate 경로 기반 Fail-Closed 승격과 멱등 원장 기록, taste-ledger record-outcome 폐루프 복구를 PR #43 무충돌로 구현하기 위함",
+    "impact": "관측 블라인드 스팟과 활성 자동화 미실행 누락이 해소되며 비금융 단락 멱등 원장 기록과 사후 안목 학습 루프가 연결됩니다."
+  },
+  "before": "",
+  "after": ""
+}

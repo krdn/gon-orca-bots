@@ -91,6 +91,12 @@ export const DEFAULT_NEEDS_YOU_STALE_HOURS = 24;
 /** 기본 `Live-Exposed` 보안 PR 방치 경보 임계 시간(시간) */
 export const DEFAULT_SECURITY_PR_STALE_HOURS = 24;
 
+/** 기본 정기 자동화 미실행·지연 유예 시간(분, 12시간) */
+export const DEFAULT_MISSED_RUN_GRACE_MINUTES = 720;
+
+/** 미인식 rrule/cron 시 보수적 기본 주기(7일, ms) */
+export const DEFAULT_SCHEDULE_CADENCE_MS = 7 * 24 * 3_600_000;
+
 /** 커밋 휴면과 무관하게 보안 경보를 영구 노출해야 하는 운영 노출 계층 */
 export const PROTECTED_EXPOSURE_TIERS = Object.freeze(new Set(["live-exposed", "local-runtime"]));
 
@@ -1369,10 +1375,126 @@ function classifyAutomationCategory(auto) {
   if (Array.isArray(auto?.on) && auto.on.length > 0) {
     return "event";
   }
-  if (typeof auto?.rrule === "string" && auto.rrule.trim().length > 0) {
+  if (
+    (typeof auto?.rrule === "string" && auto.rrule.trim().length > 0) ||
+    (typeof auto?.cron === "string" && auto.cron.trim().length > 0)
+  ) {
     return "scheduled";
   }
   return "once";
+}
+
+/**
+ * RRULE `BYDAY` 값이 평일 전용(월~금, 주말 제외)인지 판별한다.
+ * @param {string} bydayRaw
+ * @returns {boolean}
+ */
+function isWeekdayOnlyByDay(bydayRaw) {
+  if (typeof bydayRaw !== "string" || !bydayRaw.trim()) return false;
+  const upper = bydayRaw.toUpperCase().replace(/\s+/g, "");
+  if (upper === "MO..FR" || upper === "MO-FR") return true;
+  const tokens = upper
+    .split(",")
+    .map((t) => t.replace(/^[+-]?\d+/, ""))
+    .filter(Boolean);
+  if (tokens.length === 0) return false;
+  const set = new Set(tokens);
+  const weekdays = ["MO", "TU", "WE", "TH", "FR"];
+  return weekdays.every((d) => set.has(d)) && !set.has("SA") && !set.has("SU");
+}
+
+/**
+ * 정기 자동화의 `rrule`(또는 `cron`)으로부터 1주기 밀리초(`cadenceMs`)를 결정론적으로 산출한다.
+ * - `HOURLY`: `1h * interval`
+ * - `DAILY`: `24h * interval`
+ * - 평일(`BYDAY=MO..FR` / `MO,TU,WE,TH,FR` 또는 cron `1-5`): 주말 공백 포함 `72h`
+ * - `WEEKLY`: `7d * interval`
+ * - `MONTHLY`: `32d * interval`
+ * - 미인식 규칙: 보수적 기본값 `7d`
+ *
+ * @param {Record<string, any> | string | null | undefined} autoOrSpec
+ * @returns {number}
+ */
+export function computeAutomationCadenceMs(autoOrSpec) {
+  const HOUR_MS = 3_600_000;
+  const DAY_MS = 24 * HOUR_MS;
+  const rawSpec =
+    typeof autoOrSpec === "string"
+      ? autoOrSpec.trim()
+      : typeof autoOrSpec?.rrule === "string" && autoOrSpec.rrule.trim()
+        ? autoOrSpec.rrule.trim()
+        : typeof autoOrSpec?.cron === "string" && autoOrSpec.cron.trim()
+          ? autoOrSpec.cron.trim()
+          : "";
+  if (!rawSpec) return DEFAULT_SCHEDULE_CADENCE_MS;
+
+  const spec = rawSpec.replace(/^RRULE:/i, "").trim();
+
+  if (/\bFREQ=/i.test(spec)) {
+    /** @type {Map<string, string>} */
+    const parts = new Map();
+    for (const seg of spec.split(";")) {
+      const eq = seg.indexOf("=");
+      if (eq === -1) continue;
+      const k = seg.slice(0, eq).trim().toUpperCase();
+      const v = seg.slice(eq + 1).trim();
+      if (k && v) parts.set(k, v);
+    }
+    const freq = (parts.get("FREQ") || "").toUpperCase();
+    const intervalStr = parts.get("INTERVAL");
+    const interval =
+      intervalStr && /^\d+$/.test(intervalStr) && Number(intervalStr) >= 1
+        ? Number(intervalStr)
+        : 1;
+    const byday = parts.get("BYDAY") || "";
+
+    if ((freq === "DAILY" || freq === "WEEKLY") && interval === 1 && isWeekdayOnlyByDay(byday)) {
+      return 72 * HOUR_MS;
+    }
+
+    if (freq === "HOURLY") return HOUR_MS * interval;
+    if (freq === "DAILY") return DAY_MS * interval;
+    if (freq === "WEEKLY") return 7 * DAY_MS * interval;
+    if (freq === "MONTHLY") return 32 * DAY_MS * interval;
+    return DEFAULT_SCHEDULE_CADENCE_MS;
+  }
+
+  const cronFields = spec.split(/\s+/);
+  if (cronFields.length === 5) {
+    const [, hourF, domF, monF, dowF] = cronFields;
+    if (/^(?:1-5|MON-FRI|1,2,3,4,5)$/i.test(dowF) && domF === "*" && monF === "*") {
+      return 72 * HOUR_MS;
+    }
+    if ((hourF === "*" || /^\*\/(\d+)$/.test(hourF)) && domF === "*" && monF === "*" && dowF === "*") {
+      const step = hourF === "*" ? 1 : Math.max(1, Number(hourF.slice(2)));
+      return step * HOUR_MS;
+    }
+    if (domF === "*" && monF === "*" && dowF === "*") {
+      return DAY_MS;
+    }
+    if (domF === "*" && monF === "*" && dowF !== "*") {
+      return 7 * DAY_MS;
+    }
+    if (domF !== "*" && monF === "*") {
+      return 32 * DAY_MS;
+    }
+  }
+
+  return DEFAULT_SCHEDULE_CADENCE_MS;
+}
+
+/**
+ * 자동화 미실행·지연 유예 시간(ms)을 반환한다(기본 720분 = 12시간).
+ * @param {Record<string, any>} auto
+ * @returns {number}
+ */
+function resolveMissedRunGraceMs(auto) {
+  const raw = auto?.missedRunGraceMinutes;
+  const mins =
+    typeof raw === "number" && Number.isFinite(raw) && raw >= 0
+      ? raw
+      : DEFAULT_MISSED_RUN_GRACE_MINUTES;
+  return mins * 60_000;
 }
 
 /**
@@ -1797,6 +1919,9 @@ export function collectFleetDigest(options = {}, deps = {}) {
     let effectiveStatus = rawRunStatus.toUpperCase();
     let falseGreenDetected = false;
     let statusReason = null;
+    const cadenceMs = category === "scheduled" ? computeAutomationCadenceMs(auto) : null;
+    const graceMs = category === "scheduled" ? resolveMissedRunGraceMs(auto) : null;
+    const latestRunMs = toEpochMs(latestRun?.startedAt ?? latestRun?.createdAt ?? latestRun?.scheduledFor);
 
     // 거짓 초록(False Green) 방지: 최악 상태 영수증이 failed 또는 exitCode !== 0이면 FAILED 강등
     const hbFailed =
@@ -1876,10 +2001,92 @@ export function collectFleetDigest(options = {}, deps = {}) {
         target: autoName,
         message: statusReason,
       });
-    } else if (rawRunStatus === "completed") {
-      effectiveStatus = "OK";
-    } else if (rawRunStatus === "skipped_precheck") {
-      effectiveStatus = "SKIPPED_PRECHECK";
+    } else if (rawRunStatus === "never_run" && category === "scheduled") {
+      const nextRunMs = toEpochMs(auto.nextRunAt);
+      const dtstartMs = toEpochMs(auto.dtstart);
+      const createdAtMs = toEpochMs(auto.createdAt);
+      const baseMs = dtstartMs ?? createdAtMs;
+
+      const hasInvalidExplicitTs =
+        (auto.nextRunAt !== undefined && auto.nextRunAt !== null && nextRunMs === null) ||
+        (auto.dtstart !== undefined && auto.dtstart !== null && dtstartMs === null) ||
+        (auto.createdAt !== undefined && auto.createdAt !== null && createdAtMs === null);
+
+      if (nextRunMs === null && baseMs === null) {
+        effectiveStatus = "NEVER_RUN_UNKNOWN";
+        statusReason =
+          "활성 정기 자동화가 never_run 상태이나 nextRunAt·dtstart·createdAt 타임스탬프가 모두 누락되거나 파싱 불가합니다(Fail-Closed).";
+        unknownSources.push({
+          source: "orca.automations.schedule",
+          target: autoName,
+          reason: statusReason,
+        });
+      } else {
+        if (hasInvalidExplicitTs) {
+          unknownSources.push({
+            source: "orca.automations.schedule",
+            target: autoName,
+            reason: "활성 정기 자동화의 일부 스케줄 타임스탬프 필드가 파싱 불가합니다(Fail-Closed).",
+          });
+        }
+        const condSchedulerStopped = nextRunMs !== null && nowMs > nextRunMs + /** @type {number} */ (graceMs);
+        const condRolloverOverdue =
+          baseMs !== null && nowMs - baseMs > /** @type {number} */ (cadenceMs) + /** @type {number} */ (graceMs);
+
+        if (condSchedulerStopped || condRolloverOverdue) {
+          effectiveStatus = "NEVER_RUN_OVERDUE";
+          const reasons = [];
+          if (condSchedulerStopped) reasons.push("nextRunAt + 유예 시각 초과(스케줄러 정지 의심)");
+          if (condRolloverOverdue) {
+            const budgetHours = Number((((/** @type {number} */ (cadenceMs)) + (/** @type {number} */ (graceMs))) / 3_600_000).toFixed(1));
+            reasons.push(`dtstart/createdAt 기준 1주기+유예(${budgetHours}h) 경과 후 실행 이력 0건(롤오버 방어)`);
+          }
+          statusReason = `활성 정기 자동화 미실행(never_run) 초과: ${reasons.join(" / ")}`;
+          alerts.push({
+            severity: "high",
+            code: "AUTOMATION_NEVER_RUN",
+            target: autoName,
+            message: statusReason,
+          });
+        } else {
+          effectiveStatus = "PENDING_FIRST_RUN";
+          statusReason = "활성 정기 자동화가 첫 예정 실행 시각(또는 유예 기간) 미도래 상태입니다.";
+          advisories.push({
+            severity: "advisory",
+            code: "AUTOMATION_PENDING_FIRST_RUN",
+            target: autoName,
+            message: statusReason,
+          });
+        }
+      }
+    } else if (rawRunStatus === "completed" || rawRunStatus === "skipped_precheck") {
+      if (
+        category === "scheduled" &&
+        latestRunMs !== null &&
+        nowMs - latestRunMs >= /** @type {number} */ (cadenceMs) + /** @type {number} */ (graceMs)
+      ) {
+        effectiveStatus = "SCHEDULE_STALE";
+        const elapsedHours = Number(((nowMs - latestRunMs) / 3_600_000).toFixed(1));
+        const budgetHours = Number((((/** @type {number} */ (cadenceMs)) + (/** @type {number} */ (graceMs))) / 3_600_000).toFixed(1));
+        statusReason = `활성 정기 자동화 마지막 실행이 ${elapsedHours}시간 전으로 주기+유예(${budgetHours}시간)를 초과했습니다.`;
+        alerts.push({
+          severity: "high",
+          code: "AUTOMATION_SCHEDULE_STALE",
+          target: autoName,
+          message: statusReason,
+        });
+      } else {
+        effectiveStatus = rawRunStatus === "completed" ? "OK" : "SKIPPED_PRECHECK";
+      }
+    }
+
+    if (isEnabled && category === "scheduled" && !matchedHb) {
+      advisories.push({
+        severity: "advisory",
+        code: "HEARTBEAT_UNLINKED",
+        target: autoName,
+        message: `활성 정기 자동화(${autoName})에 연결된 하트비트 영수증이 없습니다.`,
+      });
     }
 
     const record = {
@@ -1888,6 +2095,8 @@ export function collectFleetDigest(options = {}, deps = {}) {
       category,
       enabled: isEnabled,
       rrule: typeof auto.rrule === "string" ? auto.rrule : null,
+      nextRunAt: toIsoStringOrNull(auto.nextRunAt),
+      cadenceHours: cadenceMs !== null ? Number((cadenceMs / 3_600_000).toFixed(2)) : null,
       latestRunId: latestRun?.id ?? null,
       latestRunAt: toIsoStringOrNull(latestRun?.startedAt ?? latestRun?.createdAt ?? latestRun?.scheduledFor),
       runStatus: rawRunStatus,
