@@ -43,6 +43,7 @@ import {
   loadModelPolicy,
   redactDeep,
   redactText,
+  validateModelPolicyStructure,
 } from "./model-advisor.mjs";
 import { buildSafeExecEnv, DEFAULT_SAFE_ENV_POLICY } from "./project-registry.mjs";
 import {
@@ -81,7 +82,44 @@ const SENSITIVE_EXACT_FILENAMES = new Set([
 ]);
 const SENSITIVE_EXTENSIONS = Object.freeze([".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx"]);
 const VALID_SANDBOX_MODES = new Set(["bwrap-ro", "chmod-ro-worktree", "injected-ro"]);
+const REQUESTED_SANDBOX_MODES = new Set(["auto", "bwrap", "chmod-ro"]);
 const VALID_REPRO_MODES = new Set(["fail_proves_defect", "pass_proves_defect"]);
+
+/**
+ * 실행 전과 수락 검증 시 동일하게 사용하는 재현 명령 `argv` 검증기(m3).
+ * 빈 문자열·공백 전용 문자열·NUL 포함 인자를 모두 Fail-Closed 거부한다.
+ * @param {unknown} argv
+ * @returns {{ ok: true, argv: string[] } | { ok: false, reason: string }}
+ */
+export function validateExecutableArgv(argv) {
+  if (!Array.isArray(argv) || argv.length === 0) {
+    return { ok: false, reason: "결함 재현 명령(argv)은 비어 있지 않은 문자열 배열이어야 합니다." };
+  }
+  const clean = [];
+  for (const arg of argv) {
+    if (typeof arg !== "string" || arg.trim().length === 0 || arg.includes("\0")) {
+      return { ok: false, reason: `유효하지 않거나 공백 전용인 argv 원소입니다: ${describeUntrustedValue(arg)}` };
+    }
+    clean.push(arg);
+  }
+  return { ok: true, argv: clean };
+}
+
+/**
+ * 기본 `fail_proves_defect` 모드에서 테스트 본문이 실행되지 못한 실행 준비·모듈 누락 오류를 판별한다(m5).
+ * @param {number | null} exitCode
+ * @param {string} combinedOutput
+ * @returns {boolean}
+ */
+function isExecutionSetupError(exitCode, combinedOutput) {
+  if (exitCode === 126 || exitCode === 127) return true;
+  const text = typeof combinedOutput === "string" ? combinedOutput : "";
+  if (!text) return false;
+  if (/\b(?:ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND)\b/.test(text)) return true;
+  if (/Cannot find (?:module|package)\s+['"`]/i.test(text)) return true;
+  if (/command not found/i.test(text)) return true;
+  return false;
+}
 const EXTRA_CHECKOUT_HARDENING_ARGS = Object.freeze([
   "-c",
   "filter.lfs.smudge=",
@@ -180,30 +218,15 @@ export function canonicalJsonStringify(value, seen = new WeakSet()) {
  */
 function resolvePolicySafe(options = {}) {
   if (options?.policy !== undefined && options.policy !== null) {
-    if (!isPlainObject(options.policy)) {
+    const schemaCheck = validateModelPolicyStructure(options.policy);
+    if (!schemaCheck.ok) {
       return {
         ok: false,
         code: "MALFORMED_MODEL_POLICY",
-        reason: `유효하지 않은 model policy 객체입니다: ${describeUntrustedValue(options.policy)}`,
+        reason: schemaCheck.reason,
       };
     }
     const raw = options.policy;
-    if (raw.antiHallucinationGuards !== undefined && !isPlainObject(raw.antiHallucinationGuards)) {
-      return { ok: false, code: "MALFORMED_MODEL_POLICY", reason: "policy.antiHallucinationGuards는 객체여야 합니다." };
-    }
-    if (
-      raw.antiHallucinationGuards?.highRiskExecutableReview !== undefined &&
-      !isPlainObject(raw.antiHallucinationGuards.highRiskExecutableReview)
-    ) {
-      return {
-        ok: false,
-        code: "MALFORMED_MODEL_POLICY",
-        reason: "policy.antiHallucinationGuards.highRiskExecutableReview는 객체여야 합니다.",
-      };
-    }
-    if (raw.allowedRepositories !== undefined && !Array.isArray(raw.allowedRepositories)) {
-      return { ok: false, code: "MALFORMED_MODEL_POLICY", reason: "policy.allowedRepositories는 배열이어야 합니다." };
-    }
     return {
       ok: true,
       policy: {
@@ -221,7 +244,14 @@ function resolvePolicySafe(options = {}) {
       },
     };
   }
-  if (typeof options?.policyPath === "string" && options.policyPath.trim()) {
+  if (options?.policyPath !== undefined && options.policyPath !== null) {
+    if (typeof options.policyPath !== "string" || !options.policyPath.trim()) {
+      return {
+        ok: false,
+        code: "MALFORMED_MODEL_POLICY",
+        reason: `유효하지 않은 policyPath입니다: ${describeUntrustedValue(options.policyPath)}`,
+      };
+    }
     try {
       return { ok: true, policy: loadModelPolicy(options.policyPath.trim()) };
     } catch (err) {
@@ -558,10 +588,12 @@ function unlockTreeForCleanup(rootDir) {
 function runBoundedCommand({ argv, cwd, env, timeoutMs, maxOutputBytes }) {
   return new Promise((resolve) => {
     const startMs = Date.now();
+    const useProcessGroup = process.platform !== "win32";
     const child = spawn(argv[0], argv.slice(1), {
       cwd,
       env,
       shell: false,
+      detached: useProcessGroup,
       stdio: ["ignore", "pipe", "pipe"],
     });
 
@@ -573,6 +605,21 @@ function runBoundedCommand({ argv, cwd, env, timeoutMs, maxOutputBytes }) {
     let stderrTruncated = false;
     let timedOut = false;
     let settled = false;
+
+    const killProcessGroup = (signal) => {
+      if (useProcessGroup && typeof child.pid === "number" && child.pid > 0) {
+        try {
+          process.kill(-child.pid, signal);
+        } catch {
+          // 프로세스 그룹이 이미 종료된 경우 무시
+        }
+      }
+      try {
+        child.kill(signal);
+      } catch {
+        // ignore
+      }
+    };
 
     const appendBounded = (chunks, currentBytes, chunk, setTruncated) => {
       if (currentBytes >= maxOutputBytes) {
@@ -601,29 +648,19 @@ function runBoundedCommand({ argv, cwd, env, timeoutMs, maxOutputBytes }) {
     });
 
     let killEscalation = null;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        // ignore
-      }
-      killEscalation = setTimeout(() => {
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          // ignore
-        }
-      }, 2000);
-      killEscalation.unref?.();
-    }, timeoutMs);
-    timer.unref?.();
+    let forceSettleTimer = null;
 
     const finish = (exitCode, signal, spawnError = null) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       if (killEscalation) clearTimeout(killEscalation);
+      if (forceSettleTimer) clearTimeout(forceSettleTimer);
+      if (timedOut) {
+        killProcessGroup("SIGKILL");
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+      }
       const stdout = Buffer.concat(stdoutChunks).toString("utf8");
       const stderr = Buffer.concat(stderrChunks).toString("utf8") + (spawnError ? `\n${spawnError}` : "");
       resolve({
@@ -637,6 +674,23 @@ function runBoundedCommand({ argv, cwd, env, timeoutMs, maxOutputBytes }) {
         stderrTruncated,
       });
     };
+
+    const escalationDelayMs = Math.min(300, Math.max(80, Math.floor(timeoutMs / 2)));
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killProcessGroup("SIGTERM");
+      killEscalation = setTimeout(() => {
+        killProcessGroup("SIGKILL");
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        forceSettleTimer = setTimeout(() => {
+          finish(null, "SIGKILL");
+        }, 150);
+        forceSettleTimer.unref?.();
+      }, escalationDelayMs);
+      killEscalation.unref?.();
+    }, timeoutMs);
+    timer.unref?.();
 
     child.on("error", (err) => {
       finish(null, null, err instanceof Error ? err.message : String(err));
@@ -743,6 +797,13 @@ export function createImmutableExecutableEvidence(rawPayload) {
       worktreeCleanAfter: rawPayload.execution.worktreeCleanAfter === true,
       argv: safeArgv,
       reproMode: rawPayload.execution.reproMode,
+      ...(Number.isSafeInteger(rawPayload.execution.expectedExitCode)
+        ? { expectedExitCode: rawPayload.execution.expectedExitCode }
+        : {}),
+      ...(typeof rawPayload.execution.expectedAssertionMessage === "string" &&
+      rawPayload.execution.expectedAssertionMessage.trim()
+        ? { expectedAssertionMessage: redactText(rawPayload.execution.expectedAssertionMessage) }
+        : {}),
       reproScriptSha256: rawPayload.execution.reproScriptSha256 || null,
       timeoutMs: rawPayload.execution.timeoutMs,
       exitCode: rawPayload.execution.exitCode,
@@ -902,32 +963,61 @@ export function persistImmutableEvidence(evidence, targetPath) {
     err.code = sealCheck.code || "INVALID_EVIDENCE";
     throw err;
   }
+  if (typeof targetPath !== "string" || !targetPath.trim() || targetPath.includes("\0")) {
+    const err = new Error(`유효하지 않은 증거 저장 경로입니다: ${describeUntrustedValue(targetPath)}`);
+    err.code = "UNSAFE_EVIDENCE_PARENT_DIR";
+    throw err;
+  }
   const resolved = path.resolve(targetPath);
   const parentDir = path.dirname(resolved);
-  let probeDir = parentDir;
-  while (true) {
+  const parsedRoot = path.parse(parentDir).root;
+  const relFromRoot = path.relative(parsedRoot, parentDir);
+  const segments = relFromRoot ? relFromRoot.split(path.sep).filter(Boolean) : [];
+
+  const dirOpenFlags = fsConstants.O_RDONLY | (fsConstants.O_DIRECTORY || 0) | (fsConstants.O_NOFOLLOW || 0);
+  const assertDirNoFollow = (dirPath) => {
+    let st;
     try {
-      const st = lstatSync(probeDir);
-      if (st.isSymbolicLink() || !st.isDirectory()) {
-        const err = new Error(`보안 차단: 증거 저장 부모 디렉터리가 심볼릭 링크이거나 디렉터리가 아닙니다: ${probeDir}`);
-        err.code = "UNSAFE_EVIDENCE_PARENT_DIR";
-        throw err;
-      }
-      break;
+      st = lstatSync(dirPath);
     } catch (err) {
       if (err && typeof err === "object" && err.code === "ENOENT") {
-        const nextParent = path.dirname(probeDir);
-        if (nextParent === probeDir) break;
-        probeDir = nextParent;
-        continue;
+        return false;
       }
       throw err;
     }
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      const err = new Error(`보안 차단: 증거 저장 조상/부모 디렉터리가 심볼릭 링크이거나 디렉터리가 아닙니다: ${dirPath}`);
+      err.code = "UNSAFE_EVIDENCE_PARENT_DIR";
+      throw err;
+    }
+    let dirFd;
+    try {
+      dirFd = openSync(dirPath, dirOpenFlags);
+    } catch (err) {
+      const wrapped = new Error(
+        `보안 차단: 증거 저장 디렉터리를 링크 비추적(O_NOFOLLOW)으로 열 수 없습니다(${dirPath}): ${err instanceof Error ? err.message : String(err)}`
+      );
+      wrapped.code = "UNSAFE_EVIDENCE_PARENT_DIR";
+      throw wrapped;
+    } finally {
+      if (typeof dirFd === "number") closeSync(dirFd);
+    }
+    return true;
+  };
+
+  // 루트부터 모든 중간 조상 경로를 링크 비추적(O_NOFOLLOW)으로 전수 검증하며 누락 디렉터리만 1단계씩 생성(m2)
+  let currentPath = parsedRoot;
+  for (const seg of segments) {
+    currentPath = path.join(currentPath, seg);
+    const exists = assertDirNoFollow(currentPath);
+    if (!exists) {
+      mkdirSync(currentPath, { mode: 0o700 });
+      assertDirNoFollow(currentPath);
+    }
   }
-  mkdirSync(parentDir, { recursive: true });
-  const parentStat = lstatSync(parentDir);
-  if (parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
-    const err = new Error(`보안 차단: 증거 저장 부모 디렉터리가 심볼릭 링크이거나 디렉터리가 아닙니다: ${parentDir}`);
+  const realParent = realpathSync(parentDir);
+  if (realParent !== parentDir) {
+    const err = new Error(`보안 차단: 증거 저장 부모 디렉터리의 실제 경로가 심볼릭 링크를 경유합니다: ${parentDir}`);
     err.code = "UNSAFE_EVIDENCE_PARENT_DIR";
     throw err;
   }
@@ -1051,21 +1141,64 @@ export async function runExecutableReview(request, options = {}) {
     return buildFailed(targetParsed.code, targetParsed.reason, { repo, headRefOid });
   }
 
-  if (!Array.isArray(request.argv) || request.argv.length === 0) {
-    return buildFailed("INVALID_REPRO_ARGV", "결함 재현 명령(argv)은 비어 있지 않은 문자열 배열이어야 합니다.", {
+  const argvCheck = validateExecutableArgv(request.argv);
+  if (!argvCheck.ok) {
+    return buildFailed("INVALID_REPRO_ARGV", argvCheck.reason, {
       repo,
       headRefOid,
     });
   }
-  const rawArgv = [];
-  for (const arg of request.argv) {
-    if (typeof arg !== "string" || arg.length === 0 || arg.includes("\0")) {
-      return buildFailed("INVALID_REPRO_ARGV", `유효하지 않은 argv 원소입니다: ${describeUntrustedValue(arg)}`, {
-        repo,
-        headRefOid,
-      });
+  const rawArgv = argvCheck.argv;
+
+  // B1: sandboxMode 열거형 및 requireKernelSandbox 불변식 사전 Fail-Closed 검증
+  if (options.requireKernelSandbox !== undefined && typeof options.requireKernelSandbox !== "boolean") {
+    return buildFailed(
+      "INVALID_SANDBOX_OPTION",
+      `requireKernelSandbox는 boolean이어야 합니다: ${describeUntrustedValue(options.requireKernelSandbox)}`,
+      { repo, headRefOid }
+    );
+  }
+  const requireKernelSandbox = options.requireKernelSandbox === true;
+  let requestedSandbox = "auto";
+  if (options.sandboxMode !== undefined && options.sandboxMode !== null) {
+    if (typeof options.sandboxMode !== "string" || !REQUESTED_SANDBOX_MODES.has(options.sandboxMode)) {
+      return buildFailed(
+        "INVALID_SANDBOX_MODE",
+        `허용되지 않은 sandboxMode입니다(auto|bwrap|chmod-ro): ${describeUntrustedValue(options.sandboxMode)}`,
+        { repo, headRefOid }
+      );
     }
-    rawArgv.push(arg);
+    requestedSandbox = options.sandboxMode;
+  }
+  if (requireKernelSandbox && (requestedSandbox === "chmod-ro" || typeof options.executor === "function")) {
+    return buildFailed(
+      "KERNEL_SANDBOX_REQUIRED",
+      `requireKernelSandbox=true일 때는 커널 bwrap 샌드박스만 허용됩니다(요청 모드=${requestedSandbox}).`,
+      { repo, headRefOid, sandboxMode: requestedSandbox }
+    );
+  }
+
+  let expectedExitCode = null;
+  if (request.expectedExitCode !== undefined && request.expectedExitCode !== null) {
+    if (!Number.isSafeInteger(request.expectedExitCode)) {
+      return buildFailed(
+        "INVALID_EXPECTED_EXIT_CODE",
+        `expectedExitCode는 정수여야 합니다: ${describeUntrustedValue(request.expectedExitCode)}`,
+        { repo, headRefOid }
+      );
+    }
+    expectedExitCode = request.expectedExitCode;
+  }
+  let expectedAssertionMessage = null;
+  if (request.expectedAssertionMessage !== undefined && request.expectedAssertionMessage !== null) {
+    if (typeof request.expectedAssertionMessage !== "string" || !request.expectedAssertionMessage.trim()) {
+      return buildFailed(
+        "INVALID_EXPECTED_ASSERTION_MESSAGE",
+        `expectedAssertionMessage는 비어 있지 않은 문자열이어야 합니다: ${describeUntrustedValue(request.expectedAssertionMessage)}`,
+        { repo, headRefOid }
+      );
+    }
+    expectedAssertionMessage = request.expectedAssertionMessage;
   }
 
   const reproMode = request.reproMode === undefined ? "fail_proves_defect" : safeTrimString(request.reproMode);
@@ -1161,6 +1294,10 @@ export async function runExecutableReview(request, options = {}) {
   let worktreeAdded = false;
   let bwrapHandle = null;
   let bwrapBackend = null;
+  let runResult = null;
+  let cleanupFailed = false;
+  let cleanupError = null;
+  let leftoverWorktreePath = null;
 
   try {
     chmodSync(tmpRoot, 0o700);
@@ -1228,6 +1365,14 @@ export async function runExecutableReview(request, options = {}) {
     let execRes;
 
     if (typeof options.executor === "function") {
+      if (requireKernelSandbox) {
+        runResult = buildFailed(
+          "KERNEL_SANDBOX_REQUIRED",
+          "requireKernelSandbox=true일 때는 사용자 주입 executor를 허용할 수 없습니다.",
+          { repo, headRefOid }
+        );
+        return runResult;
+      }
       lockTreeReadOnly(worktreeDir);
       usedSandboxMode = "injected-ro";
       execRes = await options.executor({
@@ -1238,19 +1383,26 @@ export async function runExecutableReview(request, options = {}) {
         maxOutputBytes: effectiveMaxOutputBytes,
       });
     } else {
-      const requestedSandbox = options.sandboxMode || "auto";
       let bwrapAvailable = false;
       if (requestedSandbox === "auto" || requestedSandbox === "bwrap") {
         bwrapBackend = createBwrapBackend(options.bwrapBin ? { bwrapBin: options.bwrapBin } : {});
         const probe = await bwrapBackend.probe();
         bwrapAvailable = probe.available === true;
-        if (!bwrapAvailable && (requestedSandbox === "bwrap" || options.requireKernelSandbox === true)) {
-          return buildFailed(
+        if (!bwrapAvailable && (requestedSandbox === "bwrap" || requireKernelSandbox)) {
+          runResult = buildFailed(
             "SANDBOX_UNAVAILABLE",
             `커널 bwrap 읽기 전용 샌드박스를 사용할 수 없어 Fail-Closed 차단합니다: ${probe.reason || "unavailable"}`,
             { repo, headRefOid }
           );
+          return runResult;
         }
+      } else if (requireKernelSandbox) {
+        runResult = buildFailed(
+          "KERNEL_SANDBOX_REQUIRED",
+          `requireKernelSandbox=true일 때는 커널 bwrap 샌드박스만 허용됩니다(요청 모드=${requestedSandbox}).`,
+          { repo, headRefOid, sandboxMode: requestedSandbox }
+        );
+        return runResult;
       }
 
       if (bwrapAvailable && bwrapBackend) {
@@ -1276,6 +1428,14 @@ export async function runExecutableReview(request, options = {}) {
           sourceEnv: safeEnv,
         });
       } else {
+        if (requireKernelSandbox || requestedSandbox === "bwrap") {
+          runResult = buildFailed(
+            "SANDBOX_UNAVAILABLE",
+            "커널 bwrap 샌드박스 없이는 chmod-ro 폴백을 실행할 수 없습니다.",
+            { repo, headRefOid }
+          );
+          return runResult;
+        }
         usedSandboxMode = "chmod-ro-worktree";
         lockTreeReadOnly(worktreeDir);
         execRes = await runBoundedCommand({
@@ -1293,19 +1453,36 @@ export async function runExecutableReview(request, options = {}) {
     const postStatus = wtGit.execBuffer(["status", "--porcelain"]).toString("utf8").trim();
     const worktreeCleanAfter = postHead === headRefOid && postStatus === "";
     if (!worktreeCleanAfter) {
-      return buildFailed(
+      runResult = buildFailed(
         "WORKTREE_MUTATION_DETECTED",
         "읽기 전용 격리 워크트리에서 예기치 않은 변경 또는 HEAD 이동이 감지되어 결과를 폐기합니다.",
         { repo, headRefOid, postHead, postStatusPresent: Boolean(postStatus) }
       );
+      return runResult;
     }
 
     const exitCode = typeof execRes?.exitCode === "number" ? execRes.exitCode : null;
     const timedOut = execRes?.timedOut === true;
-    const reproducedDefect =
+    const rawStdout = redactText(execRes?.stdout ?? "");
+    const rawStderr = redactText(execRes?.stderr ?? "");
+    const combinedPreview = [
+      ...(rawStdout.trim() ? [`[stdout]\n${rawStdout.trimEnd()}`] : []),
+      ...(rawStderr.trim() ? [`[stderr]\n${rawStderr.trimEnd()}`] : []),
+    ].join("\n");
+    const setupError =
+      reproMode === "fail_proves_defect" &&
+      expectedExitCode === null &&
+      expectedAssertionMessage === null &&
+      isExecutionSetupError(exitCode, combinedPreview);
+    const baseRepro =
       !timedOut &&
       exitCode !== null &&
+      !setupError &&
       (reproMode === "fail_proves_defect" ? exitCode !== 0 : exitCode === 0);
+    const exitCodeMatches = expectedExitCode === null || exitCode === expectedExitCode;
+    const assertionMatches =
+      expectedAssertionMessage === null || combinedPreview.includes(redactText(expectedAssertionMessage));
+    const reproducedDefect = baseRepro && exitCodeMatches && assertionMatches;
 
     const evidence = createImmutableExecutableEvidence({
       policyVersion: policy.version || DEFAULT_MODEL_POLICY.version,
@@ -1337,6 +1514,8 @@ export async function runExecutableReview(request, options = {}) {
         worktreeCleanAfter: true,
         argv: rawArgv,
         reproMode: /** @type {"fail_proves_defect" | "pass_proves_defect"} */ (reproMode),
+        ...(expectedExitCode !== null ? { expectedExitCode } : {}),
+        ...(expectedAssertionMessage !== null ? { expectedAssertionMessage } : {}),
         reproScriptSha256,
         timeoutMs: effectiveTimeoutMs,
         exitCode,
@@ -1356,7 +1535,7 @@ export async function runExecutableReview(request, options = {}) {
       persistedArtifact = persistImmutableEvidence(evidence, request.evidenceOutputPath.trim());
     }
 
-    return {
+    runResult = {
       ok: true,
       blocked: false,
       repo,
@@ -1378,24 +1557,49 @@ export async function runExecutableReview(request, options = {}) {
       unlockTreeForCleanup(reproScriptDir);
     }
     unlockTreeForCleanup(worktreeDir);
+    // M9: 전역 `git worktree prune` 금지 — 이번 호출이 생성한 워크트리 경로만 정확히 제거한다.
     if (worktreeAdded) {
       try {
         hardenedGit.execBuffer(["worktree", "remove", "--force", worktreeDir]);
-      } catch {
-        // fallback prune below
-      }
-      try {
-        hardenedGit.execBuffer(["worktree", "prune"]);
-      } catch {
-        // ignore
+      } catch (err) {
+        cleanupFailed = true;
+        leftoverWorktreePath = worktreeDir;
+        cleanupError = err instanceof Error ? err.message : String(err);
       }
     }
     try {
       rmSync(tmpRoot, { recursive: true, force: true });
-    } catch {
-      // ignore
+    } catch (err) {
+      if (!cleanupFailed) {
+        cleanupFailed = true;
+        leftoverWorktreePath = tmpRoot;
+        cleanupError = err instanceof Error ? err.message : String(err);
+      }
     }
   }
+
+  if (cleanupFailed) {
+    if (runResult && runResult.ok === false) {
+      return redactDeep({
+        ...runResult,
+        cleanupFailed: true,
+        leftoverWorktreePath,
+        cleanupError,
+      });
+    }
+    return buildFailed(
+      "WORKTREE_CLEANUP_FAILED",
+      `임시 격리 워크트리 정리에 실패했습니다(남은 경로=${leftoverWorktreePath}): ${cleanupError}`,
+      {
+        repo,
+        headRefOid,
+        cleanupFailed: true,
+        leftoverWorktreePath,
+        cleanupError,
+      }
+    );
+  }
+  return runResult;
 }
 
 /**
@@ -1559,22 +1763,40 @@ export function validateExecutableReviewResult(evidence, expectation = {}, optio
     }
   }
 
-  // 선택적 로컬 Git 실측 교차 검증 (repoPath 제공 시)
+  // 선택적 로컬 Git 실측 교차 검증 (repoPath 제공 시 — M3: blobOid·fileSha256·lineCount·실제 발췌문 모두 엄격 대조)
   if (typeof exp.repoPath === "string" && exp.repoPath.trim() && parsedFromFields.ok && FULL_HEX_OID_RE.test(evOid)) {
     try {
       const git = createHardenedGit(exp.repoPath.trim());
       const liveTarget = readPinnedTargetFile(git, evOid, parsedFromFields, cfg.maxTargetFileBytes);
       if (!liveTarget.ok) {
         failedChecks.push(`live_git_${liveTarget.code.toLowerCase()}`);
-      } else if (
-        liveTarget.blobOid.toLowerCase() !== safeTrimString(target.blobOid).toLowerCase() ||
-        liveTarget.fileSha256.toLowerCase() !== safeTrimString(target.fileSha256).toLowerCase() ||
-        liveTarget.lineCount !== target.lineCount
-      ) {
-        failedChecks.push("live_git_blob_mismatch");
+      } else {
+        if (
+          liveTarget.blobOid.toLowerCase() !== safeTrimString(target.blobOid).toLowerCase() ||
+          liveTarget.fileSha256.toLowerCase() !== safeTrimString(target.fileSha256).toLowerCase() ||
+          liveTarget.lineCount !== target.lineCount
+        ) {
+          failedChecks.push("live_git_blob_mismatch");
+        }
+        const expectedLiveExcerpt = redactText(liveTarget.excerpt);
+        const expectedLiveExcerptSha = sha256Hex(expectedLiveExcerpt);
+        if (
+          typeof target.excerpt !== "string" ||
+          target.excerpt !== expectedLiveExcerpt ||
+          safeTrimString(target.excerptSha256).toLowerCase() !== expectedLiveExcerptSha
+        ) {
+          failedChecks.push("live_git_excerpt_mismatch");
+        }
       }
     } catch {
       failedChecks.push("live_git_verification_failed");
+    }
+  }
+
+  if (exp.expectedCanonicalDigestSha256 !== undefined && exp.expectedCanonicalDigestSha256 !== null) {
+    const expDigest = safeTrimString(exp.expectedCanonicalDigestSha256).toLowerCase();
+    if (!SHA256_RE.test(expDigest) || expDigest !== sealCheck.canonicalDigestSha256) {
+      failedChecks.push("expected_canonical_digest_mismatch");
     }
   }
 
@@ -1584,11 +1806,17 @@ export function validateExecutableReviewResult(evidence, expectation = {}, optio
   if (exec.readOnlyWorktree !== true) failedChecks.push("read_only_worktree_required");
   if (exec.worktreeCleanAfter !== true) failedChecks.push("worktree_not_clean_after_exec");
   if (!VALID_SANDBOX_MODES.has(exec.sandboxMode)) failedChecks.push("invalid_sandbox_mode");
-  if (
-    !Array.isArray(exec.argv) ||
-    exec.argv.length === 0 ||
-    exec.argv.some((a) => typeof a !== "string" || !a.trim() || a.includes("\0"))
-  ) {
+  if (exp.requireKernelSandbox === true || options.requireKernelSandbox === true) {
+    if (exec.sandboxMode !== "bwrap-ro") {
+      failedChecks.push("kernel_sandbox_required");
+    }
+  }
+  if (exp.expectedSandboxMode !== undefined && exp.expectedSandboxMode !== null) {
+    if (!VALID_SANDBOX_MODES.has(exp.expectedSandboxMode) || exec.sandboxMode !== exp.expectedSandboxMode) {
+      failedChecks.push("expected_sandbox_mode_mismatch");
+    }
+  }
+  if (!validateExecutableArgv(exec.argv).ok) {
     failedChecks.push("invalid_command_argv");
   }
   if (!Number.isInteger(exec.timeoutMs) || exec.timeoutMs <= 0 || exec.timeoutMs > cfg.timeoutMs) {
@@ -1616,9 +1844,53 @@ export function validateExecutableReviewResult(evidence, expectation = {}, optio
   if (!VALID_REPRO_MODES.has(exec.reproMode)) {
     failedChecks.push("invalid_repro_mode");
   } else if (Number.isInteger(exec.exitCode)) {
-    const expectedRepro = exec.reproMode === "fail_proves_defect" ? exec.exitCode !== 0 : exec.exitCode === 0;
+    const hasExecExpCode = exec.expectedExitCode !== undefined;
+    if (hasExecExpCode && !Number.isSafeInteger(exec.expectedExitCode)) {
+      failedChecks.push("invalid_expected_exit_code");
+    }
+    const hasExecExpMsg = exec.expectedAssertionMessage !== undefined;
+    if (hasExecExpMsg && (typeof exec.expectedAssertionMessage !== "string" || !exec.expectedAssertionMessage.trim())) {
+      failedChecks.push("invalid_expected_assertion_message");
+    }
+    const setupError =
+      exec.reproMode === "fail_proves_defect" &&
+      !hasExecExpCode &&
+      !hasExecExpMsg &&
+      exp.expectedExitCode === undefined &&
+      exp.expectedAssertionMessage === undefined &&
+      isExecutionSetupError(exec.exitCode, typeof exec.combinedOutput === "string" ? exec.combinedOutput : "");
+    if (setupError) {
+      failedChecks.push("execution_setup_error");
+    }
+    const baseExpectedRepro =
+      exec.timedOut === false &&
+      !setupError &&
+      (exec.reproMode === "fail_proves_defect" ? exec.exitCode !== 0 : exec.exitCode === 0);
+    const codeMatches = !hasExecExpCode || exec.exitCode === exec.expectedExitCode;
+    const msgMatches =
+      !hasExecExpMsg ||
+      (typeof exec.combinedOutput === "string" &&
+        typeof exec.expectedAssertionMessage === "string" &&
+        exec.combinedOutput.includes(redactText(exec.expectedAssertionMessage)));
+    const expectedRepro = baseExpectedRepro && codeMatches && msgMatches;
     if (exec.reproducedDefect !== expectedRepro) {
       failedChecks.push("reproduced_defect_exit_code_mismatch");
+    }
+  }
+
+  if (exp.expectedExitCode !== undefined && exp.expectedExitCode !== null) {
+    if (!Number.isSafeInteger(exp.expectedExitCode) || exec.exitCode !== exp.expectedExitCode) {
+      failedChecks.push("expected_exit_code_mismatch");
+    }
+  }
+  if (exp.expectedAssertionMessage !== undefined && exp.expectedAssertionMessage !== null) {
+    if (
+      typeof exp.expectedAssertionMessage !== "string" ||
+      !exp.expectedAssertionMessage.trim() ||
+      typeof exec.combinedOutput !== "string" ||
+      !exec.combinedOutput.includes(redactText(exp.expectedAssertionMessage))
+    ) {
+      failedChecks.push("expected_assertion_message_mismatch");
     }
   }
 
@@ -1723,6 +1995,7 @@ export async function main(argv = process.argv.slice(2), options = {}) {
     } else if (sub === "verify") {
       result = validateExecutableReviewResult(payload.evidence ?? payload, payload.expectation ?? payload, {
         policyPath: payload.policyPath,
+        requireKernelSandbox: payload.requireKernelSandbox,
       });
     } else {
       writeErr(`알 수 없는 서브커맨드입니다: ${sub}\n`);

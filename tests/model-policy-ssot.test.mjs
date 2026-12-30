@@ -29,7 +29,14 @@ import {
   readCodexLatestRateLimits,
   recommendModels,
 } from "../src/model-advisor.mjs";
-import { buildFactJudgeDispatch, prepareAuditDispatch } from "../src/audit-dispatch.mjs";
+import {
+  buildFactJudgeDispatch,
+  evaluateExecutableReviewGate,
+  evaluateFactAdjudicationEligibility,
+  prepareAuditDispatch,
+  runExecutableReview,
+  verifyAuditFindings,
+} from "../src/audit-dispatch.mjs";
 
 const AS_OF = "2026-12-26T15:00:00+09:00";
 
@@ -1501,4 +1508,125 @@ test("p1-14. [R1 Major 3 회귀] 퇴출 claude-sonnet-5-5 무조건 차단 및 p
   );
   assert.equal(injectedFactJudgeSonnet.ok, false);
   assert.equal(injectedFactJudgeSonnet.code, "THREE_P_SONNET_RETIRED");
+});
+
+test("p1-15. [R2 M8·m1 회귀] Tier 1 퇴출 모델/비허용 agent 주입 거부, 전 에이전트 Sonnet CLI 차단, 파일·객체 정책 손상 입력 일관 Fail-Closed를 검증한다", async () => {
+  // 1) M8: buildWorkerCliArgs / buildBotSetCliArgs는 codex 포함 모든 에이전트에서 퇴출 Sonnet 차단
+  assert.deepEqual(
+    buildWorkerCliArgs({ agent: "codex", model: "claude-sonnet-5-5-high", effort: "high" }),
+    []
+  );
+  assert.deepEqual(
+    buildBotSetCliArgs({ agent: "codex", model: "claude-sonnet-5-5-high", effort: "high" }),
+    []
+  );
+
+  // Tier 1 정책에 퇴출 모델(claude-sonnet-5-5-high) 또는 비허용 agent 주입 시 즉시 거부(ok:true / cliArgs:[] 금지)
+  const baseTier1Req = {
+    repo: "krdn/gon-orca-bots",
+    risk: "high",
+    authorAgent: "antigravity|gemini-4-neon-xhigh",
+    codex: { planType: "plus", weeklyFraction: 0.8, fiveHourFraction: 0.8 },
+    antigravityGemini: { weeklyFraction: 0.8, fiveHourFraction: 0.8 },
+  };
+  const tier1Sonnet = prepareAuditDispatch(baseTier1Req, {
+    policy: {
+      reviewLadder: { tier1Codex: { model: "claude-sonnet-5-5-high" } },
+    },
+  });
+  assert.equal(tier1Sonnet.ok, false);
+  assert.equal(tier1Sonnet.code, "THREE_P_SONNET_RETIRED");
+
+  const tier1SonnetAgy = prepareAuditDispatch(baseTier1Req, {
+    policy: {
+      reviewLadder: { tier1Codex: { agent: "antigravity", model: "claude-sonnet-5-5-high" } },
+    },
+  });
+  assert.equal(tier1SonnetAgy.ok, false);
+  assert.equal(tier1SonnetAgy.code, "THREE_P_SONNET_RETIRED");
+
+  const tier1WrongAgent = prepareAuditDispatch(baseTier1Req, {
+    policy: {
+      reviewLadder: { tier1Codex: { agent: "antigravity", model: "gpt-6.3-astra" } },
+    },
+  });
+  assert.equal(tier1WrongAgent.ok, false);
+  assert.equal(tier1WrongAgent.code, "DISPATCH_AGENT_NOT_ALLOWED");
+
+  // Tier 2 / Tier 3 비허용 agent 주입도 거부
+  const tier2WrongAgent = prepareAuditDispatch(
+    {
+      ...baseTier1Req,
+      codex: { planType: "plus", weeklyFraction: 0.1, fiveHourFraction: 0.1 },
+      antigravity3p: { weeklyFraction: 0.5, fiveHourFraction: 0.5 },
+    },
+    { policy: { reviewLadder: { tier2ThreePOpus: { agent: "codex" } } } }
+  );
+  assert.equal(tier2WrongAgent.ok, false);
+  assert.equal(tier2WrongAgent.code, "DISPATCH_AGENT_NOT_ALLOWED");
+
+  // 2) m1: 정책 파일과 직접 주입 객체 모두 동일한 스키마 검증기로 손상 중첩 타입을 구조화 거부(TypeError 금지)
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "p1-15-m1-"));
+  try {
+    const badAllowFile = path.join(tmpDir, "bad-allow.json");
+    const badAllowObj = structuredClone(DEFAULT_MODEL_POLICY);
+    badAllowObj.allowedRepositories = "krdn/gon-orca-bots";
+    writeFileSync(badAllowFile, JSON.stringify(badAllowObj), "utf8");
+
+    assert.throws(() => loadModelPolicy(badAllowFile), (err) => err?.code === "INVALID_MODEL_POLICY");
+
+    const faFileRes = evaluateFactAdjudicationEligibility(
+      { repo: "krdn/gon-orca-bots" },
+      { policyPath: badAllowFile }
+    );
+    assert.equal(faFileRes.ok, false);
+    assert.equal(faFileRes.code, "MALFORMED_MODEL_POLICY");
+
+    const gateFileRes = evaluateExecutableReviewGate(
+      { repo: "krdn/gon-orca-bots", risk: "high", isCrossRepository: false, trustedAuthor: true },
+      { policyPath: badAllowFile }
+    );
+    assert.equal(gateFileRes.ok, false);
+    assert.equal(gateFileRes.code, "MALFORMED_MODEL_POLICY");
+
+    const execFileRes = await runExecutableReview(
+      { repo: "krdn/gon-orca-bots", risk: "high", isCrossRepository: false, trustedAuthor: true },
+      { policyPath: badAllowFile }
+    );
+    assert.equal(execFileRes.ok, false);
+    assert.equal(execFileRes.code, "MALFORMED_MODEL_POLICY");
+
+    const dispatchFileRes = prepareAuditDispatch({ repo: "krdn/gon-orca-bots" }, { policyPath: badAllowFile });
+    assert.equal(dispatchFileRes.ok, false);
+    assert.equal(dispatchFileRes.code, "MALFORMED_MODEL_POLICY");
+
+    const verifyFileRes = verifyAuditFindings({ findings: [] }, { policyPath: badAllowFile });
+    assert.equal(verifyFileRes.ok, false);
+    assert.equal(verifyFileRes.errorCode, "MALFORMED_MODEL_POLICY");
+
+    // 직접 주입 codexBlockedEfforts: 1 -> TypeError 없이 MALFORMED_MODEL_POLICY
+    const badEffortsRes = prepareAuditDispatch(
+      { ...baseTier1Req, requestedEffort: "high" },
+      { policy: { guardrails: { codexBlockedEfforts: 1 } } }
+    );
+    assert.equal(badEffortsRes.ok, false);
+    assert.equal(badEffortsRes.code, "MALFORMED_MODEL_POLICY");
+
+    // enabled: "false" -> 게이트와 실행기 모두 동일하게 MALFORMED_MODEL_POLICY로 거부
+    const badEnabledPol = { antiHallucinationGuards: { highRiskExecutableReview: { enabled: "false" } } };
+    const gateBadEnabled = evaluateExecutableReviewGate(
+      { repo: "krdn/gon-orca-bots", risk: "high", isCrossRepository: false, trustedAuthor: true },
+      { policy: badEnabledPol }
+    );
+    const execBadEnabled = await runExecutableReview(
+      { repo: "krdn/gon-orca-bots", risk: "high", isCrossRepository: false, trustedAuthor: true },
+      { policy: badEnabledPol }
+    );
+    assert.equal(gateBadEnabled.ok, false);
+    assert.equal(gateBadEnabled.code, "MALFORMED_MODEL_POLICY");
+    assert.equal(execBadEnabled.ok, false);
+    assert.equal(execBadEnabled.code, "MALFORMED_MODEL_POLICY");
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
 });

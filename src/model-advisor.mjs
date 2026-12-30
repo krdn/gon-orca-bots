@@ -230,17 +230,278 @@ export const DEFAULT_AA_TASK_WEIGHTS = deepFreeze({
 });
 
 /**
+ * `model-policy.json` 및 인메모리 부분 정책 객체의 중첩 스키마·타입을 공통 검증한다(Fail-Closed · m1).
+ * 파일 로드(`requireSchema: true`)와 직접 정책 객체 주입이 동일한 구조 검증기를 공유한다.
+ *
+ * @param {unknown} rawPolicy
+ * @param {{ requireSchema?: boolean }} [options]
+ * @returns {{ ok: true } | { ok: false, reason: string }}
+ */
+export function validateModelPolicyStructure(rawPolicy, options = {}) {
+  const isPlain = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
+  const isNonEmptyStr = (v) => typeof v === "string" && v.trim().length > 0;
+  const isNonEmptyStrArr = (v) => Array.isArray(v) && v.every(isNonEmptyStr);
+  const isUnitFrac = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1;
+  const isPosInt = (v) => Number.isInteger(v) && v > 0;
+  const isNonNegInt = (v) => Number.isInteger(v) && v >= 0;
+
+  if (!isPlain(rawPolicy)) {
+    return { ok: false, reason: "model policy는 평문 객체여야 합니다." };
+  }
+  if (options.requireSchema && rawPolicy.schema !== MODEL_POLICY_SCHEMA) {
+    return { ok: false, reason: `model-policy.json 스키마(${MODEL_POLICY_SCHEMA})가 유효하지 않습니다.` };
+  }
+  if (rawPolicy.allowedRepositories !== undefined && !isNonEmptyStrArr(rawPolicy.allowedRepositories)) {
+    return { ok: false, reason: "policy.allowedRepositories는 비어 있지 않은 문자열 배열이어야 합니다." };
+  }
+  if (rawPolicy.providers !== undefined) {
+    if (!isPlain(rawPolicy.providers)) {
+      return { ok: false, reason: "policy.providers는 객체여야 합니다." };
+    }
+    if (rawPolicy.providers.antigravity !== undefined && !isNonEmptyStr(rawPolicy.providers.antigravity)) {
+      return { ok: false, reason: "policy.providers.antigravity는 문자열이어야 합니다." };
+    }
+  }
+  if (rawPolicy.guardrails !== undefined) {
+    if (!isPlain(rawPolicy.guardrails)) {
+      return { ok: false, reason: "policy.guardrails는 객체여야 합니다." };
+    }
+    const g = rawPolicy.guardrails;
+    for (const key of ["codexBlockedEfforts", "codexAllowedPlanTypes"]) {
+      if (g[key] !== undefined && !isNonEmptyStrArr(g[key])) {
+        return { ok: false, reason: `policy.guardrails.${key}는 비어 있지 않은 문자열 배열이어야 합니다.` };
+      }
+    }
+    for (const key of [
+      "burst5hBrakeThreshold",
+      "min3pWeeklyFraction",
+      "min3pWeeklyOpusFraction",
+      "min3p5hFraction",
+      "minCodexWeeklyFraction",
+      "minCodex5hFraction",
+      "hysteresisPoints",
+    ]) {
+      if (g[key] !== undefined && !isUnitFrac(g[key])) {
+        return { ok: false, reason: `policy.guardrails.${key}는 [0, 1] 범위 유한 숫자여야 합니다.` };
+      }
+    }
+    for (const key of [
+      "allow3pOpus",
+      "allow3pSonnet",
+      "useG1Credits",
+      "blockOnSubscriptionError",
+      "allowCodexAstra",
+    ]) {
+      if (g[key] !== undefined && typeof g[key] !== "boolean") {
+        return { ok: false, reason: `policy.guardrails.${key}는 boolean이어야 합니다.` };
+      }
+    }
+  }
+  if (rawPolicy.reviewLadder !== undefined) {
+    if (!isPlain(rawPolicy.reviewLadder)) {
+      return { ok: false, reason: "policy.reviewLadder는 객체여야 합니다." };
+    }
+    const rl = rawPolicy.reviewLadder;
+    if (rl.tier1Codex !== undefined) {
+      if (!isPlain(rl.tier1Codex)) return { ok: false, reason: "policy.reviewLadder.tier1Codex는 객체여야 합니다." };
+      for (const k of ["agent", "model", "defaultEffort"]) {
+        if (rl.tier1Codex[k] !== undefined && !isNonEmptyStr(rl.tier1Codex[k])) {
+          return { ok: false, reason: `policy.reviewLadder.tier1Codex.${k}는 비어 있지 않은 문자열이어야 합니다.` };
+        }
+      }
+      if (rl.tier1Codex.allowedPlanTypes !== undefined && !isNonEmptyStrArr(rl.tier1Codex.allowedPlanTypes)) {
+        return { ok: false, reason: "policy.reviewLadder.tier1Codex.allowedPlanTypes는 문자열 배열이어야 합니다." };
+      }
+      for (const k of ["minWeeklyExclusive", "min5hExclusive"]) {
+        if (rl.tier1Codex[k] !== undefined && !isUnitFrac(rl.tier1Codex[k])) {
+          return { ok: false, reason: `policy.reviewLadder.tier1Codex.${k}는 [0, 1] 숫자여야 합니다.` };
+        }
+      }
+    }
+    if (rl.tier2ThreePOpus !== undefined) {
+      if (!isPlain(rl.tier2ThreePOpus)) {
+        return { ok: false, reason: "policy.reviewLadder.tier2ThreePOpus는 객체여야 합니다." };
+      }
+      for (const k of ["agent", "model", "botModel", "effort"]) {
+        if (rl.tier2ThreePOpus[k] !== undefined && !isNonEmptyStr(rl.tier2ThreePOpus[k])) {
+          return { ok: false, reason: `policy.reviewLadder.tier2ThreePOpus.${k}는 비어 있지 않은 문자열이어야 합니다.` };
+        }
+      }
+      for (const k of ["min3pWeeklyInclusive", "min3p5hInclusive", "hardCircuitBreakerBelowWeekly"]) {
+        if (rl.tier2ThreePOpus[k] !== undefined && !isUnitFrac(rl.tier2ThreePOpus[k])) {
+          return { ok: false, reason: `policy.reviewLadder.tier2ThreePOpus.${k}는 [0, 1] 숫자여야 합니다.` };
+        }
+      }
+    }
+    if (rl.tier3GeminiFallback !== undefined) {
+      if (!isPlain(rl.tier3GeminiFallback)) {
+        return { ok: false, reason: "policy.reviewLadder.tier3GeminiFallback는 객체여야 합니다." };
+      }
+      for (const k of [
+        "agent",
+        "defaultModel",
+        "defaultBotModel",
+        "defaultEffort",
+        "invertedModelGreen",
+        "invertedBotModelGreen",
+        "invertedEffortGreen",
+        "invertedModelDegraded",
+        "invertedBotModelDegraded",
+        "invertedEffortDegraded",
+      ]) {
+        if (rl.tier3GeminiFallback[k] !== undefined && !isNonEmptyStr(rl.tier3GeminiFallback[k])) {
+          return {
+            ok: false,
+            reason: `policy.reviewLadder.tier3GeminiFallback.${k}는 비어 있지 않은 문자열이어야 합니다.`,
+          };
+        }
+      }
+      if (
+        rl.tier3GeminiFallback.invertedDegradeBelow5h !== undefined &&
+        !isUnitFrac(rl.tier3GeminiFallback.invertedDegradeBelow5h)
+      ) {
+        return {
+          ok: false,
+          reason: "policy.reviewLadder.tier3GeminiFallback.invertedDegradeBelow5h는 [0, 1] 숫자여야 합니다.",
+        };
+      }
+    }
+  }
+  if (rawPolicy.antiHallucinationGuards !== undefined) {
+    if (!isPlain(rawPolicy.antiHallucinationGuards)) {
+      return { ok: false, reason: "policy.antiHallucinationGuards는 객체여야 합니다." };
+    }
+    const ag = rawPolicy.antiHallucinationGuards;
+    if (ag.citationOrDowngrade !== undefined) {
+      if (!isPlain(ag.citationOrDowngrade)) {
+        return { ok: false, reason: "policy.antiHallucinationGuards.citationOrDowngrade는 객체여야 합니다." };
+      }
+      const c = ag.citationOrDowngrade;
+      if (c.enabled !== undefined && typeof c.enabled !== "boolean") {
+        return { ok: false, reason: "policy.antiHallucinationGuards.citationOrDowngrade.enabled는 boolean이어야 합니다." };
+      }
+      for (const k of ["targetModels", "enforcedSeverities", "requiredFields"]) {
+        if (c[k] !== undefined && !isNonEmptyStrArr(c[k])) {
+          return { ok: false, reason: `policy.antiHallucinationGuards.citationOrDowngrade.${k}는 문자열 배열이어야 합니다.` };
+        }
+      }
+      if (c.downgradeTo !== undefined && !isNonEmptyStr(c.downgradeTo)) {
+        return { ok: false, reason: "policy.antiHallucinationGuards.citationOrDowngrade.downgradeTo는 문자열이어야 합니다." };
+      }
+    }
+    if (ag.carbonMediumFactJudge !== undefined) {
+      if (!isPlain(ag.carbonMediumFactJudge)) {
+        return { ok: false, reason: "policy.antiHallucinationGuards.carbonMediumFactJudge는 객체여야 합니다." };
+      }
+      const fj = ag.carbonMediumFactJudge;
+      for (const k of ["enabled", "oneShot", "readOnly", "consumesWatchPrRetry"]) {
+        if (fj[k] !== undefined && typeof fj[k] !== "boolean") {
+          return { ok: false, reason: `policy.antiHallucinationGuards.carbonMediumFactJudge.${k}는 boolean이어야 합니다.` };
+        }
+      }
+      if (fj.maxRetries !== undefined && !isNonNegInt(fj.maxRetries)) {
+        return { ok: false, reason: "policy.antiHallucinationGuards.carbonMediumFactJudge.maxRetries는 0 이상 정수여야 합니다." };
+      }
+      for (const k of ["timeoutMs", "maxEvidenceFileBytes", "maxLockfileBytes", "maxCitedFiles"]) {
+        if (fj[k] !== undefined && !isPosInt(fj[k])) {
+          return { ok: false, reason: `policy.antiHallucinationGuards.carbonMediumFactJudge.${k}는 양의 정수여야 합니다.` };
+        }
+      }
+      for (const k of ["agent", "model", "botModel", "effort", "downgradeTo"]) {
+        if (fj[k] !== undefined && !isNonEmptyStr(fj[k])) {
+          return { ok: false, reason: `policy.antiHallucinationGuards.carbonMediumFactJudge.${k}는 비어 있지 않은 문자열이어야 합니다.` };
+        }
+      }
+      for (const k of ["allowedReviewerModels", "enforcedSeverities", "allowedDisputeCategories", "allowedLockfiles"]) {
+        if (fj[k] !== undefined && !isNonEmptyStrArr(fj[k])) {
+          return { ok: false, reason: `policy.antiHallucinationGuards.carbonMediumFactJudge.${k}는 문자열 배열이어야 합니다.` };
+        }
+      }
+    }
+    if (ag.highRiskExecutableReview !== undefined) {
+      if (!isPlain(ag.highRiskExecutableReview)) {
+        return { ok: false, reason: "policy.antiHallucinationGuards.highRiskExecutableReview는 객체여야 합니다." };
+      }
+      const ex = ag.highRiskExecutableReview;
+      for (const k of [
+        "enabled",
+        "requireSameRepository",
+        "isCrossRepository",
+        "requireTrustedAuthor",
+        "requireOfflineEnv",
+        "readOnlySandbox",
+        "isolatedWorktree",
+      ]) {
+        if (ex[k] !== undefined && typeof ex[k] !== "boolean") {
+          return { ok: false, reason: `policy.antiHallucinationGuards.highRiskExecutableReview.${k}는 boolean이어야 합니다.` };
+        }
+      }
+      for (const k of ["timeoutMs", "maxOutputBytes", "maxTargetFileBytes"]) {
+        if (ex[k] !== undefined && !isPosInt(ex[k])) {
+          return { ok: false, reason: `policy.antiHallucinationGuards.highRiskExecutableReview.${k}는 양의 정수여야 합니다.` };
+        }
+      }
+      if (ex.requiredEvidenceFields !== undefined && !isNonEmptyStrArr(ex.requiredEvidenceFields)) {
+        return {
+          ok: false,
+          reason: "policy.antiHallucinationGuards.highRiskExecutableReview.requiredEvidenceFields는 문자열 배열이어야 합니다.",
+        };
+      }
+    }
+  }
+  if (rawPolicy.antigravityUltra !== undefined) {
+    if (!isPlain(rawPolicy.antigravityUltra)) {
+      return { ok: false, reason: "policy.antigravityUltra는 객체여야 합니다." };
+    }
+    const au = rawPolicy.antigravityUltra;
+    if (au.hysteresisPoints !== undefined && !isUnitFrac(au.hysteresisPoints)) {
+      return { ok: false, reason: "policy.antigravityUltra.hysteresisPoints는 [0, 1] 숫자여야 합니다." };
+    }
+    if (au.thresholds !== undefined) {
+      if (!isPlain(au.thresholds)) {
+        return { ok: false, reason: "policy.antigravityUltra.thresholds는 객체여야 합니다." };
+      }
+      for (const tierName of ["green", "yellow", "red"]) {
+        const t = au.thresholds[tierName];
+        if (t !== undefined) {
+          if (!isPlain(t)) {
+            return { ok: false, reason: `policy.antigravityUltra.thresholds.${tierName}는 객체여야 합니다.` };
+          }
+          for (const boundKey of ["minWeekly", "reenterWeekly", "min5h", "reenter5h"]) {
+            if (t[boundKey] !== undefined && !isUnitFrac(t[boundKey])) {
+              return {
+                ok: false,
+                reason: `policy.antigravityUltra.thresholds.${tierName}.${boundKey}는 [0, 1] 숫자여야 합니다.`,
+              };
+            }
+          }
+        }
+      }
+    }
+    if (au.roles !== undefined) {
+      if (!isPlain(au.roles)) {
+        return { ok: false, reason: "policy.antigravityUltra.roles는 객체여야 합니다." };
+      }
+      for (const tierName of ["green", "yellow", "red", "critical"]) {
+        if (au.roles[tierName] !== undefined && !isPlain(au.roles[tierName])) {
+          return { ok: false, reason: `policy.antigravityUltra.roles.${tierName}는 객체여야 합니다.` };
+        }
+      }
+    }
+  }
+  return { ok: true };
+}
+
+/**
  * 단일 정책 진실 원천(`model-policy.json`)을 심볼릭 링크 차단(`readRegularFileNoFollow`)으로 안전하게 로드한다.
  * @param {string} [policyPath]
  */
 export function loadModelPolicy(policyPath = DEFAULT_MODEL_POLICY_PATH) {
   const { buffer } = readRegularFileNoFollow(policyPath, { maxBytes: MAX_STATE_FILE_BYTES });
   const parsed = JSON.parse(buffer.toString("utf8"));
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || parsed.schema !== MODEL_POLICY_SCHEMA) {
-    throw makeError(
-      "INVALID_MODEL_POLICY",
-      `model-policy.json 스키마(${MODEL_POLICY_SCHEMA})가 유효하지 않습니다: ${policyPath}`
-    );
+  const schemaCheck = validateModelPolicyStructure(parsed, { requireSchema: true });
+  if (!schemaCheck.ok) {
+    throw makeError("INVALID_MODEL_POLICY", `${schemaCheck.reason}: ${policyPath}`);
   }
   return deepFreeze(parsed);
 }
@@ -5058,8 +5319,8 @@ export function buildWorkerCliArgs(worker) {
   const effort = safePolicyTrim(worker.effort) || null;
   if (!agent || !model) return [];
 
-  // Antigravity 3P 경로의 퇴출 claude-sonnet-5-5*는 부분/주입 정책과 무관하게 무조건 차단
-  if (agentLower === "antigravity" && isRetiredSonnetModel(model)) {
+  // 퇴출 claude-sonnet-5-5*는 직접 로컬 claude CLI 재가입 하위 호환을 제외한 모든 에이전트(antigravity/codex 등)에서 무조건 차단 (M8)
+  if (agentLower !== "claude" && isRetiredSonnetModel(model)) {
     return [];
   }
 
@@ -5128,7 +5389,8 @@ export function buildBotSetCliArgs(worker) {
   const rawEffort = safePolicyTrim(worker.effort) || null;
   if (!agent || !rawModel) return [];
 
-  if (agentLower === "antigravity" && isRetiredSonnetModel(rawModel)) {
+  // 퇴출 claude-sonnet-5-5*는 직접 로컬 claude CLI 재가입 하위 호환을 제외한 모든 에이전트에서 무조건 차단 (M8)
+  if (agentLower !== "claude" && isRetiredSonnetModel(rawModel)) {
     return [];
   }
 

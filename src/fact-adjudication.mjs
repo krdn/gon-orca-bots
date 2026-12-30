@@ -29,6 +29,7 @@ import {
   loadModelPolicy,
   redactDeep,
   redactText,
+  validateModelPolicyStructure,
 } from "./model-advisor.mjs";
 import { MAX_REPO_PATH_LENGTH, createHardenedGit, readRegularFileNoFollow, sha256Hex } from "./rsi-guard.mjs";
 
@@ -101,35 +102,66 @@ function safeTrimString(val) {
 }
 
 /**
- * SSOT 정책 객체를 안전하게 해석한다(partial 평문 객체는 SSOT 기본값 병합, malformed 비객체/손상 섹션은 Fail-Closed 반환).
+ * `carbonMediumFactJudge` 단발(one-shot)·읽기 전용·무재시도 불변식을 검증한다(M4).
+ * @param {any} policy
+ * @returns {{ ok: true } | { ok: false, code: string, reason: string }}
+ */
+function validateFactJudgeInvariants(policy) {
+  const factCfg = policy?.antiHallucinationGuards?.carbonMediumFactJudge;
+  if (!isPlainObject(factCfg)) {
+    return {
+      ok: false,
+      code: "MALFORMED_MODEL_POLICY",
+      reason: "policy.antiHallucinationGuards.carbonMediumFactJudge가 누락되었거나 객체가 아닙니다.",
+    };
+  }
+  if (factCfg.oneShot !== true) {
+    return {
+      ok: false,
+      code: "FACT_JUDGE_POLICY_INVARIANT_VIOLATION",
+      reason: `Carbon-Medium 팩트 심판은 단발(oneShot: true) 불변식을 위반하는 정책(${describeUntrustedValue(factCfg.oneShot)})을 거부합니다.`,
+    };
+  }
+  if (factCfg.maxRetries !== 0) {
+    return {
+      ok: false,
+      code: "FACT_JUDGE_POLICY_INVARIANT_VIOLATION",
+      reason: `Carbon-Medium 팩트 심판은 재시도 0회(maxRetries: 0) 불변식을 위반하는 정책(${describeUntrustedValue(factCfg.maxRetries)})을 거부합니다.`,
+    };
+  }
+  if (factCfg.readOnly !== true) {
+    return {
+      ok: false,
+      code: "FACT_JUDGE_POLICY_INVARIANT_VIOLATION",
+      reason: `Carbon-Medium 팩트 심판은 읽기 전용(readOnly: true) 불변식을 위반하는 정책(${describeUntrustedValue(factCfg.readOnly)})을 거부합니다.`,
+    };
+  }
+  if (factCfg.consumesWatchPrRetry !== false) {
+    return {
+      ok: false,
+      code: "FACT_JUDGE_POLICY_INVARIANT_VIOLATION",
+      reason: `Carbon-Medium 팩트 심판은 watch-pr 재시도 미소모(consumesWatchPrRetry: false) 불변식을 위반하는 정책(${describeUntrustedValue(factCfg.consumesWatchPrRetry)})을 거부합니다.`,
+    };
+  }
+  return { ok: true };
+}
+
+/**
+ * SSOT 정책 객체를 안전하게 해석한다(partial 평문 객체는 SSOT 기본값 병합, malformed 비객체/손상 섹션 및 불변식 위반은 Fail-Closed 반환).
  * @param {{ policy?: unknown, policyPath?: string }} [options]
  * @returns {{ ok: true, policy: any } | { ok: false, code: string, reason: string }}
  */
 function resolvePolicySafe(options = {}) {
   if (options?.policy !== undefined && options.policy !== null) {
-    if (!isPlainObject(options.policy)) {
+    const schemaCheck = validateModelPolicyStructure(options.policy);
+    if (!schemaCheck.ok) {
       return {
         ok: false,
         code: "MALFORMED_MODEL_POLICY",
-        reason: `유효하지 않은 model policy 객체입니다: ${describeUntrustedValue(options.policy)}`,
+        reason: schemaCheck.reason,
       };
     }
     const raw = options.policy;
-    if (raw.providers !== undefined && !isPlainObject(raw.providers)) {
-      return { ok: false, code: "MALFORMED_MODEL_POLICY", reason: "policy.providers는 객체여야 합니다." };
-    }
-    if (raw.antiHallucinationGuards !== undefined && !isPlainObject(raw.antiHallucinationGuards)) {
-      return { ok: false, code: "MALFORMED_MODEL_POLICY", reason: "policy.antiHallucinationGuards는 객체여야 합니다." };
-    }
-    if (
-      raw.antiHallucinationGuards?.carbonMediumFactJudge !== undefined &&
-      !isPlainObject(raw.antiHallucinationGuards.carbonMediumFactJudge)
-    ) {
-      return { ok: false, code: "MALFORMED_MODEL_POLICY", reason: "policy.antiHallucinationGuards.carbonMediumFactJudge는 객체여야 합니다." };
-    }
-    if (raw.allowedRepositories !== undefined && !Array.isArray(raw.allowedRepositories)) {
-      return { ok: false, code: "MALFORMED_MODEL_POLICY", reason: "policy.allowedRepositories는 배열이어야 합니다." };
-    }
     const mergedGuards = {
       ...DEFAULT_MODEL_POLICY.antiHallucinationGuards,
       ...(raw.antiHallucinationGuards || {}),
@@ -160,11 +192,23 @@ function resolvePolicySafe(options = {}) {
       antiHallucinationGuards: mergedGuards,
       allowedRepositories: raw.allowedRepositories ?? DEFAULT_MODEL_POLICY.allowedRepositories,
     };
+    const invCheck = validateFactJudgeInvariants(mergedPolicy);
+    if (!invCheck.ok) return invCheck;
     return { ok: true, policy: mergedPolicy };
   }
-  if (typeof options?.policyPath === "string" && options.policyPath.trim()) {
+  if (options?.policyPath !== undefined && options.policyPath !== null) {
+    if (typeof options.policyPath !== "string" || !options.policyPath.trim()) {
+      return {
+        ok: false,
+        code: "MALFORMED_MODEL_POLICY",
+        reason: `유효하지 않은 policyPath입니다: ${describeUntrustedValue(options.policyPath)}`,
+      };
+    }
     try {
-      return { ok: true, policy: loadModelPolicy(options.policyPath.trim()) };
+      const loaded = loadModelPolicy(options.policyPath.trim());
+      const invCheck = validateFactJudgeInvariants(loaded);
+      if (!invCheck.ok) return invCheck;
+      return { ok: true, policy: loaded };
     } catch (err) {
       return {
         ok: false,
@@ -336,21 +380,90 @@ function splitLines(text) {
 }
 
 /**
- * 문자열 내 특정 패턴과 일치하는 1-based 줄 범위를 찾는다.
+ * JSON 파일의 각 키(`"key":`)가 최초로 등장하는 1-based 줄 번호를 단일 선형 패스 O(N)로 인덱싱한다(M7).
+ * 단일 줄(minified) JSON은 스캔 없이 `null`을 반환해 모든 키 조회가 O(1)로 1행을 반환한다.
  * @param {string[]} lines
- * @param {string} needle
- * @returns {number}
+ * @returns {Map<string, number> | null}
  */
-function findFirstMatchingLine(lines, needle) {
+function buildJsonKeyLineIndex(lines) {
+  if (lines.length <= 1) return null;
+  /** @type {Map<string, number>} */
+  const index = new Map();
   for (let i = 0; i < lines.length; i += 1) {
-    if (lines[i].includes(needle)) return i + 1;
+    const line = lines[i];
+    const len = line.length;
+    let pos = 0;
+    while (pos < len) {
+      const qStart = line.indexOf('"', pos);
+      if (qStart === -1) break;
+      let j = qStart + 1;
+      let hasEscape = false;
+      while (j < len) {
+        const ch = line.charCodeAt(j);
+        if (ch === 92) {
+          // '\\'
+          hasEscape = true;
+          j += 2;
+          continue;
+        }
+        if (ch === 34) break; // '"'
+        j += 1;
+      }
+      if (j >= len) break;
+      let k = j + 1;
+      while (k < len && (line.charCodeAt(k) === 32 || line.charCodeAt(k) === 9)) k += 1;
+      if (k < len && line.charCodeAt(k) === 58) {
+        // ':'
+        let key = line.slice(qStart + 1, j);
+        if (hasEscape) {
+          try {
+            key = JSON.parse(line.slice(qStart, j + 1));
+          } catch {
+            // 원문 슬라이스 유지
+          }
+        }
+        if (!index.has(key)) {
+          index.set(key, i + 1);
+        }
+      }
+      pos = j + 1;
+    }
   }
-  return 1;
+  return index;
+}
+
+/**
+ * 1-based 줄 범위 목록을 정규화·정렬하고 겹치거나 인접한 구간을 병합한다(M5·M7).
+ * @param {Array<{ start: number, end: number }>} ranges
+ * @param {number} lineCount
+ * @returns {Array<{ start: number, end: number }>}
+ */
+function mergeLineRanges(ranges, lineCount) {
+  const valid = [];
+  for (const r of ranges) {
+    if (!r || !Number.isSafeInteger(r.start) || !Number.isSafeInteger(r.end)) continue;
+    const start = Math.max(1, Math.min(lineCount, r.start));
+    const end = Math.max(start, Math.min(lineCount, r.end));
+    valid.push({ start, end });
+  }
+  if (valid.length === 0) return [];
+  valid.sort((a, b) => (a.start !== b.start ? a.start - b.start : a.end - b.end));
+  const merged = [valid[0]];
+  for (let i = 1; i < valid.length; i += 1) {
+    const cur = valid[i];
+    const last = merged[merged.length - 1];
+    if (cur.start <= last.end + 1) {
+      if (cur.end > last.end) last.end = cur.end;
+    } else {
+      merged.push({ start: cur.start, end: cur.end });
+    }
+  }
+  return merged;
 }
 
 /**
  * 락파일·매니페스트(`package.json`, `package-lock.json`, `Cargo.toml`, `Cargo.lock`, `go.mod`, `pnpm-lock.yaml`, `yarn.lock`, `pyproject.toml` 등)에서
- * 대상 패키지/버전 정의를 결정론적으로 추출한다(오프라인 · 외부 의존성 0).
+ * 대상 패키지/버전 정의를 O(L + P) 선형 인덱스와 사전 상한 검사로 결정론적 추출한다(오프라인 · 외부 의존성 0 · M7).
  *
  * @param {string} relPath
  * @param {string} rawContent
@@ -366,8 +479,7 @@ export function extractLockfileDefinitions(relPath, rawContent, options = {}) {
     };
   }
   const content = typeof rawContent === "string" ? rawContent : "";
-  const lines = splitLines(content);
-  const lineCount = Math.max(1, lines.length);
+  const rawByteLen = Buffer.byteLength(content, "utf8");
   const baseLower = path.posix.basename(safePath).toLowerCase();
   const maxExcerptBytes =
     Number.isInteger(options.maxExcerptBytes) && options.maxExcerptBytes > 0 ? options.maxExcerptBytes : 262_144;
@@ -376,6 +488,18 @@ export function extractLockfileDefinitions(relPath, rawContent, options = {}) {
     : [];
   const targetSet = new Set(targetPackages.map((p) => p.toLowerCase()));
   const wantFilter = targetSet.size > 0;
+
+  // M7: 대용량 무필터 입력은 JSON 파싱·줄 분할·반복 복제 전에 즉시 Fail-Closed 거부한다.
+  if (!wantFilter && rawByteLen > maxExcerptBytes) {
+    return {
+      ok: false,
+      code: "LOCKFILE_EXCERPT_TOO_LARGE",
+      reason: `대용량 락파일(${rawByteLen}B > ${maxExcerptBytes}B)은 targetPackages 필터 없이 발췌할 수 없습니다: ${safePath}`,
+    };
+  }
+
+  const lines = splitLines(content);
+  const lineCount = Math.max(1, lines.length);
 
   /** @type {Array<{ name: string, version: string | null, section: string, lineStart: number, lineEnd: number, raw?: string }>} */
   const definitions = [];
@@ -393,10 +517,12 @@ export function extractLockfileDefinitions(relPath, rawContent, options = {}) {
     try {
       const pkg = JSON.parse(content);
       if (pkg && typeof pkg === "object" && !Array.isArray(pkg)) {
+        const keyLineIndex = buildJsonKeyLineIndex(lines);
+        const lookupLine = (k) => (keyLineIndex ? keyLineIndex.get(k) ?? 1 : 1);
         if (pkg.engines && typeof pkg.engines === "object") {
           for (const [k, v] of Object.entries(pkg.engines)) {
             if (!wantFilter || matchesTarget(k) || matchesTarget("engines")) {
-              const ln = findFirstMatchingLine(lines, `"${k}"`);
+              const ln = lookupLine(k);
               const verStr = typeof v === "string" || typeof v === "number" ? String(v) : describeUntrustedValue(v);
               definitions.push({ name: `engines.${k}`, version: verStr, section: "engines", lineStart: ln, lineEnd: ln });
             }
@@ -407,7 +533,7 @@ export function extractLockfileDefinitions(relPath, rawContent, options = {}) {
           if (map && typeof map === "object" && !Array.isArray(map)) {
             for (const [name, ver] of Object.entries(map)) {
               if (matchesTarget(name)) {
-                const ln = findFirstMatchingLine(lines, `"${name}"`);
+                const ln = lookupLine(name);
                 const verStr = typeof ver === "string" || typeof ver === "number" ? String(ver) : describeUntrustedValue(ver);
                 definitions.push({ name, version: verStr, section: sec, lineStart: ln, lineEnd: ln });
               }
@@ -423,6 +549,8 @@ export function extractLockfileDefinitions(relPath, rawContent, options = {}) {
     try {
       const lock = JSON.parse(content);
       if (lock && typeof lock === "object" && !Array.isArray(lock)) {
+        const keyLineIndex = buildJsonKeyLineIndex(lines);
+        const lookupLine = (k) => (keyLineIndex ? keyLineIndex.get(k) ?? 1 : 1);
         if (lock.packages && typeof lock.packages === "object") {
           for (const [pkgKey, meta] of Object.entries(lock.packages)) {
             if (!meta || typeof meta !== "object") continue;
@@ -433,7 +561,7 @@ export function extractLockfileDefinitions(relPath, rawContent, options = {}) {
                   ? pkgKey.slice(pkgKey.lastIndexOf("node_modules/") + "node_modules/".length)
                   : pkgKey || "(root)";
             if (matchesTarget(inferredName) || (wantFilter && targetSet.has(pkgKey.toLowerCase()))) {
-              const ln = findFirstMatchingLine(lines, `"${pkgKey}"`);
+              const ln = lookupLine(pkgKey);
               definitions.push({
                 name: inferredName,
                 version: typeof meta.version === "string" ? meta.version : null,
@@ -446,7 +574,7 @@ export function extractLockfileDefinitions(relPath, rawContent, options = {}) {
         } else if (lock.dependencies && typeof lock.dependencies === "object") {
           for (const [name, meta] of Object.entries(lock.dependencies)) {
             if (matchesTarget(name)) {
-              const ln = findFirstMatchingLine(lines, `"${name}"`);
+              const ln = lookupLine(name);
               definitions.push({
                 name,
                 version: meta && typeof meta.version === "string" ? meta.version : null,
@@ -540,17 +668,17 @@ export function extractLockfileDefinitions(relPath, rawContent, options = {}) {
     // pnpm-lock.yaml, yarn.lock, poetry.lock, uv.lock, pyproject.toml, go.sum 등 줄 단위 결정론 추출
     format = baseLower;
     if (wantFilter) {
+      const lowerTargets = targetPackages.map((p) => ({ orig: p, lower: p.toLowerCase() }));
       for (let i = 0; i < lines.length; i += 1) {
         const lowerLine = lines[i].toLowerCase();
-        for (const pkg of targetPackages) {
-          if (lowerLine.includes(pkg.toLowerCase())) {
+        for (const pkg of lowerTargets) {
+          if (lowerLine.includes(pkg.lower)) {
             definitions.push({
-              name: pkg,
+              name: pkg.orig,
               version: null,
               section: "line_match",
               lineStart: i + 1,
               lineEnd: Math.min(lineCount, i + 4),
-              raw: redactText(lines.slice(i, Math.min(lines.length, i + 4)).join("\n")),
             });
             break;
           }
@@ -559,27 +687,67 @@ export function extractLockfileDefinitions(relPath, rawContent, options = {}) {
     }
   }
 
-  const rawByteLen = Buffer.byteLength(content, "utf8");
   let excerpt = "";
   let excerptMode = "full_redacted";
+  /** @type {Array<{ start: number, end: number }>} */
+  let providedLineRanges = [{ start: 1, end: lineCount }];
   if (rawByteLen <= maxExcerptBytes && (!wantFilter || definitions.length === 0)) {
     excerpt = redactText(content);
     excerptMode = "full_redacted";
+    providedLineRanges = [{ start: 1, end: lineCount }];
   } else if (definitions.length > 0) {
     excerptMode = "extracted_definitions";
-    const chunks = definitions.map((d) => {
-      const slice = lines.slice(Math.max(0, d.lineStart - 1), Math.min(lines.length, d.lineEnd)).join("\n");
-      return `[${safePath}:${d.lineStart}-${d.lineEnd}] ${d.name}@${d.version ?? "unknown"} (${d.section})\n${redactText(slice)}`;
-    });
-    const joined = chunks.join("\n---\n");
-    if (Buffer.byteLength(joined, "utf8") > maxExcerptBytes) {
-      return {
-        ok: false,
-        code: "LOCKFILE_EXCERPT_TOO_LARGE",
-        reason: `추출된 락파일 정의 크기가 허용 상한(${maxExcerptBytes}B)을 초과했습니다: ${safePath}`,
-      };
+    const mergedRanges = mergeLineRanges(
+      definitions.map((d) => ({ start: d.lineStart, end: d.lineEnd })),
+      lineCount
+    );
+    providedLineRanges = mergedRanges;
+    const chunks = [];
+    const sep = "\n---\n";
+    const sepBytes = Buffer.byteLength(sep, "utf8");
+    let accumulatedBytes = 0;
+
+    for (let rIdx = 0; rIdx < mergedRanges.length; rIdx += 1) {
+      const range = mergedRanges[rIdx];
+      const rangeDefs = definitions.filter((d) => d.lineStart >= range.start && d.lineEnd <= range.end);
+      const labelLimit = 16;
+      const shownLabels = rangeDefs
+        .slice(0, labelLimit)
+        .map((d) => `${d.name}@${d.version ?? "unknown"} (${d.section})`);
+      if (rangeDefs.length > labelLimit) {
+        shownLabels.push(`... (+${rangeDefs.length - labelLimit} more)`);
+      }
+      const header = `[${safePath}:${range.start}-${range.end}] ${shownLabels.join(", ")}`;
+      const prefixBytes = (chunks.length > 0 ? sepBytes : 0) + Buffer.byteLength(header, "utf8") + 1;
+
+      // M7: 원문 줄을 슬라이스·복제·레닥션하기 전에 누적 바이트 상한을 사전 검증한다.
+      let rawSliceBytes = 0;
+      for (let ln = range.start - 1; ln < range.end && ln < lines.length; ln += 1) {
+        rawSliceBytes += Buffer.byteLength(lines[ln], "utf8") + (ln > range.start - 1 ? 1 : 0);
+        if (accumulatedBytes + prefixBytes + rawSliceBytes > maxExcerptBytes) {
+          return {
+            ok: false,
+            code: "LOCKFILE_EXCERPT_TOO_LARGE",
+            reason: `추출된 락파일 정의 크기가 허용 상한(${maxExcerptBytes}B)을 초과했습니다: ${safePath}`,
+          };
+        }
+      }
+
+      const slice = lines.slice(range.start - 1, range.end).join("\n");
+      const chunk = `${header}\n${redactText(slice)}`;
+      const chunkBytes = Buffer.byteLength(chunk, "utf8");
+      const addedBytes = (chunks.length > 0 ? sepBytes : 0) + chunkBytes;
+      if (accumulatedBytes + addedBytes > maxExcerptBytes) {
+        return {
+          ok: false,
+          code: "LOCKFILE_EXCERPT_TOO_LARGE",
+          reason: `추출된 락파일 정의 크기가 허용 상한(${maxExcerptBytes}B)을 초과했습니다: ${safePath}`,
+        };
+      }
+      chunks.push(chunk);
+      accumulatedBytes += addedBytes;
     }
-    excerpt = joined;
+    excerpt = chunks.join(sep);
   } else {
     return {
       ok: false,
@@ -596,6 +764,7 @@ export function extractLockfileDefinitions(relPath, rawContent, options = {}) {
     byteLength: rawByteLen,
     parseWarning,
     excerptMode,
+    providedLineRanges,
     definitionCount: definitions.length,
     definitions,
     excerpt,
@@ -801,7 +970,7 @@ export function evaluateFactAdjudicationEligibility(request, options = {}) {
     return buildBlocked("MISSING_DISPUTE_ID", "분쟁 대상 finding/dispute ID가 필수입니다.", { repo, headRefOid });
   }
 
-  // 단발(one-shot, maxRetries: 0) 불변식 검사
+  // M4: 단발(one-shot, maxRetries: 0) 불변식 검사 — 이전 시도 수가 0일 때만 진입 허용
   const priorAttempts = request.priorAdjudicationAttempts === undefined ? 0 : request.priorAdjudicationAttempts;
   if (!Number.isInteger(priorAttempts) || priorAttempts < 0) {
     return buildBlocked(
@@ -810,10 +979,10 @@ export function evaluateFactAdjudicationEligibility(request, options = {}) {
       { repo, headRefOid, disputeId }
     );
   }
-  if (cfg.oneShot && priorAttempts > cfg.maxRetries) {
+  if (priorAttempts !== 0) {
     return buildBlocked(
       "ONE_SHOT_LIMIT_EXCEEDED",
-      `Carbon-Medium 팩트 심판은 단발(one-shot, maxRetries=${cfg.maxRetries}) 전용이며 재시도가 금지됩니다(이전 시도=${priorAttempts}).`,
+      `Carbon-Medium 팩트 심판은 단발(one-shot, maxRetries=0) 전용이며 재시도가 금지됩니다(이전 시도=${priorAttempts}).`,
       { repo, headRefOid, disputeId, priorAdjudicationAttempts: priorAttempts }
     );
   }
@@ -1031,6 +1200,13 @@ export function evaluateFactAdjudicationEligibility(request, options = {}) {
     );
   }
 
+  if (safeTrimString(judgeSpec.agent).toLowerCase() !== "antigravity") {
+    return buildBlocked(
+      "DISPATCH_AGENT_NOT_ALLOWED",
+      `팩트 심판 에이전트는 antigravity만 허용됩니다: ${describeUntrustedValue(judgeSpec.agent)}`,
+      { repo, headRefOid, disputeId }
+    );
+  }
   const effectiveTimeoutMs =
     Number.isInteger(request.timeoutMs) && request.timeoutMs > 0
       ? Math.min(request.timeoutMs, cfg.timeoutMs)
@@ -1048,6 +1224,13 @@ export function evaluateFactAdjudicationEligibility(request, options = {}) {
     effort: judgeSpec.effort,
     policy,
   });
+  if (!Array.isArray(cliArgs) || cliArgs.length === 0 || !Array.isArray(botSetCliArgs) || botSetCliArgs.length === 0) {
+    return buildBlocked(
+      "DISPATCH_CLI_ARGS_INVALID",
+      `팩트 심판 CLI 인자 조립에 실패했습니다(agent=${judgeSpec.agent}, model=${judgeSpec.model}).`,
+      { repo, headRefOid, disputeId }
+    );
+  }
 
   const targetPackages = Array.isArray(rebuttal.targetPackages)
     ? rebuttal.targetPackages.map((p) => safeTrimString(p)).filter(Boolean)
@@ -1302,6 +1485,7 @@ export function collectFactAdjudicationEvidence(scopeSpec, options = {}) {
       lineCount,
       lineStart,
       lineEnd,
+      providedLineRanges: [{ start: lineStart, end: lineEnd }],
       excerpt,
     });
   }
@@ -1327,6 +1511,7 @@ export function collectFactAdjudicationEvidence(scopeSpec, options = {}) {
       format: extracted.format,
       lineCount: extracted.lineCount,
       excerptMode: extracted.excerptMode,
+      providedLineRanges: extracted.providedLineRanges,
       definitionCount: extracted.definitionCount,
       definitions: extracted.definitions,
       excerpt: extracted.excerpt,
@@ -1366,10 +1551,13 @@ export function buildFactAdjudicationPrompt(packet) {
         `--- FILE: ${s.path} (sha256=${s.sha256}, lines=${s.lineStart}-${s.lineEnd}/${s.lineCount}) ---\n${s.excerpt}`
     ),
     "[CITED_LOCKFILE_DEFINITIONS]",
-    ...packet.evidence.lockfileEvidence.map(
-      (lf) =>
-        `--- LOCKFILE: ${lf.path} (format=${lf.format}, sha256=${lf.sha256}, lines=1-${lf.lineCount}) ---\n${lf.excerpt}`
-    ),
+    ...packet.evidence.lockfileEvidence.map((lf) => {
+      const rangeLabel =
+        Array.isArray(lf.providedLineRanges) && lf.providedLineRanges.length > 0
+          ? lf.providedLineRanges.map((r) => `${r.start}-${r.end}`).join(",")
+          : `1-${lf.lineCount}`;
+      return `--- LOCKFILE: ${lf.path} (format=${lf.format}, mode=${lf.excerptMode}, sha256=${lf.sha256}, lines=${rangeLabel}/${lf.lineCount}) ---\n${lf.excerpt}`;
+    }),
     `[REQUIRED_OUTPUT_JSON_SCHEMA: ${FACT_ADJUDICATION_RESULT_SCHEMA}]`,
     JSON.stringify({
       schema: FACT_ADJUDICATION_RESULT_SCHEMA,
@@ -1463,10 +1651,10 @@ export function prepareFactAdjudication(request, options = {}) {
     finding: eligibility.finding,
     dispute: eligibility.dispute,
     antigravityTier: eligibility.antigravityTier,
-    oneShot: true,
-    maxRetries: 0,
-    singleShotReadOnly: true,
-    consumesWatchPrRetry: false,
+    oneShot: eligibility.oneShot,
+    maxRetries: eligibility.maxRetries,
+    singleShotReadOnly: eligibility.singleShotReadOnly,
+    consumesWatchPrRetry: eligibility.consumesWatchPrRetry,
     watchPrRetryDelta: 0,
     downgradeTo: eligibility.downgradeTo,
     dispatch: eligibility.dispatch,
@@ -1486,10 +1674,223 @@ export function prepareFactAdjudication(request, options = {}) {
 }
 
 /**
+ * 준비 패킷(`preparedPacket`)의 필수 메타데이터·줄 수·실제 제공 구간(`providedLineRanges`)을 Fail-Closed로 검증하고
+ * 파일별 인용 허용 구간 인덱스와 패킷 결속 다이제스트(`packetBindingSha256`)를 생성한다(M5·M6).
+ *
+ * @param {unknown} preparedPacket
+ * @returns {{
+ *   ok: true,
+ *   headRefOid: string,
+ *   disputeId: string,
+ *   judgeModel: string,
+ *   fileIndex: Map<string, { role: "source" | "lockfile", sha256: string, lineCount: number, allowedRanges: Array<{ start: number, end: number }> }>,
+ *   packetBindingSha256: string,
+ * } | { ok: false, code: string, reason: string }}
+ */
+function inspectPreparedPacketForVerification(preparedPacket) {
+  if (
+    !isPlainObject(preparedPacket) ||
+    preparedPacket.schema !== FACT_ADJUDICATION_PACKET_SCHEMA ||
+    preparedPacket.ok !== true ||
+    !isPlainObject(preparedPacket.evidence) ||
+    !isPlainObject(preparedPacket.dispatch) ||
+    !isPlainObject(preparedPacket.finding)
+  ) {
+    return {
+      ok: false,
+      code: "INVALID_PREPARED_PACKET",
+      reason: "유효한 준비 패킷(prepareFactAdjudication)이 필요합니다.",
+    };
+  }
+  const headRefOid = safeTrimString(preparedPacket.headRefOid).toLowerCase();
+  if (!headRefOid || !FULL_HEX_OID_RE.test(headRefOid)) {
+    return {
+      ok: false,
+      code: "INVALID_PREPARED_PACKET",
+      reason: "준비 패킷의 headRefOid가 유효한 40자 SHA가 아닙니다.",
+    };
+  }
+  const disputeId = safeTrimString(preparedPacket.disputeId);
+  if (!disputeId) {
+    return {
+      ok: false,
+      code: "INVALID_PREPARED_PACKET",
+      reason: "준비 패킷의 disputeId가 누락되었습니다.",
+    };
+  }
+  const judgeModel = safeTrimString(preparedPacket.dispatch.model);
+  if (!judgeModel) {
+    return {
+      ok: false,
+      code: "INVALID_PREPARED_PACKET",
+      reason: "준비 패킷의 dispatch.model이 누락되었습니다.",
+    };
+  }
+  if (isRetiredSonnet(judgeModel) || isRetiredSonnet(preparedPacket.dispatch.botModel)) {
+    return {
+      ok: false,
+      code: "THREE_P_SONNET_RETIRED",
+      reason: "퇴출된 Claude Sonnet 5.5 준비 패킷은 영구 거부됩니다.",
+    };
+  }
+  const findingSeverity = safeTrimString(preparedPacket.finding.severity);
+  if (!findingSeverity) {
+    return {
+      ok: false,
+      code: "INVALID_PREPARED_PACKET",
+      reason: "준비 패킷의 finding.severity가 누락되었습니다.",
+    };
+  }
+
+  const sourceList = preparedPacket.evidence.sourceEvidence;
+  const lockfileList = preparedPacket.evidence.lockfileEvidence;
+  if (!Array.isArray(sourceList) || sourceList.length === 0 || !Array.isArray(lockfileList) || lockfileList.length === 0) {
+    return {
+      ok: false,
+      code: "INVALID_PREPARED_PACKET",
+      reason: "준비 패킷에 sourceEvidence와 lockfileEvidence가 모두 1개 이상 포함되어야 합니다.",
+    };
+  }
+
+  const parseStrictRanges = (rawRanges, lineCount, label) => {
+    if (!Array.isArray(rawRanges) || rawRanges.length === 0) {
+      return { ok: false, reason: `${label}의 제공 줄 구간이 비어 있습니다.` };
+    }
+    const normalized = [];
+    for (const r of rawRanges) {
+      if (!isPlainObject(r)) {
+        return { ok: false, reason: `${label}의 제공 줄 구간 항목이 객체가 아닙니다.` };
+      }
+      const start = r.start !== undefined ? r.start : r.lineStart;
+      const end = r.end !== undefined ? r.end : r.lineEnd;
+      if (
+        !Number.isSafeInteger(start) ||
+        !Number.isSafeInteger(end) ||
+        start < 1 ||
+        end < start ||
+        end > lineCount
+      ) {
+        return {
+          ok: false,
+          reason: `${label}의 제공 줄 구간(${describeUntrustedValue(start)}..${describeUntrustedValue(end)})이 파일 범위(1..${lineCount})를 벗어났습니다.`,
+        };
+      }
+      normalized.push({ start, end });
+    }
+    return { ok: true, ranges: mergeLineRanges(normalized, lineCount) };
+  };
+
+  /** @type {Map<string, { role: "source" | "lockfile", sha256: string, lineCount: number, allowedRanges: Array<{ start: number, end: number }> }>} */
+  const fileIndex = new Map();
+  const bindingFiles = [];
+
+  for (const s of sourceList) {
+    if (!isPlainObject(s)) {
+      return { ok: false, code: "INVALID_PREPARED_PACKET", reason: "sourceEvidence 항목이 객체가 아닙니다." };
+    }
+    const cleanPath = normalizeFactRepoPath(s.path);
+    const sha = safeTrimString(s.sha256).toLowerCase();
+    if (!cleanPath || isSensitiveRepoPath(cleanPath) || !SHA256_RE.test(sha)) {
+      return { ok: false, code: "INVALID_PREPARED_PACKET", reason: `유효하지 않은 sourceEvidence 메타데이터: ${describeUntrustedValue(s.path)}` };
+    }
+    if (!Number.isSafeInteger(s.lineCount) || s.lineCount < 1) {
+      return { ok: false, code: "INVALID_PREPARED_PACKET", reason: `sourceEvidence(${cleanPath})의 lineCount가 누락되었거나 유효하지 않습니다.` };
+    }
+    if (
+      !Number.isSafeInteger(s.lineStart) ||
+      !Number.isSafeInteger(s.lineEnd) ||
+      s.lineStart < 1 ||
+      s.lineEnd < s.lineStart ||
+      s.lineEnd > s.lineCount
+    ) {
+      return { ok: false, code: "INVALID_PREPARED_PACKET", reason: `sourceEvidence(${cleanPath})의 lineStart..lineEnd 범위가 유효하지 않습니다.` };
+    }
+    let allowedRanges = [{ start: s.lineStart, end: s.lineEnd }];
+    if (s.providedLineRanges !== undefined) {
+      const checked = parseStrictRanges(s.providedLineRanges, s.lineCount, `sourceEvidence(${cleanPath})`);
+      if (!checked.ok) {
+        return { ok: false, code: "INVALID_PREPARED_PACKET", reason: checked.reason };
+      }
+      if (checked.ranges.some((r) => r.start < s.lineStart || r.end > s.lineEnd)) {
+        return {
+          ok: false,
+          code: "INVALID_PREPARED_PACKET",
+          reason: `sourceEvidence(${cleanPath})의 providedLineRanges가 실제 발췌 구간(${s.lineStart}-${s.lineEnd})을 초과합니다.`,
+        };
+      }
+      allowedRanges = checked.ranges;
+    }
+    fileIndex.set(cleanPath, { role: "source", sha256: sha, lineCount: s.lineCount, allowedRanges });
+    bindingFiles.push({ role: "source", path: cleanPath, sha256: sha, lineCount: s.lineCount, allowedRanges });
+  }
+
+  for (const lf of lockfileList) {
+    if (!isPlainObject(lf)) {
+      return { ok: false, code: "INVALID_PREPARED_PACKET", reason: "lockfileEvidence 항목이 객체가 아닙니다." };
+    }
+    const cleanPath = normalizeFactRepoPath(lf.path);
+    const sha = safeTrimString(lf.sha256).toLowerCase();
+    if (!cleanPath || isSensitiveRepoPath(cleanPath) || !SHA256_RE.test(sha)) {
+      return { ok: false, code: "INVALID_PREPARED_PACKET", reason: `유효하지 않은 lockfileEvidence 메타데이터: ${describeUntrustedValue(lf.path)}` };
+    }
+    if (!Number.isSafeInteger(lf.lineCount) || lf.lineCount < 1) {
+      return { ok: false, code: "INVALID_PREPARED_PACKET", reason: `lockfileEvidence(${cleanPath})의 lineCount가 누락되었거나 유효하지 않습니다.` };
+    }
+    const excerptMode = safeTrimString(lf.excerptMode);
+    if (excerptMode !== "full_redacted" && excerptMode !== "extracted_definitions") {
+      return { ok: false, code: "INVALID_PREPARED_PACKET", reason: `lockfileEvidence(${cleanPath})의 excerptMode가 유효하지 않습니다.` };
+    }
+    let allowedRanges;
+    if (excerptMode === "full_redacted") {
+      if (lf.providedLineRanges !== undefined) {
+        const checked = parseStrictRanges(lf.providedLineRanges, lf.lineCount, `lockfileEvidence(${cleanPath})`);
+        if (!checked.ok) {
+          return { ok: false, code: "INVALID_PREPARED_PACKET", reason: checked.reason };
+        }
+        allowedRanges = checked.ranges;
+      } else {
+        allowedRanges = [{ start: 1, end: lf.lineCount }];
+      }
+    } else {
+      const rawRangeSource = lf.providedLineRanges !== undefined ? lf.providedLineRanges : lf.definitions;
+      const checked = parseStrictRanges(rawRangeSource, lf.lineCount, `lockfileEvidence(${cleanPath})`);
+      if (!checked.ok) {
+        return { ok: false, code: "INVALID_PREPARED_PACKET", reason: checked.reason };
+      }
+      allowedRanges = checked.ranges;
+    }
+    fileIndex.set(cleanPath, { role: "lockfile", sha256: sha, lineCount: lf.lineCount, allowedRanges });
+    bindingFiles.push({ role: "lockfile", path: cleanPath, sha256: sha, lineCount: lf.lineCount, allowedRanges });
+  }
+
+  bindingFiles.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : a.role < b.role ? -1 : 1));
+  const packetBindingSha256 = sha256Hex(
+    JSON.stringify({
+      repo: safeTrimString(preparedPacket.repo).toLowerCase(),
+      headRefOid,
+      disputeId,
+      judgeModel: judgeModel.toLowerCase(),
+      severity: findingSeverity,
+      claimSummary: safeTrimString(preparedPacket.finding.claimSummary),
+      files: bindingFiles,
+    })
+  );
+
+  return {
+    ok: true,
+    headRefOid,
+    disputeId,
+    judgeModel,
+    fileIndex,
+    packetBindingSha256,
+  };
+}
+
+/**
  * Carbon-Medium 단발 팩트 심판의 원시 출력 결과를 Fail-Closed로 검증한다.
  * - `judgeModel` SSOT 일치, 40자 `headRefOid` 일치, `disputeId` 일치, `verdict`↔`contradictionFound` 정합성,
- *   모든 `evidenceRefs`의 범위 한정(`citedSourceFiles ∪ citedLockfiles`)·`sha256` 일치·줄 범위 검증 및
- *   확정 판정 시 소스 파일과 락파일 양쪽 인용 필수 불변식을 강제한다.
+ *   모든 `evidenceRefs`의 범위 한정(`citedSourceFiles ∪ citedLockfiles`)·`sha256` 일치·실제 제공 줄 구간(`providedLineRanges`) 검증 및
+ *   확정 판정 시 소스 파일과 락파일 양쪽 인용 필수 불변식을 강제한다(M5·M6).
  *
  * @param {ReturnType<typeof prepareFactAdjudication>} preparedPacket
  * @param {unknown} rawJudgeOutput
@@ -1511,14 +1912,9 @@ export function verifyFactAdjudicationResult(preparedPacket, rawJudgeOutput) {
       ...extra,
     });
 
-  if (
-    !preparedPacket ||
-    typeof preparedPacket !== "object" ||
-    preparedPacket.schema !== FACT_ADJUDICATION_PACKET_SCHEMA ||
-    preparedPacket.ok !== true ||
-    !preparedPacket.evidence
-  ) {
-    return buildInvalid("INVALID_PREPARED_PACKET", "유효한 준비 패킷(prepareFactAdjudication)이 필요합니다.");
+  const inspected = inspectPreparedPacketForVerification(preparedPacket);
+  if (!inspected.ok) {
+    return buildInvalid(inspected.code, inspected.reason);
   }
 
   let parsed = rawJudgeOutput;
@@ -1533,7 +1929,7 @@ export function verifyFactAdjudicationResult(preparedPacket, rawJudgeOutput) {
     return buildInvalid("INVALID_JUDGE_PAYLOAD", "팩트 심판 출력은 비어 있지 않은 JSON 객체여야 합니다.");
   }
 
-  const expectedModel = safeTrimString(preparedPacket.dispatch?.model);
+  const expectedModel = inspected.judgeModel;
   const judgeModel = safeTrimString(parsed.judgeModel);
   if (isRetiredSonnet(judgeModel) || isRetiredSonnet(expectedModel)) {
     return buildInvalid("THREE_P_SONNET_RETIRED", "퇴출된 Claude Sonnet 5.5 심판 출력은 영구 거부됩니다.");
@@ -1546,18 +1942,18 @@ export function verifyFactAdjudicationResult(preparedPacket, rawJudgeOutput) {
   }
 
   const oid = safeTrimString(parsed.headRefOid).toLowerCase();
-  if (!oid || !FULL_HEX_OID_RE.test(oid) || oid !== preparedPacket.headRefOid.toLowerCase()) {
+  if (!oid || !FULL_HEX_OID_RE.test(oid) || oid !== inspected.headRefOid) {
     return buildInvalid(
       "HEAD_REF_OID_MISMATCH",
-      `팩트 심판 headRefOid가 고정 PR SHA(${preparedPacket.headRefOid})와 일치하지 않습니다: ${describeUntrustedValue(parsed.headRefOid)}`
+      `팩트 심판 headRefOid가 고정 PR SHA(${inspected.headRefOid})와 일치하지 않습니다: ${describeUntrustedValue(parsed.headRefOid)}`
     );
   }
 
   const disputeId = safeTrimString(parsed.disputeId);
-  if (!disputeId || disputeId !== preparedPacket.disputeId) {
+  if (!disputeId || disputeId !== inspected.disputeId) {
     return buildInvalid(
       "DISPUTE_ID_MISMATCH",
-      `팩트 심판 disputeId가 대상(${preparedPacket.disputeId})과 일치하지 않습니다: ${describeUntrustedValue(parsed.disputeId)}`
+      `팩트 심판 disputeId가 대상(${inspected.disputeId})과 일치하지 않습니다: ${describeUntrustedValue(parsed.disputeId)}`
     );
   }
 
@@ -1588,16 +1984,7 @@ export function verifyFactAdjudicationResult(preparedPacket, rawJudgeOutput) {
     return buildInvalid("INVALID_EVIDENCE_REFS", "evidenceRefs는 배열이어야 합니다.");
   }
 
-  // 범위 내 파일별 메타데이터 인덱스 구축
-  /** @type {Map<string, { role: "source" | "lockfile", sha256: string, lineCount: number }>} */
-  const fileIndex = new Map();
-  for (const s of preparedPacket.evidence.sourceEvidence || []) {
-    fileIndex.set(s.path, { role: "source", sha256: s.sha256, lineCount: s.lineCount });
-  }
-  for (const lf of preparedPacket.evidence.lockfileEvidence || []) {
-    fileIndex.set(lf.path, { role: "lockfile", sha256: lf.sha256, lineCount: lf.lineCount });
-  }
-
+  const fileIndex = inspected.fileIndex;
   const verifiedRefs = [];
   let citedSourceRefCount = 0;
   let citedLockfileRefCount = 0;
@@ -1614,7 +2001,9 @@ export function verifyFactAdjudicationResult(preparedPacket, rawJudgeOutput) {
         `팩트 심판이 허용 범위(인용 소스·락파일) 밖 경로를 참조했습니다: ${describeUntrustedValue(ref.path)}`
       );
     }
-    const meta = /** @type {{ role: "source" | "lockfile", sha256: string, lineCount: number }} */ (fileIndex.get(cleanPath));
+    const meta = /** @type {{ role: "source" | "lockfile", sha256: string, lineCount: number, allowedRanges: Array<{ start: number, end: number }> }} */ (
+      fileIndex.get(cleanPath)
+    );
     const refSha = safeTrimString(ref.sha256).toLowerCase();
     if (!refSha || !SHA256_RE.test(refSha) || refSha !== meta.sha256.toLowerCase()) {
       return buildInvalid(
@@ -1625,8 +2014,8 @@ export function verifyFactAdjudicationResult(preparedPacket, rawJudgeOutput) {
     const lineStart = ref.lineStart;
     const lineEnd = ref.lineEnd === undefined ? lineStart : ref.lineEnd;
     if (
-      !Number.isInteger(lineStart) ||
-      !Number.isInteger(lineEnd) ||
+      !Number.isSafeInteger(lineStart) ||
+      !Number.isSafeInteger(lineEnd) ||
       lineStart < 1 ||
       lineEnd < lineStart ||
       lineEnd > meta.lineCount
@@ -1634,6 +2023,15 @@ export function verifyFactAdjudicationResult(preparedPacket, rawJudgeOutput) {
       return buildInvalid(
         "INVALID_EVIDENCE_LINE_RANGE",
         `evidenceRefs[${i}](${cleanPath})의 줄 범위(${describeUntrustedValue(lineStart)}..${describeUntrustedValue(lineEnd)})가 파일 범위(1..${meta.lineCount})를 벗어났습니다.`
+      );
+    }
+    // M5: 심판에게 실제 제공한 발췌/정의 줄 구간 안에 참조 전체가 포함되는지 엄격 검증한다.
+    const withinProvidedRange = meta.allowedRanges.some((r) => lineStart >= r.start && lineEnd <= r.end);
+    if (!withinProvidedRange) {
+      const rangeSummary = meta.allowedRanges.map((r) => `${r.start}-${r.end}`).join(", ");
+      return buildInvalid(
+        "EVIDENCE_LINE_OUT_OF_PROVIDED_RANGE",
+        `evidenceRefs[${i}](${cleanPath})의 줄 범위(${lineStart}-${lineEnd})가 심판에게 실제 제공된 발췌 구간([${rangeSummary}])을 벗어났습니다.`
       );
     }
     if (meta.role === "source") citedSourceRefCount += 1;
@@ -1661,6 +2059,7 @@ export function verifyFactAdjudicationResult(preparedPacket, rawJudgeOutput) {
     ok: true,
     schema: FACT_ADJUDICATION_RESULT_SCHEMA,
     verified: true,
+    packetBindingSha256: inspected.packetBindingSha256,
     judgeModel,
     headRefOid: oid,
     disputeId,
@@ -1674,19 +2073,83 @@ export function verifyFactAdjudicationResult(preparedPacket, rawJudgeOutput) {
 }
 
 /**
+ * `watchPrState`의 생략(기본값 허용)과 손상/비정상 타입(Fail-Closed 차단)을 분리 검증한다(m6).
+ * @param {unknown} watchPrState
+ * @returns {{ ok: true, attemptsUsed: number, maxAttempts: number } | { ok: false, code: string, reason: string }}
+ */
+function parseWatchPrStateSafe(watchPrState) {
+  if (watchPrState === undefined || watchPrState === null) {
+    return { ok: true, attemptsUsed: 0, maxAttempts: 3 };
+  }
+  if (!isPlainObject(watchPrState)) {
+    return {
+      ok: false,
+      code: "INVALID_WATCH_PR_STATE",
+      reason: `watchPrState는 객체여야 합니다: ${describeUntrustedValue(watchPrState)}`,
+    };
+  }
+  let attemptsUsed = 0;
+  if (watchPrState.attemptsUsed !== undefined) {
+    if (!Number.isSafeInteger(watchPrState.attemptsUsed) || watchPrState.attemptsUsed < 0) {
+      return {
+        ok: false,
+        code: "INVALID_WATCH_PR_STATE",
+        reason: `watchPrState.attemptsUsed는 0 이상의 정수여야 합니다: ${describeUntrustedValue(watchPrState.attemptsUsed)}`,
+      };
+    }
+    attemptsUsed = watchPrState.attemptsUsed;
+  }
+  let maxAttempts = 3;
+  if (watchPrState.maxAttempts !== undefined) {
+    if (!Number.isSafeInteger(watchPrState.maxAttempts) || watchPrState.maxAttempts <= 0) {
+      return {
+        ok: false,
+        code: "INVALID_WATCH_PR_STATE",
+        reason: `watchPrState.maxAttempts는 양의 정수여야 합니다: ${describeUntrustedValue(watchPrState.maxAttempts)}`,
+      };
+    }
+    maxAttempts = watchPrState.maxAttempts;
+  }
+  return { ok: true, attemptsUsed, maxAttempts };
+}
+
+/**
  * 검증된 팩트 심판 결과를 바탕으로 `watch-pr` 수정 시도 소모 전 최종 판정·라우팅 결정을 산출한다.
+ * - M6: `verificationResult`가 현재 `preparedPacket`의 `disputeId`·`headRefOid`·`model`·근거 집합에 결속되는지 재검증한다.
+ * - m6: 손상된 `watchPrState`는 0으로 폴백하지 않고 Fail-Closed 차단한다.
  *
  * @param {ReturnType<typeof prepareFactAdjudication>} preparedPacket
  * @param {ReturnType<typeof verifyFactAdjudicationResult>} verificationResult
  * @param {{ attemptsUsed?: number, maxAttempts?: number }} [watchPrState]
  */
-export function applyFactAdjudicationDecision(preparedPacket, verificationResult, watchPrState = {}) {
-  const attemptsUsed =
-    Number.isInteger(watchPrState?.attemptsUsed) && watchPrState.attemptsUsed >= 0 ? watchPrState.attemptsUsed : 0;
-  const maxAttempts =
-    Number.isInteger(watchPrState?.maxAttempts) && watchPrState.maxAttempts > 0 ? watchPrState.maxAttempts : 3;
+export function applyFactAdjudicationDecision(preparedPacket, verificationResult, watchPrState) {
+  const stateCheck = parseWatchPrStateSafe(watchPrState);
+  if (!stateCheck.ok) {
+    return redactDeep({
+      ok: false,
+      schema: FACT_ADJUDICATION_DECISION_SCHEMA,
+      decidedBeforeWatchPrFix: true,
+      consumeWatchPrFixAttempt: false,
+      watchPrRetryDelta: 0,
+      attemptsUsedBefore: null,
+      attemptsUsedAfter: null,
+      maxAttempts: null,
+      watchPrAction: "BLOCKED_FAIL_CLOSED",
+      verdict: "BLOCKED",
+      code: stateCheck.code,
+      reason: stateCheck.reason,
+      repo: preparedPacket?.repo || null,
+      headRefOid: preparedPacket?.headRefOid || null,
+      disputeId: preparedPacket?.disputeId || null,
+      resultingSeverity: preparedPacket?.finding?.severity || null,
+      blocking: true,
+      dismissedAsHallucination: false,
+    });
+  }
+  const { attemptsUsed, maxAttempts } = stateCheck;
 
-  if (!preparedPacket || preparedPacket.ok !== true) {
+  const inspectedPacket = inspectPreparedPacketForVerification(preparedPacket);
+  if (!inspectedPacket.ok) {
     return redactDeep({
       ok: false,
       schema: FACT_ADJUDICATION_DECISION_SCHEMA,
@@ -1698,15 +2161,20 @@ export function applyFactAdjudicationDecision(preparedPacket, verificationResult
       maxAttempts,
       watchPrAction: "BLOCKED_FAIL_CLOSED",
       verdict: "BLOCKED",
-      code: preparedPacket?.code || "INVALID_PREPARED_PACKET",
-      reason: preparedPacket?.reason || "팩트 심판 사전 조건을 충족하지 못했습니다.",
+      code: preparedPacket?.code || inspectedPacket.code,
+      reason: preparedPacket?.reason || inspectedPacket.reason,
       resultingSeverity: preparedPacket?.finding?.severity || null,
       blocking: true,
       dismissedAsHallucination: false,
     });
   }
 
-  if (!verificationResult || verificationResult.ok !== true || verificationResult.verified !== true) {
+  if (
+    !isPlainObject(verificationResult) ||
+    verificationResult.schema !== FACT_ADJUDICATION_RESULT_SCHEMA ||
+    verificationResult.ok !== true ||
+    verificationResult.verified !== true
+  ) {
     return redactDeep({
       ok: false,
       schema: FACT_ADJUDICATION_DECISION_SCHEMA,
@@ -1720,6 +2188,58 @@ export function applyFactAdjudicationDecision(preparedPacket, verificationResult
       verdict: verificationResult?.verdict || "INVALID_RESULT",
       code: verificationResult?.code || "VERIFICATION_FAILED",
       reason: verificationResult?.reason || "팩트 심판 출력 검증에 실패해 Fail-Closed로 차단합니다.",
+      repo: preparedPacket.repo,
+      headRefOid: preparedPacket.headRefOid,
+      disputeId: preparedPacket.disputeId,
+      originalSeverity: preparedPacket.finding.severity,
+      resultingSeverity: preparedPacket.finding.severity,
+      blocking: true,
+      dismissedAsHallucination: false,
+    });
+  }
+
+  // M6: 검증 결과와 현재 준비 패킷의 분쟁 ID·HEAD·모델·근거 집합 결속을 필수 재검증한다.
+  if (
+    verificationResult.packetBindingSha256 !== undefined &&
+    safeTrimString(verificationResult.packetBindingSha256).toLowerCase() !== inspectedPacket.packetBindingSha256
+  ) {
+    return redactDeep({
+      ok: false,
+      schema: FACT_ADJUDICATION_DECISION_SCHEMA,
+      decidedBeforeWatchPrFix: true,
+      consumeWatchPrFixAttempt: false,
+      watchPrRetryDelta: 0,
+      attemptsUsedBefore: attemptsUsed,
+      attemptsUsedAfter: attemptsUsed,
+      maxAttempts,
+      watchPrAction: "BLOCKED_FAIL_CLOSED",
+      verdict: "INVALID_RESULT",
+      code: "VERIFICATION_PACKET_BINDING_MISMATCH",
+      reason: "팩트 심판 검증 결과가 현재 분쟁 패킷과 결속되지 않아 Fail-Closed로 차단합니다.",
+      repo: preparedPacket.repo,
+      headRefOid: preparedPacket.headRefOid,
+      disputeId: preparedPacket.disputeId,
+      originalSeverity: preparedPacket.finding.severity,
+      resultingSeverity: preparedPacket.finding.severity,
+      blocking: true,
+      dismissedAsHallucination: false,
+    });
+  }
+  const recheck = verifyFactAdjudicationResult(preparedPacket, verificationResult);
+  if (!recheck.ok || !recheck.verified) {
+    return redactDeep({
+      ok: false,
+      schema: FACT_ADJUDICATION_DECISION_SCHEMA,
+      decidedBeforeWatchPrFix: true,
+      consumeWatchPrFixAttempt: false,
+      watchPrRetryDelta: 0,
+      attemptsUsedBefore: attemptsUsed,
+      attemptsUsedAfter: attemptsUsed,
+      maxAttempts,
+      watchPrAction: "BLOCKED_FAIL_CLOSED",
+      verdict: "INVALID_RESULT",
+      code: recheck.code || "VERIFICATION_PACKET_MISMATCH",
+      reason: `팩트 심판 결과와 현재 준비 패킷 재검증 불일치: ${recheck.reason}`,
       repo: preparedPacket.repo,
       headRefOid: preparedPacket.headRefOid,
       disputeId: preparedPacket.disputeId,
@@ -1824,7 +2344,7 @@ export function applyFactAdjudicationDecision(preparedPacket, verificationResult
  */
 export async function runFactAdjudication(request, options = {}) {
   const prepared = prepareFactAdjudication(request, options);
-  const watchPrState = request?.watchPrState || {};
+  const watchPrState = request?.watchPrState;
   if (!prepared.ok) {
     return redactDeep({
       ok: false,

@@ -12,9 +12,9 @@
   ],
   "decisionRefs": [],
   "easy": {
-    "oneLine": "Phase 2 P1 Carbon-Medium 단발 팩트 심판 및 고위험 Executable Review 격리 실행·불변 증거 검증 도입",
+    "oneLine": "Phase 2 P1 Carbon-Medium 단발 팩트 심판 및 고위험 Executable Review 격리 실행·불변 증거 검증 도입 및 R1/R2 감사 지적 전수 보완",
     "why": "분쟁 블로커를 watch-pr 수정 전 인용 소스·락파일로 단발 판정하고 고위험 PR 재현 증거를 Fail-Closed 검증하기 위함",
-    "impact": "환각 블로커 낭비를 막고 headRefOid·파일:라인·출력·저장소 신뢰 검증을 강제합니다."
+    "impact": "환각 블로커 낭비를 막고 headRefOid·파일:라인·출력·저장소 신뢰 및 커널 격리 불변식을 강제합니다."
   },
   "before": "",
   "after": ""
