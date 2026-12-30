@@ -2483,3 +2483,147 @@ test("er-13. [R5 M1·M2·m1 회귀] 무결함(findings:[]) 상위 신뢰 3필드
     await rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("er-14. [R6 B1·M2 회귀] executable-review run CLI 계층 간 옵션 충돌 차단(하위 명령 미실행 실증) 및 verifyAuditFindings 무결함(findings:[]) allowedRepositories 강제를 검증한다", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "gon-er-14-"));
+  const repoDir = path.join(tmpDir, "repo");
+  const markerPath = path.join(tmpDir, "child-executed.marker");
+  mkdirSync(repoDir, { recursive: true });
+  try {
+    initGitRepo(repoDir);
+    writeFileSync(
+      path.join(repoDir, "package.json"),
+      JSON.stringify({ name: "er14-demo", version: "1.0.0" }, null, 2) + "\n",
+      "utf8"
+    );
+    const oid = commitAll(repoDir, "init er-14");
+
+    const runAuditCli = (argv) => {
+      let stdout = "";
+      let stderr = "";
+      const code = auditDispatchMain(argv, {
+        stdout: (s) => { stdout += s; },
+        stderr: (s) => { stderr += s; },
+      });
+      return { code, stdout, stderr, json: JSON.parse(stdout) };
+    };
+    const runExecCli = async (argv) => {
+      let stdout = "";
+      let stderr = "";
+      const code = await execReviewCliMain(argv, {
+        stdout: (s) => { stdout += s; },
+        stderr: (s) => { stderr += s; },
+      });
+      return { code, stdout, stderr, json: JSON.parse(stdout) };
+    };
+
+    // 1) R6 B1: executable-review run CLI에서 바깥 payload와 options 간 신뢰/격리 옵션 충돌 시 실행 전 차단 및 하위 명령 미실행 검증
+    const probeScript = `require('node:fs').writeFileSync(${JSON.stringify(markerPath)}, 'RAN'); console.error('DEFECT_REPRODUCED'); process.exit(1);`;
+    const baseRunReq = {
+      repo: "krdn/gon-orca-bots",
+      repoPath: repoDir,
+      headRefOid: oid,
+      risk: "high",
+      isCrossRepository: false,
+      trustedAuthor: true,
+      target: "package.json:2",
+      argv: [process.execPath, "-e", probeScript],
+    };
+
+    const runConflictCases = [
+      {
+        label: "outer requireKernelSandbox=true vs options.requireKernelSandbox=false",
+        payload: {
+          request: baseRunReq,
+          requireKernelSandbox: true,
+          sandboxMode: "chmod-ro",
+          options: { requireKernelSandbox: false },
+        },
+      },
+      {
+        label: "outer sandboxMode=bwrap vs options.sandboxMode=chmod-ro",
+        payload: {
+          request: baseRunReq,
+          sandboxMode: "bwrap",
+          options: { sandboxMode: "chmod-ro" },
+        },
+      },
+      {
+        label: "outer allowedRepositories=[] vs options.allowedRepositories=[krdn/gon-orca-bots]",
+        payload: {
+          request: baseRunReq,
+          allowedRepositories: [],
+          options: { allowedRepositories: ["krdn/gon-orca-bots"] },
+        },
+      },
+      {
+        label: "outer allowedRepositories=null vs options.allowedRepositories=[krdn/gon-orca-bots]",
+        payload: {
+          request: baseRunReq,
+          allowedRepositories: null,
+          options: { allowedRepositories: ["krdn/gon-orca-bots"] },
+        },
+      },
+      {
+        label: "inner request.repo vs options.repo conflict",
+        payload: {
+          request: baseRunReq,
+          options: { repo: "krdn/gon-stock03" },
+        },
+      },
+    ];
+
+    for (const tc of runConflictCases) {
+      const r = await runExecCli(["run", "--json", JSON.stringify(tc.payload), "--compact"]);
+      assert.equal(r.code, 1, `${tc.label}: exit=1 필수`);
+      assert.equal(r.json.ok, false, `${tc.label}: ok=false 필수`);
+      assert.equal(r.json.code, "CLI_OPTION_CONFLICT", `${tc.label}: CLI_OPTION_CONFLICT 필수`);
+      assert.equal(existsSync(markerPath), false, `${tc.label}: 하위 명령이 실행되면 안 됩니다`);
+    }
+
+    // 2) R6 M2: 증거 없는 무결함(findings: []) 경로에서도 유효 allowedRepositories(빈 배열 [] 및 타 저장소 목록)를 강제 적용
+    const zeroAllowlistCases = [
+      {
+        label: "empty allowedRepositories [] with allowed repo",
+        payload: { reviewerModel: "gpt-6.3-astra", expectedHeadRefOid: oid, findings: [] },
+        options: { expectedRepo: "krdn/gon-orca-bots", allowedRepositories: [] },
+      },
+      {
+        label: "empty allowedRepositories [] without expectedRepo",
+        payload: { reviewerModel: "gpt-6.3-astra", expectedHeadRefOid: oid, findings: [] },
+        options: { allowedRepositories: [] },
+      },
+      {
+        label: "narrowed allowedRepositories [krdn/gon-stock03] rejects krdn/gon-orca-bots",
+        payload: { reviewerModel: "gpt-6.3-astra", expectedHeadRefOid: oid, findings: [] },
+        options: { expectedRepo: "krdn/gon-orca-bots", allowedRepositories: ["krdn/gon-stock03"] },
+      },
+      {
+        label: "non-allowlisted expectedRepo sample/other rejected",
+        payload: { reviewerModel: "gpt-6.3-astra", expectedHeadRefOid: oid, findings: [] },
+        options: { expectedRepo: "sample/other", allowedRepositories: ["krdn/gon-orca-bots"] },
+      },
+    ];
+    for (const tc of zeroAllowlistCases) {
+      const apiRes = verifyAuditFindings(tc.payload, tc.options);
+      assert.equal(apiRes.ok, false, `API ${tc.label}: ok=false 필수`);
+      assert.equal(apiRes.errorCode, "REPO_NOT_IN_ALLOWLIST", `API ${tc.label}: REPO_NOT_IN_ALLOWLIST 필수`);
+      assert.equal(apiRes.citationVerified, false);
+      assert.equal(apiRes.executableReviewAccepted, false);
+
+      const cliRes = runAuditCli([
+        "verify-findings",
+        "--json",
+        JSON.stringify({ payload: tc.payload, options: tc.options }),
+        "--compact",
+      ]);
+      assert.equal(cliRes.code, 1, `CLI ${tc.label}: exit=1 필수`);
+      assert.equal(cliRes.json.ok, false);
+      assert.equal(cliRes.json.errorCode, "REPO_NOT_IN_ALLOWLIST");
+      assert.equal(cliRes.json.citationVerified, false);
+      assert.equal(cliRes.json.executableReviewAccepted, false);
+    }
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});

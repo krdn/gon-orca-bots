@@ -1232,6 +1232,25 @@ export function verifyAuditFindings(payload, options = {}) {
       }
     );
   }
+  // R6 M2: 증거 없는 무결함(findings: []) 경로 진입 전에도 유효 allowedRepositories(빈 배열 [] 포함)를 강제 적용한다.
+  const effectiveAllowlist = resolveEffectiveAuditAllowlist(policy, safeOptions.allowedRepositories);
+  if (
+    (expectedRepo !== null && !effectiveAllowlist.has(expectedRepo)) ||
+    (Array.isArray(safeOptions.allowedRepositories) && safeOptions.allowedRepositories.length === 0)
+  ) {
+    return buildInvalid(
+      "REPO_NOT_IN_ALLOWLIST",
+      expectedRepo !== null
+        ? `검증 대상 저장소(${expectedRepo})가 유효 허용 저장소 목록에 없습니다.`
+        : "호출자가 허용 저장소를 빈 목록([])으로 제한하여 모든 저장소 검증을 Fail-Closed 차단합니다.",
+      {
+        reviewerModel: reviewerModel || null,
+        appliesCitationGuard,
+        executableReviewAccepted: false,
+        failedChecks: ["repo_not_in_allowlist"],
+      }
+    );
+  }
   const expectedOid = optOid ?? recOid ?? null;
   if (!expectedOid && (safeOptions.requireExpectedHeadRefOid === true || rec.findings.length === 0)) {
     return buildInvalid(
@@ -2356,6 +2375,10 @@ export function main(argv = process.argv.slice(2), options = {}) {
           "allowedRepositories",
           "expectedPacketBindingSha256",
           "trustedPacketBindings",
+          "expectedRepo",
+          "expectedHeadRefOid",
+          "expectedDisputeId",
+          "expectedFindingFileLine",
         ]) {
           if (optObj[k] !== undefined && payload?.[k] !== undefined && !valsEq(optObj[k], payload[k])) {
             optErr = `verify-fact-adjudication CLI 옵션(${k})이 options와 바깥 입력 간 충돌합니다.`;
@@ -2386,6 +2409,10 @@ export function main(argv = process.argv.slice(2), options = {}) {
             allowedRepositories: pickCliOption(optObj, payload, "allowedRepositories"),
             expectedPacketBindingSha256: pickCliOption(optObj, payload, "expectedPacketBindingSha256"),
             trustedPacketBindings: pickCliOption(optObj, payload, "trustedPacketBindings"),
+            expectedRepo: pickCliOption(optObj, payload, "expectedRepo"),
+            expectedHeadRefOid: pickCliOption(optObj, payload, "expectedHeadRefOid"),
+            expectedDisputeId: pickCliOption(optObj, payload, "expectedDisputeId"),
+            expectedFindingFileLine: pickCliOption(optObj, payload, "expectedFindingFileLine"),
           };
           const verification = verifyFactAdjudicationResult(payload.prepared, payload.judgeOutput, verifyOpts);
           const decision = applyFactAdjudicationDecision(payload.prepared, verification, payload.watchPrState, verifyOpts);

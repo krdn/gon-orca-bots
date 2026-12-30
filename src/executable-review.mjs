@@ -2167,22 +2167,97 @@ export async function main(argv = process.argv.slice(2), options = {}) {
           reason: "run CLI 입력의 options 필드는 객체여야 합니다.",
           evidence: null,
         });
+      } else if (isPlainObject(payload) && payload.request !== undefined && !isPlainObject(payload.request)) {
+        result = redactDeep({
+          ok: false,
+          code: "INVALID_REQUEST",
+          reason: "run CLI 입력의 request 필드는 객체여야 합니다.",
+          evidence: null,
+        });
       } else {
+        const hasWrappedReq = isPlainObject(payload) && Object.hasOwn(payload, "request");
+        const reqObj = hasWrappedReq ? payload.request : payload;
         const optObj = isPlainObject(payload?.options) ? payload.options : {};
+        const valsEq = (a, b) =>
+          Array.isArray(a) && Array.isArray(b) ? a.length === b.length && a.every((v, i) => v === b[i]) : a === b;
         const pickRunOpt = (k) => {
           if (Object.hasOwn(optObj, k) && optObj[k] !== undefined) return optObj[k];
           if (isPlainObject(payload) && Object.hasOwn(payload, k) && payload[k] !== undefined) return payload[k];
           return undefined;
         };
-        result = await runExecutableReview(
-          isPlainObject(payload) && Object.hasOwn(payload, "request") ? payload.request : payload,
-          {
+
+        // R6 B1: run CLI 실행 전 바깥 payload · options · 내부 request 간 모든 신뢰/격리 옵션 충돌을 감지해 하위 명령 실행 전 Fail-Closed 거부
+        let conflictReason = null;
+        let invalidOptReason = null;
+        const runOptKeys = ["policyPath", "allowedRepositories", "sandboxMode", "requireKernelSandbox"];
+        for (const k of runOptKeys) {
+          const hasOpt = Object.hasOwn(optObj, k) && optObj[k] !== undefined;
+          const hasOuter = isPlainObject(payload) && Object.hasOwn(payload, k) && payload[k] !== undefined;
+          const hasInner = hasWrappedReq && isPlainObject(reqObj) && Object.hasOwn(reqObj, k) && reqObj[k] !== undefined;
+          if (hasOpt && hasOuter && !valsEq(optObj[k], payload[k])) {
+            conflictReason = `run CLI 신뢰 옵션(${k})이 바깥 입력과 options 간 충돌합니다.`;
+            break;
+          }
+          if (hasInner) {
+            if ((hasOpt && !valsEq(optObj[k], reqObj[k])) || (hasOuter && !valsEq(payload[k], reqObj[k]))) {
+              conflictReason = `run CLI 신뢰 옵션(${k})이 내부 request와 상위 계층 간 충돌합니다.`;
+              break;
+            }
+            if (k === "policyPath" || k === "allowedRepositories") {
+              invalidOptReason = `비신뢰 내부 request에서 신뢰 옵션(${k})을 지정할 수 없습니다.`;
+              break;
+            }
+          }
+          if (k !== "allowedRepositories" && ((hasOpt && optObj[k] === null) || (hasOuter && payload[k] === null))) {
+            invalidOptReason = `run CLI 옵션(${k})에 null을 지정할 수 없습니다.`;
+            break;
+          }
+        }
+        // 바깥/options와 내부 request 간 핵심 실행 컨텍스트(repoPath/headRefOid/repo/isCrossRepository/trustedAuthor/risk) 충돌도 차단
+        if (!conflictReason && !invalidOptReason && isPlainObject(payload)) {
+          const trustCtxKeys = ["repoPath", "headRefOid", "repo", "isCrossRepository", "trustedAuthor", "risk"];
+          for (const k of trustCtxKeys) {
+            const hasOpt = Object.hasOwn(optObj, k) && optObj[k] !== undefined;
+            const hasOuter = hasWrappedReq && Object.hasOwn(payload, k) && payload[k] !== undefined;
+            const hasInner = hasWrappedReq && isPlainObject(reqObj) && Object.hasOwn(reqObj, k) && reqObj[k] !== undefined;
+            const norm = (v) => {
+              if (k === "repo" && typeof v === "string") return normalizeExecRepoKey(v);
+              if (k === "headRefOid" && typeof v === "string") return v.trim().toLowerCase();
+              return v;
+            };
+            const vals = [];
+            if (hasOpt) vals.push(norm(optObj[k]));
+            if (hasOuter) vals.push(norm(payload[k]));
+            if (hasInner) vals.push(norm(reqObj[k]));
+            if (vals.length >= 2 && vals.some((v) => !valsEq(v, vals[0]))) {
+              conflictReason = `run CLI 실행 컨텍스트(${k})가 계층 간 충돌합니다.`;
+              break;
+            }
+          }
+        }
+
+        if (conflictReason) {
+          result = redactDeep({
+            ok: false,
+            code: "CLI_OPTION_CONFLICT",
+            reason: conflictReason,
+            evidence: null,
+          });
+        } else if (invalidOptReason) {
+          result = redactDeep({
+            ok: false,
+            code: "INVALID_CLI_OPTIONS",
+            reason: invalidOptReason,
+            evidence: null,
+          });
+        } else {
+          result = await runExecutableReview(reqObj, {
             policyPath: pickRunOpt("policyPath"),
             allowedRepositories: pickRunOpt("allowedRepositories"),
             sandboxMode: pickRunOpt("sandboxMode"),
             requireKernelSandbox: pickRunOpt("requireKernelSandbox"),
-          }
-        );
+          });
+        }
       }
     } else if (sub === "verify") {
       const hasWrappedEvidence = isPlainObject(payload) && payload.evidence !== undefined;

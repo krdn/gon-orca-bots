@@ -346,6 +346,8 @@ export function normalizeFactRepoKey(rawRepo, policy = DEFAULT_MODEL_POLICY) {
     .toLowerCase()
     .replace(/^github:/, "")
     .replace(/^https?:\/\/github\.com\//, "")
+    .replace(/^ssh:\/\/git@github\.com\//, "")
+    .replace(/^git@github\.com:/, "")
     .replace(/\.git$/, "")
     .replace(/\/+$/, "");
   if (!cleaned) return "";
@@ -1858,6 +1860,9 @@ function computeFactPacketBindingSha256(packet, prebuiltBindingFiles = null) {
       });
     }
   }
+  const scopeObj = isPlainObject(packet.scope) ? packet.scope : {};
+  const sortStrList = (arr) =>
+    Array.isArray(arr) ? arr.map((x) => normalizeFactRepoPath(x) || safeTrimString(x)).sort() : [];
   files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : a.role < b.role ? -1 : 1));
   const canonicalPromptTemplateSha256 = sha256Hex(
     redactText(renderFactAdjudicationPromptTemplate(packet, FACT_PROMPT_BINDING_PLACEHOLDER))
@@ -1868,19 +1873,35 @@ function computeFactPacketBindingSha256(packet, prebuiltBindingFiles = null) {
       prNumber: packet.prNumber ?? null,
       headRefOid: safeTrimString(packet.headRefOid).toLowerCase(),
       disputeId: safeTrimString(packet.disputeId),
+      findingId: safeTrimString(findingObj.id),
       reviewerModel: safeTrimString(packet.reviewerModel).toLowerCase(),
       judgeAgent: safeTrimString(dispatchObj.agent).toLowerCase(),
       judgeModel: safeTrimString(dispatchObj.model).toLowerCase(),
+      judgeBotModel: safeTrimString(dispatchObj.botModel).toLowerCase(),
       judgeEffort: safeTrimString(dispatchObj.effort).toLowerCase(),
       downgradeTo: safeTrimString(packet.downgradeTo),
-      oneShot: packet.oneShot === true,
-      maxRetries: packet.maxRetries ?? 0,
-      consumesWatchPrRetry: packet.consumesWatchPrRetry === true,
+      oneShot: packet.oneShot === true ? true : packet.oneShot ?? null,
+      maxRetries: packet.maxRetries ?? null,
+      singleShotReadOnly: packet.singleShotReadOnly === true ? true : packet.singleShotReadOnly ?? null,
+      consumesWatchPrRetry: packet.consumesWatchPrRetry === false ? false : packet.consumesWatchPrRetry ?? null,
+      watchPrRetryDelta: packet.watchPrRetryDelta ?? null,
+      dispatchReadOnly: dispatchObj.readOnly === true ? true : dispatchObj.readOnly ?? null,
+      dispatchOneShot: dispatchObj.oneShot === true ? true : dispatchObj.oneShot ?? null,
+      dispatchMaxRetries: dispatchObj.maxRetries ?? null,
+      dispatchTimeoutMs: dispatchObj.timeoutMs ?? null,
+      dispatchCliArgs: Array.isArray(dispatchObj.cliArgs) ? dispatchObj.cliArgs : null,
+      dispatchBotSetCliArgs: Array.isArray(dispatchObj.botSetCliArgs) ? dispatchObj.botSetCliArgs : null,
       severity: safeTrimString(findingObj.severity),
       claimSummary: safeTrimString(findingObj.claimSummary),
       findingFileLine: safeTrimString(findingObj.fileLine),
       disputeCategory: safeTrimString(disputeObj.category).toLowerCase(),
       rebuttalReason: safeTrimString(disputeObj.rebuttalReason),
+      disputeCitedSourceFiles: sortStrList(disputeObj.citedSourceFiles),
+      disputeCitedLockfiles: sortStrList(disputeObj.citedLockfiles),
+      scopeAllowedPaths: sortStrList(scopeObj.allowedPaths),
+      scopeCitedSourceFiles: sortStrList(scopeObj.citedSourceFiles),
+      scopeCitedLockfiles: sortStrList(scopeObj.citedLockfiles),
+      scopeStrictEnforced: scopeObj.strictScopeEnforced === true ? true : scopeObj.strictScopeEnforced ?? null,
       targetPackages: Array.isArray(disputeObj.targetPackages) ? disputeObj.targetPackages : [],
       files,
       canonicalPromptTemplateSha256,
@@ -2109,16 +2130,73 @@ function inspectPreparedPacketForVerification(preparedPacket, options = {}) {
       reason: `준비 패킷의 심판 배정(agent=${judgeAgent}, model=${judgeModel}, effort=${judgeEffort})이 신뢰 정책 SSOT(${expectedPolicyAgent}/${cfg.model}/${expectedPolicyEffort})와 일치하지 않습니다.`,
     };
   }
+  // R6 m1: 단발·읽기 전용·비소모·재시도 0·중첩 dispatch 메타데이터 및 정책 표준 CLI 인자 정확 일치 강제
   if (
     preparedPacket.oneShot !== true ||
     preparedPacket.maxRetries !== 0 ||
-    preparedPacket.consumesWatchPrRetry === true
+    preparedPacket.consumesWatchPrRetry !== false ||
+    preparedPacket.watchPrRetryDelta !== 0 ||
+    preparedPacket.singleShotReadOnly !== true ||
+    preparedPacket.dispatch.readOnly !== true ||
+    preparedPacket.dispatch.oneShot !== true ||
+    preparedPacket.dispatch.maxRetries !== 0
   ) {
     return {
       ok: false,
       code: "FACT_JUDGE_POLICY_INVARIANT_VIOLATION",
-      reason: "준비 패킷의 단발·비소모 불변식(oneShot=true, maxRetries=0, consumesWatchPrRetry=false)이 위배되었습니다.",
+      reason:
+        "준비 패킷의 단발·읽기 전용·비소모 실행 불변식(oneShot/readOnly/maxRetries/consumesWatchPrRetry/watchPrRetryDelta)이 위배되었습니다.",
     };
+  }
+  const dispatchTimeoutMs = preparedPacket.dispatch.timeoutMs;
+  if (!Number.isInteger(dispatchTimeoutMs) || dispatchTimeoutMs <= 0 || dispatchTimeoutMs > cfg.timeoutMs) {
+    return {
+      ok: false,
+      code: "FACT_JUDGE_POLICY_INVARIANT_VIOLATION",
+      reason: `준비 패킷의 dispatch.timeoutMs(${describeUntrustedValue(dispatchTimeoutMs)})가 SSOT 허용 상한(${cfg.timeoutMs})을 벗어났습니다.`,
+    };
+  }
+  if (cfg.botModel && safeTrimString(preparedPacket.dispatch.botModel).toLowerCase() !== cfg.botModel.toLowerCase()) {
+    return {
+      ok: false,
+      code: "JUDGE_MODEL_NOT_ALLOWED_BY_POLICY",
+      reason: `준비 패킷의 dispatch.botModel(${describeUntrustedValue(preparedPacket.dispatch.botModel)})이 SSOT(${cfg.botModel})와 일치하지 않습니다.`,
+    };
+  }
+  const expectedCliArgs = buildWorkerCliArgs({
+    agent: expectedPolicyAgent,
+    model: cfg.model,
+    effort: expectedPolicyEffort,
+    timeoutMs: dispatchTimeoutMs,
+    policy,
+  });
+  const expectedBotSetCliArgs = buildBotSetCliArgs({
+    agent: expectedPolicyAgent,
+    model: cfg.model,
+    effort: expectedPolicyEffort,
+    policy,
+  });
+  if (
+    !Array.isArray(preparedPacket.dispatch.cliArgs) ||
+    JSON.stringify(preparedPacket.dispatch.cliArgs) !== JSON.stringify(expectedCliArgs) ||
+    !Array.isArray(preparedPacket.dispatch.botSetCliArgs) ||
+    JSON.stringify(preparedPacket.dispatch.botSetCliArgs) !== JSON.stringify(expectedBotSetCliArgs)
+  ) {
+    return {
+      ok: false,
+      code: "FACT_JUDGE_POLICY_INVARIANT_VIOLATION",
+      reason: "준비 패킷의 dispatch.cliArgs/botSetCliArgs가 정책 SSOT 표준 조립 결과와 일치하지 않습니다.",
+    };
+  }
+  // R6 M1: finding.id가 명시된 경우 disputeId와 정확 일치 필수
+  if (preparedPacket.finding.id !== undefined && preparedPacket.finding.id !== null) {
+    if (safeTrimString(preparedPacket.finding.id) !== disputeId) {
+      return {
+        ok: false,
+        code: "PACKET_SCOPE_EVIDENCE_MISMATCH",
+        reason: `준비 패킷의 finding.id(${describeUntrustedValue(preparedPacket.finding.id)})가 disputeId(${disputeId})와 일치하지 않습니다.`,
+      };
+    }
   }
   // R5-M3: 리뷰어 모델·심각도·분쟁 유형도 정책 SSOT 허용 범위와 대조한다.
   const reviewerModelLower = safeTrimString(preparedPacket.reviewerModel).toLowerCase();
@@ -2397,6 +2475,105 @@ function inspectPreparedPacketForVerification(preparedPacket, options = {}) {
     });
   }
 
+  // R6 M1: scope · dispute.citedSourceFiles/citedLockfiles · finding.fileLine · 실제 evidence 경로 간 상호 일치 강제
+  const actualSourcePaths = [...fileIndex.entries()]
+    .filter(([, meta]) => meta.role === "source")
+    .map(([p]) => p)
+    .sort();
+  const actualLockPaths = [...fileIndex.entries()]
+    .filter(([, meta]) => meta.role === "lockfile")
+    .map(([p]) => p)
+    .sort();
+  const actualAllowedPaths = [...new Set([...actualSourcePaths, ...actualLockPaths])].sort();
+
+  const normPathSet = (rawArr) => {
+    if (!Array.isArray(rawArr) || rawArr.length === 0) return null;
+    const out = [];
+    for (const item of rawArr) {
+      const clean = normalizeFactRepoPath(item);
+      if (!clean) return null;
+      if (!out.includes(clean)) out.push(clean);
+    }
+    return out.sort();
+  };
+  const arraysEqual = (a, b) =>
+    Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, idx) => v === b[idx]);
+
+  const disputeSrcSet = normPathSet(preparedPacket.dispute.citedSourceFiles);
+  const disputeLockSet = normPathSet(preparedPacket.dispute.citedLockfiles);
+  if (!arraysEqual(disputeSrcSet, actualSourcePaths) || !arraysEqual(disputeLockSet, actualLockPaths)) {
+    return {
+      ok: false,
+      code: "PACKET_SCOPE_EVIDENCE_MISMATCH",
+      reason: "준비 패킷의 dispute.citedSourceFiles/citedLockfiles가 실제 evidence 파일 목록과 일치하지 않습니다.",
+    };
+  }
+
+  if (!isPlainObject(preparedPacket.scope) || preparedPacket.scope.strictScopeEnforced !== true) {
+    return {
+      ok: false,
+      code: "PACKET_SCOPE_EVIDENCE_MISMATCH",
+      reason: "준비 패킷의 scope 메타데이터가 누락되었거나 strictScopeEnforced !== true입니다.",
+    };
+  }
+  const scopeSrcSet = normPathSet(preparedPacket.scope.citedSourceFiles);
+  const scopeLockSet = normPathSet(preparedPacket.scope.citedLockfiles);
+  const scopeAllowedSet = normPathSet(preparedPacket.scope.allowedPaths);
+  if (
+    !arraysEqual(scopeSrcSet, actualSourcePaths) ||
+    !arraysEqual(scopeLockSet, actualLockPaths) ||
+    !arraysEqual(scopeAllowedSet, actualAllowedPaths)
+  ) {
+    return {
+      ok: false,
+      code: "PACKET_SCOPE_EVIDENCE_MISMATCH",
+      reason: "준비 패킷의 scope(allowedPaths/citedSourceFiles/citedLockfiles)가 실제 evidence 파일 목록과 일치하지 않습니다.",
+    };
+  }
+  if (
+    preparedPacket.evidence.allowedPaths !== undefined &&
+    !arraysEqual(normPathSet(preparedPacket.evidence.allowedPaths), actualAllowedPaths)
+  ) {
+    return {
+      ok: false,
+      code: "PACKET_SCOPE_EVIDENCE_MISMATCH",
+      reason: "준비 패킷의 evidence.allowedPaths가 실제 evidence 파일 목록과 일치하지 않습니다.",
+    };
+  }
+  if (
+    preparedPacket.evidence.citedSourceFiles !== undefined &&
+    !arraysEqual(normPathSet(preparedPacket.evidence.citedSourceFiles), actualSourcePaths)
+  ) {
+    return {
+      ok: false,
+      code: "PACKET_SCOPE_EVIDENCE_MISMATCH",
+      reason: "준비 패킷의 evidence.citedSourceFiles가 실제 sourceEvidence 목록과 일치하지 않습니다.",
+    };
+  }
+  if (
+    preparedPacket.evidence.citedLockfiles !== undefined &&
+    !arraysEqual(normPathSet(preparedPacket.evidence.citedLockfiles), actualLockPaths)
+  ) {
+    return {
+      ok: false,
+      code: "PACKET_SCOPE_EVIDENCE_MISMATCH",
+      reason: "준비 패킷의 evidence.citedLockfiles가 실제 lockfileEvidence 목록과 일치하지 않습니다.",
+    };
+  }
+  const findingFileLineStr = safeTrimString(preparedPacket.finding.fileLine);
+  if (findingFileLineStr) {
+    const colonIdx = findingFileLineStr.indexOf(":");
+    const rawFindingFile = colonIdx > 0 ? findingFileLineStr.slice(0, colonIdx) : findingFileLineStr;
+    const normFindingFile = normalizeFactRepoPath(rawFindingFile);
+    if (!normFindingFile || !actualAllowedPaths.includes(normFindingFile)) {
+      return {
+        ok: false,
+        code: "PACKET_SCOPE_EVIDENCE_MISMATCH",
+        reason: `준비 패킷의 finding.fileLine(${findingFileLineStr}) 파일이 실제 evidence 인용 범위에 포함되지 않습니다.`,
+      };
+    }
+  }
+
   bindingFiles.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : a.role < b.role ? -1 : 1));
   const packetBindingSha256 = computeFactPacketBindingSha256(preparedPacket, bindingFiles);
 
@@ -2470,6 +2647,52 @@ function inspectPreparedPacketForVerification(preparedPacket, options = {}) {
  */
 function verifyPreparedPacketProvenance(preparedPacket, inspected, options = {}) {
   const safeOpts = isPlainObject(options) ? options : {};
+  const resolvedPolicy = resolvePolicySafe({ policy: safeOpts.policy, policyPath: safeOpts.policyPath });
+  const policy = resolvedPolicy.ok ? resolvedPolicy.policy : DEFAULT_MODEL_POLICY;
+
+  // R6 M1: 호출자 신뢰 컨텍스트(expectedRepo/expectedHeadRefOid/expectedDisputeId/expectedFindingFileLine) 제공 시 필수 일치
+  if (safeOpts.expectedRepo !== undefined && safeOpts.expectedRepo !== null) {
+    const expRepo = normalizeFactRepoKey(safeOpts.expectedRepo, policy);
+    if (!expRepo || expRepo !== inspected.repo) {
+      return {
+        ok: false,
+        code: "CALLER_FACT_CONTEXT_MISMATCH",
+        reason: `준비 패킷의 repo(${inspected.repo})가 호출자 기대 expectedRepo(${describeUntrustedValue(safeOpts.expectedRepo)})와 일치하지 않습니다.`,
+      };
+    }
+  }
+  if (safeOpts.expectedHeadRefOid !== undefined && safeOpts.expectedHeadRefOid !== null) {
+    const expOid = safeTrimString(safeOpts.expectedHeadRefOid).toLowerCase();
+    if (!FULL_HEX_OID_RE.test(expOid) || expOid !== inspected.headRefOid) {
+      return {
+        ok: false,
+        code: "CALLER_FACT_CONTEXT_MISMATCH",
+        reason: `준비 패킷의 headRefOid(${inspected.headRefOid})가 호출자 기대 expectedHeadRefOid(${describeUntrustedValue(safeOpts.expectedHeadRefOid)})와 일치하지 않습니다.`,
+      };
+    }
+  }
+  if (safeOpts.expectedDisputeId !== undefined && safeOpts.expectedDisputeId !== null) {
+    const expDisputeId = safeTrimString(safeOpts.expectedDisputeId);
+    if (!expDisputeId || expDisputeId !== inspected.disputeId) {
+      return {
+        ok: false,
+        code: "CALLER_FACT_CONTEXT_MISMATCH",
+        reason: `준비 패킷의 disputeId(${inspected.disputeId})가 호출자 기대 expectedDisputeId(${describeUntrustedValue(safeOpts.expectedDisputeId)})와 일치하지 않습니다.`,
+      };
+    }
+  }
+  if (safeOpts.expectedFindingFileLine !== undefined && safeOpts.expectedFindingFileLine !== null) {
+    const expFl = safeTrimString(safeOpts.expectedFindingFileLine);
+    const pktFl = safeTrimString(preparedPacket.finding?.fileLine);
+    if (!expFl || expFl !== pktFl) {
+      return {
+        ok: false,
+        code: "CALLER_FACT_CONTEXT_MISMATCH",
+        reason: `준비 패킷의 finding.fileLine(${pktFl || "(none)"})가 호출자 기대 expectedFindingFileLine(${describeUntrustedValue(safeOpts.expectedFindingFileLine)})와 일치하지 않습니다.`,
+      };
+    }
+  }
+
   const hasExpDigest =
     safeOpts.expectedPacketBindingSha256 !== undefined && safeOpts.expectedPacketBindingSha256 !== null;
   const hasTrustedList =
@@ -2521,6 +2744,31 @@ function verifyPreparedPacketProvenance(preparedPacket, inspected, options = {})
 
   let verifiedByLiveGit = false;
   if (hasLiveRepo) {
+    // R6 M1: 로컬 Git 저장소에 origin 원격이 존재하면 origin 저장소 식별자가 preparedPacket.repo와 일치해야 한다(타 허용 저장소 사칭 차단).
+    try {
+      const originGit = createHardenedGit(liveRepoPath);
+      const remotes = originGit
+        .execBuffer(["remote"])
+        .toString("utf8")
+        .split(/\r?\n/)
+        .map((r) => r.trim())
+        .filter(Boolean);
+      if (remotes.includes("origin")) {
+        const originUrl = originGit.execBuffer(["remote", "get-url", "origin"]).toString("utf8").trim();
+        if (/github\.com[:/]/i.test(originUrl)) {
+          const originKey = normalizeFactRepoKey(originUrl, policy);
+          if (originKey && originKey !== inspected.repo) {
+            return {
+              ok: false,
+              code: "LIVE_GIT_REPO_MISMATCH",
+              reason: `로컬 Git 저장소 origin(${originKey})이 준비 패킷 저장소(${inspected.repo})와 일치하지 않습니다.`,
+            };
+          }
+        }
+      }
+    } catch {
+      // origin 원격 미설정 임시 저장소는 아래 collectFactAdjudicationEvidence Git 검증으로 계속 진행
+    }
     const citedSourceFiles = (preparedPacket.evidence.sourceEvidence || []).map((s) => s.path);
     const citedLockfiles = (preparedPacket.evidence.lockfileEvidence || []).map((lf) => lf.path);
     const targetPackages = Array.isArray(preparedPacket.dispute?.targetPackages)
@@ -3379,6 +3627,10 @@ export function main(argv = process.argv.slice(2), options = {}) {
           "allowedRepositories",
           "expectedPacketBindingSha256",
           "trustedPacketBindings",
+          "expectedRepo",
+          "expectedHeadRefOid",
+          "expectedDisputeId",
+          "expectedFindingFileLine",
         ]) {
           if (optObj[k] !== undefined && payload?.[k] !== undefined && !valsEq(optObj[k], payload[k])) {
             optErr = `verify CLI 옵션(${k})이 options와 바깥 입력 간 충돌합니다.`;
@@ -3409,6 +3661,10 @@ export function main(argv = process.argv.slice(2), options = {}) {
             allowedRepositories: pickCliOpt("allowedRepositories"),
             expectedPacketBindingSha256: pickCliOpt("expectedPacketBindingSha256"),
             trustedPacketBindings: pickCliOpt("trustedPacketBindings"),
+            expectedRepo: pickCliOpt("expectedRepo"),
+            expectedHeadRefOid: pickCliOpt("expectedHeadRefOid"),
+            expectedDisputeId: pickCliOpt("expectedDisputeId"),
+            expectedFindingFileLine: pickCliOpt("expectedFindingFileLine"),
           };
           const verification = verifyFactAdjudicationResult(payload.prepared, payload.judgeOutput, verifyOpts);
           const decision = applyFactAdjudicationDecision(payload.prepared, verification, payload.watchPrState, verifyOpts);
