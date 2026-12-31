@@ -2504,3 +2504,252 @@ test("29. [PR #47 R2 감사 Major A~F 회귀] options/repoNamespace 프로젝트
     await rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("30. [PR #47 R3 감사 Major 1·3·4 · Minor 1 회귀] KIS-web/Infisical-Web 원본 대소문자 합집합 차단, auditedPrs+auditedHeadSha 충돌 거부, 밑줄 연결 비Google 모델 거부, canonicalRepoKey 허용 및 cano 차단 유지를 검증한다", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "decision-gate-pr47-r4-"));
+  const fixedSha = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+
+  const makeValidS = (overrides = {}) => ({
+    caseId: "pr47-r4-s-pr960",
+    project: "krdn/gon-stock03",
+    advisoryOnly: true,
+    prNumber: 960,
+    headSha: fixedSha,
+    files: ["docs/STATE.md"],
+    sameFamilyFallback: true,
+    sameFamilyAuditPassed: true,
+    destructiveMigration: false,
+    multiPrStackConflict: false,
+    auditDisagreement: false,
+    sameFamilyAudit: {
+      reviewerFamily: "google",
+      authorModel: "antigravity|gemini-4-neon-xhigh",
+      reviewerModel: "gemini-4-carbon-high",
+      verdict: "PASS",
+      blocker: 0,
+      major: 0,
+      auditedHeadSha: fixedSha,
+      citationVerified: true,
+      evidenceCitation: { verified: true, missingFields: [] },
+    },
+    ...overrides,
+  });
+
+  const makeValidH = (overrides = {}) => ({
+    caseId: "pr47-r4-h-pr961",
+    project: "krdn/gon-orca-bots",
+    advisoryOnly: true,
+    prNumber: 961,
+    headSha: fixedSha,
+    riskClass: "standard",
+    files: ["docs/README.md"],
+    independentHeteroAuditPassed: true,
+    sameFamilyFallback: false,
+    destructiveMigration: false,
+    multiPrStackConflict: false,
+    auditDisagreement: false,
+    heteroAudit: {
+      reviewerFamily: "openai",
+      verdict: "PASS",
+      blocker: 0,
+      major: 0,
+      auditedHeadSha: fixedSha,
+      citationVerified: true,
+      evidenceCitation: { verified: true, missingFields: [] },
+    },
+    ...overrides,
+  });
+
+  try {
+    const sLedgerDir = path.join(tmpDir, "s-ledger");
+    const hLedgerDir = path.join(tmpDir, "h-ledger");
+    const sStockH = makeValidH({ project: "krdn/gon-stock03", prNumber: 962 });
+    const hStockLedgerDir = path.join(tmpDir, "h-stock-ledger");
+
+    assert.equal(
+      runDecisionGate(makeValidS(), { jevBin: "/nonexistent/jev", appendLogDir: sLedgerDir }).gate.route,
+      "DEGRADED_SAME_FAMILY_OWNER_APPROVAL_LOCKED"
+    );
+    assert.equal(
+      runDecisionGate(makeValidH(), { jevBin: "/nonexistent/jev", appendLogDir: hLedgerDir }).gate.route,
+      "FAST_TRACK_OWNER_APPROVAL_LOCKED"
+    );
+    assert.equal(
+      runDecisionGate(sStockH, { jevBin: "/nonexistent/jev", appendLogDir: hStockLedgerDir }).gate.route,
+      "FAST_TRACK_OWNER_APPROVAL_LOCKED"
+    );
+
+    // ── R3 Major 1: -web / -ui 접미사 포함 대소문자 변형 KIS·Infisical 경로 차단 유지 ──
+    for (const kisSuffixPath of [
+      "server/KIS-web/order.ts",
+      "server/KIS-UI/order.ts",
+      "scripts/Infisical-Web/test.js",
+    ]) {
+      const risk = deriveRiskClassFromFiles([kisSuffixPath], {
+        project: "krdn/gon-stock03",
+        callerRiskClass: "standard",
+      });
+      assert.equal(risk.matchedCritical, true, `R3 Major 1(${kisSuffixPath}) matchedCritical=true 필수`);
+      assert.equal(risk.derivedRiskClass, "kis_order_ledger");
+      assert.equal(risk.riskClassOverridden, true);
+
+      const sProbe = makeValidS({ files: [kisSuffixPath] });
+      assert.equal(findCachedAdvisoryDecision(sProbe, sLedgerDir), null, `R3 Major 1 S(${kisSuffixPath}) 캐시 미스`);
+      assert.equal(
+        runDecisionGate(sProbe, { jevBin: "/nonexistent/jev", ledgerPath: sLedgerDir }).gate.route,
+        "RUN_ADVISORY_PANEL_LOCKED"
+      );
+
+      const hProbe = { ...sStockH, files: [kisSuffixPath] };
+      assert.equal(findCachedAdvisoryDecision(hProbe, hStockLedgerDir), null, `R3 Major 1 H(${kisSuffixPath}) 캐시 미스`);
+      assert.equal(
+        runDecisionGate(hProbe, { jevBin: "/nonexistent/jev", ledgerPath: hStockLedgerDir }).gate.route,
+        "RUN_ADVISORY_PANEL_LOCKED"
+      );
+    }
+
+    // ── R3 Major 3: auditedPrs 배열과 단일 auditedHeadSha/auditedPatchId 충돌 시 즉시 거부(H·S·캐시 모두) ──
+    const conflictingAuditH = {
+      ...makeValidH().heteroAudit,
+      auditedHeadSha: "abcd1234",
+      auditedPrs: [{ prNumber: 961, headSha: fixedSha }],
+    };
+    const conflictHPkt = makeValidH({ heteroAudit: conflictingAuditH });
+    assert.equal(findCachedAdvisoryDecision(conflictHPkt, hLedgerDir), null);
+    assert.equal(
+      runDecisionGate(conflictHPkt, { jevBin: "/nonexistent/jev", ledgerPath: hLedgerDir }).gate.route,
+      "RUN_ADVISORY_PANEL_LOCKED"
+    );
+    // options.heteroAudit 경유 충돌 전달도 동일하게 패널 강제 + 캐시 미스
+    assert.equal(
+      runDecisionGate(makeValidH(), {
+        jevBin: "/nonexistent/jev",
+        ledgerPath: hLedgerDir,
+        heteroAudit: conflictingAuditH,
+      }).gate.route,
+      "RUN_ADVISORY_PANEL_LOCKED"
+    );
+
+    // 반대로 배열 항목이 틀리고 단일 SHA가 맞는 경우 및 중복 PR 배열도 거부
+    const reversedConflictH = makeValidH({
+      heteroAudit: {
+        ...makeValidH().heteroAudit,
+        auditedHeadSha: fixedSha,
+        auditedPrs: [{ prNumber: 961, headSha: "abcd1234" }],
+      },
+    });
+    assert.equal(findCachedAdvisoryDecision(reversedConflictH, hLedgerDir), null);
+    assert.equal(
+      runDecisionGate(reversedConflictH, { jevBin: "/nonexistent/jev", ledgerPath: hLedgerDir }).gate.route,
+      "RUN_ADVISORY_PANEL_LOCKED"
+    );
+
+    const dupPrsConflictH = makeValidH({
+      heteroAudit: {
+        ...makeValidH().heteroAudit,
+        auditedHeadSha: undefined,
+        auditedPrs: [
+          { prNumber: 961, headSha: "abcd1234" },
+          { prNumber: 961, headSha: fixedSha },
+        ],
+      },
+    });
+    assert.equal(
+      runDecisionGate(dupPrsConflictH, { jevBin: "/nonexistent/jev", ledgerPath: hLedgerDir }).gate.route,
+      "RUN_ADVISORY_PANEL_LOCKED"
+    );
+
+    // S 경로에서도 동일 충돌 거부
+    const conflictSPkt = makeValidS({
+      sameFamilyAudit: {
+        ...makeValidS().sameFamilyAudit,
+        auditedHeadSha: "abcd1234",
+        auditedPrs: [{ prNumber: 960, headSha: fixedSha }],
+      },
+    });
+    assert.equal(findCachedAdvisoryDecision(conflictSPkt, sLedgerDir), null);
+    assert.equal(
+      runDecisionGate(conflictSPkt, { jevBin: "/nonexistent/jev", ledgerPath: sLedgerDir }).gate.route,
+      "RUN_ADVISORY_PANEL_LOCKED"
+    );
+
+    // 두 표현이 정확히 일치하는 정상 패킷은 계속 허용
+    const consistentDualH = makeValidH({
+      heteroAudit: {
+        ...makeValidH().heteroAudit,
+        auditedHeadSha: fixedSha,
+        auditedPrs: [{ prNumber: 961, headSha: fixedSha }],
+      },
+    });
+    assert.equal(
+      runDecisionGate(consistentDualH, { jevBin: "/nonexistent/jev", ledgerPath: hLedgerDir }).gate.route,
+      "CACHED_ADVISORY_LOCKED"
+    );
+
+    // ── R3 Major 4: 밑줄(_)·숫자로 연결된 비Google 식별자 차단 ──
+    for (const underscoreNonGoogle of [
+      "google|claude_gemini-4-carbon-high",
+      "antigravity|gemini-4-carbon-high_openai",
+      "google|codex_gemini-4-carbon-high",
+      "antigravity|gemini-4-carbon-high_gpt6",
+      "google|gemini_astra_carbon",
+    ]) {
+      const badS = makeValidS({
+        sameFamilyAudit: {
+          ...makeValidS().sameFamilyAudit,
+          reviewerModel: underscoreNonGoogle,
+        },
+      });
+      assert.equal(
+        findCachedAdvisoryDecision(badS, sLedgerDir),
+        null,
+        `R3 Major 4(${underscoreNonGoogle}) 캐시 미스 필수`
+      );
+      assert.equal(
+        runDecisionGate(badS, { jevBin: "/nonexistent/jev", ledgerPath: sLedgerDir }).gate.route,
+        "RUN_ADVISORY_PANEL_LOCKED",
+        `R3 Major 4(${underscoreNonGoogle}) 패널 강제 필수`
+      );
+    }
+
+    // ── R3 Minor 1: canonicalRepoKey 정상 허용(오탐 해소) + 실제 KIS cano 계열 100% 차단 유지 ──
+    assert.doesNotThrow(() =>
+      buildDecisionPayload({ caseId: "r3-minor1-ok", canonicalRepoKey: "krdn/gon-stock03" })
+    );
+    const canonValidS = runDecisionGate(
+      makeValidS({ project: undefined, canonicalRepoKey: "krdn/gon-stock03", prNumber: 963 }),
+      { jevBin: "/nonexistent/jev" }
+    );
+    assert.equal(canonValidS.ok, true);
+    assert.equal(canonValidS.gate.route, "DEGRADED_SAME_FAMILY_OWNER_APPROVAL_LOCKED");
+
+    // 입력 canonicalRepoKey와 options.project 충돌 시 ERROR_FALLBACK_MANUAL이 아닌 합집합 충돌 판정(RUN_ADVISORY_PANEL_LOCKED + kis_order_ledger) 도달
+    const canonConflict = runDecisionGate(
+      makeValidS({
+        project: undefined,
+        canonicalRepoKey: "krdn/gon-stock03",
+        files: ["server/kis.ts"],
+        prNumber: 964,
+      }),
+      { jevBin: "/nonexistent/jev", project: "krdn/gon-orca-bots" }
+    );
+    assert.equal(canonConflict.ok, true);
+    assert.equal(canonConflict.gate.route, "RUN_ADVISORY_PANEL_LOCKED");
+    assert.equal(canonConflict.gate.runBlindPanel, true);
+    assert.equal(canonConflict.derivedRiskClass, "kis_order_ledger");
+
+    // 실제 KIS 계좌 키(cano / CANO / kis_cano / kisCano / canonicalCano)는 여전히 100% 차단
+    for (const sensitiveKey of ["cano", "CANO", "kis_cano", "KIS_CANO", "kisCano", "accountCano", "canonicalCano"]) {
+      assert.throws(
+        () => buildDecisionPayload({ caseId: "r3-minor1-block", [sensitiveKey]: "12345678" }),
+        /보안 경계 위반/,
+        `민감 키 '${sensitiveKey}' 차단 필수`
+      );
+      const blockedGate = runDecisionGate({ caseId: "r3-minor1-block", [sensitiveKey]: "12345678" });
+      assert.equal(blockedGate.ok, false);
+      assert.equal(blockedGate.gate.route, "ERROR_FALLBACK_MANUAL");
+    }
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});

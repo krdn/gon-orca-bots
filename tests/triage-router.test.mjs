@@ -3045,3 +3045,65 @@ test("44. [PR #47 R2 감사 Major G · Minor 1 회귀] 내부 /./ · 중복 // �
     assert.equal(auditRes.targetBot, "bot:security-warden", `Minor 1(${auditStage}) -> bot:security-warden 유지`);
   }
 });
+
+test("45. [PR #47 R3 감사 Major 2 회귀] -Web/-UI 접미사 포함 대소문자 변형 인증 온톨로지 경로(Auth-Web/AUTH-UI/./AUTH-Web)가 security_infra_db → bot:dev-core로 일관 분류된다", () => {
+  const stdBase = loadProfile("standard-web-docker");
+  const stdDevCoreProfile = {
+    ...stdBase,
+    bots: { ...stdBase.bots, core: "bot:dev-core", ui: "bot:dev-core" },
+  };
+  const authWebPaths = [
+    "src/Auth-Web/ontology.ts",
+    "src/AUTH-UI/ontology.ts",
+    "src/./AUTH-Web/ontology.ts",
+  ];
+  for (const p of authWebPaths) {
+    const classified = classifyFilesByPath([p], "standard-web-docker");
+    assert.equal(
+      classified?.domain,
+      "security_infra_db",
+      `R3 Major 2 classify(${p}) -> security_infra_db 필수`
+    );
+
+    const stdRes = runTriage(
+      { event: "pr_opened", files: [p] },
+      { profile: stdDevCoreProfile, jevBin: "/nonexistent/jev", useModelAdvisor: false }
+    );
+    assert.equal(stdRes.ok, true, `standard-web-docker:${p}`);
+    assert.equal(
+      stdRes.fileClassification?.domain,
+      "security_infra_db",
+      `R3 Major 2 runTriage(standard-web-docker, ${p}) -> security_infra_db 필수`
+    );
+    assert.equal(
+      stdRes.decision.targetBot,
+      "bot:dev-core",
+      `R3 Major 2 runTriage(standard-web-docker, ${p}) -> bot:dev-core 필수 (twin-steward 금지)`
+    );
+
+    // decideRoute 직접 호출(risk_domain=backend_general, 검토 단계)에서도 specialistMatchesCritical로 twin-steward 차단
+    const directRes = decideRoute(
+      makeAnswers({
+        work_stage: { choice: "review_verify" },
+        risk_domain: { choice: "backend_general" },
+        touches_hard_gate: { noul: 0.05 },
+      }),
+      stdDevCoreProfile,
+      { event: "pr_opened", files: [p] }
+    );
+    assert.equal(directRes.targetBot, "bot:dev-core", `R3 Major 2 decideRoute(${p}) -> bot:dev-core 필수`);
+  }
+
+  // 동적 스캔 저장소(krdn/gon-orca-bots, krdn/ai-dev-atlas)에서도 대소문자 변형 인증 온톨로지 경로 차단 검증
+  for (const p of ["src/AUTH/ontology.ts", "src/./Auth/ontology.ts"]) {
+    for (const repo of ["krdn/gon-orca-bots", "krdn/ai-dev-atlas"]) {
+      const res = runTriage(
+        { repo, event: "pr_opened", files: [p] },
+        { jevBin: "/nonexistent/jev", useModelAdvisor: false }
+      );
+      assert.equal(res.ok, true, `${repo}:${p}`);
+      assert.equal(res.fileClassification?.domain, "security_infra_db", `${repo}:${p} -> security_infra_db`);
+      assert.equal(res.decision.targetBot, "bot:dev-core", `${repo}:${p} -> bot:dev-core`);
+    }
+  }
+});

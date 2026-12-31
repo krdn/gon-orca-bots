@@ -27,9 +27,9 @@ export const THRESHOLDS = Object.freeze({
   NO: 0.3,
 });
 
-/** 입력 상태에 포함되면 즉시 차단할 민감 키 패턴 */
+/** 입력 상태에 포함되면 즉시 차단할 민감 키 패턴 (Minor 1: 정상 메타 키 `canonical*` 오탐 방지, KIS `cano`/`kis_cano` 100% 차단 유지) */
 const FORBIDDEN_KEY_PATTERN =
-  /(secret|token|password|passwd|api[_-]?key|private[_-]?key|cano|account[_-]?no|acnt[_-]?prdt|order[_-]?no)/i;
+  /(secret|token|password|passwd|api[_-]?key|private[_-]?key|cano(?!nical)|account[_-]?no|acnt[_-]?prdt|order[_-]?no)/i;
 
 /** Jev System One 원자적 질문 6종 (jev-1.14.0 28건 라이브 A/B 보정 반영) */
 export const QUESTIONS = Object.freeze({
@@ -795,7 +795,7 @@ export function deriveRiskClassFromFiles(files, options = {}) {
     for (const grp of ruleGroups) {
       if (
         grp.exactRegexes.some((re) => re.test(p)) ||
-        grp.ciRegexes.some((re) => re.test(caseHardened))
+        grp.ciRegexes.some((re) => re.test(p) || re.test(caseHardened))
       ) {
         if (!matchedCriticalFiles.includes(p)) matchedCriticalFiles.push(p);
         // gon-stock03 금융 경로(kis_order_ledger) 우선 유지
@@ -1215,42 +1215,8 @@ export function evaluateAdvisoryFastTrackEligibility(params) {
     };
   }
 
-  /** @type {Array<{ prNumber: number, headSha: string, patchId: string }>} */
-  let auditedEntries = [];
-  if (Array.isArray(auditRec.auditedPrs)) {
-    auditedEntries = normalizeAdvisoryPrRefs({ prs: auditRec.auditedPrs }).entries;
-  } else if (
-    entries.length === 1 &&
-    (typeof auditRec.auditedHeadSha === "string" || typeof auditRec.auditedPatchId === "string")
-  ) {
-    const targetPrNum = entries[0].prNumber;
-    if (auditRec.prNumber !== undefined && Number(auditRec.prNumber) !== targetPrNum) {
-      return {
-        eligible: false,
-        prCount: entries.length,
-        riskClass: normalizedRiskClass,
-        ...riskMetaFields,
-        reviewerFamily,
-        ...citationFields,
-      };
-    }
-    auditedEntries = normalizeAdvisoryPrRefs({
-      prNumber: targetPrNum,
-      headSha: typeof auditRec.auditedHeadSha === "string" ? auditRec.auditedHeadSha : "",
-      patchId: typeof auditRec.auditedPatchId === "string" ? auditRec.auditedPatchId : "",
-    }).entries;
-  } else {
-    return {
-      eligible: false,
-      prCount: entries.length,
-      riskClass: normalizedRiskClass,
-      ...riskMetaFields,
-      reviewerFamily,
-      ...citationFields,
-    };
-  }
-
-  if (!matchesExactPrEntries(entries, auditedEntries)) {
+  const auditedCheck = resolveStrictAuditedEntries(auditRec, entries);
+  if (!auditedCheck.ok) {
     return {
       eligible: false,
       prCount: entries.length,
@@ -1269,6 +1235,102 @@ export function evaluateAdvisoryFastTrackEligibility(params) {
     reviewerFamily,
     ...citationFields,
   };
+}
+
+/**
+ * 감사 증거 객체(`auditRec`)의 `auditedPrs` 배열과 단일 참조(`auditedHeadSha`/`auditedPatchId`/`prNumber`)를
+ * 엄격 검증·교차 대조한다(R3 Major 3).
+ * - 둘 다 제공된 경우 단일 참조와 배열 대응 항목이 모두 `targetEntries` 및 상호 간에 일치해야 하며, 충돌 시 즉시 거부한다.
+ * - `auditedPrs` 내 중복 PR 번호나 비정상 항목이 있으면 덮어쓰기 대신 거부한다.
+ * @param {Record<string, any>} auditRec
+ * @param {Array<{ prNumber: number, headSha: string, patchId: string }>} targetEntries
+ * @returns {{ ok: boolean, entries: Array<{ prNumber: number, headSha: string, patchId: string }>, reason: string | null }}
+ */
+function resolveStrictAuditedEntries(auditRec, targetEntries) {
+  const hasAuditedPrsProp = auditRec.auditedPrs !== undefined && auditRec.auditedPrs !== null;
+  if (hasAuditedPrsProp && !Array.isArray(auditRec.auditedPrs)) {
+    return { ok: false, entries: [], reason: "audited_prs_invalid" };
+  }
+  const hasAuditedPrs = Array.isArray(auditRec.auditedPrs);
+
+  const hasSingleShaProp = auditRec.auditedHeadSha !== undefined && auditRec.auditedHeadSha !== null;
+  const hasSinglePatchProp = auditRec.auditedPatchId !== undefined && auditRec.auditedPatchId !== null;
+  const hasSinglePrNumProp = auditRec.prNumber !== undefined && auditRec.prNumber !== null;
+
+  if (hasSingleShaProp && (typeof auditRec.auditedHeadSha !== "string" || !auditRec.auditedHeadSha.trim())) {
+    return { ok: false, entries: [], reason: "audited_single_ref_invalid" };
+  }
+  if (hasSinglePatchProp && (typeof auditRec.auditedPatchId !== "string" || !auditRec.auditedPatchId.trim())) {
+    return { ok: false, entries: [], reason: "audited_single_ref_invalid" };
+  }
+  const hasSingleRef = hasSingleShaProp || hasSinglePatchProp;
+
+  if (!hasAuditedPrs && !hasSingleRef) {
+    return { ok: false, entries: [], reason: "audited_prs_missing" };
+  }
+
+  /** @type {Array<{ prNumber: number, headSha: string, patchId: string }>} */
+  let auditedEntries = [];
+  if (hasAuditedPrs) {
+    auditedEntries = normalizeAdvisoryPrRefs({ prs: auditRec.auditedPrs }).entries;
+    if (auditedEntries.length !== auditRec.auditedPrs.length) {
+      return { ok: false, entries: [], reason: "audited_prs_duplicate_or_invalid" };
+    }
+    if (!matchesExactPrEntries(targetEntries, auditedEntries)) {
+      return { ok: false, entries: [], reason: "audited_pr_fingerprint_mismatch" };
+    }
+  }
+
+  if (hasSingleRef || (hasAuditedPrs && hasSinglePrNumProp)) {
+    if (targetEntries.length !== 1) {
+      return { ok: false, entries: [], reason: "audited_single_ref_on_multi_pr" };
+    }
+    const targetPrNum = targetEntries[0].prNumber;
+    if (hasSinglePrNumProp && Number(auditRec.prNumber) !== targetPrNum) {
+      return { ok: false, entries: [], reason: "audited_pr_number_mismatch" };
+    }
+    if (hasSingleRef) {
+      const singleEntries = normalizeAdvisoryPrRefs({
+        prNumber: targetPrNum,
+        headSha: hasSingleShaProp ? auditRec.auditedHeadSha : "",
+        patchId: hasSinglePatchProp ? auditRec.auditedPatchId : "",
+      }).entries;
+      if (!matchesExactPrEntries(targetEntries, singleEntries)) {
+        return { ok: false, entries: [], reason: "audited_pr_fingerprint_mismatch" };
+      }
+      if (hasAuditedPrs) {
+        if (!matchesExactPrEntries(auditedEntries, singleEntries)) {
+          return { ok: false, entries: [], reason: "audited_pr_fingerprint_conflict" };
+        }
+        const arrEntry = auditedEntries[0];
+        const singleEntry = singleEntries[0];
+        if (
+          singleEntry.headSha &&
+          arrEntry.headSha &&
+          (singleEntry.headSha.length < 7 ||
+            arrEntry.headSha.length < 7 ||
+            (!singleEntry.headSha.startsWith(arrEntry.headSha) &&
+              !arrEntry.headSha.startsWith(singleEntry.headSha)))
+        ) {
+          return { ok: false, entries: [], reason: "audited_pr_fingerprint_conflict" };
+        }
+        if (
+          singleEntry.patchId &&
+          arrEntry.patchId &&
+          (singleEntry.patchId.length < 7 ||
+            arrEntry.patchId.length < 7 ||
+            (!singleEntry.patchId.startsWith(arrEntry.patchId) &&
+              !arrEntry.patchId.startsWith(singleEntry.patchId)))
+        ) {
+          return { ok: false, entries: [], reason: "audited_pr_fingerprint_conflict" };
+        }
+      } else {
+        auditedEntries = singleEntries;
+      }
+    }
+  }
+
+  return { ok: true, entries: auditedEntries, reason: null };
 }
 
 /** 동일 가문 Google 모델 식별자의 `provider|model` 표기에서 허용되는 프로바이더 집합(Major E) */
@@ -1295,7 +1357,8 @@ function parseGateGeminiModel(rawModel) {
   if (!stripped) {
     return { normalizedModel: "", submodel: null, nonGoogle: false };
   }
-  const wholeNonGoogle = /\b(?:claude|anthropic|codex|openai|gpt-|astra)\b/i.test(stripped);
+  // R3 Major 4: 밑줄(_)·숫자 연결 표기(claude_gemini-4-carbon-high, gemini-4-carbon-high_openai 등)도 경계로 판별한다.
+  const wholeNonGoogle = /(?<![a-z])(?:claude|anthropic|codex|openai|gpt|astra)(?![a-z])/i.test(stripped);
   const segments = stripped.split("|").map((seg) => seg.trim());
   if (segments.length > 2 || segments.some((seg) => !seg)) {
     return { normalizedModel: "", submodel: null, nonGoogle: wholeNonGoogle };
@@ -1676,32 +1739,8 @@ export function evaluateDegradedSameFamilyFastTrackEligibility(params) {
     });
   }
 
-  /** @type {Array<{ prNumber: number, headSha: string, patchId: string }>} */
-  let auditedEntries = [];
-  if (Array.isArray(auditRec.auditedPrs)) {
-    auditedEntries = normalizeAdvisoryPrRefs({ prs: auditRec.auditedPrs }).entries;
-  } else if (
-    entries.length === 1 &&
-    (typeof auditRec.auditedHeadSha === "string" || typeof auditRec.auditedPatchId === "string")
-  ) {
-    const targetPrNum = entries[0].prNumber;
-    if (auditRec.prNumber !== undefined && Number(auditRec.prNumber) !== targetPrNum) {
-      return baseFail({
-        ...riskMetaFields,
-        prCount: entries.length,
-        reviewerFamily,
-        authorModel,
-        reviewerModel,
-        ...citationFields,
-        rejectReason: "audited_pr_number_mismatch",
-      });
-    }
-    auditedEntries = normalizeAdvisoryPrRefs({
-      prNumber: targetPrNum,
-      headSha: typeof auditRec.auditedHeadSha === "string" ? auditRec.auditedHeadSha : "",
-      patchId: typeof auditRec.auditedPatchId === "string" ? auditRec.auditedPatchId : "",
-    }).entries;
-  } else {
+  const auditedCheck = resolveStrictAuditedEntries(auditRec, entries);
+  if (!auditedCheck.ok) {
     return baseFail({
       ...riskMetaFields,
       prCount: entries.length,
@@ -1709,19 +1748,7 @@ export function evaluateDegradedSameFamilyFastTrackEligibility(params) {
       authorModel,
       reviewerModel,
       ...citationFields,
-      rejectReason: "audited_prs_missing",
-    });
-  }
-
-  if (!matchesExactPrEntries(entries, auditedEntries)) {
-    return baseFail({
-      ...riskMetaFields,
-      prCount: entries.length,
-      reviewerFamily,
-      authorModel,
-      reviewerModel,
-      ...citationFields,
-      rejectReason: "audited_pr_fingerprint_mismatch",
+      rejectReason: auditedCheck.reason || "audited_pr_fingerprint_mismatch",
     });
   }
 

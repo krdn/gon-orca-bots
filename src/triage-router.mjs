@@ -976,6 +976,9 @@ export function classifyFilesByPath(rawFiles, profileInput) {
 
   const rankMap = getDomainRankMap(profile);
   const { critical, backend, ui, designAudit: auditRules } = profile.compiledRules;
+  const criticalCaseInsensitive = Array.isArray(profile.compiledRules.criticalCaseInsensitive)
+    ? profile.compiledRules.criticalCaseInsensitive
+    : [];
   const criticalKey = profile.criticalDomainKey;
 
   let highest = "docs_chore";
@@ -988,10 +991,18 @@ export function classifyFilesByPath(rawFiles, profileInput) {
   const matchesAny = (regexList, target) => regexList.some((re) => re.test(target));
 
   for (const p of paths) {
-    // Major G: 선행 ./, 내부 /./, 중복 //, 백슬래시 \ 를 단일 함수로 정규화해 critical/designAudit 규칙과 전문 봇 판정이 동일한 경로를 보도록 통일한다.
+    // Major G · R3 Major 2: 선행 ./, 내부 /./, 중복 //, 백슬래시 \ 를 단일 함수로 정규화하고
+    // 원본(대소문자 구분) + 정규화 원본(대소문자 무시) + 대소문자 경화 경로를 단조 합집합으로 검사해
+    // Auth-Web / AUTH-UI / DOCS/auth 변형이 critical 규칙을 우회하지 못하도록 통일한다.
     const normP = normalizeTriageRepoPath(p);
+    const caseHardened = normP !== null ? buildCaseHardenedTriageProbePath(normP) : null;
     const matchesAudit = matchesAny(auditRules, p) || (normP !== null && matchesAny(auditRules, normP));
-    const matchesCritical = matchesAny(critical, p) || (normP !== null && matchesAny(critical, normP));
+    const matchesCritical =
+      matchesAny(critical, p) ||
+      (normP !== null &&
+        (matchesAny(critical, normP) ||
+          matchesAny(criticalCaseInsensitive, normP) ||
+          (caseHardened !== null && matchesAny(criticalCaseInsensitive, caseHardened))));
     if (matchesAudit) {
       designAudit = true;
       if (PLAN_DOC_PATH_PATTERN.test(p) && (!normP || PLAN_DOC_PATH_PATTERN.test(normP))) {
@@ -2083,7 +2094,7 @@ export function decideRoute(answers, profileInput, routingContext) {
         const caseHardened = buildCaseHardenedTriageProbePath(p);
         return (
           profile.compiledRules.critical.some((re) => re.test(p)) ||
-          criticalCaseInsensitiveRegexes.some((re) => re.test(caseHardened))
+          criticalCaseInsensitiveRegexes.some((re) => re.test(p) || re.test(caseHardened))
         );
       }));
 
