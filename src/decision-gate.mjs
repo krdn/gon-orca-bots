@@ -426,6 +426,17 @@ const FAST_TRACK_BLOCKED_RISK_CLASSES = Object.freeze(
   new Set(["kis_order_ledger", "security_infra_db", "critical_core"])
 );
 
+/** 비금융·비보안 동일 가문 폴백 경보 직행 고정 경고 태그 */
+export const DEGRADED_SAME_FAMILY_WARNING_TAG = "[DEGRADED_SAME_FAMILY_AUDIT]";
+
+/** 비금융·비보안 동일 가문 폴백 경보 직행 시 소유자 승인 화면·원장에 첨부할 결정론적 4항목 반론 체크리스트 */
+export const DEGRADED_SAME_FAMILY_COUNTERARGUMENT_CHECKLIST = Object.freeze([
+  "동일 가문 공통 맹점 확인: 작성자와 1R 감사자가 모두 Google Gemini 가문이므로 이종 가문(Codex/Claude) 대비 공통 추론 편향이나 누락된 엣지 케이스가 없는지 검토하십시오.",
+  "변경 파일 무결성 확인: 제출된 files[]가 실제 `gh pr diff --name-only` 출력과 100% 일치하며 금융(KIS/원장)·보안/인프라/DB 핵심 경로 변경이 0건인지 대조하십시오.",
+  "공개 계약·상태 전이 부작용 대조: 함수 시그니처, CLI 출력 스키마, 상태 전이 및 하위 호환 계약에 의도치 않은 부작용이나 회귀가 없는지 확인하십시오.",
+  "이종 쿼터 회복 시 단발 재감사 지시 옵션: Codex/3P 쿼터가 회복되었거나 의심 지점이 남아 있으면 병합 전 이종 가문 단발 재감사 또는 Track A 2인 패널 심사를 지시할 수 있습니다.",
+]);
+
 /** 경로 기반 riskClass 판정 안전 상한 (ReDoS·메모리 방어) */
 const MAX_GATE_FILES = 500;
 const MAX_GATE_PATH_LENGTH = 1024;
@@ -583,8 +594,14 @@ export function deriveRiskClassFromFiles(files, options = {}) {
     canonicalRepoKey: options?.canonicalRepoKey,
   });
   const isStock03 = canonicalProject === "krdn/gon-stock03";
+  // 보안 홀 봉쇄: project/repo 누락(!canonicalProject) 시에도 gon-stock03 + standard-web-docker 합집합 규칙을 모두 검사한다.
+  const useUnionRules = isStock03 || !canonicalProject;
   const primaryCriticalDomain = isStock03 ? "kis_order_ledger" : "security_infra_db";
-  const primaryProfileName = isStock03 ? "gon-stock03" : "standard-web-docker";
+  const primaryProfileName = isStock03
+    ? "gon-stock03"
+    : !canonicalProject
+      ? "union(gon-stock03+standard-web-docker)"
+      : "standard-web-docker";
 
   const buildFailClosedElevation = (reason, marker) => ({
     provided: true,
@@ -648,6 +665,9 @@ export function deriveRiskClassFromFiles(files, options = {}) {
       if (!cleaned) {
         return buildFailClosedElevation("EMPTY_FILE_PATH", "<empty>");
       }
+      if (cleaned.split("/").includes("..")) {
+        return buildFailClosedElevation("PATH_TRAVERSAL_BLOCKED", cleaned);
+      }
       const norm = path.posix.normalize(cleaned);
       if (!norm || norm === "." || norm === ".." || norm.startsWith("../")) {
         return buildFailClosedElevation("PATH_TRAVERSAL_BLOCKED", norm || "<empty>");
@@ -659,7 +679,7 @@ export function deriveRiskClassFromFiles(files, options = {}) {
     }
   }
 
-  const ruleGroups = isStock03
+  const ruleGroups = useUnionRules
     ? [
         loadCriticalProfileRules("gon-stock03", options),
         loadCriticalProfileRules("standard-web-docker", options),
@@ -1125,6 +1145,338 @@ export function evaluateAdvisoryFastTrackEligibility(params) {
 }
 
 /**
+ * 모델 식별 문자열에서 Gemini 서브모델 패밀리(`"carbon"` | `"neon"` | `"helium"` | `"hydrogen"` | `"argon"` | `null`)를 추출한다.
+ * @param {unknown} rawModel
+ * @returns {{ normalizedModel: string, submodel: "carbon" | "neon" | "helium" | "hydrogen" | "argon" | null }}
+ */
+function parseGateGeminiModel(rawModel) {
+  if (typeof rawModel !== "string") {
+    return { normalizedModel: "", submodel: null };
+  }
+  const stripped = rawModel
+    .trim()
+    .replace(/^author[-_\s]*agent\s*:\s*/i, "")
+    .trim()
+    .toLowerCase();
+  if (!stripped) {
+    return { normalizedModel: "", submodel: null };
+  }
+  const pipeIdx = stripped.lastIndexOf("|");
+  const modelPart = (pipeIdx >= 0 ? stripped.slice(pipeIdx + 1) : stripped).trim();
+  if (!modelPart) {
+    return { normalizedModel: "", submodel: null };
+  }
+  if (modelPart === "gemini-pro-orchestrator" || modelPart.includes("carbon")) {
+    return { normalizedModel: modelPart, submodel: "carbon" };
+  }
+  if (modelPart.includes("neon")) {
+    return { normalizedModel: modelPart, submodel: "neon" };
+  }
+  if (/(?:^|[-_\s(])helium(?:$|[-_\s)])/i.test(modelPart)) {
+    return { normalizedModel: modelPart, submodel: "helium" };
+  }
+  if (modelPart.includes("hydrogen")) {
+    return { normalizedModel: modelPart, submodel: "hydrogen" };
+  }
+  if (modelPart.includes("argon")) {
+    return { normalizedModel: modelPart, submodel: "argon" };
+  }
+  return { normalizedModel: modelPart, submodel: null };
+}
+
+/**
+ * 작성자 모델과 감사자 모델이 모두 제공되었을 때 동일 Gemini 서브모델 셀프 리뷰 여부를 판별한다.
+ * @param {unknown} authorModel
+ * @param {unknown} reviewerModel
+ * @returns {boolean}
+ */
+function isSameGeminiSubmodelReview(authorModel, reviewerModel) {
+  const a = parseGateGeminiModel(authorModel);
+  const r = parseGateGeminiModel(reviewerModel);
+  if (!a.normalizedModel || !r.normalizedModel) return false;
+  if (a.submodel && r.submodel && a.submodel === r.submodel) return true;
+  return a.normalizedModel === r.normalizedModel;
+}
+
+/**
+ * 비금융·비보안 `sameFamilyFallback === true` 전용 경보 직행(`DEGRADED_SAME_FAMILY_OWNER_APPROVAL_LOCKED`)
+ * 8대 Fail-Closed 적격 조건을 엄격 검증한다.
+ * 하나라도 미충족 시 `eligible: false`를 반환해 `RUN_ADVISORY_PANEL_LOCKED`(2인 블라인드 패널)로 강제 회부한다.
+ *
+ * @param {{
+ *   sameFamilyFallback?: unknown,
+ *   sameFamilyAuditPassed?: unknown,
+ *   independentHeteroAuditPassed?: unknown,
+ *   destructiveMigration?: unknown,
+ *   multiPrStackConflict?: unknown,
+ *   auditDisagreement?: unknown,
+ *   riskClass?: unknown,
+ *   files?: unknown,
+ *   project?: unknown,
+ *   repo?: unknown,
+ *   canonicalRepoKey?: unknown,
+ *   profilesDir?: string,
+ *   sameFamilyAudit?: unknown,
+ *   heteroAudit?: unknown,
+ *   authorModel?: unknown,
+ *   authorAgent?: unknown,
+ *   reviewerModel?: unknown,
+ *   entries?: Array<{ prNumber: number, headSha: string, patchId: string }>,
+ * }} params
+ * @returns {{
+ *   eligible: boolean,
+ *   prCount: number,
+ *   riskClass: string | null,
+ *   derivedRiskClass: string | null,
+ *   riskClassOverridden: boolean,
+ *   matchedCriticalFiles: string[],
+ *   reviewerFamily: string | null,
+ *   authorModel: string | null,
+ *   reviewerModel: string | null,
+ *   citationVerified: boolean,
+ *   citationRequired: true,
+ *   citationStatus: "verified" | "waived_by_policy" | "missing" | "contradictory" | "invalid",
+ *   warningTag: string,
+ *   counterargumentChecklist: string[],
+ *   rejectReason: string | null,
+ * }}
+ */
+export function evaluateDegradedSameFamilyFastTrackEligibility(params) {
+  const baseFail = (overrides = {}) => ({
+    eligible: false,
+    prCount: 0,
+    riskClass: null,
+    derivedRiskClass: null,
+    riskClassOverridden: false,
+    matchedCriticalFiles: [],
+    reviewerFamily: null,
+    authorModel: null,
+    reviewerModel: null,
+    citationVerified: false,
+    citationRequired: true,
+    citationStatus: "missing",
+    warningTag: DEGRADED_SAME_FAMILY_WARNING_TAG,
+    counterargumentChecklist: [...DEGRADED_SAME_FAMILY_COUNTERARGUMENT_CHECKLIST],
+    rejectReason: null,
+    ...overrides,
+  });
+
+  if (!params || typeof params !== "object" || Array.isArray(params)) {
+    return baseFail({ citationStatus: "invalid", rejectReason: "invalid_params" });
+  }
+
+  const canonicalProject = normalizeCanonicalProjectKey({
+    project: params.project,
+    repo: params.repo,
+    canonicalRepoKey: params.canonicalRepoKey,
+  });
+
+  const pathRisk = deriveRiskClassFromFiles(params.files, {
+    project: params.project,
+    repo: params.repo,
+    canonicalRepoKey: params.canonicalRepoKey,
+    callerRiskClass: params.riskClass,
+    profilesDir: params.profilesDir,
+  });
+  const riskMetaFields = {
+    riskClass: pathRisk.effectiveRiskClass,
+    derivedRiskClass: pathRisk.derivedRiskClass,
+    riskClassOverridden: pathRisk.riskClassOverridden,
+    matchedCriticalFiles: pathRisk.matchedCriticalFiles,
+  };
+
+  // 조건 1: strict boolean 4종 플래그 (sameFamilyFallback===true 및 3종 위험 플래그 명시적 false)
+  if (
+    params.sameFamilyFallback !== true ||
+    params.destructiveMigration !== false ||
+    params.multiPrStackConflict !== false ||
+    params.auditDisagreement !== false
+  ) {
+    return baseFail({ ...riskMetaFields, rejectReason: "safety_flags_not_satisfied" });
+  }
+
+  // 조건 2: 1R 감사 통과 명시 (sameFamilyAuditPassed === false 또는 비불리언 손상값 거부)
+  if (
+    params.sameFamilyAuditPassed !== undefined &&
+    params.sameFamilyAuditPassed !== null &&
+    typeof params.sameFamilyAuditPassed !== "boolean"
+  ) {
+    return baseFail({ ...riskMetaFields, rejectReason: "invalid_same_family_audit_passed" });
+  }
+  const auditPassed =
+    (params.sameFamilyAuditPassed === true || params.independentHeteroAuditPassed === true) &&
+    params.sameFamilyAuditPassed !== false;
+  if (!auditPassed) {
+    return baseFail({ ...riskMetaFields, rejectReason: "audit_not_passed" });
+  }
+
+  // 조건 3: files[] 필수 제공 및 금융·보안 핵심 경로 0건 (미제공/빈배열/비배열/트래버설/상한 초과 100% 거부)
+  if (
+    pathRisk.provided !== true ||
+    pathRisk.matchedCritical !== false ||
+    pathRisk.matchedCriticalFiles.length !== 0
+  ) {
+    return baseFail({ ...riskMetaFields, rejectReason: "files_missing_or_critical" });
+  }
+
+  // 조건 4: 정규 프로젝트 키 명시 필수 및 비차단 실효 위험 등급 (고위험 riskClass 하향 금지 유지)
+  if (
+    !canonicalProject ||
+    !pathRisk.effectiveRiskClass ||
+    FAST_TRACK_BLOCKED_RISK_CLASSES.has(pathRisk.effectiveRiskClass)
+  ) {
+    return baseFail({ ...riskMetaFields, rejectReason: "project_missing_or_blocked_risk_class" });
+  }
+
+  // 조건 5: 정규화 PR 목록(1 <= entries.length < 3) 및 모든 PR 7자 이상 유효 지문 필수
+  const entries = Array.isArray(params.entries) ? params.entries : [];
+  if (entries.length < 1 || entries.length >= 3) {
+    return baseFail({ ...riskMetaFields, prCount: entries.length, rejectReason: "pr_count_out_of_range" });
+  }
+  if (entries.some((e) => e.patchId.length < 7 && e.headSha.length < 7)) {
+    return baseFail({ ...riskMetaFields, prCount: entries.length, rejectReason: "missing_pr_fingerprint" });
+  }
+
+  // 조건 6: 1R 동일 가문 감사 증거(sameFamilyAudit ?? heteroAudit) 엄격 검증
+  const audit = params.sameFamilyAudit ?? params.heteroAudit;
+  if (!audit || typeof audit !== "object" || Array.isArray(audit)) {
+    return baseFail({
+      ...riskMetaFields,
+      prCount: entries.length,
+      citationStatus: "invalid",
+      rejectReason: "missing_audit_evidence",
+    });
+  }
+  const auditRec = /** @type {Record<string, any>} */ (audit);
+  const reviewerFamily =
+    typeof auditRec.reviewerFamily === "string" ? auditRec.reviewerFamily.trim().toLowerCase() : "";
+  const verdict = typeof auditRec.verdict === "string" ? auditRec.verdict.trim().toUpperCase() : "";
+  const authorModelRaw =
+    auditRec.authorModel ?? auditRec.authorAgent ?? params.authorModel ?? params.authorAgent ?? null;
+  const reviewerModelRaw =
+    auditRec.reviewerModel ?? auditRec.model ?? params.reviewerModel ?? null;
+  const authorModel = typeof authorModelRaw === "string" && authorModelRaw.trim() ? authorModelRaw.trim() : null;
+  const reviewerModel =
+    typeof reviewerModelRaw === "string" && reviewerModelRaw.trim() ? reviewerModelRaw.trim() : null;
+
+  // 근거 인용 검증은 정책 면제(waived_by_policy) 불허 — citationVerified === true 필수
+  const citationEval = evaluateHeteroAuditCitation(auditRec, { requireEvidenceCitation: true });
+  const citationFields = {
+    citationVerified: citationEval.citationVerified,
+    citationRequired: true,
+    citationStatus: citationEval.citationStatus,
+  };
+
+  if (
+    reviewerFamily !== "google" ||
+    (auditRec.sameFamilyFallback !== undefined && auditRec.sameFamilyFallback !== true) ||
+    (reviewerModel && /\b(?:claude|anthropic|codex|openai|gpt-|astra)\b/i.test(reviewerModel))
+  ) {
+    return baseFail({
+      ...riskMetaFields,
+      prCount: entries.length,
+      reviewerFamily: reviewerFamily || null,
+      authorModel,
+      reviewerModel,
+      ...citationFields,
+      rejectReason: "invalid_same_family_reviewer_metadata",
+    });
+  }
+
+  if (authorModel && reviewerModel && isSameGeminiSubmodelReview(authorModel, reviewerModel)) {
+    return baseFail({
+      ...riskMetaFields,
+      prCount: entries.length,
+      reviewerFamily,
+      authorModel,
+      reviewerModel,
+      ...citationFields,
+      rejectReason: "same_gemini_submodel_self_review",
+    });
+  }
+
+  if (
+    verdict !== "PASS" ||
+    auditRec.blocker !== 0 ||
+    auditRec.major !== 0 ||
+    !citationEval.satisfied ||
+    citationEval.citationVerified !== true
+  ) {
+    return baseFail({
+      ...riskMetaFields,
+      prCount: entries.length,
+      reviewerFamily,
+      authorModel,
+      reviewerModel,
+      ...citationFields,
+      rejectReason: "audit_verdict_or_citation_failed",
+    });
+  }
+
+  /** @type {Array<{ prNumber: number, headSha: string, patchId: string }>} */
+  let auditedEntries = [];
+  if (Array.isArray(auditRec.auditedPrs)) {
+    auditedEntries = normalizeAdvisoryPrRefs({ prs: auditRec.auditedPrs }).entries;
+  } else if (
+    entries.length === 1 &&
+    (typeof auditRec.auditedHeadSha === "string" || typeof auditRec.auditedPatchId === "string")
+  ) {
+    const targetPrNum = entries[0].prNumber;
+    if (auditRec.prNumber !== undefined && Number(auditRec.prNumber) !== targetPrNum) {
+      return baseFail({
+        ...riskMetaFields,
+        prCount: entries.length,
+        reviewerFamily,
+        authorModel,
+        reviewerModel,
+        ...citationFields,
+        rejectReason: "audited_pr_number_mismatch",
+      });
+    }
+    auditedEntries = normalizeAdvisoryPrRefs({
+      prNumber: targetPrNum,
+      headSha: typeof auditRec.auditedHeadSha === "string" ? auditRec.auditedHeadSha : "",
+      patchId: typeof auditRec.auditedPatchId === "string" ? auditRec.auditedPatchId : "",
+    }).entries;
+  } else {
+    return baseFail({
+      ...riskMetaFields,
+      prCount: entries.length,
+      reviewerFamily,
+      authorModel,
+      reviewerModel,
+      ...citationFields,
+      rejectReason: "audited_prs_missing",
+    });
+  }
+
+  if (!matchesExactPrEntries(entries, auditedEntries)) {
+    return baseFail({
+      ...riskMetaFields,
+      prCount: entries.length,
+      reviewerFamily,
+      authorModel,
+      reviewerModel,
+      ...citationFields,
+      rejectReason: "audited_pr_fingerprint_mismatch",
+    });
+  }
+
+  return {
+    eligible: true,
+    prCount: entries.length,
+    ...riskMetaFields,
+    reviewerFamily,
+    authorModel,
+    reviewerModel,
+    ...citationFields,
+    warningTag: DEGRADED_SAME_FAMILY_WARNING_TAG,
+    counterargumentChecklist: [...DEGRADED_SAME_FAMILY_COUNTERARGUMENT_CHECKLIST],
+    rejectReason: null,
+  };
+}
+
+/**
  * Jev 판단 결과를 결정론적 진리표로 평가해 Stage 2 라우팅과 기본 Tier를 결정한다.
  *
  * @param {Record<string, any>} answers - Jev answers 객체
@@ -1222,6 +1574,57 @@ export function decideGate(answers, options = {}) {
         ...pathMeta,
       };
     }
+
+    const degradedCheck = evaluateDegradedSameFamilyFastTrackEligibility({
+      sameFamilyFallback: options?.sameFamilyFallback,
+      sameFamilyAuditPassed: options?.sameFamilyAuditPassed,
+      independentHeteroAuditPassed: options?.independentHeteroAuditPassed,
+      destructiveMigration: options?.destructiveMigration,
+      multiPrStackConflict: options?.multiPrStackConflict,
+      auditDisagreement: options?.auditDisagreement,
+      riskClass: options?.riskClass,
+      files: options?.files,
+      project: options?.project,
+      repo: options?.repo,
+      canonicalRepoKey: options?.canonicalRepoKey,
+      profilesDir: options?.profilesDir,
+      sameFamilyAudit: options?.sameFamilyAudit,
+      heteroAudit: options?.heteroAudit,
+      authorModel: options?.authorModel,
+      authorAgent: options?.authorAgent,
+      reviewerModel: options?.reviewerModel,
+      entries,
+    });
+    if (degradedCheck.eligible) {
+      const degradedPathMeta =
+        degradedCheck.derivedRiskClass !== null
+          ? {
+              derivedRiskClass: degradedCheck.derivedRiskClass,
+              riskClassOverridden: degradedCheck.riskClassOverridden,
+            }
+          : pathMeta;
+      return {
+        route: "DEGRADED_SAME_FAMILY_OWNER_APPROVAL_LOCKED",
+        tier: "TIER_2",
+        gateTier: "TIER_2",
+        category,
+        reason: `${DEGRADED_SAME_FAMILY_WARNING_TAG} 비금융·비보안(${degradedCheck.riskClass}) PR ${degradedCheck.prCount}건의 동일 가문(google) 1R 폴백 감사 PASS(Blocker 0·Major 0·지문·근거 인용 일치) 및 8대 Fail-Closed 안전 조건 충족 — Track A 2인 블라인드 패널 대신 경보 직행(소유자 최종 승인 TIER_2 잠금·반론 체크리스트 첨부)`,
+        requiresUserApproval: true,
+        autoApproved: false,
+        runBlindPanel: false,
+        devilAdvocateOnly: true,
+        panels: null,
+        degradedSameFamilyAudit: true,
+        warningTag: DEGRADED_SAME_FAMILY_WARNING_TAG,
+        counterargumentChecklist: [...DEGRADED_SAME_FAMILY_COUNTERARGUMENT_CHECKLIST],
+        effectiveRiskClass: degradedCheck.riskClass,
+        reviewerFamily: "google",
+        ...(degradedCheck.reviewerModel ? { reviewerModel: degradedCheck.reviewerModel } : {}),
+        ...(degradedCheck.authorModel ? { authorModel: degradedCheck.authorModel } : {}),
+        ...degradedPathMeta,
+      };
+    }
+
     return {
       route: "RUN_ADVISORY_PANEL_LOCKED",
       tier: "TIER_2",
@@ -1468,11 +1871,14 @@ function matchesExactPrEntries(targetEntries, candidateEntries) {
 /**
  * 결정 원장(파일 또는 디렉터리)에서 동일 PR(스택) + 버전 지문의 완료된 만장일치 Track A 판정을 조회한다.
  * `ESCALATE_OWNER_SPLIT`, `degradedPanel`, 불일치·오류 행은 절대 캐시 적중시키지 않는다.
+ * `DEGRADED_SAME_FAMILY_OWNER_APPROVAL_LOCKED` 행은 현재 요청도 `sameFamilyFallback === true`이고
+ * `files[]` 비핵심 재검증을 통과할 때만 적중하며, 이종 쿼터 회복 후 일반 요청에는 절대 적중시키지 않는다.
  *
  * @param {Record<string, unknown>} inputState
  * @param {string} ledgerPath
+ * @param {{ profilesDir?: string }} [options]
  */
-export function findCachedAdvisoryDecision(inputState, ledgerPath) {
+export function findCachedAdvisoryDecision(inputState, ledgerPath, options = {}) {
   if (!ledgerPath || !existsSync(ledgerPath)) return null;
   const target = normalizeAdvisoryPrRefs(inputState);
   if (
@@ -1542,6 +1948,7 @@ export function findCachedAdvisoryDecision(inputState, ledgerPath) {
           const curPathRisk = deriveRiskClassFromFiles(inputState?.files, {
             project: target.project,
             callerRiskClass: inputState?.riskClass,
+            profilesDir: options?.profilesDir,
           });
           if (
             curPathRisk.matchedCritical ||
@@ -1553,20 +1960,83 @@ export function findCachedAdvisoryDecision(inputState, ledgerPath) {
         }
       }
 
-      if (!isUnanimousLocked && !isFastTrackLocked) {
+      // DEGRADED_SAME_FAMILY_OWNER_APPROVAL_LOCKED 캐시 격리:
+      // 현재 요청도 sameFamilyFallback === true이고 files[] 비핵심 재검증을 통과할 때만 적중한다.
+      // 이종 쿼터 회복 후 일반 요청(sameFamilyFallback !== true)에는 절대 캐시 적중시키지 않는다.
+      let isDegradedSameFamilyLocked =
+        (verdict === "DEGRADED_SAME_FAMILY_OWNER_APPROVAL_LOCKED" ||
+          route === "DEGRADED_SAME_FAMILY_OWNER_APPROVAL_LOCKED") &&
+        rec.sameFamilyFallback !== false &&
+        (rec.sameFamilyFallback === true || rec.degradedSameFamilyAudit === true) &&
+        !FAST_TRACK_BLOCKED_RISK_CLASSES.has(String(rec.riskClass ?? "").trim().toLowerCase());
+
+      if (isDegradedSameFamilyLocked) {
+        if (
+          inputState?.sameFamilyFallback !== true ||
+          inputState?.sameFamilyAuditPassed === false ||
+          inputState?.destructiveMigration === true ||
+          inputState?.multiPrStackConflict === true ||
+          inputState?.auditDisagreement === true
+        ) {
+          isDegradedSameFamilyLocked = false;
+        } else {
+          const curPathRisk = deriveRiskClassFromFiles(inputState?.files, {
+            project: target.project,
+            callerRiskClass: inputState?.riskClass,
+            profilesDir: options?.profilesDir,
+          });
+          if (
+            curPathRisk.provided !== true ||
+            curPathRisk.matchedCritical ||
+            curPathRisk.matchedCriticalFiles.length > 0 ||
+            !curPathRisk.effectiveRiskClass ||
+            FAST_TRACK_BLOCKED_RISK_CLASSES.has(curPathRisk.effectiveRiskClass)
+          ) {
+            isDegradedSameFamilyLocked = false;
+          }
+        }
+      }
+
+      if (!isUnanimousLocked && !isFastTrackLocked && !isDegradedSameFamilyLocked) {
         return null;
       }
 
+      const restoredWarningTag = isDegradedSameFamilyLocked
+        ? (typeof rec.warningTag === "string" && rec.warningTag.trim()) ||
+          (typeof rec.gate?.warningTag === "string" && rec.gate.warningTag.trim()) ||
+          (typeof stage3.warningTag === "string" && stage3.warningTag.trim()) ||
+          DEGRADED_SAME_FAMILY_WARNING_TAG
+        : undefined;
+      const restoredChecklist = isDegradedSameFamilyLocked
+        ? Array.isArray(rec.gate?.counterargumentChecklist) &&
+          rec.gate.counterargumentChecklist.length > 0
+          ? [...rec.gate.counterargumentChecklist]
+          : Array.isArray(rec.counterargumentChecklist) && rec.counterargumentChecklist.length > 0
+            ? [...rec.counterargumentChecklist]
+            : Array.isArray(stage3.counterarguments) && stage3.counterarguments.length > 0
+              ? [...stage3.counterarguments]
+              : [...DEGRADED_SAME_FAMILY_COUNTERARGUMENT_CHECKLIST]
+        : undefined;
+
       return {
         cachedFromCaseId: rec.caseId || rec.case_id || null,
-        cachedFromRoute: isFastTrackLocked
-          ? "FAST_TRACK_OWNER_APPROVAL_LOCKED"
-          : "LOCK_OWNER_APPROVAL_ONLY",
+        cachedFromRoute: isDegradedSameFamilyLocked
+          ? "DEGRADED_SAME_FAMILY_OWNER_APPROVAL_LOCKED"
+          : isFastTrackLocked
+            ? "FAST_TRACK_OWNER_APPROVAL_LOCKED"
+            : "LOCK_OWNER_APPROVAL_ONLY",
         loggedAtKst: rec.loggedAtKst || null,
         recommendedChoice: stage3.recommendedChoice ?? rec.recommendedChoice ?? null,
         mustHaveConditions: stage3.mustHaveConditions ?? rec.mustHaveConditions ?? [],
         counterarguments: stage3.counterarguments ?? rec.counterarguments ?? [],
         evidenceGaps: stage3.evidenceGaps ?? rec.evidenceGaps ?? [],
+        ...(isDegradedSameFamilyLocked
+          ? {
+              degradedSameFamilyAudit: true,
+              warningTag: restoredWarningTag,
+              counterargumentChecklist: restoredChecklist,
+            }
+          : {}),
       };
     }
   }
@@ -1631,11 +2101,46 @@ export function runDecisionGate(inputState, options = {}) {
         ? rawCategory
         : "engineering_priority";
 
+    const readOptOrInput = (key) => (options[key] !== undefined ? options[key] : inputState[key]);
+    const cacheLookupState = {
+      ...inputState,
+      ...(options.files !== undefined ? { files: options.files } : {}),
+      ...(options.riskClass !== undefined ? { riskClass: options.riskClass } : {}),
+      ...(options.sameFamilyFallback !== undefined
+        ? { sameFamilyFallback: options.sameFamilyFallback }
+        : {}),
+      ...(options.sameFamilyAuditPassed !== undefined
+        ? { sameFamilyAuditPassed: options.sameFamilyAuditPassed }
+        : {}),
+      ...(options.destructiveMigration !== undefined
+        ? { destructiveMigration: options.destructiveMigration }
+        : {}),
+      ...(options.multiPrStackConflict !== undefined
+        ? { multiPrStackConflict: options.multiPrStackConflict }
+        : {}),
+      ...(options.auditDisagreement !== undefined
+        ? { auditDisagreement: options.auditDisagreement }
+        : {}),
+    };
+
     // --append-log만 지정한 경우에도 동일 디렉터리 원장을 먼저 조회해 중복 기록(duplicatePrShaCount)을 원천 차단한다.
     const effectiveLedgerPath = options.ledgerPath || appendLogDir || undefined;
     if (effectiveLedgerPath) {
-      const cached = findCachedAdvisoryDecision(inputState, effectiveLedgerPath);
+      const cached = findCachedAdvisoryDecision(cacheLookupState, effectiveLedgerPath, {
+        profilesDir: options.profilesDir,
+      });
       if (cached) {
+        const isCachedDegraded =
+          cached.cachedFromRoute === "DEGRADED_SAME_FAMILY_OWNER_APPROVAL_LOCKED";
+        const cachedWarningTag = isCachedDegraded
+          ? cached.warningTag || DEGRADED_SAME_FAMILY_WARNING_TAG
+          : null;
+        const cachedChecklist = isCachedDegraded
+          ? Array.isArray(cached.counterargumentChecklist) &&
+            cached.counterargumentChecklist.length > 0
+            ? [...cached.counterargumentChecklist]
+            : [...DEGRADED_SAME_FAMILY_COUNTERARGUMENT_CHECKLIST]
+          : null;
         return {
           ok: true,
           latencyMs: 0,
@@ -1656,12 +2161,21 @@ export function runDecisionGate(inputState, options = {}) {
             route: "CACHED_ADVISORY_LOCKED",
             tier: "TIER_2",
             category,
-            reason: `동일 PR·버전 지문에 대한 완료된 Track A 판정(${cached.cachedFromCaseId || "ledger"}) 재사용 — 패널 워커 재기동 및 원장 중복 기록 생략, 소유자 사전 승인(TIER_2) 잠금 유지`,
+            reason: isCachedDegraded
+              ? `${cachedWarningTag} 동일 PR·버전 지문에 대한 동일 가문 폴백 경보 직행 판정(${cached.cachedFromCaseId || "ledger"}) 재사용 — 패널 워커 재기동 및 원장 중복 기록 생략, 소유자 사전 승인(TIER_2) 잠금 및 반론 체크리스트 유지`
+              : `동일 PR·버전 지문에 대한 완료된 Track A 판정(${cached.cachedFromCaseId || "ledger"}) 재사용 — 패널 워커 재기동 및 원장 중복 기록 생략, 소유자 사전 승인(TIER_2) 잠금 유지`,
             requiresUserApproval: true,
             autoApproved: false,
             runBlindPanel: false,
             devilAdvocateOnly: true,
             panels: null,
+            ...(isCachedDegraded
+              ? {
+                  degradedSameFamilyAudit: true,
+                  warningTag: cachedWarningTag,
+                  counterargumentChecklist: cachedChecklist,
+                }
+              : {}),
           },
         };
       }
@@ -1675,12 +2189,12 @@ export function runDecisionGate(inputState, options = {}) {
       needs_multi_model_panel: { noul: 1 },
       decision_category: { choice: category },
     };
-    const readOptOrInput = (key) => (options[key] !== undefined ? options[key] : inputState[key]);
     const riskClass = readOptOrInput("riskClass");
     const files = readOptOrInput("files");
     const gate = decideGate(syntheticAnswers, {
       advisoryOnly: true,
       independentHeteroAuditPassed: readOptOrInput("independentHeteroAuditPassed"),
+      sameFamilyAuditPassed: readOptOrInput("sameFamilyAuditPassed"),
       sameFamilyFallback: readOptOrInput("sameFamilyFallback"),
       destructiveMigration: readOptOrInput("destructiveMigration"),
       multiPrStackConflict: readOptOrInput("multiPrStackConflict"),
@@ -1692,6 +2206,10 @@ export function runDecisionGate(inputState, options = {}) {
       canonicalRepoKey: inputState.canonicalRepoKey,
       profilesDir: options.profilesDir,
       heteroAudit: readOptOrInput("heteroAudit"),
+      sameFamilyAudit: readOptOrInput("sameFamilyAudit"),
+      authorModel: readOptOrInput("authorModel"),
+      authorAgent: readOptOrInput("authorAgent"),
+      reviewerModel: readOptOrInput("reviewerModel"),
       entries: prRefs.entries,
     });
     const topPathMeta =
@@ -1717,7 +2235,9 @@ export function runDecisionGate(inputState, options = {}) {
         // ledgerPath와 appendLogDir가 서로 다른 경우에도 appendLogDir 자체의 중복 행을 한 번 더 차단
         const alreadyInAppendDir =
           options.ledgerPath && path.resolve(options.ledgerPath) !== path.resolve(appendLogDir)
-            ? findCachedAdvisoryDecision(inputState, appendLogDir)
+            ? findCachedAdvisoryDecision(cacheLookupState, appendLogDir, {
+                profilesDir: options.profilesDir,
+              })
             : null;
         if (alreadyInAppendDir) {
           appendResult = {
@@ -1799,6 +2319,126 @@ export function runDecisionGate(inputState, options = {}) {
           reviewerFamily,
           prCount: prRefs.entries.length,
           skipReason: gate.reason,
+        },
+        ...(appendResult ? { appendResult } : {}),
+        gate,
+      };
+    }
+
+    if (gate.route === "DEGRADED_SAME_FAMILY_OWNER_APPROVAL_LOCKED") {
+      const effectiveRiskClass =
+        gate.effectiveRiskClass ||
+        (typeof riskClass === "string" && riskClass.trim() ? riskClass.trim().toLowerCase() : "standard");
+      const checklist = Array.isArray(gate.counterargumentChecklist)
+        ? [...gate.counterargumentChecklist]
+        : [...DEGRADED_SAME_FAMILY_COUNTERARGUMENT_CHECKLIST];
+      const warningTag = gate.warningTag || DEGRADED_SAME_FAMILY_WARNING_TAG;
+
+      /** @type {{ written: boolean, reason: string, filePath: string | null } | undefined} */
+      let appendResult;
+      if (appendLogDir) {
+        const alreadyInAppendDir =
+          options.ledgerPath && path.resolve(options.ledgerPath) !== path.resolve(appendLogDir)
+            ? findCachedAdvisoryDecision(cacheLookupState, appendLogDir, {
+                profilesDir: options.profilesDir,
+              })
+            : null;
+        if (alreadyInAppendDir) {
+          appendResult = {
+            written: false,
+            reason: "cached_advisory_hit",
+            filePath: null,
+          };
+        } else {
+          const canonicalProject = prRefs.project || normalizeCanonicalProjectKey(inputState) || undefined;
+          /** @type {Record<string, unknown>} */
+          const logRecord = {
+            caseId:
+              inputState.caseId ||
+              inputState.case_id ||
+              `degraded-same-family-pr${prRefs.entries[0]?.prNumber ?? "unknown"}`,
+            ...(canonicalProject ? { project: canonicalProject, canonicalRepoKey: canonicalProject } : {}),
+            advisoryOnly: true,
+            ...(inputState.prNumber !== undefined ? { prNumber: inputState.prNumber } : {}),
+            ...(inputState.headSha !== undefined ? { headSha: inputState.headSha } : {}),
+            ...(inputState.patchId !== undefined ? { patchId: inputState.patchId } : {}),
+            ...(Array.isArray(inputState.prs) ? { prs: inputState.prs } : {}),
+            ...(inputState.subject !== undefined ? { subject: inputState.subject } : {}),
+            ...(inputState.sourceBot !== undefined ? { sourceBot: inputState.sourceBot } : {}),
+            ...(inputState.sourceItemId !== undefined ? { sourceItemId: inputState.sourceItemId } : {}),
+            ...(inputState.itemId !== undefined ? { itemId: inputState.itemId } : {}),
+            riskClass: effectiveRiskClass,
+            ...(gate.derivedRiskClass !== undefined
+              ? {
+                  derivedRiskClass: gate.derivedRiskClass,
+                  riskClassOverridden: Boolean(gate.riskClassOverridden),
+                }
+              : {}),
+            sameFamilyFallback: true,
+            degradedSameFamilyAudit: true,
+            warningTag,
+            reviewerFamily: "google",
+            ...(gate.reviewerModel ? { reviewerModel: gate.reviewerModel } : {}),
+            counterargumentChecklist: checklist,
+            route: "DEGRADED_SAME_FAMILY_OWNER_APPROVAL_LOCKED",
+            gate: {
+              route: gate.route,
+              tier: gate.tier,
+              category: gate.category,
+              degradedSameFamilyAudit: true,
+              warningTag,
+              counterargumentChecklist: checklist,
+            },
+            stage3: {
+              verdict: "DEGRADED_SAME_FAMILY_OWNER_APPROVAL_LOCKED",
+              consensus: "DEGRADED_SAME_FAMILY_AUDIT_PASS",
+              recommendedChoice:
+                typeof inputState.recommendedChoice === "string" && inputState.recommendedChoice.trim()
+                  ? inputState.recommendedChoice.trim()
+                  : "approve_merge",
+              effectiveTier: "TIER_2",
+              autoApproved: false,
+              requiresUserApproval: true,
+              degradedSameFamilyAudit: true,
+              warningTag,
+              mustHaveConditions: [],
+              counterarguments: checklist,
+              evidenceGaps: [],
+            },
+          };
+          const filePath = appendDecisionLogSync(appendLogDir, logRecord, options.now);
+          appendResult = {
+            written: true,
+            reason: "degraded_same_family_recorded",
+            filePath,
+          };
+        }
+      }
+
+      return {
+        ok: true,
+        latencyMs: 0,
+        model: "deterministic-advisory-degraded-same-family",
+        usage: null,
+        judgments: null,
+        ...topPathMeta,
+        degradedFastTrack: {
+          panelSkipped: true,
+          degradedSameFamilyAudit: true,
+          sameFamilyFallback: true,
+          warningTag,
+          riskClass: effectiveRiskClass,
+          ...(gate.derivedRiskClass !== undefined
+            ? {
+                derivedRiskClass: gate.derivedRiskClass,
+                riskClassOverridden: Boolean(gate.riskClassOverridden),
+              }
+            : {}),
+          reviewerFamily: "google",
+          ...(gate.reviewerModel ? { reviewerModel: gate.reviewerModel } : {}),
+          prCount: prRefs.entries.length,
+          skipReason: gate.reason,
+          counterargumentChecklist: checklist,
         },
         ...(appendResult ? { appendResult } : {}),
         gate,

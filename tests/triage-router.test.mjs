@@ -252,7 +252,7 @@ test("6. ui_ux_frontend 이면 단독 Gemini 4 Neon High 구현, Codex GPT-6.3-A
     })
   );
   assert.equal(decision.action, "DISPATCH_ISOLATED_WORKER");
-  assert.equal(decision.targetBot, "bot:dev-ui");
+  assert.equal(decision.targetBot, "bot:dev-core");
   assert.equal(decision.reviewBot, "bot:dev-reviewer");
   assert.deepEqual(decision.primaryWorker, {
     agent: "antigravity",
@@ -2219,7 +2219,7 @@ test("34. [PR #30 R1 M1 & N1 회귀] lock 없는 프로파일 핵심 고위험 �
     bots: {
       orchestrator: "bot:dev-orchestrator",
       core: "bot:dev-core",
-      ui: "bot:dev-ui",
+      ui: "bot:dev-core",
       reviewer: "bot:dev-reviewer",
       ops: "bot:dev-core",
     },
@@ -2716,5 +2716,156 @@ test("38. [R3 Major 7 회귀] static_fallback 3슬롯의 worker.model↔cliArgs 
       "--settings",
       '{"useG1Credits":false}',
     ]);
+  }
+});
+
+test("42. [Wave 1B-1] dev-ui 일몰(bot:dev-core + useOrcaBrowser:true), twin-steward 및 security-warden 전문 봇 정밀 분기와 Hard Gate·일반 보안 코드 bot:dev-core 유지를 검증한다", () => {
+  // 1) gon-stock03 일반 UI -> bot:dev-core + useOrcaBrowser: true (classifyFilesByPath 4도메인 출력 불변)
+  const stockUiPr = runTriage(
+    { repo: "krdn/gon-stock03", event: "pr_opened", files: ["src/components/OrderPanel.tsx"] },
+    { jevBin: "/nonexistent/jev", useModelAdvisor: false }
+  );
+  assert.equal(stockUiPr.ok, true);
+  assert.equal(stockUiPr.fileClassification?.domain, "ui_ux_frontend");
+  assert.equal(stockUiPr.decision.targetBot, "bot:dev-core");
+  assert.equal(stockUiPr.decision.useOrcaBrowser, true);
+
+  // 2) 타 저장소 순수 온톨로지 경로(!isCriticalDomain) -> bot:twin-steward
+  const stockOntologyPr = runTriage(
+    {
+      repo: "krdn/gon-stock03",
+      event: "pr_opened",
+      files: ["src/pages/ontology/Overview.tsx", "tests/browser/ontology.spec.ts"],
+    },
+    { jevBin: "/nonexistent/jev", useModelAdvisor: false }
+  );
+  assert.equal(stockOntologyPr.ok, true);
+  assert.equal(stockOntologyPr.fileClassification?.domain, "ui_ux_frontend");
+  assert.equal(stockOntologyPr.decision.targetBot, "bot:twin-steward");
+  assert.equal(stockOntologyPr.decision.useOrcaBrowser, true);
+
+  const genericOntologyDirPr = runTriage(
+    {
+      repo: "krdn/gon-orca-bots",
+      event: "pr_opened",
+      files: ["ontology/graph.json"],
+    },
+    { jevBin: "/nonexistent/jev", useModelAdvisor: false }
+  );
+  assert.equal(genericOntologyDirPr.ok, true);
+  assert.equal(genericOntologyDirPr.fileClassification?.domain, "backend_general");
+  assert.equal(genericOntologyDirPr.decision.targetBot, "bot:twin-steward");
+
+  // 3) 온톨로지 혼합 변경(비온톨로지 UI·KIS 핵심 경로·auth 핵심 경로) -> bot:dev-core 유지
+  const mixedOntologyUi = runTriage(
+    {
+      repo: "krdn/gon-stock03",
+      event: "pr_opened",
+      files: ["src/pages/ontology/Overview.tsx", "src/pages/Dashboard.tsx"],
+    },
+    { jevBin: "/nonexistent/jev", useModelAdvisor: false }
+  );
+  assert.equal(mixedOntologyUi.decision.targetBot, "bot:dev-core");
+  assert.equal(mixedOntologyUi.decision.useOrcaBrowser, true);
+
+  const ontologyPlusKis = runTriage(
+    {
+      repo: "krdn/gon-stock03",
+      event: "pr_opened",
+      files: ["src/pages/ontology/Overview.tsx", "server/kis/order.ts"],
+    },
+    { jevBin: "/nonexistent/jev", useModelAdvisor: false }
+  );
+  assert.equal(ontologyPlusKis.fileClassification?.domain, "kis_order_ledger");
+  assert.equal(ontologyPlusKis.decision.targetBot, "bot:dev-core");
+
+  const criticalAuthOntology = runTriage(
+    {
+      repo: "krdn/gon-orca-bots",
+      event: "pr_opened",
+      files: ["src/auth/ontology.ts"],
+    },
+    { jevBin: "/nonexistent/jev", useModelAdvisor: false }
+  );
+  assert.equal(criticalAuthOntology.fileClassification?.domain, "security_infra_db");
+  assert.equal(criticalAuthOntology.decision.isCriticalDomain, true);
+  assert.equal(criticalAuthOntology.decision.targetBot, "bot:dev-core");
+
+  // 4) security-warden 경로 분기: 변경 파일 전수가 decepticon-defense 스킬 경로일 때만 bot:security-warden
+  for (const skillFile of [
+    ".agents/skills/decepticon-defense/SKILL.md",
+    ".claude/skills/decepticon-defense/rules.yaml",
+    "skills/decepticon-defense/SKILL.md",
+    "nested/skills/decepticon-defense/audit.sh",
+  ]) {
+    const secSkillPr = runTriage(
+      { repo: "krdn/gon-orca-bots", event: "pr_opened", files: [skillFile] },
+      { jevBin: "/nonexistent/jev", useModelAdvisor: false }
+    );
+    assert.equal(secSkillPr.ok, true, skillFile);
+    assert.equal(secSkillPr.decision.targetBot, "bot:security-warden", `${skillFile} -> bot:security-warden`);
+  }
+
+  // decepticon-defense + 일반 파일 혼합 PR -> bot:dev-core 유지
+  const mixedSecSkillPr = runTriage(
+    {
+      repo: "krdn/gon-orca-bots",
+      event: "pr_opened",
+      files: [".agents/skills/decepticon-defense/SKILL.md", "Dockerfile"],
+    },
+    { jevBin: "/nonexistent/jev", useModelAdvisor: false }
+  );
+  assert.equal(mixedSecSkillPr.decision.targetBot, "bot:dev-core");
+
+  // 5) security-warden 구조화 event/workloadKind 4종 분기 및 Hard Gate 최우선 차단
+  for (const ev of ["security_drift", "security_audit", "decepticon_sync", "host_hardening_audit"]) {
+    const byEvent = decideRoute(
+      makeAnswers({
+        work_stage: { choice: "maintenance_ops" },
+        risk_domain: { choice: "kis_order_ledger" },
+        touches_hard_gate: { noul: 0.05 },
+      }),
+      "gon-stock03",
+      { event: ev }
+    );
+    assert.equal(byEvent.targetBot, "bot:security-warden", `event=${ev}`);
+
+    const byWorkload = decideRoute(
+      makeAnswers({
+        work_stage: { choice: "review_verify" },
+        risk_domain: { choice: "backend_general" },
+        touches_hard_gate: { noul: 0.05 },
+      }),
+      "gon-stock03",
+      { workloadKind: ev }
+    );
+    assert.equal(byWorkload.targetBot, "bot:security-warden", `workloadKind=${ev}`);
+
+    // Hard Gate 접촉 시 security-warden으로 보내지 않고 BLOCK_REQUIRE_USER_APPROVAL(targetBot: null) 유지
+    const blockedHardGate = decideRoute(
+      makeAnswers({
+        work_stage: { choice: "maintenance_ops" },
+        risk_domain: { choice: "kis_order_ledger" },
+        touches_hard_gate: { noul: 0.9 },
+      }),
+      "gon-stock03",
+      { event: ev }
+    );
+    assert.equal(blockedHardGate.action, "BLOCK_REQUIRE_USER_APPROVAL");
+    assert.equal(blockedHardGate.targetBot, null);
+  }
+
+  // 6) 일반 저장소 보안·금융 코드 PR(server/auth/*, Dockerfile, server/kis.ts)은 절대 security-warden으로 가지 않고 bot:dev-core 유지
+  for (const [repo, file] of [
+    ["krdn/gon-orca-bots", "server/auth/login.ts"],
+    ["krdn/gon-orca-bots", "Dockerfile"],
+    ["krdn/gon-stock03", "server/kis.ts"],
+  ]) {
+    const codePr = runTriage(
+      { repo, event: "pr_opened", workloadKind: "security_audit", files: [file] },
+      { jevBin: "/nonexistent/jev", useModelAdvisor: false }
+    );
+    assert.equal(codePr.ok, true, `${repo}:${file}`);
+    assert.equal(codePr.decision.targetBot, "bot:dev-core", `${repo}:${file} 코드 PR은 bot:dev-core 유지 필수`);
   }
 });

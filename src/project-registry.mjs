@@ -70,7 +70,7 @@ export const GON_STOCK03_REGULAR_OPS_BOTS = Object.freeze({
 export const GON_STOCK03_FLEET_BOTS = Object.freeze({
   orchestrator: "bot:dev-orchestrator",
   core: "bot:dev-core",
-  ui: "bot:dev-ui",
+  ui: "bot:dev-core",
   reviewer: "bot:dev-reviewer",
   ops: "bot:dev-core",
   regularOps: "bot:gon-stock03-ops",
@@ -78,18 +78,26 @@ export const GON_STOCK03_FLEET_BOTS = Object.freeze({
   optimizer: "bot:orca-optimizer",
   arbiter: "bot:decision-arbiter",
   factory: "bot:생성봇",
+  twin: "bot:twin-steward",
+  security: "bot:security-warden",
+  webOperator: "bot:해결사",
+  modelAdvisor: "bot:model-advisor",
 });
 
-/** 전 소프트웨어 프로젝트 공용 개발 4봇 정예 군단 (`ops: null` → `dev-core` 자동 폴백) */
+/** 전 소프트웨어 프로젝트 공용 개발·전문 봇 군단 (`dev-ui` 일몰 → `dev-core` 통합, `ops: null` → `dev-core` 자동 폴백) */
 export const GENERIC_FLEET_BOTS = Object.freeze({
   orchestrator: "bot:dev-orchestrator",
   core: "bot:dev-core",
-  ui: "bot:dev-ui",
+  ui: "bot:dev-core",
   reviewer: "bot:dev-reviewer",
   ops: null,
   optimizer: "bot:orca-optimizer",
   arbiter: "bot:decision-arbiter",
   factory: "bot:생성봇",
+  twin: "bot:twin-steward",
+  security: "bot:security-warden",
+  webOperator: "bot:해결사",
+  modelAdvisor: "bot:model-advisor",
 });
 
 /** 하위 호환 별칭 (범용 기본 군단) */
@@ -723,6 +731,10 @@ export function scanProjectDirectory(repoPath, options = {}) {
       reviewer: GENERIC_FLEET_BOTS.reviewer,
       ops: GENERIC_FLEET_BOTS.ops,
       optimizer: GENERIC_FLEET_BOTS.optimizer,
+      twin: GENERIC_FLEET_BOTS.twin,
+      security: GENERIC_FLEET_BOTS.security,
+      webOperator: GENERIC_FLEET_BOTS.webOperator,
+      modelAdvisor: GENERIC_FLEET_BOTS.modelAdvisor,
     },
     descriptions: {
       criticalDomain: `인증·권한·보안, DB 스키마·마이그레이션${hasRust ? "(SQLx/Cargo build.rs 포함)" : ""}, 호스트 볼륨(./data, ./volumes), Docker/Compose 설정, .env 비밀정보 및 192.168.0.5 운영 배포 경계`,

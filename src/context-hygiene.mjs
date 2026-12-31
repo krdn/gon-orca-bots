@@ -95,13 +95,13 @@ const Q4_DEV_ROLES = Object.freeze(["orchestrator", "core", "ui", "reviewer", "o
 
 /** 기본 정책 기준선 (`--policy <json>`으로 기준선 재정의 가능) */
 export const DEFAULT_POLICY = Object.freeze({
-  policyVersion: "2026-12-02",
+  policyVersion: "2026-12-31",
   q4Baseline: Object.freeze({
     project: "gon-stock03",
     devRoles: Object.freeze({
       orchestrator: "bot:dev-orchestrator",
       core: "bot:dev-core",
-      ui: "bot:dev-ui",
+      ui: "bot:dev-core",
       reviewer: "bot:dev-reviewer",
       ops: "bot:dev-core",
     }),
@@ -2355,7 +2355,7 @@ function analyzeTriageRouterStatic(rawText) {
 
   const drMatch = /\bfunction\s+decideRoute\s*\([^)]*\)\s*\{/.exec(stripped);
   if (drMatch) {
-    const drOpen = stripped.indexOf("{", drMatch.index);
+    const drOpen = drMatch.index + drMatch[0].length - 1;
     const drBlock = extractBracedBlock(stripped, drOpen);
     if (drBlock) {
       decideRouteFound = true;

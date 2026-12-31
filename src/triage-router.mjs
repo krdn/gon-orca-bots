@@ -318,7 +318,7 @@ export const BUILTIN_PROFILES = Object.freeze({
     bots: Object.freeze({
       orchestrator: "bot:dev-orchestrator",
       core: "bot:dev-core",
-      ui: "bot:dev-ui",
+      ui: "bot:dev-core",
       reviewer: "bot:dev-reviewer",
       ops: "bot:dev-core",
     }),
@@ -483,6 +483,10 @@ export function normalizeProfile(rawProfile) {
           reviewer: `bot:${project}-reviewer`,
           ops: `bot:${project}-ops`,
           optimizer: GENERIC_FLEET_BOTS.optimizer,
+          twin: GENERIC_FLEET_BOTS.twin,
+          security: GENERIC_FLEET_BOTS.security,
+          webOperator: GENERIC_FLEET_BOTS.webOperator,
+          modelAdvisor: GENERIC_FLEET_BOTS.modelAdvisor,
         }
       : GENERIC_FLEET_BOTS;
 
@@ -500,6 +504,12 @@ export function normalizeProfile(rawProfile) {
         ops: rawBots.ops !== undefined ? rawBots.ops : fallbackFleet.ops,
         optimizer:
           rawBots.optimizer !== undefined ? rawBots.optimizer : GENERIC_FLEET_BOTS.optimizer,
+        twin: rawBots.twin !== undefined ? rawBots.twin : fallbackFleet.twin,
+        security: rawBots.security !== undefined ? rawBots.security : fallbackFleet.security,
+        webOperator:
+          rawBots.webOperator !== undefined ? rawBots.webOperator : fallbackFleet.webOperator,
+        modelAdvisor:
+          rawBots.modelAdvisor !== undefined ? rawBots.modelAdvisor : fallbackFleet.modelAdvisor,
       }
     : {
         orchestrator: fallbackFleet.orchestrator,
@@ -508,6 +518,10 @@ export function normalizeProfile(rawProfile) {
         reviewer: fallbackFleet.reviewer,
         ops: fallbackFleet.ops,
         optimizer: fallbackFleet.optimizer,
+        twin: fallbackFleet.twin,
+        security: fallbackFleet.security,
+        webOperator: fallbackFleet.webOperator,
+        modelAdvisor: fallbackFleet.modelAdvisor,
       };
 
   const rawDesc =
@@ -1746,11 +1760,105 @@ export function resolveCrossReviewer(actualModelOrFamily, options = {}) {
   };
 }
 
+/** `bot:security-warden` 읽기 전용 보안 감사·방어 스킬 동기화 전용 구조화 이벤트/워크로드 목록 */
+export const SECURITY_WARDEN_EVENTS = Object.freeze(
+  new Set(["security_drift", "security_audit", "decepticon_sync", "host_hardening_audit"])
+);
+
+/** `decepticon-defense` 스킬 경로 판별 정규식 */
+const DECEPTICON_DEFENSE_SKILL_PATH_RE =
+  /(?:^|\/)(?:\.(?:agents|claude)\/)?skills\/decepticon-defense\/.+/i;
+
+/** 타 저장소 순수 온톨로지 경로(`src/**\/ontology*`, `ontology/*`, 온톨로지 전용 브라우저 E2E) 판별 정규식 */
+const PURE_ONTOLOGY_PATH_RE =
+  /^(?:src\/(?:.+\/)?ontology[^/]*(?:\/.*)?|ontology\/.+|(?:(?:apps|packages)\/[^/]+\/)?(?:tests\/(?:browser|e2e)|__e2e__|e2e)\/.*ontology.*)$/i;
+
+/**
+ * 전문 봇 라우팅 판별용 파일 경로를 정규화한다(경로 탈출 `..` 세그먼트는 Fail-Closed 거부).
+ * @param {unknown} rawPath
+ * @returns {string | null}
+ */
+function normalizeSpecialistPath(rawPath) {
+  if (typeof rawPath !== "string") return null;
+  const cleaned = rawPath
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/^(?:\.\/)+/, "")
+    .replace(/^\/+/, "");
+  if (!cleaned) return null;
+  if (cleaned.split("/").includes("..")) return null;
+  return cleaned;
+}
+
+/**
+ * 주어진 경로가 `decepticon-defense` 스킬 디렉터리 하위인지 판별한다.
+ * @param {unknown} rawPath
+ * @returns {boolean}
+ */
+export function isDecepticonDefenseSkillPath(rawPath) {
+  const p = normalizeSpecialistPath(rawPath);
+  if (!p) return false;
+  return DECEPTICON_DEFENSE_SKILL_PATH_RE.test(p);
+}
+
+/**
+ * 주어진 경로가 타 저장소의 순수 온톨로지 경로인지 판별한다.
+ * @param {unknown} rawPath
+ * @returns {boolean}
+ */
+export function isPureOntologyPath(rawPath) {
+  const p = normalizeSpecialistPath(rawPath);
+  if (!p) return false;
+  return PURE_ONTOLOGY_PATH_RE.test(p);
+}
+
+/**
+ * 라우팅 컨텍스트 파일 목록에서 모든 경로(리네임 이전 경로 포함)를 안전하게 추출한다.
+ * 비정상 항목이나 `..` 트래버설이 발견되면 Fail-Closed로 `null`을 반환한다.
+ * @param {unknown} rawFiles
+ * @returns {string[] | null}
+ */
+function extractSpecialistPaths(rawFiles) {
+  if (!Array.isArray(rawFiles) || rawFiles.length === 0) return [];
+  /** @type {string[]} */
+  const out = [];
+  for (const item of rawFiles) {
+    if (typeof item === "string") {
+      const norm = normalizeSpecialistPath(item);
+      if (!norm) return null;
+      out.push(norm);
+      continue;
+    }
+    if (item && typeof item === "object" && !Array.isArray(item)) {
+      const obj = /** @type {Record<string, unknown>} */ (item);
+      let foundAny = false;
+      for (const k of ["path", "filename", "previous_filename", "previousFilename", "oldPath"]) {
+        if (obj[k] !== undefined && obj[k] !== null) {
+          const norm = normalizeSpecialistPath(obj[k]);
+          if (!norm) return null;
+          out.push(norm);
+          foundAny = true;
+        }
+      }
+      if (!foundAny) return null;
+      continue;
+    }
+    return null;
+  }
+  return out;
+}
+
 /**
  * Jev 판단 결과를 결정론적 진리표(Truth Table)로 평가해 실행 라우팅 결정을 반환한다.
  *
  * @param {Record<string, any>} answers - Jev `answers` 객체
  * @param {string | Record<string, any>} [profileInput] - 프로젝트 프로파일(미지정 시 gon-stock03)
+ * @param {{
+ *   files?: unknown,
+ *   fileClassification?: { paths?: string[], failClosed?: boolean } | null,
+ *   event?: string,
+ *   workloadKind?: string,
+ * }} [routingContext] - 전문 봇(`twin-steward` · `security-warden`) 타깃 매핑용 선택 컨텍스트
  * @returns {{
  *   action: string,
  *   reason: string,
@@ -1798,7 +1906,7 @@ export function resolveCrossReviewer(actualModelOrFamily, options = {}) {
  *   useOrcaBrowser: boolean,
  * }} 라우팅 결정 객체
  */
-export function decideRoute(answers, profileInput) {
+export function decideRoute(answers, profileInput, routingContext) {
   if (!answers || typeof answers !== "object") {
     throw new Error("Jev answers 객체가 비어 있습니다.");
   }
@@ -1839,9 +1947,75 @@ export function decideRoute(answers, profileInput) {
   const reviewerBot = bots.reviewer ?? null;
   const opsBot = bots.ops ?? coreBot;
   const optimizerBot = bots.optimizer ?? SHARED_FLEET_BOTS.optimizer;
+  const twinBot = bots.twin ?? GENERIC_FLEET_BOTS.twin;
+  const securityBot = bots.security ?? GENERIC_FLEET_BOTS.security;
   const canonicalRepoKey =
     profile.canonicalRepoKey ?? (profile.project === "gon-stock03" ? "krdn/gon-stock03" : null);
   const verifyCommands = Array.isArray(profile.verifyCommands) ? profile.verifyCommands : [];
+
+  const isRoutingFailClosed = Boolean(
+    isProfileDegraded || routingContext?.fileClassification?.failClosed
+  );
+  const rawContextFiles = Array.isArray(routingContext?.fileClassification?.paths)
+    ? routingContext.fileClassification.paths
+    : Array.isArray(routingContext?.files)
+      ? routingContext.files
+      : [];
+  const extractedPaths = extractSpecialistPaths(rawContextFiles);
+  const eventNorm =
+    typeof routingContext?.event === "string" ? routingContext.event.trim().toLowerCase() : "";
+  const workloadNorm =
+    typeof routingContext?.workloadKind === "string"
+      ? routingContext.workloadKind.trim().toLowerCase()
+      : "";
+  const isCodePrEvent = eventNorm === "pr_opened" || eventNorm === "pr_pushed";
+
+  const allDecepticonSkillFiles =
+    !isRoutingFailClosed &&
+    extractedPaths !== null &&
+    extractedPaths.length > 0 &&
+    extractedPaths.every(isDecepticonDefenseSkillPath);
+  const isSecurityWardenEvent =
+    !isRoutingFailClosed &&
+    (SECURITY_WARDEN_EVENTS.has(eventNorm) ||
+      (!isCodePrEvent && SECURITY_WARDEN_EVENTS.has(workloadNorm)));
+  const hasNonDecepticonCodeFiles =
+    extractedPaths === null || (extractedPaths.length > 0 && !allDecepticonSkillFiles);
+  const isSecurityWardenEligible =
+    Boolean(securityBot) &&
+    (allDecepticonSkillFiles ||
+      (isSecurityWardenEvent &&
+        !(
+          hasNonDecepticonCodeFiles &&
+          (isCodePrEvent || workStage === "feature_impl" || workStage === "bug_ci_debug")
+        )));
+
+  const isAtlasUiTwinEligible =
+    Boolean(twinBot) &&
+    !isRoutingFailClosed &&
+    !isCriticalDomain &&
+    canonicalRepoKey === "krdn/ai-dev-atlas" &&
+    riskDomain === "ui_ux_frontend";
+  const isOtherRepoOntologyTwinEligible =
+    Boolean(twinBot) &&
+    !isRoutingFailClosed &&
+    !isCriticalDomain &&
+    canonicalRepoKey !== "krdn/ai-dev-atlas" &&
+    extractedPaths !== null &&
+    extractedPaths.length > 0 &&
+    extractedPaths.every(isPureOntologyPath);
+
+  /**
+   * Hard Gate 통과 후 전문 봇(`bot:security-warden`, `bot:twin-steward`) 타깃 매핑을 적용한다.
+   * (`classifyFilesByPath` 4도메인 분류는 절대 변경하지 않고 `targetBot` 매핑 단계에서만 분기한다.)
+   * @param {string | null} defaultTargetBot
+   * @returns {string | null}
+   */
+  const resolveSpecialistTargetBot = (defaultTargetBot) => {
+    if (isSecurityWardenEligible) return securityBot;
+    if (isAtlasUiTwinEligible || isOtherRepoOntologyTwinEligible) return twinBot;
+    return defaultTargetBot;
+  };
 
   const withMeta = (baseDecision) => ({
     ...baseDecision,
@@ -2001,7 +2175,7 @@ export function decideRoute(answers, profileInput) {
           ? "KIS 주문·원장·인증 경계 작업으로 격리 작업자와 Codex GPT-6.3-Astra · 무료 3P Claude Opus 5.5 이종 모델 교차 감사 배정"
           : `핵심 고위험 경계(${profile.criticalDomainKey}) 작업으로 격리 작업자와 Codex GPT-6.3-Astra · 무료 3P Claude Opus 5.5 이종 모델 교차 감사 배정`,
       profile: profile.project,
-      targetBot: coreBot,
+      targetBot: resolveSpecialistTargetBot(coreBot),
       reviewBot: reviewerBot,
       requiresUserApproval: false,
       worktreeMode: "new-child",
@@ -2026,7 +2200,7 @@ export function decideRoute(answers, profileInput) {
         ? "대형 설계 감사가 포함된 UI/UX 화면 작업으로 Gemini 4 Neon XHigh 구현·Orca 브라우저 실측과 Codex GPT-6.3-Astra 이종 가문 교차 리뷰 배정"
         : "UI/UX 화면 작업으로 Gemini 4 Neon High 구현·Orca 브라우저 실측과 Codex GPT-6.3-Astra 이종 가문 교차 리뷰 배정",
       profile: profile.project,
-      targetBot: uiBot,
+      targetBot: resolveSpecialistTargetBot(uiBot),
       reviewBot: reviewerBot,
       requiresUserApproval: false,
       worktreeMode: "new-child",
@@ -2170,7 +2344,7 @@ export function decideRoute(answers, profileInput) {
       action: "DISPATCH_ISOLATED_WORKER",
       reason,
       profile: profile.project,
-      targetBot: riskDomain === "docs_chore" ? opsBot : coreBot,
+      targetBot: resolveSpecialistTargetBot(riskDomain === "docs_chore" ? opsBot : coreBot),
       reviewBot: reviewerBot,
       requiresUserApproval: false,
       worktreeMode: "new-child",
@@ -2191,7 +2365,7 @@ export function decideRoute(answers, profileInput) {
     action: "DISPATCH_LIGHTWEIGHT",
     reason: "저위험 문서·일상 유지보수 작업으로 경량 워커 배정",
     profile: profile.project,
-    targetBot: opsBot,
+    targetBot: resolveSpecialistTargetBot(opsBot),
     reviewBot: null,
     requiresUserApproval: false,
     worktreeMode: "new-child",
@@ -3328,6 +3502,13 @@ export function runTriage(inputState, options = {}) {
     typeof inputState.event === "string"
       ? inputState.event.trim()
       : "";
+  const workloadKind =
+    inputState &&
+    typeof inputState === "object" &&
+    !Array.isArray(inputState) &&
+    typeof inputState.workloadKind === "string"
+      ? inputState.workloadKind.trim()
+      : "";
 
   // PR 오픈·푸시 이벤트처럼 파일 목록이 확정된 비실행 이벤트는 외부 Jev 호출 없이 결정론 코드로 즉시 분기한다.
   if (fileClassification && (eventType === "pr_opened" || eventType === "pr_pushed")) {
@@ -3339,7 +3520,12 @@ export function runTriage(inputState, options = {}) {
       ci_is_infra_or_flaky: { noul: 0 },
     };
     const baseDecision = {
-      ...decideRoute(syntheticAnswers, profile),
+      ...decideRoute(syntheticAnswers, profile, {
+        files: fileClassification.paths,
+        fileClassification,
+        event: eventType,
+        workloadKind,
+      }),
       planDocOnlyDesignAudit: fileClassification.planDocOnlyDesignAudit,
       designAuditReasons: fileClassification.designAuditReasons,
     };
@@ -3438,9 +3624,23 @@ export function runTriage(inputState, options = {}) {
 
   let decision;
   try {
-    const crossDecision = applyAuthorAgentCrossReview(decideRoute(answers, profile), inputState, {
-      riskDomain: answers.risk_domain?.choice,
-    });
+    const routingContext = {
+      files:
+        fileClassification?.paths ??
+        (inputState && typeof inputState === "object" && !Array.isArray(inputState)
+          ? inputState.files
+          : undefined),
+      fileClassification,
+      event: eventType,
+      workloadKind,
+    };
+    const crossDecision = applyAuthorAgentCrossReview(
+      decideRoute(answers, profile, routingContext),
+      inputState,
+      {
+        riskDomain: answers.risk_domain?.choice,
+      }
+    );
     decision = applyModelAdvisorReviewOverlay(crossDecision, inputState, {
       useModelAdvisor: options.useModelAdvisor,
       advisorHome: options.advisorHome,

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -9,9 +9,13 @@ import { appendDecisionLog, evaluatePanel, extractDecisionLogMeta, maxTier } fro
 import {
   buildDecisionPayload,
   buildPanelModelCliArgs,
+  DEGRADED_SAME_FAMILY_COUNTERARGUMENT_CHECKLIST,
+  DEGRADED_SAME_FAMILY_WARNING_TAG,
   decideGate,
   deriveRiskClassFromFiles,
   evaluateAdvisoryFastTrackEligibility,
+  evaluateDegradedSameFamilyFastTrackEligibility,
+  findCachedAdvisoryDecision,
   PANEL_PROFILES,
   QUESTIONS,
   runDecisionGate,
@@ -1353,6 +1357,447 @@ test("26. [Wave 1A] 경로 기반 Fail-Closed riskClass 강제 승격, 비금융
     } finally {
       await rm(arbiterDir, { recursive: true, force: true });
     }
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("27. [Wave 1B-1] 비금융·비보안 sameFamilyFallback 경보 직행(DEGRADED_SAME_FAMILY_OWNER_APPROVAL_LOCKED) 10대 Fail-Closed 경계, deriveRiskClassFromFiles 합집합 보안 홀 봉쇄, 캐시 격리 및 profilesDir 전달 일관성을 검증한다", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "decision-gate-wave1b1-"));
+  const customProfilesDir = path.join(tmpDir, "custom-profiles");
+  const ledgerDir = path.join(tmpDir, "ledger");
+  const fixedSha = "f1e2d3c4b5a697887766554433221100ffeeddcc";
+
+  const makeValidDegradedPacket = (overrides = {}) => ({
+    caseId: "wave1b1-pr901-degraded",
+    project: "krdn/gon-stock03",
+    advisoryOnly: true,
+    prNumber: 901,
+    headSha: fixedSha,
+    files: ["docs/STATE.md", "src/pages/ontology/Overview.tsx"],
+    sameFamilyFallback: true,
+    sameFamilyAuditPassed: true,
+    destructiveMigration: false,
+    multiPrStackConflict: false,
+    auditDisagreement: false,
+    sameFamilyAudit: {
+      reviewerFamily: "google",
+      authorModel: "antigravity|gemini-4-neon-xhigh",
+      reviewerModel: "gemini-4-carbon-high",
+      verdict: "PASS",
+      blocker: 0,
+      major: 0,
+      auditedHeadSha: fixedSha,
+      citationVerified: true,
+      evidenceCitation: { verified: true, missingFields: [] },
+    },
+    ...overrides,
+  });
+
+  try {
+    // 0) 보안 홀 봉쇄: project/repo 누락(!canonicalProject) 시에도 gon-stock03 + standard-web-docker 합집합 규칙 적용
+    const missingProjKis = deriveRiskClassFromFiles(["docs/STATE.md", "server/kis/order.ts"], {
+      callerRiskClass: "standard",
+    });
+    assert.equal(missingProjKis.matchedCritical, true);
+    assert.equal(missingProjKis.derivedRiskClass, "kis_order_ledger");
+    assert.equal(missingProjKis.effectiveRiskClass, "kis_order_ledger");
+    assert.equal(missingProjKis.riskClassOverridden, true);
+
+    const missingProjDocker = deriveRiskClassFromFiles(["README.md", "Dockerfile"], {
+      callerRiskClass: "standard",
+    });
+    assert.equal(missingProjDocker.matchedCritical, true);
+    assert.equal(missingProjDocker.derivedRiskClass, "security_infra_db");
+    assert.equal(missingProjDocker.effectiveRiskClass, "security_infra_db");
+    assert.equal(missingProjDocker.riskClassOverridden, true);
+
+    // 1) 정상 경보 직행: 8대 조건 충족 -> DEGRADED_SAME_FAMILY_OWNER_APPROVAL_LOCKED + 경보 태그·4항목 체크리스트 + 원장 기록
+    const validPacket = makeValidDegradedPacket();
+    const okRes = runDecisionGate(validPacket, {
+      jevBin: "/nonexistent/jev",
+      appendLogDir: ledgerDir,
+    });
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.model, "deterministic-advisory-degraded-same-family");
+    assert.equal(okRes.gate.route, "DEGRADED_SAME_FAMILY_OWNER_APPROVAL_LOCKED");
+    assert.equal(okRes.gate.tier, "TIER_2");
+    assert.equal(okRes.gate.gateTier, "TIER_2");
+    assert.equal(okRes.gate.requiresUserApproval, true);
+    assert.equal(okRes.gate.autoApproved, false);
+    assert.equal(okRes.gate.runBlindPanel, false);
+    assert.equal(okRes.gate.devilAdvocateOnly, true);
+    assert.equal(okRes.gate.panels, null);
+    assert.equal(okRes.gate.degradedSameFamilyAudit, true);
+    assert.equal(okRes.gate.warningTag, DEGRADED_SAME_FAMILY_WARNING_TAG);
+    assert.ok(okRes.gate.reason.startsWith(DEGRADED_SAME_FAMILY_WARNING_TAG));
+    assert.equal(okRes.gate.counterargumentChecklist.length, 4);
+    assert.deepEqual(
+      okRes.gate.counterargumentChecklist,
+      [...DEGRADED_SAME_FAMILY_COUNTERARGUMENT_CHECKLIST]
+    );
+    assert.equal(okRes.degradedFastTrack?.degradedSameFamilyAudit, true);
+    assert.equal(okRes.degradedFastTrack?.warningTag, DEGRADED_SAME_FAMILY_WARNING_TAG);
+    assert.deepEqual(
+      okRes.degradedFastTrack?.counterargumentChecklist,
+      [...DEGRADED_SAME_FAMILY_COUNTERARGUMENT_CHECKLIST]
+    );
+    assert.equal(okRes.appendResult?.written, true);
+    assert.equal(okRes.appendResult?.reason, "degraded_same_family_recorded");
+
+    const ledgerContent = await readFile(okRes.appendResult.filePath, "utf8");
+    const loggedRec = JSON.parse(ledgerContent.trim());
+    assert.equal(loggedRec.route, "DEGRADED_SAME_FAMILY_OWNER_APPROVAL_LOCKED");
+    assert.equal(loggedRec.degradedSameFamilyAudit, true);
+    assert.equal(loggedRec.warningTag, DEGRADED_SAME_FAMILY_WARNING_TAG);
+    assert.equal(loggedRec.sameFamilyFallback, true);
+    assert.equal(loggedRec.reviewerFamily, "google");
+    assert.deepEqual(
+      loggedRec.stage3.counterarguments,
+      [...DEGRADED_SAME_FAMILY_COUNTERARGUMENT_CHECKLIST]
+    );
+
+    // 순수 이종 단락 함수는 오염 없이 sameFamilyFallback: true를 계속 거부해야 함
+    const pureHeteroCheck = evaluateAdvisoryFastTrackEligibility({
+      independentHeteroAuditPassed: true,
+      sameFamilyFallback: true,
+      destructiveMigration: false,
+      multiPrStackConflict: false,
+      auditDisagreement: false,
+      riskClass: "docs_chore",
+      files: ["docs/STATE.md"],
+      project: "krdn/gon-stock03",
+      entries: [{ prNumber: 901, headSha: fixedSha, patchId: "" }],
+      heteroAudit: validPacket.sameFamilyAudit,
+    });
+    assert.equal(pureHeteroCheck.eligible, false);
+
+    // independentHeteroAuditPassed: true + heteroAudit 대체 입력 및 2건 스택 PR도 정상 허용
+    const twoPrStackRes = runDecisionGate(
+      {
+        caseId: "wave1b1-pr902-903-degraded-stack",
+        project: "krdn/gon-orca-bots",
+        advisoryOnly: true,
+        files: ["README.md", "docs/GUIDE.md"],
+        prs: [
+          { prNumber: 902, headSha: "aaaaaaa1111111" },
+          { prNumber: 903, patchId: "patch_pr903_ok" },
+        ],
+        sameFamilyFallback: true,
+        independentHeteroAuditPassed: true,
+        destructiveMigration: false,
+        multiPrStackConflict: false,
+        auditDisagreement: false,
+        heteroAudit: {
+          reviewerFamily: "google",
+          authorModel: "gemini-4-carbon-high",
+          reviewerModel: "gemini-4-neon-xhigh",
+          verdict: "PASS",
+          blocker: 0,
+          major: 0,
+          citationVerified: true,
+          auditedPrs: [
+            { prNumber: 902, headSha: "aaaaaaa1111111" },
+            { prNumber: 903, patchId: "patch_pr903_ok" },
+          ],
+        },
+      },
+      { jevBin: "/nonexistent/jev" }
+    );
+    assert.equal(twoPrStackRes.gate.route, "DEGRADED_SAME_FAMILY_OWNER_APPROVAL_LOCKED");
+    assert.equal(twoPrStackRes.degradedFastTrack?.prCount, 2);
+
+    // 2) 원장 멱등 캐시 격리:
+    // 2-a) 동일 degraded 요청 재질의(sameFamilyFallback: true + 비핵심 files[]) -> CACHED_ADVISORY_LOCKED + 무손실 복원 + 중복 append 차단
+    const degradedCacheHit = runDecisionGate(validPacket, {
+      jevBin: "/nonexistent/jev",
+      ledgerPath: ledgerDir,
+      appendLogDir: ledgerDir,
+    });
+    assert.equal(degradedCacheHit.gate.route, "CACHED_ADVISORY_LOCKED");
+    assert.equal(
+      degradedCacheHit.cachedAdvisory?.cachedFromRoute,
+      "DEGRADED_SAME_FAMILY_OWNER_APPROVAL_LOCKED"
+    );
+    assert.equal(degradedCacheHit.cachedAdvisory?.warningTag, DEGRADED_SAME_FAMILY_WARNING_TAG);
+    assert.deepEqual(
+      degradedCacheHit.cachedAdvisory?.counterargumentChecklist,
+      [...DEGRADED_SAME_FAMILY_COUNTERARGUMENT_CHECKLIST]
+    );
+    assert.equal(degradedCacheHit.gate.degradedSameFamilyAudit, true);
+    assert.equal(degradedCacheHit.gate.warningTag, DEGRADED_SAME_FAMILY_WARNING_TAG);
+    assert.ok(degradedCacheHit.gate.reason.startsWith(DEGRADED_SAME_FAMILY_WARNING_TAG));
+    assert.deepEqual(
+      degradedCacheHit.gate.counterargumentChecklist,
+      [...DEGRADED_SAME_FAMILY_COUNTERARGUMENT_CHECKLIST]
+    );
+    assert.equal(degradedCacheHit.appendResult?.written, false);
+    assert.equal(auditDecisionLedgers(ledgerDir).duplicatePrShaCount, 0);
+
+    // 2-b) 이종 쿼터 회복 후 일반 요청(sameFamilyFallback: false / 생략) -> 절대 degraded 캐시 적중 금지(null)
+    for (const recoveredFlags of [{ sameFamilyFallback: false }, { sameFamilyFallback: undefined }]) {
+      const recoveredState = { ...validPacket, ...recoveredFlags };
+      assert.equal(
+        findCachedAdvisoryDecision(recoveredState, ledgerDir),
+        null,
+        `이종 회복 후(${JSON.stringify(recoveredFlags)}) degraded 캐시 적중 금지`
+      );
+      const gateRecovered = runDecisionGate(recoveredState, {
+        jevBin: "/nonexistent/jev",
+        ledgerPath: ledgerDir,
+      });
+      assert.notEqual(gateRecovered.gate.route, "CACHED_ADVISORY_LOCKED");
+      assert.equal(gateRecovered.gate.route, "RUN_ADVISORY_PANEL_LOCKED");
+    }
+
+    // 2-c) sameFamilyFallback: true여도 files 누락·핵심 경로 포함 시 캐시 미스
+    assert.equal(
+      findCachedAdvisoryDecision({ ...validPacket, files: undefined }, ledgerDir),
+      null
+    );
+    assert.equal(
+      findCachedAdvisoryDecision({ ...validPacket, files: ["docs/STATE.md", "server/kis/order.ts"] }, ledgerDir),
+      null
+    );
+
+    // 3) 10대 Fail-Closed 경계 전수 거부 검증 (하나라도 미충족 -> RUN_ADVISORY_PANEL_LOCKED)
+    const over500Files = Array.from({ length: 501 }, (_, i) => `docs/f${i}.md`);
+    const over1024Path = `docs/${"a".repeat(1025)}.md`;
+    const failClosedCases = [
+      { label: "files undefined", packet: makeValidDegradedPacket({ files: undefined }) },
+      { label: "files null", packet: makeValidDegradedPacket({ files: null }) },
+      { label: "files 빈 배열 []", packet: makeValidDegradedPacket({ files: [] }) },
+      { label: "files 비배열", packet: makeValidDegradedPacket({ files: "docs/STATE.md" }) },
+      { label: "files .. 트래버설(중간)", packet: makeValidDegradedPacket({ files: ["docs/../README.md"] }) },
+      { label: "files .. 트래버설(상위)", packet: makeValidDegradedPacket({ files: ["../etc/passwd"] }) },
+      { label: "files 500건 초과", packet: makeValidDegradedPacket({ files: over500Files }) },
+      { label: "files 1024자 초과", packet: makeValidDegradedPacket({ files: [over1024Path] }) },
+      { label: "project/repo 누락", packet: makeValidDegradedPacket({ project: undefined }) },
+      {
+        label: "KIS 금융 파일 1건 포함",
+        packet: makeValidDegradedPacket({ files: ["docs/STATE.md", "server/kis/order.ts"] }),
+      },
+      {
+        label: "보안 Dockerfile 1건 포함",
+        packet: makeValidDegradedPacket({
+          project: "krdn/gon-orca-bots",
+          files: ["README.md", "Dockerfile"],
+        }),
+      },
+      {
+        label: "호출자 고위험 riskClass 하향 금지",
+        packet: makeValidDegradedPacket({ riskClass: "kis_order_ledger" }),
+      },
+      {
+        label: "호출자 critical_core 하향 금지",
+        packet: makeValidDegradedPacket({ riskClass: "critical_core" }),
+      },
+      {
+        label: "destructiveMigration=true",
+        packet: makeValidDegradedPacket({ destructiveMigration: true }),
+      },
+      {
+        label: "auditDisagreement=true",
+        packet: makeValidDegradedPacket({ auditDisagreement: true }),
+      },
+      {
+        label: "multiPrStackConflict=true",
+        packet: makeValidDegradedPacket({ multiPrStackConflict: true }),
+      },
+      {
+        label: "sameFamilyAuditPassed=false (independentHeteroAuditPassed=true여도 거부)",
+        packet: makeValidDegradedPacket({
+          sameFamilyAuditPassed: false,
+          independentHeteroAuditPassed: true,
+        }),
+      },
+      {
+        label: "prs 3건 이상",
+        packet: makeValidDegradedPacket({
+          prNumber: undefined,
+          headSha: undefined,
+          prs: [
+            { prNumber: 1, headSha: "1111111111" },
+            { prNumber: 2, headSha: "2222222222" },
+            { prNumber: 3, headSha: "3333333333" },
+          ],
+          sameFamilyAudit: {
+            ...validPacket.sameFamilyAudit,
+            auditedHeadSha: undefined,
+            auditedPrs: [
+              { prNumber: 1, headSha: "1111111111" },
+              { prNumber: 2, headSha: "2222222222" },
+              { prNumber: 3, headSha: "3333333333" },
+            ],
+          },
+        }),
+      },
+      {
+        label: "citationVerified=false",
+        packet: makeValidDegradedPacket({
+          sameFamilyAudit: { ...validPacket.sameFamilyAudit, citationVerified: false },
+        }),
+      },
+      {
+        label: "citationVerified 누락",
+        packet: makeValidDegradedPacket({
+          sameFamilyAudit: {
+            reviewerFamily: "google",
+            authorModel: "gemini-4-neon-xhigh",
+            reviewerModel: "gemini-4-carbon-high",
+            verdict: "PASS",
+            blocker: 0,
+            major: 0,
+            auditedHeadSha: fixedSha,
+          },
+        }),
+      },
+      {
+        label: "동일 Gemini 서브모델 셀프 리뷰(carbon===carbon)",
+        packet: makeValidDegradedPacket({
+          sameFamilyAudit: {
+            ...validPacket.sameFamilyAudit,
+            authorModel: "antigravity|gemini-4-carbon-high",
+            reviewerModel: "gemini-4-carbon-medium",
+          },
+        }),
+      },
+      {
+        label: "동일 Gemini 서브모델 셀프 리뷰(neon===neon)",
+        packet: makeValidDegradedPacket({
+          sameFamilyAudit: {
+            ...validPacket.sameFamilyAudit,
+            authorModel: "antigravity|gemini-4-neon-xhigh",
+            reviewerModel: "gemini-4-neon-high",
+          },
+        }),
+      },
+      {
+        label: "audit.sameFamilyFallback=false 모순",
+        packet: makeValidDegradedPacket({
+          sameFamilyAudit: { ...validPacket.sameFamilyAudit, sameFamilyFallback: false },
+        }),
+      },
+      {
+        label: "reviewerFamily !== google",
+        packet: makeValidDegradedPacket({
+          sameFamilyAudit: { ...validPacket.sameFamilyAudit, reviewerFamily: "openai" },
+        }),
+      },
+      {
+        label: "major > 0",
+        packet: makeValidDegradedPacket({
+          sameFamilyAudit: { ...validPacket.sameFamilyAudit, major: 1 },
+        }),
+      },
+      {
+        label: "지문 불일치",
+        packet: makeValidDegradedPacket({
+          sameFamilyAudit: { ...validPacket.sameFamilyAudit, auditedHeadSha: "0000000000000" },
+        }),
+      },
+    ];
+
+    for (const tc of failClosedCases) {
+      const res = runDecisionGate(tc.packet, { jevBin: "/nonexistent/jev" });
+      assert.equal(
+        res.gate.route,
+        "RUN_ADVISORY_PANEL_LOCKED",
+        `[Fail-Closed 거부 필수] ${tc.label} -> 실제=${res.gate.route}`
+      );
+      assert.equal(res.gate.runBlindPanel, true, `${tc.label}: 2인 패널 필수`);
+    }
+
+    // waived_by_policy 불허: evaluateDegradedSameFamilyFastTrackEligibility는 trackAPolicy 면제를 절대 수용하지 않음
+    const waivedAttempt = evaluateDegradedSameFamilyFastTrackEligibility({
+      ...validPacket,
+      entries: [{ prNumber: 901, headSha: fixedSha, patchId: "" }],
+      trackAPolicy: { requireEvidenceCitation: false },
+      sameFamilyAudit: {
+        reviewerFamily: "google",
+        authorModel: "gemini-4-neon-xhigh",
+        reviewerModel: "gemini-4-carbon-high",
+        verdict: "PASS",
+        blocker: 0,
+        major: 0,
+        auditedHeadSha: fixedSha,
+      },
+    });
+    assert.equal(waivedAttempt.eligible, false);
+    assert.equal(waivedAttempt.citationVerified, false);
+
+    // 4) PR #46 Nit #2: findCachedAdvisoryDecision 및 runDecisionGate 전반 profilesDir 전달 일관성 검증
+    await mkdir(customProfilesDir, { recursive: true });
+    await writeFile(
+      path.join(customProfilesDir, "standard-web-docker.json"),
+      JSON.stringify({
+        project: "standard-web-docker",
+        criticalDomainKey: "security_infra_db",
+        pathRules: { critical: ["^custom-vault/"] },
+      }),
+      "utf8"
+    );
+    const customLedgerDir = path.join(tmpDir, "custom-ledger");
+    const customPrPacket = {
+      caseId: "nit2-profiles-dir-pr910",
+      project: "krdn/gon-orca-bots",
+      advisoryOnly: true,
+      prNumber: 910,
+      headSha: fixedSha,
+      files: ["docs/README.md"],
+      independentHeteroAuditPassed: true,
+      sameFamilyFallback: false,
+      destructiveMigration: false,
+      multiPrStackConflict: false,
+      auditDisagreement: false,
+      heteroAudit: {
+        reviewerFamily: "openai",
+        verdict: "PASS",
+        blocker: 0,
+        major: 0,
+        auditedHeadSha: fixedSha,
+        citationVerified: true,
+      },
+    };
+    const recordedCustom = runDecisionGate(customPrPacket, {
+      jevBin: "/nonexistent/jev",
+      appendLogDir: customLedgerDir,
+      profilesDir: customProfilesDir,
+    });
+    assert.equal(recordedCustom.gate.route, "FAST_TRACK_OWNER_APPROVAL_LOCKED");
+
+    const customVaultProbe = { ...customPrPacket, files: ["custom-vault/secret-config.ts"] };
+    // 기본 프로파일에서는 custom-vault/가 비핵심이나, customProfilesDir 전달 시 핵심 경로로 판정되어 캐시 미스 필수
+    assert.equal(
+      findCachedAdvisoryDecision(customVaultProbe, customLedgerDir, {
+        profilesDir: customProfilesDir,
+      }),
+      null
+    );
+    const gateWithCustomProfiles = runDecisionGate(customVaultProbe, {
+      jevBin: "/nonexistent/jev",
+      ledgerPath: customLedgerDir,
+      profilesDir: customProfilesDir,
+    });
+    assert.equal(gateWithCustomProfiles.gate.route, "RUN_ADVISORY_PANEL_LOCKED");
+    assert.equal(gateWithCustomProfiles.derivedRiskClass, "security_infra_db");
+
+    // 5) arbiter-eval DECISION_LOG_META_KEYS 신규 4종 메타 보존 검증
+    const meta = extractDecisionLogMeta({
+      caseId: "arbiter-wave1b1-meta",
+      project: "krdn/gon-stock03",
+      riskClass: "ui_ux_frontend",
+      derivedRiskClass: "ui_ux_frontend",
+      riskClassOverridden: false,
+      sameFamilyFallback: true,
+      degradedSameFamilyAudit: true,
+      warningTag: DEGRADED_SAME_FAMILY_WARNING_TAG,
+      reviewerFamily: "google",
+    });
+    assert.equal(meta.degradedSameFamilyAudit, true);
+    assert.equal(meta.warningTag, DEGRADED_SAME_FAMILY_WARNING_TAG);
+    assert.equal(meta.derivedRiskClass, "ui_ux_frontend");
+    assert.equal(meta.riskClassOverridden, false);
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }

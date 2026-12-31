@@ -323,7 +323,7 @@ test("v2-4. Rust Cargo 워크스페이스 + React/TS 서브패키지 + Docker �
     assert.equal(rustCritical.decision.exclusiveResourceLock, true);
     assert.ok(rustCritical.decision.verifyCommands.length >= 4);
 
-    // 서브패키지 UI 경로 -> 범용 dev-ui 봇 + Orca 브라우저 실측 배정
+    // 서브패키지 UI 경로 -> dev-ui 일몰에 따라 bot:dev-core + Orca 브라우저 실측 배정
     const webUi = runTriage(
       {
         repoPath: repoDir,
@@ -333,7 +333,7 @@ test("v2-4. Rust Cargo 워크스페이스 + React/TS 서브패키지 + Docker �
       { baseRef: "HEAD", trustedRoots: [tmpBase], jevBin: "/nonexistent/jev", useModelAdvisor: false }
     );
     assert.equal(webUi.ok, true);
-    assert.equal(webUi.decision.targetBot, "bot:dev-ui");
+    assert.equal(webUi.decision.targetBot, "bot:dev-core");
     assert.equal(webUi.decision.useOrcaBrowser, true);
     assert.equal(webUi.decision.primaryWorker?.model, "gemini-4-neon-high");
     assert.equal(webUi.decision.primaryWorker?.effort, "high");
@@ -794,11 +794,20 @@ test("v2-9. Q4 역할 분담(dev-* 개발 라우팅 vs 정기 작업 전용 봇 
   // 1) 정식 krdn/gon-stock03: 개발·PR·리뷰·문서는 공용 dev-* 라우팅 + 고정 KIS 잠금 불변, 장전·장후 정기 작업은 전용 2봇 분리 보존
   assert.equal(GON_STOCK03_FLEET_BOTS.orchestrator, "bot:dev-orchestrator");
   assert.equal(GON_STOCK03_FLEET_BOTS.core, "bot:dev-core");
-  assert.equal(GON_STOCK03_FLEET_BOTS.ui, "bot:dev-ui");
+  assert.equal(GON_STOCK03_FLEET_BOTS.ui, "bot:dev-core");
   assert.equal(GON_STOCK03_FLEET_BOTS.reviewer, "bot:dev-reviewer");
   assert.equal(GON_STOCK03_FLEET_BOTS.ops, "bot:dev-core");
   assert.equal(GON_STOCK03_FLEET_BOTS.regularOps, "bot:gon-stock03-ops");
   assert.equal(GON_STOCK03_FLEET_BOTS.analyst, "bot:gon-stock03-analyst");
+  assert.equal(GON_STOCK03_FLEET_BOTS.twin, "bot:twin-steward");
+  assert.equal(GON_STOCK03_FLEET_BOTS.security, "bot:security-warden");
+  assert.equal(GON_STOCK03_FLEET_BOTS.webOperator, "bot:해결사");
+  assert.equal(GON_STOCK03_FLEET_BOTS.modelAdvisor, "bot:model-advisor");
+  assert.equal(GENERIC_FLEET_BOTS.ui, "bot:dev-core");
+  assert.equal(GENERIC_FLEET_BOTS.twin, "bot:twin-steward");
+  assert.equal(GENERIC_FLEET_BOTS.security, "bot:security-warden");
+  assert.equal(GENERIC_FLEET_BOTS.webOperator, "bot:해결사");
+  assert.equal(GENERIC_FLEET_BOTS.modelAdvisor, "bot:model-advisor");
   assert.deepEqual(GON_STOCK03_REGULAR_OPS_BOTS, {
     ops: "bot:gon-stock03-ops",
     analyst: "bot:gon-stock03-analyst",
@@ -1055,7 +1064,7 @@ test("v2-10. ai-dev-atlas 레지스트리 경로 정합성·동적 스캔 복구
         assert.equal(res.ok, true, `${event} ${file}`);
         assert.equal(res.canonicalRepoKey, "krdn/ai-dev-atlas");
         assert.equal(res.fileClassification?.domain, "ui_ux_frontend", `${event} ${file}`);
-        assert.equal(res.decision.targetBot, "bot:dev-ui", `${event} ${file}`);
+        assert.equal(res.decision.targetBot, "bot:twin-steward", `${event} ${file}`);
         assert.equal(res.decision.useOrcaBrowser, true, `${event} ${file}`);
       }
 
@@ -1144,8 +1153,13 @@ test("v2-10. ai-dev-atlas 레지스트리 경로 정합성·동적 스캔 복구
       );
       assert.equal(foreignRes.ok, true, `other-org ${file}`);
       assert.equal(foreignRes.canonicalRepoKey, "other-org/ai-dev-atlas");
-      assert.equal(foreignRes.decision.targetBot, "bot:dev-core", `other-org ${file}`);
+      assert.equal(foreignRes.fileClassification?.domain, "backend_general", `other-org ${file}`);
       assert.equal(foreignRes.decision.useOrcaBrowser, false, `other-org ${file}`);
+      assert.equal(
+        foreignRes.decision.targetBot,
+        file === "src/styles/ontology.css" ? "bot:twin-steward" : "bot:dev-core",
+        `other-org ${file}`
+      );
     }
 
     // 5) React/Web UI 의존성이 없는 저장소에서는 krdn/ai-dev-atlas 키라도 전용 UI 규칙이 주입되지 않음

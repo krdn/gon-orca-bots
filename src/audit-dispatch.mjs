@@ -957,7 +957,9 @@ export function prepareAuditDispatch(request, options = {}) {
   const { cliArgs, botSetCliArgs } = validatedCli;
 
   warnings.push(
-    "동일 가문 폴백 감사(sameFamilyFallback: true): Track A 2인 심사 및 소유자 확인 가드가 필수 유지됩니다."
+    effectiveRisk === "high"
+      ? "동일 가문 폴백 감사(sameFamilyFallback: true · 고위험): 금융·보안 핵심 도메인은 Track A 2인 블라인드 패널 및 소유자 확인 가드가 필수 유지됩니다."
+      : "동일 가문 폴백 감사(sameFamilyFallback: true · 비금융·비보안): Track A 게이트 판정을 유지하며, 8대 Fail-Closed 조건 충족 시 [DEGRADED_SAME_FAMILY_AUDIT] 경보 직행(소유자 승인 TIER_2 잠금·반론 체크리스트) 가능, 미충족 시 Track A 2인 패널이 필수 유지됩니다."
   );
   reasons.push(
     isCarbonAuthor
