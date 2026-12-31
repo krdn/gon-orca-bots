@@ -1586,6 +1586,8 @@ export async function runBoundedProcess(spec) {
   const pid = typeof child.pid === "number" ? child.pid : null;
   let timedOut = false;
   let truncated = false;
+  let stdoutTruncated = false;
+  let stderrTruncated = false;
   let fd3Truncated = false;
   /** @type {Promise<{ lingering: boolean, killError: string | null }> | null} */
   let abortPromise = null;
@@ -1597,8 +1599,24 @@ export async function runBoundedProcess(spec) {
   const errChunks = [];
   let errBytes = 0;
   /** @type {Buffer[]} */
+  const diagChunks = [];
+  let diagBytes = 0;
+  const MAX_DIAG_BYTES = 4096;
+  /** @type {Buffer[]} */
   const fd3Chunks = [];
   let fd3Bytes = 0;
+
+  const appendDiag = (chunk) => {
+    if (diagBytes >= MAX_DIAG_BYTES) return;
+    const rem = MAX_DIAG_BYTES - diagBytes;
+    if (chunk.length <= rem) {
+      diagChunks.push(chunk);
+      diagBytes += chunk.length;
+    } else {
+      diagChunks.push(chunk.subarray(0, rem));
+      diagBytes = MAX_DIAG_BYTES;
+    }
+  };
 
   const triggerGroupAbort = () => {
     if (abortPromise) return;
@@ -1606,6 +1624,7 @@ export async function runBoundedProcess(spec) {
   };
 
   child.stdout.on("data", (/** @type {Buffer} */ chunk) => {
+    appendDiag(chunk);
     const remaining = maxStdoutBytes - outBytes;
     if (remaining > 0) {
       if (chunk.length <= remaining) {
@@ -1614,16 +1633,19 @@ export async function runBoundedProcess(spec) {
       } else {
         outChunks.push(chunk.subarray(0, remaining));
         outBytes += remaining;
+        stdoutTruncated = true;
         truncated = true;
         if (spec.failOnTruncation) triggerGroupAbort();
       }
     } else {
+      stdoutTruncated = true;
       truncated = true;
       if (spec.failOnTruncation) triggerGroupAbort();
     }
   });
 
   child.stderr.on("data", (/** @type {Buffer} */ chunk) => {
+    appendDiag(chunk);
     const remaining = maxStderrBytes - errBytes;
     if (remaining > 0) {
       if (chunk.length <= remaining) {
@@ -1632,10 +1654,12 @@ export async function runBoundedProcess(spec) {
       } else {
         errChunks.push(chunk.subarray(0, remaining));
         errBytes += remaining;
+        stderrTruncated = true;
         truncated = true;
         if (spec.failOnTruncation) triggerGroupAbort();
       }
     } else {
+      stderrTruncated = true;
       truncated = true;
       if (spec.failOnTruncation) triggerGroupAbort();
     }
@@ -1740,12 +1764,15 @@ export async function runBoundedProcess(spec) {
     signal,
     timedOut,
     truncated,
+    stdoutTruncated,
+    stderrTruncated,
     fd3Truncated,
     lingeringProcesses,
     killError,
     durationMs,
     stdout: Buffer.concat(outChunks).toString("utf8"),
     stderr: Buffer.concat(errChunks).toString("utf8"),
+    diagnosticPreview: Buffer.concat(diagChunks).toString("utf8"),
     fd3Output: Buffer.concat(fd3Chunks).toString("utf8"),
     pid,
     argvResolved,

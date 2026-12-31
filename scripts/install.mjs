@@ -127,6 +127,8 @@ export const REQUIRED_RUNTIME_MODULES = Object.freeze([
   ...ARBITER_RUNTIME_MODULES,
   "model-advisor.mjs",
   "audit-dispatch.mjs",
+  "fact-adjudication.mjs",
+  "executable-review.mjs",
   "context-hygiene.mjs",
   "triage-router.mjs",
   "rsi-guard.mjs",

@@ -230,17 +230,348 @@ export const DEFAULT_AA_TASK_WEIGHTS = deepFreeze({
 });
 
 /**
+ * `model-policy.json` 및 인메모리 부분 정책 객체의 중첩 스키마·타입을 공통 검증한다(Fail-Closed · m1).
+ * 파일 로드(`requireSchema: true`)와 직접 정책 객체 주입이 동일한 구조 검증기를 공유한다.
+ *
+ * @param {unknown} rawPolicy
+ * @param {{ requireSchema?: boolean }} [options]
+ * @returns {{ ok: true } | { ok: false, reason: string }}
+ */
+export function validateModelPolicyStructure(rawPolicy, options = {}) {
+  const isPlain = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
+  const isNonEmptyStr = (v) => typeof v === "string" && v.trim().length > 0;
+  const isNonEmptyStrArr = (v) => Array.isArray(v) && v.every(isNonEmptyStr);
+  const isUnitFrac = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1;
+  const isPosInt = (v) => Number.isInteger(v) && v > 0;
+  const isNonNegInt = (v) => Number.isInteger(v) && v >= 0;
+
+  if (!isPlain(rawPolicy)) {
+    return { ok: false, reason: "model policy는 평문 객체여야 합니다." };
+  }
+  if (options.requireSchema) {
+    if (rawPolicy.schema !== MODEL_POLICY_SCHEMA) {
+      return { ok: false, reason: `model-policy.json 스키마(${MODEL_POLICY_SCHEMA})가 유효하지 않습니다.` };
+    }
+    // Minor m1: 전체 정책 파일 로드 시 필수 최상위·중첩 섹션 누락을 즉시 구조화 거부한다.
+    if (rawPolicy.allowedRepositories === undefined) {
+      return { ok: false, reason: "policy.allowedRepositories는 필수입니다." };
+    }
+    if (!isPlain(rawPolicy.providers) || !isNonEmptyStr(rawPolicy.providers.antigravity)) {
+      return { ok: false, reason: "policy.providers.antigravity는 필수입니다." };
+    }
+    if (!isPlain(rawPolicy.guardrails)) {
+      return { ok: false, reason: "policy.guardrails는 필수 객체입니다." };
+    }
+    if (!isPlain(rawPolicy.reviewLadder)) {
+      return { ok: false, reason: "policy.reviewLadder는 필수 객체입니다." };
+    }
+    for (const tierKey of ["tier1Codex", "tier2ThreePOpus", "tier3GeminiFallback"]) {
+      if (!isPlain(rawPolicy.reviewLadder[tierKey])) {
+        return { ok: false, reason: `policy.reviewLadder.${tierKey}는 필수 객체입니다.` };
+      }
+    }
+    const reqT1 = rawPolicy.reviewLadder.tier1Codex;
+    if (
+      !isNonEmptyStr(reqT1.agent) ||
+      !isNonEmptyStr(reqT1.model) ||
+      !isNonEmptyStr(reqT1.defaultEffort) ||
+      !isNonEmptyStrArr(reqT1.allowedPlanTypes) ||
+      !isUnitFrac(reqT1.minWeeklyExclusive) ||
+      !isUnitFrac(reqT1.min5hExclusive)
+    ) {
+      return { ok: false, reason: "policy.reviewLadder.tier1Codex의 필수 필드가 누락되었거나 유효하지 않습니다." };
+    }
+    const reqT2 = rawPolicy.reviewLadder.tier2ThreePOpus;
+    if (
+      !isNonEmptyStr(reqT2.agent) ||
+      !isNonEmptyStr(reqT2.model) ||
+      !isNonEmptyStr(reqT2.effort) ||
+      !isUnitFrac(reqT2.min3pWeeklyInclusive) ||
+      !isUnitFrac(reqT2.min3p5hInclusive) ||
+      !isUnitFrac(reqT2.hardCircuitBreakerBelowWeekly)
+    ) {
+      return { ok: false, reason: "policy.reviewLadder.tier2ThreePOpus의 필수 필드가 누락되었거나 유효하지 않습니다." };
+    }
+    const reqT3 = rawPolicy.reviewLadder.tier3GeminiFallback;
+    if (
+      !isNonEmptyStr(reqT3.agent) ||
+      !isNonEmptyStr(reqT3.defaultModel) ||
+      !isNonEmptyStr(reqT3.defaultEffort) ||
+      !isNonEmptyStr(reqT3.invertedModelGreen) ||
+      !isNonEmptyStr(reqT3.invertedEffortGreen) ||
+      !isNonEmptyStr(reqT3.invertedModelDegraded) ||
+      !isNonEmptyStr(reqT3.invertedEffortDegraded) ||
+      !isUnitFrac(reqT3.invertedDegradeBelow5h)
+    ) {
+      return { ok: false, reason: "policy.reviewLadder.tier3GeminiFallback의 필수 필드가 누락되었거나 유효하지 않습니다." };
+    }
+    if (!isPlain(rawPolicy.antiHallucinationGuards)) {
+      return { ok: false, reason: "policy.antiHallucinationGuards는 필수 객체입니다." };
+    }
+    for (const guardKey of ["citationOrDowngrade", "carbonMediumFactJudge", "highRiskExecutableReview"]) {
+      if (!isPlain(rawPolicy.antiHallucinationGuards[guardKey])) {
+        return { ok: false, reason: `policy.antiHallucinationGuards.${guardKey}는 필수 객체입니다.` };
+      }
+    }
+    if (
+      !isPlain(rawPolicy.antigravityUltra) ||
+      !isPlain(rawPolicy.antigravityUltra.thresholds) ||
+      !isPlain(rawPolicy.antigravityUltra.roles)
+    ) {
+      return { ok: false, reason: "policy.antigravityUltra(thresholds/roles)는 필수 객체입니다." };
+    }
+  }
+  if (rawPolicy.allowedRepositories !== undefined && !isNonEmptyStrArr(rawPolicy.allowedRepositories)) {
+    return { ok: false, reason: "policy.allowedRepositories는 비어 있지 않은 문자열 배열이어야 합니다." };
+  }
+  if (rawPolicy.providers !== undefined) {
+    if (!isPlain(rawPolicy.providers)) {
+      return { ok: false, reason: "policy.providers는 객체여야 합니다." };
+    }
+    if (rawPolicy.providers.antigravity !== undefined && !isNonEmptyStr(rawPolicy.providers.antigravity)) {
+      return { ok: false, reason: "policy.providers.antigravity는 문자열이어야 합니다." };
+    }
+  }
+  if (rawPolicy.guardrails !== undefined) {
+    if (!isPlain(rawPolicy.guardrails)) {
+      return { ok: false, reason: "policy.guardrails는 객체여야 합니다." };
+    }
+    const g = rawPolicy.guardrails;
+    for (const key of ["codexBlockedEfforts", "codexAllowedPlanTypes"]) {
+      if (g[key] !== undefined && !isNonEmptyStrArr(g[key])) {
+        return { ok: false, reason: `policy.guardrails.${key}는 비어 있지 않은 문자열 배열이어야 합니다.` };
+      }
+    }
+    for (const key of [
+      "burst5hBrakeThreshold",
+      "min3pWeeklyFraction",
+      "min3pWeeklyOpusFraction",
+      "min3p5hFraction",
+      "minCodexWeeklyFraction",
+      "minCodex5hFraction",
+      "hysteresisPoints",
+    ]) {
+      if (g[key] !== undefined && !isUnitFrac(g[key])) {
+        return { ok: false, reason: `policy.guardrails.${key}는 [0, 1] 범위 유한 숫자여야 합니다.` };
+      }
+    }
+    for (const key of [
+      "allow3pOpus",
+      "allow3pSonnet",
+      "useG1Credits",
+      "blockOnSubscriptionError",
+      "allowCodexAstra",
+    ]) {
+      if (g[key] !== undefined && typeof g[key] !== "boolean") {
+        return { ok: false, reason: `policy.guardrails.${key}는 boolean이어야 합니다.` };
+      }
+    }
+  }
+  if (rawPolicy.reviewLadder !== undefined) {
+    if (!isPlain(rawPolicy.reviewLadder)) {
+      return { ok: false, reason: "policy.reviewLadder는 객체여야 합니다." };
+    }
+    const rl = rawPolicy.reviewLadder;
+    if (rl.tier1Codex !== undefined) {
+      if (!isPlain(rl.tier1Codex)) return { ok: false, reason: "policy.reviewLadder.tier1Codex는 객체여야 합니다." };
+      for (const k of ["agent", "model", "defaultEffort"]) {
+        if (rl.tier1Codex[k] !== undefined && !isNonEmptyStr(rl.tier1Codex[k])) {
+          return { ok: false, reason: `policy.reviewLadder.tier1Codex.${k}는 비어 있지 않은 문자열이어야 합니다.` };
+        }
+      }
+      if (rl.tier1Codex.allowedPlanTypes !== undefined && !isNonEmptyStrArr(rl.tier1Codex.allowedPlanTypes)) {
+        return { ok: false, reason: "policy.reviewLadder.tier1Codex.allowedPlanTypes는 문자열 배열이어야 합니다." };
+      }
+      for (const k of ["minWeeklyExclusive", "min5hExclusive"]) {
+        if (rl.tier1Codex[k] !== undefined && !isUnitFrac(rl.tier1Codex[k])) {
+          return { ok: false, reason: `policy.reviewLadder.tier1Codex.${k}는 [0, 1] 숫자여야 합니다.` };
+        }
+      }
+    }
+    if (rl.tier2ThreePOpus !== undefined) {
+      if (!isPlain(rl.tier2ThreePOpus)) {
+        return { ok: false, reason: "policy.reviewLadder.tier2ThreePOpus는 객체여야 합니다." };
+      }
+      for (const k of ["agent", "model", "botModel", "effort"]) {
+        if (rl.tier2ThreePOpus[k] !== undefined && !isNonEmptyStr(rl.tier2ThreePOpus[k])) {
+          return { ok: false, reason: `policy.reviewLadder.tier2ThreePOpus.${k}는 비어 있지 않은 문자열이어야 합니다.` };
+        }
+      }
+      for (const k of ["min3pWeeklyInclusive", "min3p5hInclusive", "hardCircuitBreakerBelowWeekly"]) {
+        if (rl.tier2ThreePOpus[k] !== undefined && !isUnitFrac(rl.tier2ThreePOpus[k])) {
+          return { ok: false, reason: `policy.reviewLadder.tier2ThreePOpus.${k}는 [0, 1] 숫자여야 합니다.` };
+        }
+      }
+    }
+    if (rl.tier3GeminiFallback !== undefined) {
+      if (!isPlain(rl.tier3GeminiFallback)) {
+        return { ok: false, reason: "policy.reviewLadder.tier3GeminiFallback는 객체여야 합니다." };
+      }
+      for (const k of [
+        "agent",
+        "defaultModel",
+        "defaultBotModel",
+        "defaultEffort",
+        "invertedModelGreen",
+        "invertedBotModelGreen",
+        "invertedEffortGreen",
+        "invertedModelDegraded",
+        "invertedBotModelDegraded",
+        "invertedEffortDegraded",
+      ]) {
+        if (rl.tier3GeminiFallback[k] !== undefined && !isNonEmptyStr(rl.tier3GeminiFallback[k])) {
+          return {
+            ok: false,
+            reason: `policy.reviewLadder.tier3GeminiFallback.${k}는 비어 있지 않은 문자열이어야 합니다.`,
+          };
+        }
+      }
+      if (
+        rl.tier3GeminiFallback.invertedDegradeBelow5h !== undefined &&
+        !isUnitFrac(rl.tier3GeminiFallback.invertedDegradeBelow5h)
+      ) {
+        return {
+          ok: false,
+          reason: "policy.reviewLadder.tier3GeminiFallback.invertedDegradeBelow5h는 [0, 1] 숫자여야 합니다.",
+        };
+      }
+    }
+  }
+  if (rawPolicy.antiHallucinationGuards !== undefined) {
+    if (!isPlain(rawPolicy.antiHallucinationGuards)) {
+      return { ok: false, reason: "policy.antiHallucinationGuards는 객체여야 합니다." };
+    }
+    const ag = rawPolicy.antiHallucinationGuards;
+    if (ag.citationOrDowngrade !== undefined) {
+      if (!isPlain(ag.citationOrDowngrade)) {
+        return { ok: false, reason: "policy.antiHallucinationGuards.citationOrDowngrade는 객체여야 합니다." };
+      }
+      const c = ag.citationOrDowngrade;
+      if (c.enabled !== undefined && typeof c.enabled !== "boolean") {
+        return { ok: false, reason: "policy.antiHallucinationGuards.citationOrDowngrade.enabled는 boolean이어야 합니다." };
+      }
+      for (const k of ["targetModels", "enforcedSeverities", "requiredFields"]) {
+        if (c[k] !== undefined && !isNonEmptyStrArr(c[k])) {
+          return { ok: false, reason: `policy.antiHallucinationGuards.citationOrDowngrade.${k}는 문자열 배열이어야 합니다.` };
+        }
+      }
+      if (c.downgradeTo !== undefined && !isNonEmptyStr(c.downgradeTo)) {
+        return { ok: false, reason: "policy.antiHallucinationGuards.citationOrDowngrade.downgradeTo는 문자열이어야 합니다." };
+      }
+    }
+    if (ag.carbonMediumFactJudge !== undefined) {
+      if (!isPlain(ag.carbonMediumFactJudge)) {
+        return { ok: false, reason: "policy.antiHallucinationGuards.carbonMediumFactJudge는 객체여야 합니다." };
+      }
+      const fj = ag.carbonMediumFactJudge;
+      for (const k of ["enabled", "oneShot", "readOnly", "consumesWatchPrRetry"]) {
+        if (fj[k] !== undefined && typeof fj[k] !== "boolean") {
+          return { ok: false, reason: `policy.antiHallucinationGuards.carbonMediumFactJudge.${k}는 boolean이어야 합니다.` };
+        }
+      }
+      if (fj.maxRetries !== undefined && !isNonNegInt(fj.maxRetries)) {
+        return { ok: false, reason: "policy.antiHallucinationGuards.carbonMediumFactJudge.maxRetries는 0 이상 정수여야 합니다." };
+      }
+      for (const k of ["timeoutMs", "maxEvidenceFileBytes", "maxLockfileBytes", "maxCitedFiles"]) {
+        if (fj[k] !== undefined && !isPosInt(fj[k])) {
+          return { ok: false, reason: `policy.antiHallucinationGuards.carbonMediumFactJudge.${k}는 양의 정수여야 합니다.` };
+        }
+      }
+      for (const k of ["agent", "model", "botModel", "effort", "downgradeTo"]) {
+        if (fj[k] !== undefined && !isNonEmptyStr(fj[k])) {
+          return { ok: false, reason: `policy.antiHallucinationGuards.carbonMediumFactJudge.${k}는 비어 있지 않은 문자열이어야 합니다.` };
+        }
+      }
+      for (const k of ["allowedReviewerModels", "enforcedSeverities", "allowedDisputeCategories", "allowedLockfiles"]) {
+        if (fj[k] !== undefined && !isNonEmptyStrArr(fj[k])) {
+          return { ok: false, reason: `policy.antiHallucinationGuards.carbonMediumFactJudge.${k}는 문자열 배열이어야 합니다.` };
+        }
+      }
+    }
+    if (ag.highRiskExecutableReview !== undefined) {
+      if (!isPlain(ag.highRiskExecutableReview)) {
+        return { ok: false, reason: "policy.antiHallucinationGuards.highRiskExecutableReview는 객체여야 합니다." };
+      }
+      const ex = ag.highRiskExecutableReview;
+      for (const k of [
+        "enabled",
+        "requireSameRepository",
+        "isCrossRepository",
+        "requireTrustedAuthor",
+        "requireOfflineEnv",
+        "readOnlySandbox",
+        "isolatedWorktree",
+      ]) {
+        if (ex[k] !== undefined && typeof ex[k] !== "boolean") {
+          return { ok: false, reason: `policy.antiHallucinationGuards.highRiskExecutableReview.${k}는 boolean이어야 합니다.` };
+        }
+      }
+      for (const k of ["timeoutMs", "maxOutputBytes", "maxTargetFileBytes"]) {
+        if (ex[k] !== undefined && !isPosInt(ex[k])) {
+          return { ok: false, reason: `policy.antiHallucinationGuards.highRiskExecutableReview.${k}는 양의 정수여야 합니다.` };
+        }
+      }
+      if (ex.requiredEvidenceFields !== undefined && !isNonEmptyStrArr(ex.requiredEvidenceFields)) {
+        return {
+          ok: false,
+          reason: "policy.antiHallucinationGuards.highRiskExecutableReview.requiredEvidenceFields는 문자열 배열이어야 합니다.",
+        };
+      }
+    }
+  }
+  if (rawPolicy.antigravityUltra !== undefined) {
+    if (!isPlain(rawPolicy.antigravityUltra)) {
+      return { ok: false, reason: "policy.antigravityUltra는 객체여야 합니다." };
+    }
+    const au = rawPolicy.antigravityUltra;
+    if (au.hysteresisPoints !== undefined && !isUnitFrac(au.hysteresisPoints)) {
+      return { ok: false, reason: "policy.antigravityUltra.hysteresisPoints는 [0, 1] 숫자여야 합니다." };
+    }
+    if (au.thresholds !== undefined) {
+      if (!isPlain(au.thresholds)) {
+        return { ok: false, reason: "policy.antigravityUltra.thresholds는 객체여야 합니다." };
+      }
+      for (const tierName of ["green", "yellow", "red"]) {
+        const t = au.thresholds[tierName];
+        if (t !== undefined) {
+          if (!isPlain(t)) {
+            return { ok: false, reason: `policy.antigravityUltra.thresholds.${tierName}는 객체여야 합니다.` };
+          }
+          for (const boundKey of ["minWeekly", "reenterWeekly", "min5h", "reenter5h"]) {
+            if (t[boundKey] !== undefined && !isUnitFrac(t[boundKey])) {
+              return {
+                ok: false,
+                reason: `policy.antigravityUltra.thresholds.${tierName}.${boundKey}는 [0, 1] 숫자여야 합니다.`,
+              };
+            }
+          }
+        }
+      }
+    }
+    if (au.roles !== undefined) {
+      if (!isPlain(au.roles)) {
+        return { ok: false, reason: "policy.antigravityUltra.roles는 객체여야 합니다." };
+      }
+      for (const tierName of ["green", "yellow", "red", "critical"]) {
+        if (au.roles[tierName] !== undefined && !isPlain(au.roles[tierName])) {
+          return { ok: false, reason: `policy.antigravityUltra.roles.${tierName}는 객체여야 합니다.` };
+        }
+      }
+    }
+  }
+  return { ok: true };
+}
+
+/**
  * 단일 정책 진실 원천(`model-policy.json`)을 심볼릭 링크 차단(`readRegularFileNoFollow`)으로 안전하게 로드한다.
  * @param {string} [policyPath]
  */
 export function loadModelPolicy(policyPath = DEFAULT_MODEL_POLICY_PATH) {
   const { buffer } = readRegularFileNoFollow(policyPath, { maxBytes: MAX_STATE_FILE_BYTES });
   const parsed = JSON.parse(buffer.toString("utf8"));
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || parsed.schema !== MODEL_POLICY_SCHEMA) {
-    throw makeError(
-      "INVALID_MODEL_POLICY",
-      `model-policy.json 스키마(${MODEL_POLICY_SCHEMA})가 유효하지 않습니다: ${policyPath}`
-    );
+  const schemaCheck = validateModelPolicyStructure(parsed, { requireSchema: true });
+  if (!schemaCheck.ok) {
+    throw makeError("INVALID_MODEL_POLICY", `${schemaCheck.reason}: ${policyPath}`);
   }
   return deepFreeze(parsed);
 }
@@ -4632,24 +4963,162 @@ export function evaluateDualWindowQuota(params) {
  *   failClosedOnUnknown?: boolean,
  * }} [params]
  */
+/**
+ * 일반 plain object 여부를 판별한다(null·배열·원시값 제외).
+ * @param {unknown} val
+ * @returns {val is Record<string, any>}
+ */
+function isPlainPolicyObject(val) {
+  return Boolean(val) && typeof val === "object" && !Array.isArray(val);
+}
+
+/**
+ * 안전 문자열 트림 헬퍼(`{ toString: 0 }`, `Object.create(null)` 방어).
+ * @param {unknown} val
+ * @returns {string}
+ */
+function safePolicyTrim(val) {
+  return typeof val === "string" ? val.trim() : "";
+}
+
+/**
+ * 퇴출된 `claude-sonnet-5-5*` 모델 여부를 정책 주입·부분 정책과 무관하게 무조건(unconditional) 판별한다.
+ * @param {unknown} rawModel
+ * @returns {boolean}
+ */
+export function isRetiredSonnetModel(rawModel) {
+  if (typeof rawModel !== "string") return false;
+  const lower = rawModel.trim().toLowerCase();
+  if (!lower) return false;
+  return /claude-sonnet-5[.-]5|\bsonnet-5[.-]5\b/i.test(lower);
+}
+
+/**
+ * `evaluateAntigravityTier`가 partial·malformed `policy` 입력에서도 예외(TypeError)를 던지지 않고
+ * SSOT 기본값 병합 또는 fail-closed 구조화 결과로 안전하게 판정하도록 정책을 해석한다.
+ *
+ * @param {unknown} rawPolicy
+ * @returns {{ ok: true, ultra: any, effectivePolicy: any } | { ok: false, reason: string }}
+ */
+function resolveAntigravityUltraPolicy(rawPolicy) {
+  const defaultUltra = DEFAULT_MODEL_POLICY.antigravityUltra;
+  if (rawPolicy === undefined || rawPolicy === null) {
+    return { ok: true, ultra: defaultUltra, effectivePolicy: DEFAULT_MODEL_POLICY };
+  }
+  if (!isPlainPolicyObject(rawPolicy)) {
+    return { ok: false, reason: "malformed_model_policy" };
+  }
+  if (rawPolicy.antigravityUltra !== undefined && !isPlainPolicyObject(rawPolicy.antigravityUltra)) {
+    return { ok: false, reason: "malformed_model_policy" };
+  }
+
+  const rawUltra = rawPolicy.antigravityUltra || {};
+  if (rawUltra.thresholds !== undefined && !isPlainPolicyObject(rawUltra.thresholds)) {
+    return { ok: false, reason: "malformed_model_policy" };
+  }
+  if (rawUltra.roles !== undefined && !isPlainPolicyObject(rawUltra.roles)) {
+    return { ok: false, reason: "malformed_model_policy" };
+  }
+  if (rawUltra.hysteresisPoints !== undefined && !isValidQuotaFraction(rawUltra.hysteresisPoints)) {
+    return { ok: false, reason: "malformed_model_policy" };
+  }
+
+  const rawTh = rawUltra.thresholds || {};
+  const mergedThresholds = {};
+  for (const tierName of ["green", "yellow", "red"]) {
+    const defTier = defaultUltra.thresholds[tierName];
+    const overTier = rawTh[tierName];
+    if (overTier !== undefined && !isPlainPolicyObject(overTier)) {
+      return { ok: false, reason: "malformed_model_policy" };
+    }
+    const mergedTier = { ...defTier };
+    if (overTier) {
+      for (const boundKey of ["minWeekly", "reenterWeekly", "min5h", "reenter5h"]) {
+        if (overTier[boundKey] !== undefined) {
+          if (!isValidQuotaFraction(overTier[boundKey])) {
+            return { ok: false, reason: "malformed_model_policy" };
+          }
+          mergedTier[boundKey] = overTier[boundKey];
+        }
+      }
+    }
+    mergedThresholds[tierName] = mergedTier;
+  }
+
+  const rawRoles = rawUltra.roles || {};
+  const mergedRoles = {};
+  for (const tierName of ["green", "yellow", "red", "critical"]) {
+    const defRoleTable = defaultUltra.roles?.[tierName] || {};
+    const overRoleTable = rawRoles[tierName];
+    if (overRoleTable !== undefined && !isPlainPolicyObject(overRoleTable)) {
+      return { ok: false, reason: "malformed_model_policy" };
+    }
+    mergedRoles[tierName] = overRoleTable ? { ...defRoleTable, ...overRoleTable } : { ...defRoleTable };
+  }
+
+  const mergedUltra = {
+    ...defaultUltra,
+    ...rawUltra,
+    hysteresisPoints:
+      rawUltra.hysteresisPoints !== undefined ? rawUltra.hysteresisPoints : defaultUltra.hysteresisPoints,
+    thresholds: mergedThresholds,
+    roles: mergedRoles,
+  };
+  return {
+    ok: true,
+    ultra: mergedUltra,
+    effectivePolicy: {
+      ...DEFAULT_MODEL_POLICY,
+      ...rawPolicy,
+      antigravityUltra: mergedUltra,
+    },
+  };
+}
+
 export function evaluateAntigravityTier(params = {}) {
-  const ultra = DEFAULT_MODEL_POLICY.antigravityUltra;
-  const th = ultra.thresholds;
+  const safeParams = isPlainPolicyObject(params) ? params : {};
   const tierRank = { critical: 0, red: 1, yellow: 2, green: 3 };
   const rankToTier = ["critical", "red", "yellow", "green"];
 
-  const rawPrev = typeof params.previousTier === "string" ? params.previousTier.trim().toLowerCase() : null;
+  const rawPrev = safePolicyTrim(safeParams.previousTier).toLowerCase() || null;
   const prevRank = rawPrev && Object.prototype.hasOwnProperty.call(tierRank, rawPrev) ? tierRank[rawPrev] : null;
-  const failClosedOnUnknown = params.failClosedOnUnknown !== false;
+  const failClosedOnUnknown = safeParams.failClosedOnUnknown !== false;
+  const roleKey = safePolicyTrim(safeParams.role) || "implementation";
 
-  const rawW = params.weeklyFraction;
-  const rawH = params.burst5hFraction;
+  const rawW = safeParams.weeklyFraction;
+  const rawH = safeParams.burst5hFraction;
   const weeklyInvalid = rawW !== undefined && rawW !== null && !isValidQuotaFraction(rawW);
   const burst5hInvalid = rawH !== undefined && rawH !== null && !isValidQuotaFraction(rawH);
   const w = isValidQuotaFraction(rawW) ? /** @type {number} */ (rawW) : null;
   const h = isValidQuotaFraction(rawH) ? /** @type {number} */ (rawH) : null;
   const quotaInvalid = weeklyInvalid || burst5hInvalid;
   const quotaUnknown = w === null || h === null;
+
+  const resolvedPolicy = resolveAntigravityUltraPolicy(safeParams.policy);
+  if (!resolvedPolicy.ok) {
+    return {
+      effectiveTier: "critical",
+      weeklyTier: "critical",
+      burst5hTier: "critical",
+      weeklyFraction: w,
+      burst5hFraction: h,
+      quotaUnknown,
+      quotaInvalid,
+      policyInvalid: true,
+      reason: resolvedPolicy.reason,
+      previousTier: rawPrev && Object.prototype.hasOwnProperty.call(tierRank, rawPrev) ? rawPrev : null,
+      lockOnceAtTaskStart: true,
+      hysteresisPoints: DEFAULT_MODEL_POLICY.antigravityUltra.hysteresisPoints,
+      rsiPaused: true,
+      autoInvokeBlocked: true,
+      role: roleKey,
+      roleModel: null,
+    };
+  }
+
+  const ultra = resolvedPolicy.ultra;
+  const policy = resolvedPolicy.effectivePolicy;
+  const th = ultra.thresholds;
 
   /**
    * 단일 축의 티어 랭크를 5%p 상향 복귀 히스테리시스를 포함해 산출한다.
@@ -4711,36 +5180,69 @@ export function evaluateAntigravityTier(params = {}) {
       : "gemini_quota_critical"
     : null;
 
-  const roleKey = typeof params.role === "string" && params.role.trim() ? params.role.trim() : "implementation";
   const roleTable = ultra.roles?.[effectiveTier] || {};
-  const roleSpec =
-    !autoInvokeBlocked && roleTable && typeof roleTable[roleKey] === "object" && roleTable[roleKey]
+  const hasExplicitRole = Object.prototype.hasOwnProperty.call(roleTable, roleKey);
+  const rawRoleCandidate = !autoInvokeBlocked
+    ? hasExplicitRole
       ? roleTable[roleKey]
-      : !autoInvokeBlocked && roleTable?.implementation
-        ? roleTable.implementation
-        : null;
+      : roleTable.implementation
+    : null;
+  let roleSpec = null;
+  let roleBlockReason = null;
+  if (!autoInvokeBlocked) {
+    if (!isPlainPolicyObject(rawRoleCandidate)) {
+      roleBlockReason = "malformed_model_policy";
+    } else {
+      const rAgent = safePolicyTrim(rawRoleCandidate.agent);
+      const rModel = safePolicyTrim(rawRoleCandidate.model);
+      const rBotModel = safePolicyTrim(rawRoleCandidate.botModel) || null;
+      const rEffort = safePolicyTrim(rawRoleCandidate.effort) || null;
+      if (!rAgent || !rModel || rAgent.toLowerCase() !== "antigravity") {
+        roleBlockReason = "malformed_model_policy";
+      } else if (isRetiredSonnetModel(rModel) || isRetiredSonnetModel(rBotModel)) {
+        roleBlockReason = "retired_sonnet_forbidden";
+      } else {
+        roleSpec = {
+          agent: rAgent,
+          model: rModel,
+          botModel: rBotModel,
+          effort: rEffort,
+        };
+      }
+    }
+  }
 
-  const cliArgs = roleSpec
-    ? buildWorkerCliArgs({ agent: roleSpec.agent, model: roleSpec.model, effort: roleSpec.effort })
+  let cliArgs = roleSpec
+    ? buildWorkerCliArgs({ agent: roleSpec.agent, model: roleSpec.model, effort: roleSpec.effort, policy })
     : [];
-  const botSetCliArgs = roleSpec
-    ? buildBotSetCliArgs({ agent: roleSpec.agent, model: roleSpec.model, effort: roleSpec.effort })
+  let botSetCliArgs = roleSpec
+    ? buildBotSetCliArgs({ agent: roleSpec.agent, model: roleSpec.model, effort: roleSpec.effort, policy })
     : [];
+  if (roleSpec && (cliArgs.length === 0 || botSetCliArgs.length === 0)) {
+    roleBlockReason = "malformed_model_policy";
+    roleSpec = null;
+    cliArgs = [];
+    botSetCliArgs = [];
+  }
+
+  const effectiveAutoInvokeBlocked = autoInvokeBlocked || Boolean(roleBlockReason);
+  const effectiveReason = roleBlockReason || reason;
 
   return {
-    effectiveTier,
+    effectiveTier: roleBlockReason ? "critical" : effectiveTier,
     weeklyTier,
     burst5hTier,
     weeklyFraction: w,
     burst5hFraction: h,
     quotaUnknown,
     quotaInvalid,
-    reason,
+    ...(roleBlockReason === "malformed_model_policy" ? { policyInvalid: true } : {}),
+    reason: effectiveReason,
     previousTier: rawPrev && Object.prototype.hasOwnProperty.call(tierRank, rawPrev) ? rawPrev : null,
     lockOnceAtTaskStart: true,
     hysteresisPoints: ultra.hysteresisPoints,
-    rsiPaused,
-    autoInvokeBlocked,
+    rsiPaused: rsiPaused || effectiveAutoInvokeBlocked,
+    autoInvokeBlocked: effectiveAutoInvokeBlocked,
     role: roleKey,
     roleModel: roleSpec
       ? {
@@ -4877,33 +5379,67 @@ export function evaluateCodexEffortGuard(params = {}) {
  * @returns {string[]}
  */
 export function buildWorkerCliArgs(worker) {
-  const agent = String(worker?.agent || "").trim();
+  if (!isPlainPolicyObject(worker)) return [];
+  const defaultAgySyntax = DEFAULT_MODEL_POLICY.cliSyntax?.antigravity?.workerStart || {};
+  const rawAgySyntax = isPlainPolicyObject(worker.policy) &&
+    isPlainPolicyObject(worker.policy.cliSyntax) &&
+    isPlainPolicyObject(worker.policy.cliSyntax.antigravity) &&
+    isPlainPolicyObject(worker.policy.cliSyntax.antigravity.workerStart)
+      ? worker.policy.cliSyntax.antigravity.workerStart
+      : {};
+  const agySyntax = { ...defaultAgySyntax, ...rawAgySyntax };
+
+  const ALLOWED_CLI_AGENTS = new Set(["antigravity", "codex", "claude", "opencode"]);
+  const agent = safePolicyTrim(worker.agent);
   const agentLower = agent.toLowerCase();
-  let model = String(worker?.model || "").trim();
-  const effort = typeof worker?.effort === "string" && worker.effort.trim() ? worker.effort.trim() : null;
+  let model = safePolicyTrim(worker.model);
+  const effort = safePolicyTrim(worker.effort) || null;
+  if (!agent || !model || !ALLOWED_CLI_AGENTS.has(agentLower)) return [];
+
+  // 퇴출 claude-sonnet-5-5*는 명시적 내부 로컬 Claude CLI 재가입 호환 플래그(allowLocalClaudeCompat) 외 모든 호출에서 무조건 차단 (Minor M8)
+  const allowDirectLocalClaude =
+    worker.allowLocalClaudeCompat === true &&
+    agentLower === "claude" &&
+    model.toLowerCase() === "claude-sonnet-5-5";
+  if (isRetiredSonnetModel(model) && !allowDirectLocalClaude) {
+    return [];
+  }
 
   // 실측 CLI 경계: worker-start에서 antigravity + xhigh는 반드시 `<base>-xhigh` 접미 모델명을 쓰고 `--effort` 생략
-  if (agentLower === "antigravity" && effort && effort.toLowerCase() === "xhigh" && !/-xhigh$/i.test(model)) {
+  if (
+    agentLower === "antigravity" &&
+    agySyntax.xhighUsesSuffixedModelOmitEffort !== false &&
+    effort &&
+    effort.toLowerCase() === "xhigh" &&
+    !/-xhigh$/i.test(model)
+  ) {
     model = `${model.replace(/-(?:low|medium|high)$/i, "")}-xhigh`;
   }
 
   const args = ["--agent", agent, "--model", model];
-  const isAntigravityXHigh = agentLower === "antigravity" && /-xhigh$/i.test(model);
-  if (effort && !isAntigravityXHigh) {
+  const isAntigravityXHigh =
+    agentLower === "antigravity" &&
+    agySyntax.xhighUsesSuffixedModelOmitEffort !== false &&
+    /-xhigh$/i.test(model);
+  if (effort && !isAntigravityXHigh && agySyntax.nonXhighIncludesEffortFlag !== false) {
     args.push("--effort", effort);
   }
 
   const isAntigravity3p =
     agentLower === "antigravity" &&
-    (worker?.is3p === true ||
-      worker?.quotaBucket === "3p-weekly" ||
-      worker?.useG1Credits === false ||
+    (worker.is3p === true ||
+      worker.quotaBucket === "3p-weekly" ||
+      worker.useG1Credits === false ||
       /^claude-/i.test(model));
   if (isAntigravity3p) {
-    args.push("--settings", JSON.stringify({ useG1Credits: false }));
+    const injectedSettings = {
+      ...(isPlainPolicyObject(agySyntax.threePInjectsSettings) ? agySyntax.threePInjectsSettings : {}),
+      useG1Credits: false,
+    };
+    args.push("--settings", JSON.stringify(injectedSettings));
   }
 
-  if (Number.isInteger(worker?.timeoutMs) && worker.timeoutMs > 0) {
+  if (Number.isInteger(worker.timeoutMs) && worker.timeoutMs > 0) {
     args.push("--timeout-ms", String(worker.timeoutMs));
   }
   return args;
@@ -4913,20 +5449,58 @@ export function buildWorkerCliArgs(worker) {
  * 봇 기본 설정(`orca bot set`)용 표준 `cliArgs` 배열을 조립한다.
  * - `orca agent models --agent antigravity --json` 및 실측 `orca bot set` 기준에 따라
  *   `gemini-4-neon-xhigh` 등은 기본 모델 ID(`gemini-4-neon`) + `--effort xhigh` 형태로 변환한다.
- * @param {{ agent: string, model: string, effort?: string | null }} worker
+ * @param {{ agent: string, model: string, effort?: string | null, policy?: any }} worker
  * @returns {string[]}
  */
 export function buildBotSetCliArgs(worker) {
-  const agent = String(worker?.agent || "").trim();
+  if (!isPlainPolicyObject(worker)) return [];
+  const defaultModelMap = DEFAULT_MODEL_POLICY.cliSyntax?.antigravity?.botSet?.modelIdMap || {};
+  const overrideModelMap =
+    isPlainPolicyObject(worker.policy) &&
+    isPlainPolicyObject(worker.policy.cliSyntax) &&
+    isPlainPolicyObject(worker.policy.cliSyntax.antigravity) &&
+    isPlainPolicyObject(worker.policy.cliSyntax.antigravity.botSet) &&
+    isPlainPolicyObject(worker.policy.cliSyntax.antigravity.botSet.modelIdMap)
+      ? worker.policy.cliSyntax.antigravity.botSet.modelIdMap
+      : null;
+
+  const ALLOWED_CLI_AGENTS = new Set(["antigravity", "codex", "claude", "opencode"]);
+  const agent = safePolicyTrim(worker.agent);
   const agentLower = agent.toLowerCase();
-  const rawModel = String(worker?.model || "").trim();
-  const rawEffort = typeof worker?.effort === "string" && worker.effort.trim() ? worker.effort.trim() : null;
+  const rawModel = safePolicyTrim(worker.model);
+  const rawEffort = safePolicyTrim(worker.effort) || null;
+  if (!agent || !rawModel || !ALLOWED_CLI_AGENTS.has(agentLower)) return [];
+
+  // 퇴출 claude-sonnet-5-5*는 명시적 내부 로컬 Claude CLI 재가입 호환 플래그(allowLocalClaudeCompat) 외 모든 호출에서 무조건 차단 (Minor M8)
+  const allowDirectLocalClaude =
+    worker.allowLocalClaudeCompat === true &&
+    agentLower === "claude" &&
+    rawModel.toLowerCase() === "claude-sonnet-5-5";
+  if (isRetiredSonnetModel(rawModel) && !allowDirectLocalClaude) {
+    return [];
+  }
 
   if (agentLower === "antigravity") {
-    const modelMap = DEFAULT_MODEL_POLICY.cliSyntax?.antigravity?.botSet?.modelIdMap || {};
-    const mapped = modelMap[rawModel] || modelMap[rawModel.toLowerCase()] || null;
+    const lookupMapped = (map, key) => {
+      if (!isPlainPolicyObject(map)) return null;
+      if (Object.prototype.hasOwnProperty.call(map, key) && isPlainPolicyObject(map[key])) {
+        const entry = map[key];
+        const m = safePolicyTrim(entry.model);
+        const e = safePolicyTrim(entry.effort) || null;
+        if (m && !isRetiredSonnetModel(m)) return { model: m, effort: e };
+      }
+      return null;
+    };
+    const mapped =
+      lookupMapped(overrideModelMap, rawModel) ||
+      lookupMapped(overrideModelMap, rawModel.toLowerCase()) ||
+      lookupMapped(defaultModelMap, rawModel) ||
+      lookupMapped(defaultModelMap, rawModel.toLowerCase());
     if (mapped) {
-      return ["--agent", "antigravity", "--model", mapped.model, "--effort", rawEffort || mapped.effort];
+      const eff = rawEffort || mapped.effort;
+      return eff
+        ? ["--agent", "antigravity", "--model", mapped.model, "--effort", eff]
+        : ["--agent", "antigravity", "--model", mapped.model];
     }
     const suffixMatch = /^(.+)-(xhigh|high|medium|low)$/i.exec(rawModel);
     if (suffixMatch) {
@@ -5437,6 +6011,10 @@ function makeCandidate(spec) {
     spec.useG1Credits === false ||
     (String(spec.agent || "").trim().toLowerCase() === "antigravity" &&
       String(spec.family || "").trim().toLowerCase() === "anthropic");
+  const allowLocalClaudeCompat =
+    String(spec.provider || "").trim().toLowerCase() === "claude" &&
+    String(spec.agent || "").trim().toLowerCase() === "claude" &&
+    String(spec.model || "").trim().toLowerCase() === "claude-sonnet-5-5";
   const cliArgs = buildWorkerCliArgs({
     agent: spec.agent,
     model: spec.model,
@@ -5445,11 +6023,13 @@ function makeCandidate(spec) {
     is3p,
     quotaBucket: spec.quotaBucket ?? null,
     useG1Credits: is3p ? false : null,
+    allowLocalClaudeCompat,
   });
   const botSetCliArgs = buildBotSetCliArgs({
     agent: spec.agent,
     model: spec.model,
     effort: spec.effort,
+    allowLocalClaudeCompat,
   });
   const candidate = {
     provider: spec.provider,
@@ -7980,6 +8560,315 @@ export async function main(argv = process.argv.slice(2), options = {}) {
     writeErr(formatJson({ ok: false, error: { code, message } }, true));
     return 2;
   }
+}
+
+/**
+ * 비신뢰 내부 `request`/`payload` 객체에서 일괄 금지할 신뢰 호출자 전용 옵션 9종(R4-4·R5-m1·R7).
+ */
+export const CLI_FORBIDDEN_INNER_TRUSTED_OPTIONS = Object.freeze([
+  "policyPath",
+  "allowedRepositories",
+  "repoPath",
+  "enforceAllModels",
+  "requireExpectedHeadRefOid",
+  "requireExecutableReview",
+  "requireKernelSandbox",
+  "expectedCanonicalDigestSha256",
+  "trustedEvidenceDigests",
+]);
+
+/**
+ * CLI 전 계층에서 존재 시 엄격 불리언(`typeof v === "boolean"`)만 허용하는 신뢰/격리 키(R7).
+ */
+export const CLI_STRICT_BOOLEAN_KEYS = Object.freeze([
+  "requireKernelSandbox",
+  "isCrossRepository",
+  "trustedAuthor",
+  "requireExpectedHeadRefOid",
+  "enforceAllModels",
+  "requireExecutableReview",
+  "consumesWatchPrRetry",
+  "offlineEnvEnforced",
+  "requireDefectReproduced",
+]);
+
+/**
+ * `audit-dispatch` · `executable-review` · `fact-adjudication` 전 CLI 서브커맨드가 공유하는
+ * 단일 엄격 CLI 엔벨로프 파서(R7).
+ *
+ * 강제 불변식:
+ * 1. `options`·`innerKey`·`secondaryInnerKey` 존재 시 평문 객체 검증.
+ * 2. 지정된 불리언 신뢰 키(`booleanKeys`)는 모든 계층에서 엄격 `typeof v === "boolean"`만 허용(문자열·숫자·null·객체 즉시 차단).
+ * 3. 신뢰 다이제스트 키(`digestKeys`)의 평면 최상위·내부 객체 주입 차단(`UNTRUSTED_DIGEST_INJECTION`) 및 `options`↔바깥 충돌 차단(`TRUSTED_DIGESTS_CONFLICT`).
+ * 4. 비신뢰 내부 객체(`inner` / `secondary`)의 금지 옵션(`forbiddenInnerKeys` / `forbiddenSecondaryKeys`) 즉시 차단.
+ * 5. `Object.hasOwn` 기반 계층 추출(`??` null 삼킴 원천 차단) 및 `optionKeys`/`contextKeys`의 전 계층(평면 포함 `outer`↔`options`↔`inner`↔`secondary`) 충돌 즉시 Fail-Closed 거부.
+ *
+ * @param {unknown} payload
+ * @param {{
+ *   innerKey?: string | null,
+ *   requirePlainInner?: boolean,
+ *   secondaryInnerKey?: string | null,
+ *   optionKeys?: readonly string[],
+ *   allowNullOptionKeys?: readonly string[],
+ *   digestKeys?: readonly string[],
+ *   forbiddenInnerKeys?: readonly string[],
+ *   forbiddenSecondaryKeys?: readonly string[],
+ *   contextKeys?: readonly string[],
+ *   booleanKeys?: readonly string[],
+ *   nonEmptyStringKeys?: readonly string[],
+ *   aliasPairs?: readonly [string, string][],
+ *   invalidCode?: string,
+ *   innerInvalidCode?: string,
+ *   conflictCode?: string,
+ *   contextConflictCode?: string,
+ *   aliasConflictCode?: string,
+ *   normalizeKey?: (key: string, val: unknown) => unknown,
+ * }} [spec]
+ */
+export function parseStrictCliEnvelope(payload, spec = {}) {
+  const invalidCode = spec.invalidCode || "INVALID_CLI_OPTIONS";
+  const innerInvalidCode = spec.innerInvalidCode || "INVALID_REQUEST";
+  const conflictCode = spec.conflictCode || "CLI_OPTION_CONFLICT";
+  const contextConflictCode = spec.contextConflictCode || conflictCode;
+  const aliasConflictCode = spec.aliasConflictCode || "CLI_OPTION_CONFLICT";
+  const allowNullSet = new Set(spec.allowNullOptionKeys || []);
+  // R8 Minor 2: CLI_STRICT_BOOLEAN_KEYS를 전 CLI 기본 불리언 검증 목록으로 자동 적용
+  const booleanSet = new Set([...CLI_STRICT_BOOLEAN_KEYS, ...(spec.booleanKeys || [])]);
+  // R8 Minor 4: repoPath/worktreePath 존재 시 비어 있지 않은 문자열만 허용
+  const nonEmptyStringSet = new Set(
+    spec.nonEmptyStringKeys !== undefined ? spec.nonEmptyStringKeys : ["repoPath", "worktreePath"]
+  );
+  const contextKeySet = new Set(spec.contextKeys || []);
+  const norm = typeof spec.normalizeKey === "function" ? spec.normalizeKey : (_k, v) => v;
+
+  const valsEq = (a, b) => {
+    if (Array.isArray(a) && Array.isArray(b)) {
+      return a.length === b.length && a.every((v, idx) => v === b[idx]);
+    }
+    return a === b;
+  };
+
+  if (!isPlainPolicyObject(payload)) {
+    return {
+      ok: true,
+      hasInner: false,
+      hasSecondary: false,
+      target: payload,
+      secondary: null,
+      cliOptions: {},
+      mergedContext: {},
+    };
+  }
+
+  if (Object.hasOwn(payload, "options") && payload.options !== undefined && !isPlainPolicyObject(payload.options)) {
+    return { ok: false, code: invalidCode, reason: "CLI 입력의 options 필드는 객체여야 합니다." };
+  }
+  const optObj = isPlainPolicyObject(payload.options) ? payload.options : {};
+
+  const innerKey = spec.innerKey || null;
+  const hasInner = Boolean(innerKey && Object.hasOwn(payload, innerKey) && payload[innerKey] !== undefined);
+  if (hasInner && spec.requirePlainInner !== false && !isPlainPolicyObject(payload[innerKey])) {
+    return { ok: false, code: innerInvalidCode, reason: `CLI 입력의 ${innerKey} 필드는 객체여야 합니다.` };
+  }
+  const innerObj = hasInner && isPlainPolicyObject(payload[innerKey]) ? payload[innerKey] : null;
+  const target = hasInner ? payload[innerKey] : payload;
+
+  const secondaryKey = spec.secondaryInnerKey || null;
+  const hasSecondary = Boolean(secondaryKey && Object.hasOwn(payload, secondaryKey) && payload[secondaryKey] !== undefined);
+  if (hasSecondary && !isPlainPolicyObject(payload[secondaryKey])) {
+    return { ok: false, code: invalidCode, reason: `CLI 입력의 ${secondaryKey} 필드는 객체여야 합니다.` };
+  }
+  const secondaryObj = hasSecondary ? payload[secondaryKey] : null;
+
+  // 1) 비신뢰 내부 객체 금지 키 검사 (inner / secondary)
+  if (innerObj && Array.isArray(spec.forbiddenInnerKeys)) {
+    for (const k of spec.forbiddenInnerKeys) {
+      if (Object.hasOwn(innerObj, k) && innerObj[k] !== undefined) {
+        return {
+          ok: false,
+          code: invalidCode,
+          reason: `비신뢰 내부 ${innerKey}에서 신뢰 옵션(${k})을 지정할 수 없습니다.`,
+        };
+      }
+    }
+  }
+  if (secondaryObj && Array.isArray(spec.forbiddenSecondaryKeys)) {
+    for (const k of spec.forbiddenSecondaryKeys) {
+      if (Object.hasOwn(secondaryObj, k) && secondaryObj[k] !== undefined) {
+        return {
+          ok: false,
+          code: invalidCode,
+          reason: `내부 ${secondaryKey}에서 신뢰 옵션(${k})을 지정할 수 없습니다.`,
+        };
+      }
+    }
+  }
+
+  // 2) 전 계층 엄격 원시 타입 검사 (불리언 신뢰 키 + 비어 있지 않은 경로 문자열 키)
+  const layers = [
+    { name: "options", obj: optObj },
+    { name: "outer", obj: payload },
+  ];
+  if (innerObj) layers.push({ name: innerKey, obj: innerObj });
+  if (secondaryObj) layers.push({ name: secondaryKey, obj: secondaryObj });
+
+  if (booleanSet.size > 0) {
+    for (const key of booleanSet) {
+      for (const layer of layers) {
+        if (Object.hasOwn(layer.obj, key) && layer.obj[key] !== undefined && typeof layer.obj[key] !== "boolean") {
+          return {
+            ok: false,
+            code: invalidCode,
+            reason: `CLI 신뢰 옵션(${layer.name}.${key})은 엄격한 boolean이어야 합니다.`,
+          };
+        }
+      }
+    }
+  }
+  if (nonEmptyStringSet.size > 0) {
+    for (const key of nonEmptyStringSet) {
+      for (const layer of layers) {
+        if (
+          Object.hasOwn(layer.obj, key) &&
+          layer.obj[key] !== undefined &&
+          (typeof layer.obj[key] !== "string" || !layer.obj[key].trim())
+        ) {
+          return {
+            ok: false,
+            code: invalidCode,
+            reason: `CLI 경로 옵션(${layer.name}.${key})은 비어 있지 않은 문자열이어야 합니다.`,
+          };
+        }
+      }
+    }
+  }
+
+  /** @type {Record<string, unknown>} */
+  const cliOptions = {};
+
+  // 3) 신뢰 다이제스트 키 검사(평면 최상위·내부 주입 차단 + options↔바깥 충돌 차단)
+  if (Array.isArray(spec.digestKeys)) {
+    for (const k of spec.digestKeys) {
+      if (innerObj && Object.hasOwn(innerObj, k) && innerObj[k] !== undefined) {
+        return {
+          ok: false,
+          code: "UNTRUSTED_DIGEST_INJECTION",
+          reason: `비신뢰 내부 ${innerKey}에서 ${k}를 지정할 수 없습니다.`,
+        };
+      }
+      if (!hasInner && Object.hasOwn(payload, k) && payload[k] !== undefined) {
+        return {
+          ok: false,
+          code: "UNTRUSTED_DIGEST_INJECTION",
+          reason: `평면 비신뢰 입력 최상위에서 ${k}를 지정할 수 없습니다(분리된 options 또는 래퍼 계층 필수).`,
+        };
+      }
+      const hasOpt = Object.hasOwn(optObj, k) && optObj[k] !== undefined;
+      const hasOuter = hasInner && Object.hasOwn(payload, k) && payload[k] !== undefined;
+      if ((hasOpt && optObj[k] === null) || (hasOuter && payload[k] === null)) {
+        return { ok: false, code: invalidCode, reason: `CLI 옵션(${k})에 null을 지정할 수 없습니다.` };
+      }
+      if (hasOpt && hasOuter && !valsEq(optObj[k], payload[k])) {
+        return {
+          ok: false,
+          code: "TRUSTED_DIGESTS_CONFLICT",
+          reason: `CLI 신뢰 다이제스트(${k})가 options와 바깥 입력 간 충돌합니다.`,
+        };
+      }
+      if (hasOpt) cliOptions[k] = optObj[k];
+      else if (hasOuter) cliOptions[k] = payload[k];
+    }
+  }
+
+  // 4) 신뢰 호출자 옵션 키 검사(options ↔ outer 충돌 및 null 차단, Object.hasOwn 유지; R8 Minor 1: contextKey 충돌은 contextConflictCode 일관 반환)
+  if (Array.isArray(spec.optionKeys)) {
+    for (const k of spec.optionKeys) {
+      const hasOpt = Object.hasOwn(optObj, k) && optObj[k] !== undefined;
+      const hasOuter = Object.hasOwn(payload, k) && payload[k] !== undefined;
+      if (hasOpt && hasOuter && !valsEq(norm(k, optObj[k]), norm(k, payload[k]))) {
+        return {
+          ok: false,
+          code: contextKeySet.has(k) ? contextConflictCode : conflictCode,
+          reason: `CLI 신뢰 옵션(${k})이 options와 바깥 입력 간 충돌합니다.`,
+        };
+      }
+      if (!allowNullSet.has(k) && ((hasOpt && optObj[k] === null) || (hasOuter && payload[k] === null))) {
+        return { ok: false, code: invalidCode, reason: `CLI 옵션(${k})에 null을 지정할 수 없습니다.` };
+      }
+      if (hasOpt) cliOptions[k] = optObj[k];
+      else if (hasOuter) cliOptions[k] = payload[k];
+    }
+  }
+
+  // 5) 전 계층 실행/신뢰 컨텍스트 충돌 검사 (평면 outer↔options 포함, wrapped outer↔options↔inner↔secondary 전수 대조)
+  /** @type {Record<string, unknown>} */
+  const mergedContext = {};
+  if (Array.isArray(spec.contextKeys)) {
+    for (const k of spec.contextKeys) {
+      /** @type {Array<{ src: string, raw: unknown, normalized: unknown }>} */
+      const entries = [];
+      if (Object.hasOwn(optObj, k) && optObj[k] !== undefined) {
+        entries.push({ src: "options", raw: optObj[k], normalized: norm(k, optObj[k]) });
+      }
+      if (Object.hasOwn(payload, k) && payload[k] !== undefined) {
+        entries.push({ src: "outer", raw: payload[k], normalized: norm(k, payload[k]) });
+      }
+      if (innerObj && Object.hasOwn(innerObj, k) && innerObj[k] !== undefined) {
+        entries.push({ src: innerKey, raw: innerObj[k], normalized: norm(k, innerObj[k]) });
+      }
+      if (secondaryObj && Object.hasOwn(secondaryObj, k) && secondaryObj[k] !== undefined) {
+        entries.push({ src: secondaryKey, raw: secondaryObj[k], normalized: norm(k, secondaryObj[k]) });
+      }
+      if (entries.length === 0) continue;
+      for (let i = 1; i < entries.length; i += 1) {
+        if (!valsEq(entries[0].normalized, entries[i].normalized)) {
+          return {
+            ok: false,
+            code: contextConflictCode,
+            reason: `CLI 신뢰 컨텍스트(${k})가 계층 간 충돌합니다(${entries[0].src} vs ${entries[i].src}).`,
+          };
+        }
+      }
+      mergedContext[k] = entries[0].raw;
+    }
+  }
+
+  // 6) R8 Major A3: 별칭 경로 쌍(예: repoPath ↔ worktreePath)이 동시 지정되고 실제 경로가 다르면 충돌 거부
+  if (Array.isArray(spec.aliasPairs)) {
+    for (const [keyA, keyB] of spec.aliasPairs) {
+      const valA = Object.hasOwn(cliOptions, keyA)
+        ? cliOptions[keyA]
+        : Object.hasOwn(mergedContext, keyA)
+          ? mergedContext[keyA]
+          : undefined;
+      const valB = Object.hasOwn(cliOptions, keyB)
+        ? cliOptions[keyB]
+        : Object.hasOwn(mergedContext, keyB)
+          ? mergedContext[keyB]
+          : undefined;
+      if (valA !== undefined && valB !== undefined) {
+        const normA = typeof valA === "string" ? path.resolve(valA.trim()) : valA;
+        const normB = typeof valB === "string" ? path.resolve(valB.trim()) : valB;
+        if (!valsEq(normA, normB)) {
+          return {
+            ok: false,
+            code: aliasConflictCode,
+            reason: `CLI 별칭 옵션(${keyA} vs ${keyB})이 서로 다른 경로를 지정해 충돌합니다.`,
+          };
+        }
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    hasInner,
+    hasSecondary,
+    target,
+    secondary: secondaryObj,
+    cliOptions,
+    mergedContext,
+  };
 }
 
 const isDirectEntry = (() => {
