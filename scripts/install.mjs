@@ -7,7 +7,7 @@
  *    중립 심볼릭 링크 `~/.local/opt/gon-orca-bots` 및 `~/.local/opt/decision-arbiter`를 동기화한다.
  * 2. 동적 홈 치환 설치: 현재 장비의 `$HOME`에 맞춰 전역 스킬(`~/.agents/skills/gon-orca-bots/SKILL.md`),
  *    봇별 전용 스킬(`multi-bot-factory`, `bug-reproduction`, `pr-review-checklist`),
- *    그리고 요청 시(`--apply-souls`) 표준 `SOUL.md` 8종을 `bot.json` 이름 매칭으로 주입한다.
+ *    그리고 요청 시(`--apply-souls`) 표준·전문 봇 `SOUL.md` 13종(`<= 4096B` 예산 게이트 검증)을 `bot.json` 이름/별칭 매칭으로 주입한다.
  * 3. 봇 생성 카드 일괄 발행(`--offer-bots`): 누락된 기본 봇에 대해 `orca bot create --offer`를 실행한다.
  * 4. 무변경 상태 진단(`--check`): 필수 도구, 심볼릭 링크, 배포본 해시 정합성, 봇 구성 상태를 검사한다.
  */
@@ -55,6 +55,9 @@ export const RUNTIME_DATA_FILES = Object.freeze(["model-policy.json"]);
 
 /** 런타임 SSOT 데이터 파일 허용 최대 크기 (2 MiB) */
 const MAX_RUNTIME_DATA_FILE_BYTES = 2 * 1024 * 1024;
+
+/** 표준·전문 봇 `SOUL.md` 템플릿 허용 최대 UTF-8 바이트 상한 (원본 및 홈 치환본 공통) */
+export const MAX_SOUL_BYTES = 4096;
 
 /**
  * 필수 런타임 데이터 파일(`model-policy.json` 등)의 정규 파일 존재(`O_NOFOLLOW`),
@@ -169,7 +172,7 @@ export const STANDARD_CORE_BOTS = Object.freeze([
   Object.freeze({
     name: "dev-core",
     offerByDefault: true,
-    purpose: "전 프로젝트 공용 백엔드(TS/Rust/Docker·KIS/원장)·설계 문서·주간 구조 점검·CI 복구 구현 봇",
+    purpose: "전 프로젝트 공용 백엔드(TS/Rust/Docker·KIS/원장)·일반 UI(dev-ui 통합)·설계 문서·주간 구조 점검·CI 복구 구현 봇",
     soulTemplate: "dev-core.SOUL.md",
     skills: Object.freeze([
       Object.freeze({ skillName: "bug-reproduction", template: "bug-reproduction.SKILL.md" }),
@@ -177,8 +180,8 @@ export const STANDARD_CORE_BOTS = Object.freeze([
   }),
   Object.freeze({
     name: "dev-ui",
-    offerByDefault: true,
-    purpose: "전 프로젝트 공용 프론트엔드(React/Next/Vite)·접근성·브라우저 E2E 검증 봇",
+    offerByDefault: false,
+    purpose: "일몰 유예(2027-01-30 종료 예정 · 일반 UI는 dev-core 통합, 브라우저 4중 격리는 gon-orca-bots 스킬 흡수)",
     soulTemplate: "dev-ui.SOUL.md",
     skills: Object.freeze([]),
   }),
@@ -214,7 +217,7 @@ export const STANDARD_CORE_BOTS = Object.freeze([
   }),
 ]);
 
-/** 선택적 Track 2 상설 전문 봇 명세 (탐지 시 SOUL.md 동기화 대상, 미존재 시 missingBots에 포함하지 않음) */
+/** 선택적 상설 전문·정기 봇 명세 5종 (탐지 시 SOUL.md 동기화 대상, 미존재 시 missingBots에 포함하지 않음) */
 export const OPTIONAL_SPECIALIST_BOTS = Object.freeze([
   Object.freeze({
     name: "twin-steward",
@@ -223,20 +226,135 @@ export const OPTIONAL_SPECIALIST_BOTS = Object.freeze([
     soulTemplate: "twin-steward.SOUL.md",
     skills: Object.freeze([]),
   }),
+  Object.freeze({
+    name: "security-warden",
+    offerByDefault: false,
+    purpose: "BitterSecurity/Decepticon·AutoBot 정적 분석 및 Allowlist(krdn/*·로컬 PC·192.168.0.5) 보안 감사·하드닝 전문 봇",
+    soulTemplate: "security-warden.SOUL.md",
+    skills: Object.freeze([]),
+  }),
+  Object.freeze({
+    name: "해결사",
+    aliases: Object.freeze(["web-operator"]),
+    offerByDefault: false,
+    purpose: "외부 웹사이트 접속·화면 확인·휴먼 로그인 보조 전용 격리 샌드박스 봇(GitHub·로컬 코드 접근 영구 금지)",
+    soulTemplate: "web-operator.SOUL.md",
+    skills: Object.freeze([]),
+  }),
+  Object.freeze({
+    name: "gon-stock03-ops",
+    offerByDefault: false,
+    purpose: "krdn/gon-stock03 평일 08:30 장전 읽기 점검 및 15:40 post-close-sync.mjs 장후 시세 동기화 전용 봇",
+    soulTemplate: "gon-stock03-ops.SOUL.md",
+    skills: Object.freeze([]),
+  }),
+  Object.freeze({
+    name: "gon-stock03-analyst",
+    offerByDefault: false,
+    purpose: "krdn/gon-stock03 공식 피드 7종·거시 3종 원문/반대 근거 분석 및 장후 성과·gon-stock03-eval.mjs 정량 채점 전용 봇",
+    soulTemplate: "gon-stock03-analyst.SOUL.md",
+    skills: Object.freeze([]),
+  }),
 ]);
 
+/** 부트스트랩 및 예산 게이트(<= 4096B) 대상 전 봇 SOUL 템플릿 13종 목록 */
+export const MANAGED_SOUL_TEMPLATES = Object.freeze(
+  [...STANDARD_CORE_BOTS, ...OPTIONAL_SPECIALIST_BOTS]
+    .map((spec) => spec.soulTemplate)
+    .filter((tpl) => typeof tpl === "string" && tpl.length > 0)
+);
+
 /**
- * 템플릿 문자열 내 기본 `/home/gon` 경로를 대상 시스템의 홈 디렉터리로 안전하게 치환한다.
+ * 봇 명세(`name` 및 선택적 `aliases`)로 탐색된 Orca 봇 레코드를 찾는다.
+ * @param {Map<string, any>} botMap
+ * @param {{ name: string, aliases?: readonly string[] }} spec
+ */
+function findBotBySpec(botMap, spec) {
+  const direct = botMap.get(spec.name);
+  if (direct) return direct;
+  if (Array.isArray(spec.aliases)) {
+    for (const alias of spec.aliases) {
+      const hit = botMap.get(alias);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+/**
+ * 템플릿 문자열 내 `{{HOME}}` 플레이스홀더 및 기본 `/home/gon` 경로를 대상 시스템의 홈 디렉터리로 안전하게 치환한다.
  * @param {string} content - 원본 템플릿 문자열
  * @param {string} targetHomeDir - 대상 사용자 홈 절대 경로
  * @returns {string}
  */
 export function renderTemplateForHome(content, targetHomeDir) {
   const normalizedHome = path.resolve(targetHomeDir).replace(/\/+$/, "");
-  if (normalizedHome === "/home/gon") {
-    return content;
+  let rendered = String(content).replace(/\{\{HOME\}\}/g, () => normalizedHome);
+  if (normalizedHome !== "/home/gon") {
+    rendered = rendered.replace(/\/home\/gon(?=\/|$|["'`\s)\]])/g, () => normalizedHome);
   }
-  return String(content).replace(/\/home\/gon(?=\/|$|["'`\s)\]])/g, normalizedHome);
+  return rendered;
+}
+
+/**
+ * `templates/*.SOUL.md` 단일 파일의 정규 파일(`O_NOFOLLOW`) 여부와
+ * 원본·홈 치환본 UTF-8 바이트 상한(`<= MAX_SOUL_BYTES`)을 Fail-Closed 검증한다.
+ *
+ * @param {string} filePath
+ * @param {string} fileName
+ * @param {string} targetHomeDir
+ * @returns {{ rawText: string, rawBytes: number, renderedText: string, renderedBytes: number }}
+ */
+export function readAndValidateSoulTemplate(filePath, fileName, targetHomeDir) {
+  let buffer;
+  try {
+    ({ buffer } = readRegularFileNoFollow(filePath, { maxBytes: MAX_RUNTIME_DATA_FILE_BYTES }));
+  } catch (err) {
+    if (err && typeof err === "object" && err.code === "FILE_TOO_LARGE") {
+      const sizeMatch = /\((\d+)\s*bytes\)/.exec(err.message || "");
+      const actualSize = sizeMatch ? Number(sizeMatch[1]) : null;
+      const budgetErr = new Error(
+        `SOUL 템플릿 예산 초과(${fileName}): 파일 크기${actualSize !== null ? `(${actualSize}B)` : ""}가 허용 상한 ${MAX_SOUL_BYTES}B를 초과했습니다.`
+      );
+      budgetErr.code = "SOUL_BUDGET_EXCEEDED";
+      budgetErr.template = fileName;
+      budgetErr.rawBytes = actualSize;
+      budgetErr.renderedBytes = actualSize;
+      budgetErr.maxBytes = MAX_SOUL_BYTES;
+      throw budgetErr;
+    }
+    throw err;
+  }
+
+  const rawText = buffer.toString("utf8");
+  const rawBytes = Math.max(buffer.length, Buffer.byteLength(rawText, "utf8"));
+  if (rawBytes > MAX_SOUL_BYTES) {
+    const budgetErr = new Error(
+      `SOUL 템플릿 예산 초과(${fileName}): 원본 크기 ${rawBytes}B가 허용 상한 ${MAX_SOUL_BYTES}B를 초과했습니다.`
+    );
+    budgetErr.code = "SOUL_BUDGET_EXCEEDED";
+    budgetErr.template = fileName;
+    budgetErr.rawBytes = rawBytes;
+    budgetErr.renderedBytes = rawBytes;
+    budgetErr.maxBytes = MAX_SOUL_BYTES;
+    throw budgetErr;
+  }
+
+  const renderedText = renderTemplateForHome(rawText, targetHomeDir);
+  const renderedBytes = Buffer.byteLength(renderedText, "utf8");
+  if (renderedBytes > MAX_SOUL_BYTES) {
+    const budgetErr = new Error(
+      `SOUL 템플릿 예산 초과(${fileName}): 홈 치환 크기 ${renderedBytes}B(원본 ${rawBytes}B)가 허용 상한 ${MAX_SOUL_BYTES}B를 초과했습니다.`
+    );
+    budgetErr.code = "SOUL_BUDGET_EXCEEDED";
+    budgetErr.template = fileName;
+    budgetErr.rawBytes = rawBytes;
+    budgetErr.renderedBytes = renderedBytes;
+    budgetErr.maxBytes = MAX_SOUL_BYTES;
+    throw budgetErr;
+  }
+
+  return { rawText, rawBytes, renderedText, renderedBytes };
 }
 
 /**
@@ -1115,11 +1233,33 @@ export function installSystem(options = {}) {
     assertNotSymlinkIfExists(path.join(runtimeDir, "profiles", file), `배포 대상 프로파일(${file})`);
   }
 
-  const arbiterSoulTplPath = path.join(templatesDir, "decision-arbiter.SOUL.md");
+  // 전 봇 SOUL 템플릿 13종 정규 파일(O_NOFOLLOW) + 원본/치환본 <= MAX_SOUL_BYTES(4096B) 원자적 사전 검증
+  /** @type {Map<string, { rawText: string, rawBytes: number, renderedText: string, renderedBytes: number }>} */
+  const validatedSouls = new Map();
+  for (const tplFile of MANAGED_SOUL_TEMPLATES) {
+    const tplPath = path.join(templatesDir, tplFile);
+    validatedSouls.set(tplFile, readAndValidateSoulTemplate(tplPath, tplFile, homeDir));
+  }
+
+  // 저장소 templates/*.SOUL.md 내 추가 파일이 있는 경우에도 예산 게이트를 동일 적용
+  if (existsSync(templatesDir)) {
+    for (const extraTpl of readdirSync(templatesDir).filter((f) => f.endsWith(".SOUL.md")).sort()) {
+      if (validatedSouls.has(extraTpl)) continue;
+      validatedSouls.set(
+        extraTpl,
+        readAndValidateSoulTemplate(path.join(templatesDir, extraTpl), extraTpl, homeDir)
+      );
+    }
+  }
+
   const globalSkillTplPath = path.join(templatesDir, "gon-orca-bots.SKILL.md");
-  assertRegularSourceFile(arbiterSoulTplPath, "decision-arbiter SOUL 템플릿");
   assertRegularSourceFile(globalSkillTplPath, "전역 스킬 템플릿");
-  const arbiterSoulTpl = renderTemplateForHome(readFileSync(arbiterSoulTplPath, "utf8"), homeDir);
+  for (const spec of [...STANDARD_CORE_BOTS, ...OPTIONAL_SPECIALIST_BOTS]) {
+    for (const sk of spec.skills || []) {
+      assertRegularSourceFile(path.join(templatesDir, sk.template), `봇 스킬 템플릿(${sk.template})`);
+    }
+  }
+  const arbiterSoulTpl = validatedSouls.get("decision-arbiter.SOUL.md").renderedText;
   const renderedGlobalSkill = renderTemplateForHome(readFileSync(globalSkillTplPath, "utf8"), homeDir);
   const globalSkillPath = path.join(globalSkillDir, "SKILL.md");
   assertNotSymlinkIfExists(path.join(arbiterOptDir, "SOUL.template.md"), "decision-arbiter SOUL 대상");
@@ -1130,6 +1270,16 @@ export function installSystem(options = {}) {
   assertNotSymlinkIfExists(globalSkillDir, "전역 스킬 디렉터리");
   assertSafeSymlinkTarget(neutralLink, "중립 런타임 심볼릭 링크");
   assertSafeSymlinkTarget(claudeSkillLink, "Claude 전역 스킬 심볼릭 링크");
+
+  const botMap = discoverOrcaBots(homeDir);
+  for (const spec of [...STANDARD_CORE_BOTS, ...OPTIONAL_SPECIALIST_BOTS]) {
+    const found = findBotBySpec(botMap, spec);
+    if (!found || !spec.soulTemplate) continue;
+    const soulDest = path.join(found.dirPath, "SOUL.md");
+    if (applySouls || !existsSync(soulDest)) {
+      assertNotSymlinkIfExists(soulDest, `봇 SOUL 대상(${spec.name})`);
+    }
+  }
 
   // 1. 사전 검증 전수 통과 후 디렉터리 생성 및 실행 모듈·SSOT 데이터·프로파일 배포
   mkdirSync(path.join(runtimeDir, "profiles"), { recursive: true });
@@ -1173,13 +1323,12 @@ export function installSystem(options = {}) {
   ensureSafeSymlink("../../.agents/skills/gon-orca-bots", claudeSkillLink);
 
   // 4. 생성된 Orca 봇 탐색 및 스킬·원장·SOUL.md 반영
-  const botMap = discoverOrcaBots(homeDir);
   const configuredBots = [];
   const missingBots = [];
   const offeredBots = [];
 
   for (const spec of STANDARD_CORE_BOTS) {
-    const found = botMap.get(spec.name);
+    const found = findBotBySpec(botMap, spec);
     if (!found) {
       missingBots.push(spec.name);
       if (offerBots && spec.offerByDefault) {
@@ -1202,10 +1351,7 @@ export function installSystem(options = {}) {
     if (spec.soulTemplate) {
       const soulDest = path.join(found.dirPath, "SOUL.md");
       if (applySouls || !existsSync(soulDest)) {
-        const renderedSoul = renderTemplateForHome(
-          readFileSync(path.join(templatesDir, spec.soulTemplate), "utf8"),
-          homeDir
-        );
+        const renderedSoul = validatedSouls.get(spec.soulTemplate).renderedText;
         writeFileSync(soulDest, renderedSoul, "utf8");
         soulUpdated = true;
       }
@@ -1240,18 +1386,15 @@ export function installSystem(options = {}) {
     });
   }
 
-  // 4b. 탐지된 Track 2 전문 봇(twin-steward 등)의 SOUL.md 선택 동기화 (미존재 시 missingBots에 추가하지 않음)
+  // 4b. 탐지된 전문·정기 봇 5종(twin-steward · security-warden · 해결사/web-operator · gon-stock03-ops · gon-stock03-analyst)의 SOUL.md 선택 동기화 (미존재 시 missingBots에 추가하지 않음)
   for (const spec of OPTIONAL_SPECIALIST_BOTS) {
-    const found = botMap.get(spec.name);
+    const found = findBotBySpec(botMap, spec);
     if (!found) continue;
     let soulUpdated = false;
     if (spec.soulTemplate) {
       const soulDest = path.join(found.dirPath, "SOUL.md");
       if (applySouls || !existsSync(soulDest)) {
-        const renderedSoul = renderTemplateForHome(
-          readFileSync(path.join(templatesDir, spec.soulTemplate), "utf8"),
-          homeDir
-        );
+        const renderedSoul = validatedSouls.get(spec.soulTemplate).renderedText;
         writeFileSync(soulDest, renderedSoul, "utf8");
         soulUpdated = true;
       }
@@ -1553,11 +1696,63 @@ export function runDoctor(options = {}) {
   // 4. 전역 스킬 및 미치환 경로 잔재 점검
   if (!existsSync(globalSkillPath)) {
     issues.push(`전역 스킬 미설치: ${globalSkillPath}`);
-  } else if (homeDir !== "/home/gon") {
+  } else {
     const skillText = readFileSync(globalSkillPath, "utf8");
-    if (skillText.includes("/home/gon/")) {
+    if (skillText.includes("{{HOME}}")) {
+      issues.push(`전역 스킬 내 미치환 '{{HOME}}' 플레이스홀더 발견: ${globalSkillPath}`);
+    }
+    if (homeDir !== "/home/gon" && skillText.includes("/home/gon/")) {
       issues.push(`전역 스킬 내 미치환 '/home/gon/' 경로 발견: ${globalSkillPath}`);
     }
+  }
+
+  // 4a. 전 봇 SOUL 템플릿 13종 존재·정규 파일(O_NOFOLLOW)·4096B 예산 게이트 점검
+  const templatesDir = path.join(repoRoot, "templates");
+  const missingSoulTemplates = [];
+  const invalidSoulTemplates = [];
+  const oversizedSoulTemplates = [];
+  const checkedSoulNames = new Set(MANAGED_SOUL_TEMPLATES);
+  if (existsSync(templatesDir)) {
+    for (const extra of readdirSync(templatesDir).filter((f) => f.endsWith(".SOUL.md")).sort()) {
+      checkedSoulNames.add(extra);
+    }
+  }
+  for (const tplFile of checkedSoulNames) {
+    const tplPath = path.join(templatesDir, tplFile);
+    try {
+      readAndValidateSoulTemplate(tplPath, tplFile, homeDir);
+    } catch (err) {
+      const code = err && typeof err === "object" && "code" in err ? String(err.code) : "UNKNOWN";
+      if (code === "ENOENT") {
+        missingSoulTemplates.push(tplFile);
+      } else if (code === "SOUL_BUDGET_EXCEEDED") {
+        oversizedSoulTemplates.push({
+          template: tplFile,
+          rawBytes: err.rawBytes ?? null,
+          renderedBytes: err.renderedBytes ?? null,
+          maxBytes: MAX_SOUL_BYTES,
+        });
+      } else {
+        invalidSoulTemplates.push(`${tplFile}(${code})`);
+      }
+    }
+  }
+  if (missingSoulTemplates.length > 0) {
+    issues.push(
+      `필수 SOUL 템플릿 누락(${missingSoulTemplates.length}종): ${missingSoulTemplates.join(", ")}`
+    );
+  }
+  if (invalidSoulTemplates.length > 0) {
+    issues.push(
+      `SOUL 템플릿 심볼릭 링크/비정규 파일 차단(${invalidSoulTemplates.length}종): ${invalidSoulTemplates.join(", ")}`
+    );
+  }
+  if (oversizedSoulTemplates.length > 0) {
+    issues.push(
+      `SOUL 템플릿 ${MAX_SOUL_BYTES}B 예산 초과(SOUL_BUDGET_EXCEEDED, ${oversizedSoulTemplates.length}종): ${oversizedSoulTemplates
+        .map((x) => `${x.template}(원본 ${x.rawBytes}B/치환 ${x.renderedBytes}B)`)
+        .join(", ")}`
+    );
   }
 
   // 4b. Claude Code 스킬 심볼릭 링크 해석 및 SKILL.md 해시 일치 점검
@@ -1616,6 +1811,10 @@ export function runDoctor(options = {}) {
     expectedModulesCount: srcModules.length,
     missingSourceDataFiles,
     mismatchedDataFiles,
+    maxSoulBytes: MAX_SOUL_BYTES,
+    missingSoulTemplates,
+    invalidSoulTemplates,
+    oversizedSoulTemplates,
     presentCoreBots,
     missingCoreBots,
     tts: ttsReport,
@@ -1739,7 +1938,7 @@ export function main(argv = process.argv.slice(2)) {
         "",
         "옵션:",
         "  (기본)               ~/.local/opt/{gon-orca-bots,decision-arbiter}, 전역 스킬, 기존 봇 전용 스킬/원장 설치",
-        "  --apply-souls        탐지된 표준 봇(생성봇 · dev-* · decision-arbiter · orca-optimizer · model-advisor)에 표준 SOUL.md 덮어쓰기 반영",
+        "  --apply-souls        탐지된 표준·전문 봇 13종(생성봇·dev-*·decision-arbiter·orca-optimizer·model-advisor·twin-steward·security-warden·해결사·gon-stock03-ops/analyst)에 <=4096B 표준 SOUL.md 덮어쓰기 반영",
         "  --offer-bots         미생성 표준 봇에 대해 'orca bot create --offer' 카드 일괄 발행",
         "  --with-tts           [Linux 전용] orca-chat-tts 자동 클론·설치 및 봇별 음성·화자 호칭(bot-voices on) 연동",
         "  --tts-repo <URL|경로> --with-tts에 사용할 orca-chat-tts Git 저장소 URL 또는 로컬 경로 지정",

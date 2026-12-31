@@ -15,9 +15,13 @@ import {
   discoverOrcaBots,
   installOrcaChatTts,
   installSystem,
+  MANAGED_SOUL_TEMPLATES,
+  MAX_SOUL_BYTES,
   MISSING_FFPLAY_HINT,
   normalizeTtsAnnounceMode,
+  OPTIONAL_SPECIALIST_BOTS,
   parseCliArgs,
+  readAndValidateSoulTemplate,
   renderTemplateForHome,
   resolveTtsPathsForHome,
   runDoctor,
@@ -1714,5 +1718,332 @@ test("install-16. [Phase 2 P1] fact-adjudication.mjs·executable-review.mjs 필�
     assert.equal(doc.ok, true, `doctor 실패: ${JSON.stringify(doc.issues)}`);
   } finally {
     await rm(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test("install-17. [Wave 1B-2] 전 봇 13종 SOUL 템플릿 <=4096B(원본·치환본) 검증 및 installSystem/runDoctor SOUL_BUDGET_EXCEEDED Fail-Closed 차단을 검증한다", async () => {
+  assert.equal(MAX_SOUL_BYTES, 4096);
+  assert.equal(MANAGED_SOUL_TEMPLATES.length, 13);
+
+  // 1) renderTemplateForHome: {{HOME}} 치환(/home/gon 포함) + 레거시 /home/gon 경계 + 특수문자 '$' 안전성
+  assert.equal(
+    renderTemplateForHome("opt={{HOME}}/.local/opt/gon-orca-bots", "/home/gon"),
+    "opt=/home/gon/.local/opt/gon-orca-bots"
+  );
+  assert.equal(
+    renderTemplateForHome("opt={{HOME}}/.local/opt/gon-orca-bots", "/tmp/user-$&-home"),
+    "opt=/tmp/user-$&-home/.local/opt/gon-orca-bots"
+  );
+
+  // 2) 실제 저장소 templates/*.SOUL.md 13종 전수가 원본·/home/gon·40자 홈 치환본 모두 <= 4096B이며 하드코딩 /home/gon 미포함
+  const longHome40 = "/home/very-long-username-for-budget-40ch";
+  assert.equal(longHome40.length, 40);
+  const repoSoulFiles = readdirSync(path.join(REPO_ROOT, "templates"))
+    .filter((f) => f.endsWith(".SOUL.md"))
+    .sort();
+  assert.equal(repoSoulFiles.length, 13, `저장소 SOUL 템플릿 13종 필수(실제=${repoSoulFiles.length})`);
+  assert.deepEqual(repoSoulFiles, [...MANAGED_SOUL_TEMPLATES].sort());
+
+  for (const tplFile of MANAGED_SOUL_TEMPLATES) {
+    const tplPath = path.join(REPO_ROOT, "templates", tplFile);
+    const resGon = readAndValidateSoulTemplate(tplPath, tplFile, "/home/gon");
+    const resLong = readAndValidateSoulTemplate(tplPath, tplFile, longHome40);
+    assert.ok(resGon.rawBytes <= MAX_SOUL_BYTES, `${tplFile} 원본(${resGon.rawBytes}B) > 4096B`);
+    assert.ok(resGon.renderedBytes <= MAX_SOUL_BYTES, `${tplFile} /home/gon 치환(${resGon.renderedBytes}B) > 4096B`);
+    assert.ok(resLong.renderedBytes <= MAX_SOUL_BYTES, `${tplFile} 40자 치환(${resLong.renderedBytes}B) > 4096B`);
+    assert.equal(resGon.rawText.includes("/home/gon"), false, `${tplFile}에 하드코딩 /home/gon 금지`);
+    assert.equal(resGon.renderedText.includes("{{HOME}}"), false, `${tplFile} 치환 후 {{HOME}} 잔존 금지`);
+  }
+
+  // 3) Fail-Closed 차단 검증: 원본 초과, 홈 치환 후 초과, 심볼릭 링크, 템플릿 누락 모두 디스크 무변경 + runDoctor 탐지
+  const tmpBase = await mkdtemp(path.join(os.tmpdir(), "gon-orca-soul-budget-"));
+  try {
+    const fakeRepo = path.join(tmpBase, "repo");
+    const atomicHome = path.join(tmpBase, "atomic-home");
+    const freshHome = path.join(tmpBase, "fresh-home");
+    await cp(path.join(DEFAULT_REPO_ROOT, "src"), path.join(fakeRepo, "src"), { recursive: true });
+    await cp(path.join(DEFAULT_REPO_ROOT, "profiles"), path.join(fakeRepo, "profiles"), { recursive: true });
+    await cp(path.join(DEFAULT_REPO_ROOT, "templates"), path.join(fakeRepo, "templates"), { recursive: true });
+
+    // 선설치 정상 상태 확보 후 sentinel 배치
+    const okInstall = installSystem({ homeDir: atomicHome, repoRoot: fakeRepo });
+    assert.equal(okInstall.ok, true);
+    const sentinelPath = path.join(atomicHome, ".local/opt/gon-stock03-bot/triage-router.mjs");
+    await writeFile(sentinelPath, "// SENTINEL_UNTOUCHED\n", "utf8");
+    await writeFile(path.join(fakeRepo, "src/wave1b2-probe.mjs"), "// should not deploy\n", "utf8");
+
+    // 3a) 원본 4097B 초과 -> SOUL_BUDGET_EXCEEDED + 디스크 무변경 + runDoctor ok:false
+    const opsTplPath = path.join(fakeRepo, "templates/gon-stock03-ops.SOUL.md");
+    const origOpsTpl = readFileSync(opsTplPath, "utf8");
+    await writeFile(opsTplPath, "a".repeat(MAX_SOUL_BYTES + 1), "utf8");
+
+    assert.throws(
+      () => installSystem({ homeDir: atomicHome, repoRoot: fakeRepo }),
+      (err) => err?.code === "SOUL_BUDGET_EXCEEDED" && /4096B/.test(err.message)
+    );
+    assert.equal(readFileSync(sentinelPath, "utf8"), "// SENTINEL_UNTOUCHED\n");
+    assert.equal(existsSync(path.join(atomicHome, ".local/opt/gon-stock03-bot/wave1b2-probe.mjs")), false);
+
+    assert.throws(
+      () => installSystem({ homeDir: freshHome, repoRoot: fakeRepo }),
+      (err) => err?.code === "SOUL_BUDGET_EXCEEDED"
+    );
+    assert.equal(existsSync(path.join(freshHome, ".local/opt")), false);
+
+    const docOverRaw = runDoctor({ homeDir: atomicHome, repoRoot: fakeRepo });
+    assert.equal(docOverRaw.ok, false);
+    assert.equal(docOverRaw.oversizedSoulTemplates.length, 1);
+    assert.equal(docOverRaw.oversizedSoulTemplates[0].template, "gon-stock03-ops.SOUL.md");
+    assert.equal(docOverRaw.oversizedSoulTemplates[0].rawBytes, MAX_SOUL_BYTES + 1);
+    assert.ok(docOverRaw.issues.some((m) => m.includes("SOUL_BUDGET_EXCEEDED")));
+
+    // 3b) 원본 4090B(<=4096B)이지만 {{HOME}} 치환 후 >4096B 초과 -> SOUL_BUDGET_EXCEEDED + runDoctor 탐지
+    const longHome = path.join(tmpBase, "very-long-home-directory-for-expansion-check");
+    const nearLimitPayload = `{{HOME}}/x\n${"b".repeat(MAX_SOUL_BYTES - 15)}`;
+    assert.ok(Buffer.byteLength(nearLimitPayload, "utf8") <= MAX_SOUL_BYTES);
+    await writeFile(opsTplPath, nearLimitPayload, "utf8");
+
+    assert.throws(
+      () => installSystem({ homeDir: longHome, repoRoot: fakeRepo }),
+      (err) => err?.code === "SOUL_BUDGET_EXCEEDED" && err.renderedBytes > MAX_SOUL_BYTES
+    );
+    assert.equal(existsSync(path.join(longHome, ".local/opt")), false);
+
+    const docOverRendered = runDoctor({ homeDir: longHome, repoRoot: fakeRepo });
+    assert.equal(docOverRendered.ok, false);
+    assert.ok(
+      docOverRendered.oversizedSoulTemplates.some(
+        (x) => x.template === "gon-stock03-ops.SOUL.md" && x.renderedBytes > MAX_SOUL_BYTES
+      )
+    );
+
+    // 3c) 심볼릭 링크 SOUL 템플릿 차단(O_NOFOLLOW)
+    const outsideSoul = path.join(tmpBase, "outside.SOUL.md");
+    await writeFile(outsideSoul, "# small\n", "utf8");
+    await rm(opsTplPath, { force: true });
+    symlinkSync(outsideSoul, opsTplPath);
+    assert.throws(
+      () => installSystem({ homeDir: freshHome, repoRoot: fakeRepo }),
+      (err) => err?.code === "SYMLINK_FORBIDDEN"
+    );
+    const docSymlink = runDoctor({ homeDir: atomicHome, repoRoot: fakeRepo });
+    assert.equal(docSymlink.ok, false);
+    assert.ok(docSymlink.invalidSoulTemplates.some((m) => m.includes("gon-stock03-ops.SOUL.md")));
+
+    // 3d) 필수 SOUL 템플릿 누락 차단
+    await rm(opsTplPath, { force: true });
+    assert.throws(
+      () => installSystem({ homeDir: freshHome, repoRoot: fakeRepo }),
+      (err) => err?.code === "ENOENT"
+    );
+    const docMissing = runDoctor({ homeDir: atomicHome, repoRoot: fakeRepo });
+    assert.equal(docMissing.ok, false);
+    assert.ok(docMissing.missingSoulTemplates.includes("gon-stock03-ops.SOUL.md"));
+    await writeFile(opsTplPath, origOpsTpl, "utf8");
+  } finally {
+    await rm(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test("install-18. [Wave 1B-2] OPTIONAL_SPECIALIST_BOTS 5종 탐지·별칭(해결사/web-operator)·--apply-souls 및 dev-ui offerByDefault:false를 검증한다", async () => {
+  assert.equal(OPTIONAL_SPECIALIST_BOTS.length, 5);
+  assert.deepEqual(
+    OPTIONAL_SPECIALIST_BOTS.map((b) => b.name),
+    ["twin-steward", "security-warden", "해결사", "gon-stock03-ops", "gon-stock03-analyst"]
+  );
+  const webOpSpec = OPTIONAL_SPECIALIST_BOTS.find((b) => b.name === "해결사");
+  assert.deepEqual(webOpSpec?.aliases, ["web-operator"]);
+
+  const devUiSpec = STANDARD_CORE_BOTS.find((b) => b.name === "dev-ui");
+  assert.ok(devUiSpec);
+  assert.equal(devUiSpec.offerByDefault, false, "dev-ui는 일몰 유예로 offerByDefault: false 필수");
+
+  const tmpBase = await mkdtemp(path.join(os.tmpdir(), "gon-orca-opt5-"));
+  const emptyHome = path.join(tmpBase, "empty-home");
+  const fullOptHome = path.join(tmpBase, "opt5-home");
+  const aliasHome = path.join(tmpBase, "alias-home");
+  try {
+    // 1) --offer-bots 실행 시 dev-ui는 missingBots에는 남되 자동 offer 카드에서 제외되며 OPTIONAL 5종은 missingBots 미포함
+    const fakeBinDir = path.join(tmpBase, "bin");
+    const offerLog = path.join(tmpBase, "offer.log");
+    await mkdir(fakeBinDir, { recursive: true });
+    const fakeOrca = path.join(fakeBinDir, "orca");
+    await writeFile(fakeOrca, `#!/usr/bin/env bash\necho "$@" >> "${offerLog}"\nexit 0\n`, "utf8");
+    await chmod(fakeOrca, 0o755);
+
+    const emptyRes = installSystem({
+      homeDir: emptyHome,
+      repoRoot: DEFAULT_REPO_ROOT,
+      offerBots: true,
+      orcaBin: fakeOrca,
+    });
+    assert.equal(emptyRes.ok, true);
+    assert.ok(emptyRes.missingBots.includes("dev-ui"), "missingBots 하위 호환 보존 필수");
+    assert.equal(
+      emptyRes.offeredBots.some((b) => b.name === "dev-ui"),
+      false,
+      "dev-ui는 --offer-bots 제안에서 제외되어야 함"
+    );
+    for (const optSpec of OPTIONAL_SPECIALIST_BOTS) {
+      assert.equal(emptyRes.missingBots.includes(optSpec.name), false);
+    }
+
+    // 2) OPTIONAL_SPECIALIST_BOTS 5종 전부 배치(해결사는 디렉터리명 'bot' + bot.json name '해결사') -> --apply-souls 적용
+    const optDirs = [
+      ["twin-steward", "twin-steward"],
+      ["security-warden", "security-warden"],
+      ["bot", "해결사"],
+      ["gon-stock03-ops", "gon-stock03-ops"],
+      ["gon-stock03-analyst", "gon-stock03-analyst"],
+    ];
+    for (const [dirName, botName] of optDirs) {
+      const d = path.join(fullOptHome, ".orca/bots", dirName);
+      await mkdir(d, { recursive: true });
+      await writeFile(
+        path.join(d, "bot.json"),
+        JSON.stringify({ id: `id-${dirName}`, name: botName, agent: "antigravity" }),
+        "utf8"
+      );
+    }
+
+    const optRes = installSystem({
+      homeDir: fullOptHome,
+      repoRoot: DEFAULT_REPO_ROOT,
+      applySouls: true,
+    });
+    assert.equal(optRes.ok, true);
+    for (const [dirName, botName] of optDirs) {
+      const entry = optRes.configuredBots.find((b) => b.name === botName);
+      assert.ok(entry, `${botName} configuredBots 누락`);
+      assert.equal(entry.dirName, dirName);
+      assert.equal(entry.soulUpdated, true);
+      const soulText = readFileSync(path.join(fullOptHome, ".orca/bots", dirName, "SOUL.md"), "utf8");
+      assert.ok(Buffer.byteLength(soulText, "utf8") <= MAX_SOUL_BYTES);
+      assert.equal(soulText.includes("{{HOME}}"), false);
+      assert.equal(soulText.includes("/home/gon/"), false);
+    }
+    assert.match(readFileSync(path.join(fullOptHome, ".orca/bots/security-warden/SOUL.md"), "utf8"), /decepticon-defense/);
+    assert.match(readFileSync(path.join(fullOptHome, ".orca/bots/bot/SOUL.md"), "utf8"), /비신뢰 데이터/);
+    const opsSoul = readFileSync(path.join(fullOptHome, ".orca/bots/gon-stock03-ops/SOUL.md"), "utf8");
+    assert.match(opsSoul, /post-close-sync\.mjs/);
+    assert.doesNotMatch(opsSoul, /gon-stock03-orchestrator/);
+    assert.doesNotMatch(opsSoul, /gon-stock03-bot/);
+    const analystSoul = readFileSync(path.join(fullOptHome, ".orca/bots/gon-stock03-analyst/SOUL.md"), "utf8");
+    assert.match(analystSoul, /gon-stock03-eval\.mjs/);
+    assert.doesNotMatch(analystSoul, /gon-stock03-bot/);
+
+    // 3) 별칭 'web-operator' 폴더/이름으로도 해결사 템플릿이 매칭 적용된다
+    const aliasDir = path.join(aliasHome, ".orca/bots/web-operator");
+    await mkdir(aliasDir, { recursive: true });
+    await writeFile(
+      path.join(aliasDir, "bot.json"),
+      JSON.stringify({ id: "id-web-op", name: "web-operator", agent: "antigravity" }),
+      "utf8"
+    );
+    const aliasRes = installSystem({
+      homeDir: aliasHome,
+      repoRoot: DEFAULT_REPO_ROOT,
+      applySouls: true,
+    });
+    assert.equal(aliasRes.ok, true);
+    const aliasEntry = aliasRes.configuredBots.find((b) => b.name === "해결사");
+    assert.ok(aliasEntry);
+    assert.equal(aliasEntry.dirName, "web-operator");
+    assert.equal(aliasEntry.soulUpdated, true);
+    assert.match(readFileSync(path.join(aliasDir, "SOUL.md"), "utf8"), /web-operator/);
+  } finally {
+    await rm(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test("install-19. [Wave 1B-2] 임시 HOME에 전 봇 13종을 --apply-souls 설치한 뒤 context-hygiene scan(2026-12-31)에서 CH001~CH011 critical/high 위반이 0건이다", async () => {
+  const tmpHome = await mkdtemp(path.join(os.tmpdir(), "gon-orca-13bots-hygiene-"));
+  try {
+    const botsRoot = path.join(tmpHome, ".orca/bots");
+    const all13Bots = [
+      ["bot-2", "생성봇"],
+      ["dev-orchestrator", "dev-orchestrator"],
+      ["dev-core", "dev-core"],
+      ["dev-ui", "dev-ui"],
+      ["dev-reviewer", "dev-reviewer"],
+      ["decision-arbiter", "decision-arbiter"],
+      ["orca-optimizer", "orca-optimizer"],
+      ["model-advisor", "model-advisor"],
+      ["twin-steward", "twin-steward"],
+      ["security-warden", "security-warden"],
+      ["bot", "해결사"],
+      ["gon-stock03-ops", "gon-stock03-ops"],
+      ["gon-stock03-analyst", "gon-stock03-analyst"],
+    ];
+
+    for (const [dirName, botName] of all13Bots) {
+      const dir = path.join(botsRoot, dirName);
+      await mkdir(dir, { recursive: true });
+      await writeFile(
+        path.join(dir, "bot.json"),
+        JSON.stringify({ id: `id-${dirName}`, name: botName, agent: "antigravity" }),
+        "utf8"
+      );
+      await writeFile(path.join(dir, "MEMORY.md"), `# ${botName}\n\n- 정상 운영 요약.\n`, "utf8");
+    }
+
+    const installed = installSystem({
+      homeDir: tmpHome,
+      repoRoot: REPO_ROOT,
+      applySouls: true,
+    });
+    assert.equal(installed.ok, true);
+    assert.equal(installed.configuredBots.length, 13);
+    assert.deepEqual(installed.missingBots, []);
+
+    for (const [dirName] of all13Bots) {
+      const soulPath = path.join(botsRoot, dirName, "SOUL.md");
+      assert.equal(existsSync(soulPath), true, `${dirName}/SOUL.md 생성 필수`);
+      const soulText = readFileSync(soulPath, "utf8");
+      assert.ok(Buffer.byteLength(soulText, "utf8") <= MAX_SOUL_BYTES);
+      assert.equal(soulText.includes("{{HOME}}"), false);
+      assert.equal(soulText.includes("/home/gon/"), false);
+    }
+
+    const scanRes = spawnSync(
+      process.execPath,
+      [
+        path.join(REPO_ROOT, "src/context-hygiene.mjs"),
+        "scan",
+        "--as-of",
+        "2026-12-31T17:15:00+09:00",
+        "--home",
+        tmpHome,
+        "--repo-root",
+        REPO_ROOT,
+        "--layers",
+        "docs",
+        "--compact",
+      ],
+      { encoding: "utf8", maxBuffer: 20 * 1024 * 1024 }
+    );
+    assert.equal(scanRes.status, 0, `context-hygiene 실패: ${scanRes.stdout}\n${scanRes.stderr}`);
+    const report = JSON.parse(scanRes.stdout.trim());
+    assert.equal(report.ok, true);
+    assert.equal(report.complete, true);
+
+    const critOrHigh = report.findings.filter(
+      (f) => f.severity === "critical" || f.severity === "high"
+    );
+    assert.deepEqual(critOrHigh, [], `CH001~CH011 critical/high 0건 필수: ${JSON.stringify(critOrHigh)}`);
+    assert.deepEqual(report.findings, [], `전체 위생 위반 0건 기대: ${JSON.stringify(report.findings)}`);
+
+    for (const [dirName] of all13Bots) {
+      const srcEntry = report.sources.find((s) => s.id === `bot:${dirName}:SOUL.md`);
+      assert.equal(srcEntry?.status, "ok", `bot:${dirName}:SOUL.md 스캔 완료 필수`);
+    }
+
+    const doc = runDoctor({ homeDir: tmpHome, repoRoot: REPO_ROOT });
+    assert.equal(doc.ok, true, `doctor 실패: ${JSON.stringify(doc.issues)}`);
+    assert.deepEqual(doc.missingSoulTemplates, []);
+    assert.deepEqual(doc.invalidSoulTemplates, []);
+    assert.deepEqual(doc.oversizedSoulTemplates, []);
+  } finally {
+    await rm(tmpHome, { recursive: true, force: true });
   }
 });
