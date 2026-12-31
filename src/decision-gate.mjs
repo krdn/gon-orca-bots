@@ -1238,17 +1238,20 @@ export function evaluateAdvisoryFastTrackEligibility(params) {
 }
 
 /**
- * PR 번호 원시 타입을 엄격 검증해 양의 안전한 정수로 파싱한다(R4 Major 2 · Minor 1).
- * - `typeof raw === "number"`이면서 양의 안전 정수, 또는 `typeof raw === "string"`이면서 `/^[1-9]\d*$/`만 허용한다.
+ * PR 번호 원시 타입을 엄격 검증해 양의 안전한 정수로 파싱한다(R4 Major 2 · Minor 1 · R5 Major 1).
+ * - 기본값(`allowNumericString: false`)은 감사 증거·신규 요청용으로 `typeof raw === "number"`이면서
+ *   양의 안전 정수만 허용하고 숫자 문자열(`"951"`)도 거부한다.
+ * - 레거시 원장 읽기 경로에서만 명시적으로 `{ allowNumericString: true }`를 전달해 `/^[1-9]\d*$/` 문자열을 호환 처리한다.
  * - 배열(`[951]`), 객체(`{ toString: 1 }`), 불리언 등은 `Number()` 강제 변환 없이 `null`을 안전 반환한다(TypeError 방지).
  * @param {unknown} raw
+ * @param {{ allowNumericString?: boolean }} [options]
  * @returns {number | null}
  */
-function parseStrictPositivePrNumber(raw) {
+function parseStrictPositivePrNumber(raw, options = {}) {
   if (typeof raw === "number") {
     return Number.isSafeInteger(raw) && raw > 0 ? raw : null;
   }
-  if (typeof raw === "string") {
+  if (options.allowNumericString === true && typeof raw === "string") {
     const trimmed = raw.trim();
     if (!/^[1-9]\d*$/.test(trimmed)) return null;
     const n = Number(trimmed);
@@ -1258,13 +1261,14 @@ function parseStrictPositivePrNumber(raw) {
 }
 
 /**
- * PR 번호 별칭 필드 집합(`prNumber`, `number`, `pr`)을 전수 검증한다(R4 Major 2 · Minor 1).
+ * PR 번호 별칭 필드 집합(`prNumber`, `number`, `pr`)을 전수 검증한다(R4 Major 2 · Minor 1 · R5 Major 1).
  * - 제공된 모든 별칭이 엄격 양의 정수여야 하며, 2개 이상 동시 제공 시 값이 모두 일치해야 한다.
  * @param {Record<string, unknown>} obj
  * @param {readonly string[]} keys
+ * @param {{ allowNumericString?: boolean }} [options]
  * @returns {{ ok: boolean, value: number | null, present: boolean, reason: string | null }}
  */
-function parseStrictPrNumberAliasGroup(obj, keys) {
+function parseStrictPrNumberAliasGroup(obj, keys, options = {}) {
   /** @type {number[]} */
   const seen = [];
   for (const key of keys) {
@@ -1273,7 +1277,7 @@ function parseStrictPrNumberAliasGroup(obj, keys) {
     if (val === null) {
       return { ok: false, value: null, present: true, reason: "invalid_pr_number" };
     }
-    const parsed = parseStrictPositivePrNumber(val);
+    const parsed = parseStrictPositivePrNumber(val, options);
     if (parsed === null) {
       return { ok: false, value: null, present: true, reason: "invalid_pr_number" };
     }
@@ -1342,16 +1346,17 @@ function parseStrictFingerprintAliasGroup(obj, keys, options = {}) {
 }
 
 /**
- * 단일 PR 항목 객체(`{ prNumber|number|pr, headSha|sha, patchId|patch_id }`)를 별칭 충돌·원시 타입 손상 없이 엄격 파싱한다(R4 Major 2).
+ * 단일 PR 항목 객체(`{ prNumber|number|pr, headSha|sha, patchId|patch_id }`)를 별칭 충돌·원시 타입 손상 없이 엄격 파싱한다(R4 Major 2 · R5 Major 1).
  * @param {unknown} item
+ * @param {{ allowNumericString?: boolean }} [options]
  * @returns {{ ok: boolean, entry: { prNumber: number, headSha: string, patchId: string } | null, reason: string | null }}
  */
-function parseStrictPrEntryObject(item) {
+function parseStrictPrEntryObject(item, options = {}) {
   if (!item || typeof item !== "object" || Array.isArray(item)) {
     return { ok: false, entry: null, reason: "invalid_pr_entry" };
   }
   const obj = /** @type {Record<string, unknown>} */ (item);
-  const prInfo = parseStrictPrNumberAliasGroup(obj, ["prNumber", "number", "pr"]);
+  const prInfo = parseStrictPrNumberAliasGroup(obj, ["prNumber", "number", "pr"], options);
   if (!prInfo.ok || !prInfo.present || prInfo.value === null) {
     return { ok: false, entry: null, reason: prInfo.reason || "missing_pr_number" };
   }
@@ -1378,8 +1383,8 @@ function parseStrictPrEntryObject(item) {
 
 /**
  * 감사 증거 객체(`auditRec`)의 `auditedPrs` 배열과 단일 참조(`auditedHeadSha`/`auditedPatchId`/`prNumber`)를
- * 엄격 검증·교차 대조한다(R3 Major 3 · R4 Major 2 · Minor 1).
- * - PR 번호는 엄격 원시 타입(양의 안전 정수 또는 `/^[1-9]\d*$/` 문자열)만 허용해 배열·객체 강제 변환과 `TypeError`를 원천 차단한다.
+ * 엄격 검증·교차 대조한다(R3 Major 3 · R4 Major 2 · Minor 1 · R5 Major 1).
+ * - 감사 증거의 PR 번호는 원시 양의 안전 정수(`typeof v === "number"`)만 허용해 숫자 문자열·배열·객체 강제 변환과 `TypeError`를 원천 차단한다.
  * - `auditedPrs` 항목 및 단일 참조 내 별칭(`prNumber`/`number`/`pr`, `headSha`/`sha`, `patchId`/`patch_id`)이
  *   2개 이상 동시 제공되면 전수 검사해 타입 무효·값 충돌 시 즉시 거부한다.
  * - `auditedPrs`와 단일 참조가 모두 제공된 경우 상호 및 `targetEntries`와 모두 일치해야 한다.
@@ -1388,13 +1393,18 @@ function parseStrictPrEntryObject(item) {
  * @returns {{ ok: boolean, entries: Array<{ prNumber: number, headSha: string, patchId: string }>, reason: string | null }}
  */
 function resolveStrictAuditedEntries(auditRec, targetEntries) {
+  const auditPrNumOpts = { allowNumericString: false };
   const hasAuditedPrsProp = auditRec.auditedPrs !== undefined && auditRec.auditedPrs !== null;
   if (hasAuditedPrsProp && !Array.isArray(auditRec.auditedPrs)) {
     return { ok: false, entries: [], reason: "audited_prs_invalid" };
   }
   const hasAuditedPrs = Array.isArray(auditRec.auditedPrs);
 
-  const singlePrInfo = parseStrictPrNumberAliasGroup(auditRec, ["prNumber", "number", "pr"]);
+  const singlePrInfo = parseStrictPrNumberAliasGroup(
+    auditRec,
+    ["prNumber", "number", "pr"],
+    auditPrNumOpts
+  );
   if (!singlePrInfo.ok) {
     return { ok: false, entries: [], reason: singlePrInfo.reason || "invalid_pr_number" };
   }
@@ -1426,7 +1436,7 @@ function resolveStrictAuditedEntries(auditRec, targetEntries) {
     /** @type {Set<number>} */
     const seenPrNums = new Set();
     for (const rawItem of auditRec.auditedPrs) {
-      const parsedItem = parseStrictPrEntryObject(rawItem);
+      const parsedItem = parseStrictPrEntryObject(rawItem, auditPrNumOpts);
       if (!parsedItem.ok || !parsedItem.entry) {
         return { ok: false, entries: [], reason: parsedItem.reason || "audited_prs_duplicate_or_invalid" };
       }
@@ -2313,10 +2323,11 @@ export function normalizeCanonicalProjectKey(rec) {
  *   hasLegacyPrTextHint: boolean,
  * }}
  */
-export function normalizeAdvisoryPrRefs(obj, extraProjectSources = []) {
+export function normalizeAdvisoryPrRefs(obj, extraProjectSources = [], options = {}) {
   if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
-    return { project: "", entries: [], hasLegacyPrTextHint: false };
+    return { project: "", entries: [], hasLegacyPrTextHint: false, invalid: false };
   }
+  const prNumOpts = { allowNumericString: options?.allowNumericString === true };
   const rec = /** @type {Record<string, any>} */ (obj);
   const projectInfo = resolveStrictCanonicalProjectKey(rec, extraProjectSources);
   const project = projectInfo.ok ? projectInfo.key : "";
@@ -2324,7 +2335,7 @@ export function normalizeAdvisoryPrRefs(obj, extraProjectSources = []) {
   const map = new Map();
 
   const upsert = (prNum, sha, patchId) => {
-    const n = parseStrictPositivePrNumber(prNum);
+    const n = parseStrictPositivePrNumber(prNum, prNumOpts);
     if (n === null) return false;
     const prev = map.get(n) || { prNumber: n, headSha: "", patchId: "" };
     const cleanSha = typeof sha === "string" ? sha.trim().toLowerCase() : "";
@@ -2335,20 +2346,26 @@ export function normalizeAdvisoryPrRefs(obj, extraProjectSources = []) {
     return true;
   };
 
-  if (Array.isArray(rec.prs)) {
+  if (rec.prs !== undefined && rec.prs !== null) {
+    if (!Array.isArray(rec.prs)) {
+      return { project, entries: [], hasLegacyPrTextHint: false, invalid: true };
+    }
+    /** @type {Set<number>} */
+    const seenPrs = new Set();
     for (const item of rec.prs) {
-      const parsedItem = parseStrictPrEntryObject(item);
-      if (!parsedItem.ok || !parsedItem.entry) {
-        return { project, entries: [], hasLegacyPrTextHint: false };
+      const parsedItem = parseStrictPrEntryObject(item, prNumOpts);
+      if (!parsedItem.ok || !parsedItem.entry || seenPrs.has(parsedItem.entry.prNumber)) {
+        return { project, entries: [], hasLegacyPrTextHint: false, invalid: true };
       }
+      seenPrs.add(parsedItem.entry.prNumber);
       upsert(parsedItem.entry.prNumber, parsedItem.entry.headSha, parsedItem.entry.patchId);
     }
   }
   if (rec.prNumber !== undefined) {
     if (rec.prNumber !== null) {
-      const topPrNum = parseStrictPositivePrNumber(rec.prNumber);
+      const topPrNum = parseStrictPositivePrNumber(rec.prNumber, prNumOpts);
       if (topPrNum === null) {
-        return { project, entries: [], hasLegacyPrTextHint: false };
+        return { project, entries: [], hasLegacyPrTextHint: false, invalid: true };
       }
       const topSha = parseStrictFingerprintAliasGroup(rec, ["headSha", "sha"], {
         allowSingleEmpty: true,
@@ -2357,23 +2374,47 @@ export function normalizeAdvisoryPrRefs(obj, extraProjectSources = []) {
         allowSingleEmpty: true,
       });
       if (!topSha.ok || !topPatch.ok) {
-        return { project, entries: [], hasLegacyPrTextHint: false };
+        return { project, entries: [], hasLegacyPrTextHint: false, invalid: true };
       }
       upsert(topPrNum, topSha.value, topPatch.value);
     }
   }
-  if (Array.isArray(rec.prNumbers)) {
+  if (rec.prNumbers !== undefined && rec.prNumbers !== null) {
+    if (!Array.isArray(rec.prNumbers)) {
+      return { project, entries: [], hasLegacyPrTextHint: false, invalid: true };
+    }
     const shasObj = rec.headShas && typeof rec.headShas === "object" ? rec.headShas : {};
     const patchesObj = rec.patchIds && typeof rec.patchIds === "object" ? rec.patchIds : {};
+    // R5 Major 2: prNumbers에 무효 항목이 하나라도 있으면 건너뛰어 스택을 축소하지 않고 전체 참조를 무효화한다.
     for (const rawN of rec.prNumbers) {
-      const n = parseStrictPositivePrNumber(rawN);
-      if (n === null) continue;
+      const n = parseStrictPositivePrNumber(rawN, prNumOpts);
+      if (n === null) {
+        return { project, entries: [], hasLegacyPrTextHint: false, invalid: true };
+      }
       const keyStr = String(n);
-      upsert(
-        n,
-        shasObj[keyStr] ?? shasObj[`pr${keyStr}`] ?? "",
-        patchesObj[keyStr] ?? patchesObj[`pr${keyStr}`] ?? ""
-      );
+      const directSha = shasObj[keyStr];
+      const prefixedSha = shasObj[`pr${keyStr}`];
+      if (
+        directSha !== undefined &&
+        prefixedSha !== undefined &&
+        (typeof directSha !== "string" ||
+          typeof prefixedSha !== "string" ||
+          directSha.trim().toLowerCase() !== prefixedSha.trim().toLowerCase())
+      ) {
+        return { project, entries: [], hasLegacyPrTextHint: false, invalid: true };
+      }
+      const directPatch = patchesObj[keyStr];
+      const prefixedPatch = patchesObj[`pr${keyStr}`];
+      if (
+        directPatch !== undefined &&
+        prefixedPatch !== undefined &&
+        (typeof directPatch !== "string" ||
+          typeof prefixedPatch !== "string" ||
+          directPatch.trim().toLowerCase() !== prefixedPatch.trim().toLowerCase())
+      ) {
+        return { project, entries: [], hasLegacyPrTextHint: false, invalid: true };
+      }
+      upsert(n, directSha ?? prefixedSha ?? "", directPatch ?? prefixedPatch ?? "");
     }
   }
   // 레거시 `pr236HeadSha` 형태 키 보완
@@ -2390,7 +2431,7 @@ export function normalizeAdvisoryPrRefs(obj, extraProjectSources = []) {
   const hasLegacyPrTextHint =
     !isDesignStageCase && /(?:\bpr[_-\s#]*\d+|\/pull\/\d+)/i.test(textBlob);
 
-  return { project, entries, hasLegacyPrTextHint };
+  return { project, entries, hasLegacyPrTextHint, invalid: false };
 }
 
 /**
@@ -2490,6 +2531,100 @@ function collectStrictLedgerBooleanCopies(rawValues) {
 }
 
 /**
+ * 손상된 원장 행(`invalid: true` 또는 프로젝트 키 충돌/손상)이 현재 조회 대상(`target`)의
+ * 프로젝트·PR 번호와 관련이 있거나 판별 불가한지 보수적으로 판별한다(R5 Major 3).
+ * 관련 있거나 판별 불가이면 과거 행으로 건너뛰지 않고 즉시 캐시 스캔을 중단(`return null`)한다.
+ * @param {Record<string, any>} rec
+ * @param {ReturnType<typeof resolveStrictCanonicalProjectKey>} recProjectInfo
+ * @param {{ project: string, entries: Array<{ prNumber: number, headSha: string, patchId: string }> }} target
+ * @returns {boolean}
+ */
+function isCorruptLedgerRowRelevantToTarget(rec, recProjectInfo, target) {
+  // 1) 프로젝트가 정상 해석됐고 명백히 타 저장소이면 현재 대상과 무관
+  if (recProjectInfo.ok && recProjectInfo.key !== target.project) {
+    return false;
+  }
+  // 충돌·형식 오류 프로젝트인 경우 해석 가능한 필드가 하나라도 있고 전부 타 저장소이며 손상 필드가 없으면 제외
+  if (recProjectInfo.conflict) {
+    const projectFields = ["canonicalRepoKey", "project", "repo", "repoNamespace"];
+    let matchedTargetProject = false;
+    for (const f of projectFields) {
+      if (rec[f] === undefined || rec[f] === null) continue;
+      const parsed = parseStrictCanonicalProjectField(rec[f]);
+      if (parsed.ok && parsed.key === target.project) {
+        matchedTargetProject = true;
+        break;
+      }
+    }
+    if (!matchedTargetProject) {
+      return false;
+    }
+  }
+
+  // 2) 원장 행이 언급한 모든 PR 번호(및 파싱 불가 손상 여부) 수집
+  const targetPrNums = new Set(target.entries.map((e) => e.prNumber));
+  /** @type {Set<number>} */
+  const mentionedPrNums = new Set();
+  let hasUnparseablePrRef = false;
+
+  const inspectPrCandidate = (rawVal) => {
+    if (rawVal === undefined) return;
+    if (rawVal === null) {
+      hasUnparseablePrRef = true;
+      return;
+    }
+    const parsed = parseStrictPositivePrNumber(rawVal, { allowNumericString: true });
+    if (parsed !== null) {
+      mentionedPrNums.add(parsed);
+    } else {
+      hasUnparseablePrRef = true;
+    }
+  };
+
+  inspectPrCandidate(rec.prNumber);
+  if (rec.prs !== undefined && rec.prs !== null) {
+    if (!Array.isArray(rec.prs)) {
+      hasUnparseablePrRef = true;
+    } else {
+      for (const item of rec.prs) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) {
+          hasUnparseablePrRef = true;
+          continue;
+        }
+        let sawAnyPrKey = false;
+        for (const k of ["prNumber", "number", "pr"]) {
+          if (Object.hasOwn(item, k) && item[k] !== undefined) {
+            sawAnyPrKey = true;
+            inspectPrCandidate(item[k]);
+          }
+        }
+        if (!sawAnyPrKey) hasUnparseablePrRef = true;
+      }
+    }
+  }
+  if (rec.prNumbers !== undefined && rec.prNumbers !== null) {
+    if (!Array.isArray(rec.prNumbers)) {
+      hasUnparseablePrRef = true;
+    } else {
+      for (const rawN of rec.prNumbers) {
+        inspectPrCandidate(rawN);
+      }
+    }
+  }
+  for (const [k, v] of Object.entries(rec)) {
+    const m = k.match(/^pr(\d+)HeadSha$/i);
+    if (m && typeof v === "string") {
+      mentionedPrNums.add(Number(m[1]));
+    }
+  }
+
+  for (const prNum of mentionedPrNums) {
+    if (targetPrNums.has(prNum)) return true;
+  }
+  return hasUnparseablePrRef || mentionedPrNums.size === 0;
+}
+
+/**
  * 결정 원장(파일 또는 디렉터리)에서 동일 PR(스택) + 버전 지문의 완료된 만장일치 Track A 판정을 조회한다.
  * `ESCALATE_OWNER_SPLIT`, `degradedPanel`, 불일치·오류 행은 절대 캐시 적중시키지 않는다.
  * `DEGRADED_SAME_FAMILY_OWNER_APPROVAL_LOCKED` 행은 현재 요청도 `sameFamilyFallback === true`이고
@@ -2527,6 +2662,7 @@ export function findCachedAdvisoryDecision(inputState, ledgerPath, options = {})
   ];
   const target = normalizeAdvisoryPrRefs(inputState, extraProjectSources);
   if (
+    target.invalid ||
     target.entries.length === 0 ||
     target.entries.some((e) => e.patchId.length < 7 && e.headSha.length < 7)
   ) {
@@ -2556,7 +2692,16 @@ export function findCachedAdvisoryDecision(inputState, ledgerPath, options = {})
         continue;
       }
       if (!rec || typeof rec !== "object" || Array.isArray(rec)) continue;
-      const cand = normalizeAdvisoryPrRefs(rec);
+      const recProjectInfo = resolveStrictCanonicalProjectKey(rec);
+      const cand = normalizeAdvisoryPrRefs(rec, [], { allowNumericString: true });
+      // R5 Major 3: 최신 원장 행이 별칭 충돌·항목 손상·프로젝트 키 충돌 등으로 무효화된 경우
+      // 대상 프로젝트·PR과 관련 있거나 판별 불가이면 과거 행으로 건너뛰지 않고 즉시 캐시 스캔을 중단한다.
+      if (cand.invalid || recProjectInfo.conflict || recProjectInfo.invalid) {
+        if (isCorruptLedgerRowRelevantToTarget(rec, recProjectInfo, target)) {
+          return null;
+        }
+        continue;
+      }
       // 멀티프로젝트 격리: 양쪽 모두 정규 프로젝트 키가 명시되어 있고 정확히 일치할 때만 캐시 후보로 인정
       if (!target.project || !cand.project || target.project !== cand.project) continue;
       if (!matchesExactPrEntries(target.entries, cand.entries)) continue;

@@ -3114,9 +3114,10 @@ test("46. [PR #47 R4 감사 Major 1 회귀] scanProjectDirectory 동적 스캔 �
   try {
     await writeFile(path.join(tmpDir, "package.json"), "{}", "utf8");
     const dynamicProfile = scanProjectDirectory(tmpDir, {
-      project: "gon-orca-bots",
+      projectSlug: "gon-orca-bots",
       canonicalRepoKey: "krdn/gon-orca-bots",
     });
+    assert.equal(dynamicProfile.project, "gon-orca-bots");
 
     const authWebPaths = [
       "src/Auth-Web/ontology.ts",

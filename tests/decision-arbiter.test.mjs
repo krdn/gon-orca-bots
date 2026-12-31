@@ -16,6 +16,7 @@ import {
   evaluateAdvisoryFastTrackEligibility,
   evaluateDegradedSameFamilyFastTrackEligibility,
   findCachedAdvisoryDecision,
+  normalizeAdvisoryPrRefs,
   PANEL_PROFILES,
   QUESTIONS,
   resolveStrictCanonicalProjectKey,
@@ -2932,6 +2933,258 @@ test("31. [PR #47 R4 감사 Major 2 · Minor 1 회귀] auditedPrs 항목 별칭 
         assert.equal(res.gate.route, "ERROR_FALLBACK_MANUAL");
       });
     }
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("32. [PR #47 R5 감사 Major 1~3 회귀] 감사 증거 문자열 PR 번호 거부, prNumbers 손상 시 스택 축소 차단(invalid:true), 손상 최신 분열 행의 과거 캐시 재적중 차단을 검증한다", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "decision-gate-pr47-r6-"));
+  const fixedSha = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+
+  const makeValidH = (overrides = {}) => ({
+    caseId: "pr47-r6-h-pr951",
+    project: "krdn/gon-orca-bots",
+    advisoryOnly: true,
+    prNumber: 951,
+    headSha: fixedSha,
+    riskClass: "standard",
+    files: ["docs/README.md"],
+    independentHeteroAuditPassed: true,
+    sameFamilyFallback: false,
+    destructiveMigration: false,
+    multiPrStackConflict: false,
+    auditDisagreement: false,
+    heteroAudit: {
+      reviewerFamily: "openai",
+      verdict: "PASS",
+      blocker: 0,
+      major: 0,
+      auditedHeadSha: fixedSha,
+      citationVerified: true,
+      evidenceCitation: { verified: true, missingFields: [] },
+    },
+    ...overrides,
+  });
+
+  const makeValidS = (overrides = {}) => ({
+    caseId: "pr47-r6-s-pr960",
+    project: "krdn/gon-stock03",
+    advisoryOnly: true,
+    prNumber: 960,
+    headSha: fixedSha,
+    files: ["docs/STATE.md"],
+    sameFamilyFallback: true,
+    sameFamilyAuditPassed: true,
+    destructiveMigration: false,
+    multiPrStackConflict: false,
+    auditDisagreement: false,
+    sameFamilyAudit: {
+      reviewerFamily: "google",
+      authorModel: "antigravity|gemini-4-neon-xhigh",
+      reviewerModel: "gemini-4-carbon-high",
+      verdict: "PASS",
+      blocker: 0,
+      major: 0,
+      auditedHeadSha: fixedSha,
+      citationVerified: true,
+      evidenceCitation: { verified: true, missingFields: [] },
+    },
+    ...overrides,
+  });
+
+  try {
+    const hLedgerDir = path.join(tmpDir, "h-ledger");
+    const sLedgerDir = path.join(tmpDir, "s-ledger");
+
+    assert.equal(
+      runDecisionGate(makeValidH(), { jevBin: "/nonexistent/jev", appendLogDir: hLedgerDir }).gate.route,
+      "FAST_TRACK_OWNER_APPROVAL_LOCKED"
+    );
+    assert.equal(
+      runDecisionGate(makeValidS(), { jevBin: "/nonexistent/jev", appendLogDir: sLedgerDir }).gate.route,
+      "DEGRADED_SAME_FAMILY_OWNER_APPROVAL_LOCKED"
+    );
+
+    // ── R5 Major 1: 감사 증거(heteroAudit/sameFamilyAudit)의 숫자 문자열 PR 번호 및 정수+문자열 혼합 전면 거부 ──
+    const stringPrCases = (prNum) => [
+      { label: "auditedPrs prNumber 문자열", patch: { auditedPrs: [{ prNumber: String(prNum), headSha: fixedSha }] } },
+      { label: "auditedPrs 공백 포함 문자열", patch: { auditedPrs: [{ prNumber: ` ${prNum} `, headSha: fixedSha }] } },
+      { label: "auditedPrs number 문자열", patch: { auditedPrs: [{ number: String(prNum), sha: fixedSha }] } },
+      { label: "정수 prNumber + 문자열 pr 혼합", patch: { auditedPrs: [{ prNumber: prNum, pr: String(prNum), headSha: fixedSha }] } },
+      { label: "단일 audit.prNumber 문자열", patch: { prNumber: String(prNum) } },
+    ];
+    for (const tc of stringPrCases(951)) {
+      const badAuditH = { ...makeValidH().heteroAudit, ...tc.patch };
+      const pktH = makeValidH({ heteroAudit: badAuditH });
+      assert.equal(findCachedAdvisoryDecision(pktH, hLedgerDir), null, `R5 M1 H cache(${tc.label}) 미스 필수`);
+      assert.equal(
+        runDecisionGate(pktH, { jevBin: "/nonexistent/jev" }).gate.route,
+        "RUN_ADVISORY_PANEL_LOCKED",
+        `R5 M1 H direct(${tc.label}) 패널 필수`
+      );
+      assert.equal(
+        runDecisionGate(pktH, { jevBin: "/nonexistent/jev", ledgerPath: hLedgerDir }).gate.route,
+        "RUN_ADVISORY_PANEL_LOCKED",
+        `R5 M1 H ledger(${tc.label}) 패널 필수`
+      );
+      assert.equal(
+        runDecisionGate(makeValidH(), {
+          jevBin: "/nonexistent/jev",
+          ledgerPath: hLedgerDir,
+          heteroAudit: badAuditH,
+        }).gate.route,
+        "RUN_ADVISORY_PANEL_LOCKED",
+        `R5 M1 H options(${tc.label}) 패널 필수`
+      );
+    }
+    for (const tc of stringPrCases(960)) {
+      const badAuditS = { ...makeValidS().sameFamilyAudit, ...tc.patch };
+      const pktS = makeValidS({ sameFamilyAudit: badAuditS });
+      assert.equal(findCachedAdvisoryDecision(pktS, sLedgerDir), null, `R5 M1 S cache(${tc.label}) 미스 필수`);
+      assert.equal(
+        runDecisionGate(pktS, { jevBin: "/nonexistent/jev" }).gate.route,
+        "RUN_ADVISORY_PANEL_LOCKED",
+        `R5 M1 S direct(${tc.label}) 패널 필수`
+      );
+      assert.equal(
+        runDecisionGate(pktS, { jevBin: "/nonexistent/jev", ledgerPath: sLedgerDir }).gate.route,
+        "RUN_ADVISORY_PANEL_LOCKED",
+        `R5 M1 S ledger(${tc.label}) 패널 필수`
+      );
+    }
+
+    // ── R5 Major 2: prNumbers에 손상 항목([952] 등) 포함 시 단일 PR 축소 차단(전체 참조 invalid:true) ──
+    const corruptStackH = makeValidH({
+      prNumber: undefined,
+      headSha: undefined,
+      prNumbers: [951, [952]],
+      headShas: { "951": fixedSha, "952": "abcdef1234" },
+    });
+    const normH = normalizeAdvisoryPrRefs(corruptStackH);
+    assert.equal(normH.invalid, true);
+    assert.deepEqual(normH.entries, []);
+    assert.equal(findCachedAdvisoryDecision(corruptStackH, hLedgerDir), null);
+    const gateStackHNoLedger = runDecisionGate(corruptStackH, { jevBin: "/nonexistent/jev" });
+    assert.notEqual(gateStackHNoLedger.gate.route, "FAST_TRACK_OWNER_APPROVAL_LOCKED");
+    assert.notEqual(gateStackHNoLedger.gate.route, "CACHED_ADVISORY_LOCKED");
+    const gateStackHWithLedger = runDecisionGate(corruptStackH, {
+      jevBin: "/nonexistent/jev",
+      ledgerPath: hLedgerDir,
+    });
+    assert.notEqual(gateStackHWithLedger.gate.route, "FAST_TRACK_OWNER_APPROVAL_LOCKED");
+    assert.notEqual(gateStackHWithLedger.gate.route, "CACHED_ADVISORY_LOCKED");
+
+    const corruptStackS = makeValidS({
+      prNumber: undefined,
+      headSha: undefined,
+      prNumbers: [960, [961]],
+      headShas: { "960": fixedSha, "961": "abcdef1234" },
+    });
+    const normS = normalizeAdvisoryPrRefs(corruptStackS);
+    assert.equal(normS.invalid, true);
+    assert.deepEqual(normS.entries, []);
+    assert.equal(findCachedAdvisoryDecision(corruptStackS, sLedgerDir), null);
+    const gateStackSWithLedger = runDecisionGate(corruptStackS, {
+      jevBin: "/nonexistent/jev",
+      ledgerPath: sLedgerDir,
+    });
+    assert.notEqual(gateStackSWithLedger.gate.route, "DEGRADED_SAME_FAMILY_OWNER_APPROVAL_LOCKED");
+    assert.notEqual(gateStackSWithLedger.gate.route, "CACHED_ADVISORY_LOCKED");
+
+    // ── R5 Major 3: 최신 분열 행에 별칭 충돌(sha:"abcd1234")·손상이 있어도 과거 직행 행 재적중 차단 ──
+    // 타 PR(888)·타 프로젝트 손상 행은 무관하므로 정상 PR 951 캐시를 유지해야 함
+    await appendDecisionLog(
+      hLedgerDir,
+      {
+        caseId: "other-pr888-corrupt-row",
+        project: "krdn/gon-orca-bots",
+        advisoryOnly: true,
+        prNumber: 888,
+        headSha: fixedSha,
+        sha: "abcd1234",
+        stage3: { verdict: "ESCALATE_OWNER_SPLIT", consensus: "DISAGREE_2" },
+      },
+      new Date("2026-12-31T02:00:00Z")
+    );
+    await appendDecisionLog(
+      hLedgerDir,
+      {
+        caseId: "other-repo-pr951-corrupt-row",
+        project: "krdn/other-repo",
+        advisoryOnly: true,
+        prNumber: 951,
+        headSha: fixedSha,
+        sha: "abcd1234",
+        stage3: { verdict: "ESCALATE_OWNER_SPLIT", consensus: "DISAGREE_2" },
+      },
+      new Date("2026-12-31T02:01:00Z")
+    );
+    assert.equal(
+      findCachedAdvisoryDecision(makeValidH(), hLedgerDir)?.cachedFromRoute,
+      "FAST_TRACK_OWNER_APPROVAL_LOCKED",
+      "무관한 타 PR·타 저장소 손상 행은 정상 PR 951 캐시에 영향을 주지 않아야 함"
+    );
+
+    // 같은 프로젝트·같은 PR 951의 최신 분열 행에 sha:"abcd1234" 별칭 충돌 추가 -> 과거 직행 행 재적중 즉시 차단(null)
+    await appendDecisionLog(
+      hLedgerDir,
+      {
+        caseId: "pr47-r6-h-pr951-split-corrupt-sha",
+        project: "krdn/gon-orca-bots",
+        advisoryOnly: true,
+        prNumber: 951,
+        headSha: fixedSha,
+        sha: "abcd1234",
+        stage3: { verdict: "ESCALATE_OWNER_SPLIT", consensus: "DISAGREE_2" },
+      },
+      new Date("2026-12-31T02:02:00Z")
+    );
+    assert.equal(findCachedAdvisoryDecision(makeValidH(), hLedgerDir), null);
+    assert.notEqual(
+      runDecisionGate(makeValidH(), { jevBin: "/nonexistent/jev", ledgerPath: hLedgerDir }).gate.route,
+      "CACHED_ADVISORY_LOCKED"
+    );
+
+    // S 경로에서도 동일하게 최신 PR 960 분열+별칭 충돌 행이 과거 S 직행 행 재적중을 차단해야 함
+    await appendDecisionLog(
+      sLedgerDir,
+      {
+        caseId: "pr47-r6-s-pr960-split-corrupt-sha",
+        project: "krdn/gon-stock03",
+        advisoryOnly: true,
+        prNumber: 960,
+        headSha: fixedSha,
+        sha: "abcd1234",
+        stage3: { verdict: "ESCALATE_OWNER_SPLIT", consensus: "DISAGREE_2" },
+      },
+      new Date("2026-12-31T02:03:00Z")
+    );
+    assert.equal(findCachedAdvisoryDecision(makeValidS(), sLedgerDir), null);
+    assert.notEqual(
+      runDecisionGate(makeValidS(), { jevBin: "/nonexistent/jev", ledgerPath: sLedgerDir }).gate.route,
+      "CACHED_ADVISORY_LOCKED"
+    );
+
+    // 동일 프로젝트의 PR 번호 판별 불가 손상 행(prNumber:{toString:1})도 과거 캐시 재적중을 즉시 차단해야 함
+    const unparseableLedgerDir = path.join(tmpDir, "unparseable-pr-ledger");
+    assert.equal(
+      runDecisionGate(makeValidH(), { jevBin: "/nonexistent/jev", appendLogDir: unparseableLedgerDir }).gate.route,
+      "FAST_TRACK_OWNER_APPROVAL_LOCKED"
+    );
+    await appendDecisionLog(
+      unparseableLedgerDir,
+      {
+        caseId: "pr47-r6-unparseable-pr",
+        project: "krdn/gon-orca-bots",
+        advisoryOnly: true,
+        prNumber: { toString: 1 },
+        headSha: fixedSha,
+        stage3: { verdict: "ESCALATE_OWNER_SPLIT", consensus: "DISAGREE_2" },
+      },
+      new Date("2026-12-31T02:04:00Z")
+    );
+    assert.equal(findCachedAdvisoryDecision(makeValidH(), unparseableLedgerDir), null);
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }
