@@ -112,17 +112,21 @@ test("p6-2. 병목 ②·③·④·⑥: 타임아웃 600000·usageLimitReached �
   assert.match(orch, /80턴/);
   assert.match(orch, /15만 토큰/);
 
-  // ⑥ --setup skip 및 원격 CI 유무별 로컬 검증 이원화
+  // ⑥ --setup skip 및 원격 CI 유무별 로컬 검증 이원화 (dev-ui 일몰 유예 → dev-core 통합 + gon-orca-bots 스킬 흡수)
   for (const [label, text] of [
     ["dev-orchestrator", orch],
     ["dev-core", core],
-    ["dev-ui", ui],
   ]) {
     assert.match(text, /--setup skip/, `${label}에 --setup skip 필수`);
     assert.match(text, /원격 GitHub Actions CI/, `${label}에 원격 CI 유무별 이원화 필수`);
     assert.match(text, /verifyCommands/, `${label}에 비-CI 저장소 전체 verifyCommands 필수 유지`);
   }
-  assert.match(ui, /단일 Playwright 스펙/);
+  assert.match(core, /단일 Playwright 스펙/);
+  assert.match(ui, /일몰 유예/);
+  assert.match(ui, /2027-01-30/);
+  assert.match(ui, /bot:dev-core/);
+  assert.match(ui, /gon-orca-bots/);
+  assert.doesNotMatch(ui, /gon-stock03-ui/);
 });
 
 test("p6-3. 격리 임시 HOME에 개정된 SOUL 6종을 배포한 뒤 context-hygiene scan을 실행해도 template·soul·routing(CH002 포함) 위반이 0건이다", async () => {
@@ -200,7 +204,6 @@ test("p6-4. Item #591 & Phase 1: SOUL 템플릿 4종·decideRoute의 단독 Gemi
   for (const [label, text] of [
     ["dev-orchestrator", orch],
     ["dev-core", core],
-    ["dev-ui", ui],
   ]) {
     assert.match(text, /gemini-4-neon-high --effort high/, `${label}에 단독 gemini-4-neon-high --effort high 필수`);
     assert.match(text, /gemini-4-neon-xhigh/, `${label}에 Green 단독 gemini-4-neon-xhigh 필수`);
@@ -208,6 +211,7 @@ test("p6-4. Item #591 & Phase 1: SOUL 템플릿 4종·decideRoute의 단독 Gemi
     assert.match(text, /3회 연속 진전/, `${label}에 3회 연속 무진전 조기 보고 가드 필수`);
     assert.match(text, /500줄 초과/, `${label}에 500줄 초과 통읽기 금지 가드 필수`);
   }
+  assert.match(ui, /일몰 유예/);
 
   // core·ui 구현 SOUL에는 gemini-pro-orchestrator 자동 기동 금지
   assert.doesNotMatch(core, /gemini-pro-orchestrator/);
@@ -294,11 +298,10 @@ test("p6-5. [Phase 1 템플릿 SOUL 가드] decision-arbiter Codex Astra→무�
     );
   }
 
-  // 3) dev-orchestrator / dev-core / dev-ui SOUL: 3축 Ultra Green Neon XHigh(--effort 생략) vs Yellow Neon High vs Red Helium High
+  // 3) dev-orchestrator / dev-core SOUL: 3축 Ultra Green Neon XHigh(--effort 생략) vs Yellow Neon High vs Red Helium High (dev-ui는 일몰 유예 스텁)
   for (const [label, text] of [
     ["dev-orchestrator", orch],
     ["dev-core", core],
-    ["dev-ui", ui],
   ]) {
     assert.match(
       text,
@@ -316,6 +319,8 @@ test("p6-5. [Phase 1 템플릿 SOUL 가드] decision-arbiter Codex Astra→무�
       `${label} SOUL에 docs_chore gemini-4-hydrogen-high --effort high 유지 필수`
     );
   }
+  assert.match(ui, /일몰 유예/);
+  assert.match(ui, /bot:dev-core/);
 
   for (const [label, text] of [
     ["dev-orchestrator", orch],

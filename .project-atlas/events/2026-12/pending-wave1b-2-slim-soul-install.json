@@ -1,0 +1,27 @@
+{
+  "id": "evt-pending-wave1b-2-slim-soul-install",
+  "pr": "pending",
+  "commitSha": null,
+  "date": "2026-12-31",
+  "milestoneId": "m7-project-atlas-pr-a",
+  "type": "feature",
+  "status": "in_progress",
+  "affectedNodes": [
+    "bootstrap-installer",
+    "bot-dev-orchestrator",
+    "bot-dev-reviewer",
+    "bot-dev-workers",
+    "bot-orca-optimizer",
+    "decision-committee",
+    "gon-stock03-ops-sync",
+    "model-advisor"
+  ],
+  "decisionRefs": [],
+  "easy": {
+    "oneLine": "Wave 1B-2 전 봇 13종 Slim SOUL 압축·SKILL 4중 격리 흡수·4096B 예산 게이트",
+    "why": "13개 봇 SOUL.md 중복 모델 장문을 SSOT 포인터로 경량화(<=4096B)·전수 템플릿화하고, dev-ui 브라우저 4중 격리를 스킬에 1-in-1-out 흡수하며 설치기에 4096B 예산 게이트를 강제하기 위함",
+    "impact": "전 봇 13종 SOUL 템플릿이 4096B 예산과 CH001~CH011 무위반을 보장하며 예산 초과·심링크는 디스크 무변경으로 차단됩니다."
+  },
+  "before": "9종 SOUL 템플릿과 라이브 13종(83.5KB)에 모델 장문이 중복되고 4봇이 미템플릿 상태였으며, install.mjs에 4096B 예산 게이트와 선택 전문 봇 5종 매핑이 없었습니다.",
+  "after": "전 봇 13종 Slim SOUL(<=4096B, {{HOME}} 정규화) 전수 템플릿화, gon-orca-bots.SKILL.md 브라우저 4중 격리 1-in-1-out 흡수(netBytes<=0), install.mjs MAX_SOUL_BYTES=4096 원자적 사전 검증·doctor 진단·OPTIONAL_SPECIALIST_BOTS 5종·dev-ui offerByDefault:false가 완비되었습니다."
+}

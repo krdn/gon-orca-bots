@@ -11,7 +11,9 @@
       "layer": "entry",
       "paths": [
         "src/post-close-sync.mjs",
-        "profiles/gon-stock03.json"
+        "profiles/gon-stock03.json",
+        "templates/gon-stock03-ops.SOUL.md",
+        "templates/gon-stock03-analyst.SOUL.md"
       ],
       "status": "active",
       "riskClass": "critical",

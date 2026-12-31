@@ -347,8 +347,9 @@ test("sbf-6. [Item #802] dev-orchestrator × 생성봇 반자동 상설 봇 제�
   const factorySkill = readFileSync(path.join(REPO_ROOT, "templates/multi-bot-factory.SKILL.md"), "utf8");
   const mainSkill = readFileSync(path.join(REPO_ROOT, "templates/gon-orca-bots.SKILL.md"), "utf8");
 
-  // 1) dev-orchestrator: 일회성 vs 상설 경계 + 3대 역할 공백 발동 조건 + 3단계 반자동 흐름
-  assert.match(orchSoul, /12개 상설 봇/, "dev-orchestrator SOUL에 기존 12개 상설 봇 경계 명시 필수");
+  // 1) dev-orchestrator: 일회성 vs 상설 경계(구 '12개' 고정 숫자 제거) + 3대 역할 공백 발동 조건 + 3단계 반자동 흐름
+  assert.match(orchSoul, /기존 상설 봇/, "dev-orchestrator SOUL에 기존 상설 봇 경계 명시 필수");
+  assert.doesNotMatch(orchSoul, /12개 상설 봇/, "dev-orchestrator SOUL에 구 '12개 상설 봇' 문구 잔존 금지");
   assert.match(orchSoul, /worker-start/, "dev-orchestrator SOUL에 일회성 worker-start 경계 명시 필수");
   assert.match(orchSoul, /Bot Sprawl/, "dev-orchestrator SOUL에 상설 봇 난립(Bot Sprawl) 방지 명시 필수");
   assert.match(orchSoul, /상설 역할 공백/, "dev-orchestrator SOUL에 상설 역할 공백 발동 조건 명시 필수");
@@ -377,11 +378,16 @@ test("sbf-6. [Item #802] dev-orchestrator × 생성봇 반자동 상설 봇 제�
     assert.match(text, /현재 채팅/, `${label}에 발의 봇 현재 채팅창 1클릭 승인 흐름 명시 필수`);
   }
 
-  // 3) gon-orca-bots.SKILL.md: 반자동 협업 요약 + 80% 포화선 미만 + RRSI 압축 게이트 통과
+  // 3) gon-orca-bots.SKILL.md: 반자동 협업 + dev-ui 브라우저 4중 격리 흡수 + 80% 포화선 미만 + RRSI 압축 게이트 통과
   assert.match(mainSkill, /bot:생성봇/);
   assert.match(mainSkill, /--type question/);
   assert.match(mainSkill, /orca bot create --offer/);
   assert.match(mainSkill, /Bot Sprawl/);
+  assert.match(mainSkill, /127\.0\.0\.1/);
+  assert.match(mainSkill, /browserPageId/);
+  assert.match(mainSkill, /--expect-url/);
+  assert.match(mainSkill, /--focus/);
+  assert.match(mainSkill, /Playwright/);
 
   const skillBudget = DEFAULT_COMPRESSION_BUDGETS["SKILL.md"];
   const saturation = DEFAULT_COMPRESSION_BUDGETS.common.saturation;
