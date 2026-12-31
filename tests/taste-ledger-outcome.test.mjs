@@ -313,7 +313,7 @@ test("4. [Wave 1B-1 · PR #46 Nit #1] category가 toString/constructor/__proto__
   const ledgerPath = path.join(tmpDir, "taste-ledger.jsonl");
 
   try {
-    for (const protoCat of ["toString", "constructor", "valueOf", "hasOwnProperty"]) {
+    for (const protoCat of ["toString", "constructor", "__proto__", "valueOf", "hasOwnProperty"]) {
       const caseId = `case-proto-${protoCat}`;
       await appendDecisionLog(
         decisionsDir,

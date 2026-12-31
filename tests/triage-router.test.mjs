@@ -2869,3 +2869,87 @@ test("42. [Wave 1B-1] dev-ui 일몰(bot:dev-core + useOrcaBrowser:true), twin-st
     assert.equal(codePr.decision.targetBot, "bot:dev-core", `${repo}:${file} 코드 PR은 bot:dev-core 유지 필수`);
   }
 });
+
+test("43. [PR #47 1R 감사 M7 · Minor 2·3 · Nit 1 회귀] 백슬래시 인증 경로 우회 차단, 비정상 파일 항목(null/{}) 전문 봇 차단, 구현 단계 security_audit 차단 및 paleontology 오매칭 방지를 검증한다", () => {
+  // M7: 백슬래시·대문자 변형 인증 온톨로지 경로가 security_infra_db를 우회해 twin-steward로 빠지지 않고 bot:dev-core 유지
+  for (const authOntologyPath of ["src/auth/ontology.ts", "src\\auth\\ontology.ts", "SRC/AUTH/ONTOLOGY.TS"]) {
+    const res = runTriage(
+      { repo: "krdn/gon-orca-bots", event: "pr_opened", files: [authOntologyPath] },
+      { jevBin: "/nonexistent/jev", useModelAdvisor: false }
+    );
+    assert.equal(res.ok, true, authOntologyPath);
+    assert.equal(res.decision.targetBot, "bot:dev-core", `M7(${authOntologyPath}) -> bot:dev-core 필수`);
+  }
+
+  // Minor 2: 원본 files 배열에 null / {} 등 비정상 항목이 섞여 있으면 전문 봇 분기 차단(bot:dev-core 유지)
+  const badSecFiles = runTriage(
+    {
+      repo: "krdn/gon-orca-bots",
+      event: "pr_opened",
+      files: ["skills/decepticon-defense/SKILL.md", null],
+    },
+    { jevBin: "/nonexistent/jev", useModelAdvisor: false }
+  );
+  assert.equal(badSecFiles.ok, true);
+  assert.equal(badSecFiles.decision.targetBot, "bot:dev-core");
+
+  const badTwinFiles = runTriage(
+    {
+      repo: "krdn/gon-orca-bots",
+      event: "pr_opened",
+      files: ["src/ontology/model.ts", {}],
+    },
+    { jevBin: "/nonexistent/jev", useModelAdvisor: false }
+  );
+  assert.equal(badTwinFiles.ok, true);
+  assert.equal(badTwinFiles.decision.targetBot, "bot:dev-core");
+
+  // Minor 3: files 생략 + event=security_audit + workStage=feature_impl/bug_ci_debug -> bot:dev-core (읽기 감사 단계만 security-warden)
+  for (const implStage of ["feature_impl", "bug_ci_debug"]) {
+    const implRes = decideRoute(
+      makeAnswers({
+        work_stage: { choice: implStage },
+        risk_domain: { choice: "backend_general" },
+        touches_hard_gate: { noul: 0.05 },
+      }),
+      "gon-stock03",
+      { event: "security_audit" }
+    );
+    assert.equal(implRes.targetBot, "bot:dev-core", `Minor 3(${implStage}) -> bot:dev-core 필수`);
+  }
+  const readOnlyAuditRes = decideRoute(
+    makeAnswers({
+      work_stage: { choice: "maintenance_ops" },
+      risk_domain: { choice: "backend_general" },
+      touches_hard_gate: { noul: 0.05 },
+    }),
+    "gon-stock03",
+    { event: "security_audit" }
+  );
+  assert.equal(readOnlyAuditRes.targetBot, "bot:security-warden");
+
+  // Nit 1: E2E 온톨로지 단어 경계 매칭 (paleontology.spec.ts 오매칭 차단 vs 3d-ontology.spec.ts 정상 매칭)
+  const paleoRes = runTriage(
+    {
+      repo: "krdn/gon-stock03",
+      event: "pr_opened",
+      files: ["tests/browser/paleontology.spec.ts"],
+    },
+    { jevBin: "/nonexistent/jev", useModelAdvisor: false }
+  );
+  assert.equal(paleoRes.ok, true);
+  assert.equal(paleoRes.fileClassification?.domain, "ui_ux_frontend");
+  assert.equal(paleoRes.decision.targetBot, "bot:dev-core");
+  assert.equal(paleoRes.decision.useOrcaBrowser, true);
+
+  const validE2eOntology = runTriage(
+    {
+      repo: "krdn/gon-stock03",
+      event: "pr_opened",
+      files: ["tests/browser/3d-ontology.spec.ts"],
+    },
+    { jevBin: "/nonexistent/jev", useModelAdvisor: false }
+  );
+  assert.equal(validE2eOntology.ok, true);
+  assert.equal(validE2eOntology.decision.targetBot, "bot:twin-steward");
+});

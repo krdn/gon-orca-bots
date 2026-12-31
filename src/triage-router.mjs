@@ -557,6 +557,9 @@ export function normalizeProfile(rawProfile) {
 
   const compiledRules = {
     critical: compileRegexList(pathRules.critical, "pathRules.critical"),
+    criticalCaseInsensitive: pathRules.critical.map((pat) =>
+      pat instanceof RegExp ? new RegExp(pat.source, "i") : new RegExp(String(pat), "i")
+    ),
     backend: compileRegexList(pathRules.backend, "pathRules.backend"),
     ui: compileRegexList(pathRules.ui, "pathRules.ui"),
     designAudit: compileRegexList(pathRules.designAudit, "pathRules.designAudit"),
@@ -1769,23 +1772,29 @@ export const SECURITY_WARDEN_EVENTS = Object.freeze(
 const DECEPTICON_DEFENSE_SKILL_PATH_RE =
   /(?:^|\/)(?:\.(?:agents|claude)\/)?skills\/decepticon-defense\/.+/i;
 
-/** 타 저장소 순수 온톨로지 경로(`src/**\/ontology*`, `ontology/*`, 온톨로지 전용 브라우저 E2E) 판별 정규식 */
+/** 타 저장소 순수 온톨로지 경로(`src/**\/ontology*`, `ontology/*`, 온톨로지 전용 브라우저 E2E) 판별 정규식 (Nit 1: 단어 경계 매칭) */
 const PURE_ONTOLOGY_PATH_RE =
-  /^(?:src\/(?:.+\/)?ontology[^/]*(?:\/.*)?|ontology\/.+|(?:(?:apps|packages)\/[^/]+\/)?(?:tests\/(?:browser|e2e)|__e2e__|e2e)\/.*ontology.*)$/i;
+  /^(?:src\/(?:.+\/)?ontology[^/]*(?:\/.*)?|ontology\/.+|(?:(?:apps|packages)\/[^/]+\/)?(?:tests\/(?:browser|e2e)|__e2e__|e2e)\/(?:.*(?:\/|[-_.]))?ontology(?:[-_./].*|$))$/i;
 
 /**
- * 전문 봇 라우팅 판별용 파일 경로를 정규화한다(경로 탈출 `..` 세그먼트는 Fail-Closed 거부).
+ * 전문 봇 라우팅 판별용 파일 경로를 정규화한다.
+ * - M7: 백슬래시(`\`)·URL 인코딩(`%XX`)·제어 문자·경로 탈출(`..`)·Windows 드라이브 경로는 Fail-Closed 거부한다.
  * @param {unknown} rawPath
  * @returns {string | null}
  */
 function normalizeSpecialistPath(rawPath) {
   if (typeof rawPath !== "string") return null;
+  // ReDoS 방어: 길이 상한(MAX_TRIAGE_PATH_LENGTH)을 정규식·문자열 스캔 전에 즉시 단락한다.
+  if (rawPath.length > MAX_TRIAGE_PATH_LENGTH) return null;
+  if (/[\x00-\x1f\x7f]/.test(rawPath)) return null;
+  if (rawPath.includes("\\")) return null;
+  if (/%[0-9a-f]{2}/i.test(rawPath)) return null;
   const cleaned = rawPath
     .trim()
-    .replace(/\\/g, "/")
     .replace(/^(?:\.\/)+/, "")
     .replace(/^\/+/, "");
   if (!cleaned) return null;
+  if (/^[a-z]:/i.test(cleaned)) return null;
   if (cleaned.split("/").includes("..")) return null;
   return cleaned;
 }
@@ -1819,7 +1828,10 @@ export function isPureOntologyPath(rawPath) {
  * @returns {string[] | null}
  */
 function extractSpecialistPaths(rawFiles) {
-  if (!Array.isArray(rawFiles) || rawFiles.length === 0) return [];
+  if (rawFiles === undefined || rawFiles === null) return [];
+  if (!Array.isArray(rawFiles)) return null;
+  if (rawFiles.length === 0) return [];
+  if (rawFiles.length > MAX_TRIAGE_FILES) return null;
   /** @type {string[]} */
   const out = [];
   for (const item of rawFiles) {
@@ -1827,6 +1839,7 @@ function extractSpecialistPaths(rawFiles) {
       const norm = normalizeSpecialistPath(item);
       if (!norm) return null;
       out.push(norm);
+      if (out.length > MAX_TRIAGE_FILES) return null;
       continue;
     }
     if (item && typeof item === "object" && !Array.isArray(item)) {
@@ -1837,6 +1850,7 @@ function extractSpecialistPaths(rawFiles) {
           const norm = normalizeSpecialistPath(obj[k]);
           if (!norm) return null;
           out.push(norm);
+          if (out.length > MAX_TRIAGE_FILES) return null;
           foundAny = true;
         }
       }
@@ -1956,12 +1970,16 @@ export function decideRoute(answers, profileInput, routingContext) {
   const isRoutingFailClosed = Boolean(
     isProfileDegraded || routingContext?.fileClassification?.failClosed
   );
-  const rawContextFiles = Array.isArray(routingContext?.fileClassification?.paths)
-    ? routingContext.fileClassification.paths
-    : Array.isArray(routingContext?.files)
+  // Minor 2 + ReDoS 단락: 이미 Fail-Closed 상태면 rawFiles 스캔·정규식 대조를 즉시 생략한다.
+  const hasRawFiles = routingContext?.rawFiles !== undefined;
+  const rawContextFiles = hasRawFiles
+    ? routingContext.rawFiles
+    : routingContext?.files !== undefined
       ? routingContext.files
-      : [];
-  const extractedPaths = extractSpecialistPaths(rawContextFiles);
+      : Array.isArray(routingContext?.fileClassification?.paths)
+        ? routingContext.fileClassification.paths
+        : [];
+  const extractedPaths = isRoutingFailClosed ? null : extractSpecialistPaths(rawContextFiles);
   const eventNorm =
     typeof routingContext?.event === "string" ? routingContext.event.trim().toLowerCase() : "";
   const workloadNorm =
@@ -1969,6 +1987,25 @@ export function decideRoute(answers, profileInput, routingContext) {
       ? routingContext.workloadKind.trim().toLowerCase()
       : "";
   const isCodePrEvent = eventNorm === "pr_opened" || eventNorm === "pr_pushed";
+  const isImplOrDebugStage = workStage === "feature_impl" || workStage === "bug_ci_debug";
+
+  // M7: 전문 봇 후보 경로에 대해 대소문자 무시 critical 규칙을 재검증해 변형 표기 우회를 차단한다.
+  const criticalCaseInsensitiveRegexes =
+    Array.isArray(profile.compiledRules?.criticalCaseInsensitive)
+      ? profile.compiledRules.criticalCaseInsensitive
+      : [];
+  const specialistMatchesCritical =
+    isRoutingFailClosed ||
+    extractedPaths === null ||
+    (!isCriticalDomain &&
+      extractedPaths.length > 0 &&
+      extractedPaths.some((p) => {
+        const lower = p.toLowerCase();
+        return (
+          profile.compiledRules.critical.some((re) => re.test(p) || re.test(lower)) ||
+          criticalCaseInsensitiveRegexes.some((re) => re.test(p) || re.test(lower))
+        );
+      }));
 
   const allDecepticonSkillFiles =
     !isRoutingFailClosed &&
@@ -1981,25 +2018,27 @@ export function decideRoute(answers, profileInput, routingContext) {
       (!isCodePrEvent && SECURITY_WARDEN_EVENTS.has(workloadNorm)));
   const hasNonDecepticonCodeFiles =
     extractedPaths === null || (extractedPaths.length > 0 && !allDecepticonSkillFiles);
+  // Minor 3: 구현·디버깅 단계(feature_impl/bug_ci_debug)는 파일 생략 여부와 무관하게 읽기 전용 security-warden 배정에서 제외한다.
   const isSecurityWardenEligible =
     Boolean(securityBot) &&
     (allDecepticonSkillFiles ||
       (isSecurityWardenEvent &&
-        !(
-          hasNonDecepticonCodeFiles &&
-          (isCodePrEvent || workStage === "feature_impl" || workStage === "bug_ci_debug")
-        )));
+        !isImplOrDebugStage &&
+        extractedPaths !== null &&
+        !(hasNonDecepticonCodeFiles && isCodePrEvent)));
 
   const isAtlasUiTwinEligible =
     Boolean(twinBot) &&
     !isRoutingFailClosed &&
     !isCriticalDomain &&
+    !specialistMatchesCritical &&
     canonicalRepoKey === "krdn/ai-dev-atlas" &&
     riskDomain === "ui_ux_frontend";
   const isOtherRepoOntologyTwinEligible =
     Boolean(twinBot) &&
     !isRoutingFailClosed &&
     !isCriticalDomain &&
+    !specialistMatchesCritical &&
     canonicalRepoKey !== "krdn/ai-dev-atlas" &&
     extractedPaths !== null &&
     extractedPaths.length > 0 &&
@@ -3521,6 +3560,7 @@ export function runTriage(inputState, options = {}) {
     };
     const baseDecision = {
       ...decideRoute(syntheticAnswers, profile, {
+        rawFiles: inputState.files,
         files: fileClassification.paths,
         fileClassification,
         event: eventType,
@@ -3624,12 +3664,13 @@ export function runTriage(inputState, options = {}) {
 
   let decision;
   try {
+    const hasInputFiles =
+      inputState && typeof inputState === "object" && !Array.isArray(inputState) && inputState.files !== undefined;
     const routingContext = {
+      ...(hasInputFiles ? { rawFiles: inputState.files } : {}),
       files:
         fileClassification?.paths ??
-        (inputState && typeof inputState === "object" && !Array.isArray(inputState)
-          ? inputState.files
-          : undefined),
+        (hasInputFiles ? inputState.files : undefined),
       fileClassification,
       event: eventType,
       workloadKind,

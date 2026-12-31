@@ -9,6 +9,7 @@
   "affectedNodes": [
     "context-hygiene-linter",
     "decision-committee",
+    "model-advisor",
     "project-registry",
     "taste-ledger",
     "triage-router"

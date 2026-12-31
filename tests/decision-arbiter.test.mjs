@@ -18,6 +18,7 @@ import {
   findCachedAdvisoryDecision,
   PANEL_PROFILES,
   QUESTIONS,
+  resolveStrictCanonicalProjectKey,
   runDecisionGate,
 } from "../src/decision-gate.mjs";
 import { auditDecisionLedgers } from "../src/token-audit.mjs";
@@ -1798,6 +1799,330 @@ test("27. [Wave 1B-1] 비금융·비보안 sameFamilyFallback 경보 직행(DEGR
     assert.equal(meta.warningTag, DEGRADED_SAME_FAMILY_WARNING_TAG);
     assert.equal(meta.derivedRiskClass, "ui_ux_frontend");
     assert.equal(meta.riskClassOverridden, false);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("28. [PR #47 1R 감사 M1~M6 · Minor 1 회귀] 프로젝트 키 충돌/형식오류, 대소문자·URL인코딩 우회, 캐시 현재요청 선검증, 공백/레거시/상충 모델, waived_by_policy 대체필드, 모순·손상 원장 행 격리를 전수 검증한다", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "decision-gate-pr47-r2-"));
+  const ledgerDir = path.join(tmpDir, "ledger");
+  const fixedSha = "f1e2d3c4b5a697887766554433221100ffeeddcc";
+
+  const makeValid = (overrides = {}) => ({
+    caseId: "pr47-r2-pr901",
+    project: "krdn/gon-stock03",
+    advisoryOnly: true,
+    prNumber: 901,
+    headSha: fixedSha,
+    files: ["docs/STATE.md"],
+    sameFamilyFallback: true,
+    sameFamilyAuditPassed: true,
+    destructiveMigration: false,
+    multiPrStackConflict: false,
+    auditDisagreement: false,
+    sameFamilyAudit: {
+      reviewerFamily: "google",
+      authorModel: "antigravity|gemini-4-neon-xhigh",
+      reviewerModel: "gemini-4-carbon-high",
+      verdict: "PASS",
+      blocker: 0,
+      major: 0,
+      auditedHeadSha: fixedSha,
+      citationVerified: true,
+      evidenceCitation: { verified: true, missingFields: [] },
+    },
+    ...overrides,
+  });
+
+  try {
+    // M1: 유효하지 않거나 충돌하는 프로젝트 키 -> 합집합 KIS 규칙 적용 및 직행 거부(RUN_ADVISORY_PANEL_LOCKED)
+    const m1Cases = [
+      { label: "후행 슬래시", patch: { project: "krdn/gon-stock03/" } },
+      { label: "객체 {}", patch: { project: {} } },
+      { label: "URL 문자열", patch: { project: "https://github.com/krdn/gon-stock03" } },
+      {
+        label: "project/repo 충돌",
+        patch: { project: "krdn/gon-orca-bots", repo: "krdn/gon-stock03" },
+      },
+    ];
+    for (const tc of m1Cases) {
+      assert.equal(resolveStrictCanonicalProjectKey(tc.patch).ok, false, `M1(${tc.label}) strict key 거부 필수`);
+      const kisRisk = deriveRiskClassFromFiles(["server/kis.ts"], {
+        ...tc.patch,
+        callerRiskClass: "standard",
+      });
+      assert.equal(kisRisk.matchedCritical, true, `M1(${tc.label}) 합집합 KIS 탐지 필수`);
+      assert.equal(kisRisk.derivedRiskClass, "kis_order_ledger", `M1(${tc.label}) kis_order_ledger 승격 필수`);
+
+      const kisGate = runDecisionGate(
+        makeValid({ ...tc.patch, files: ["server/kis.ts"] }),
+        { jevBin: "/nonexistent/jev" }
+      );
+      assert.equal(kisGate.gate.route, "RUN_ADVISORY_PANEL_LOCKED", `M1(${tc.label}) KIS 패널 강제`);
+
+      const docsGate = runDecisionGate(
+        makeValid({ ...tc.patch, files: ["docs/STATE.md"] }),
+        { jevBin: "/nonexistent/jev" }
+      );
+      assert.equal(docsGate.gate.route, "RUN_ADVISORY_PANEL_LOCKED", `M1(${tc.label}) 비정규 프로젝트 직행 거부`);
+    }
+
+    // 정상 직행 1건 원장 기록(M2·M3·M6·Minor 1 캐시 회귀 기준선)
+    const validPacket = makeValid();
+    const recorded = runDecisionGate(validPacket, {
+      jevBin: "/nonexistent/jev",
+      appendLogDir: ledgerDir,
+    });
+    assert.equal(recorded.gate.route, "DEGRADED_SAME_FAMILY_OWNER_APPROVAL_LOCKED");
+    assert.equal(recorded.appendResult?.written, true);
+
+    // M2: 대소문자 변형 및 URL 퍼센트 인코딩 경로 -> critical 탐지, 패널 강제, 캐시 미스
+    const m2Paths = ["SERVER/KIS.ts", "DOCKERFILE", "server%2Fkis.ts", "docs/%2e%2e/server/kis.ts"];
+    for (const p of m2Paths) {
+      const noProjRisk = deriveRiskClassFromFiles([p]);
+      assert.equal(noProjRisk.matchedCritical, true, `M2(${p}) 프로젝트 생략 시에도 critical 필수`);
+
+      const stockRisk = deriveRiskClassFromFiles([p], { project: "krdn/gon-stock03" });
+      assert.equal(stockRisk.matchedCritical, true, `M2(${p}) stock 프로젝트 critical 필수`);
+
+      const pkt = makeValid({ files: [p] });
+      assert.equal(findCachedAdvisoryDecision(pkt, ledgerDir), null, `M2(${p}) 캐시 미스 필수`);
+      const gateRes = runDecisionGate(pkt, { jevBin: "/nonexistent/jev", ledgerPath: ledgerDir });
+      assert.equal(gateRes.gate.route, "RUN_ADVISORY_PANEL_LOCKED", `M2(${p}) 패널 강제 필수`);
+      assert.equal(gateRes.gate.runBlindPanel, true);
+    }
+
+    // M3: 캐시 적중 전 현재 요청의 실패한 감사·불일치 지문·손상/누락 플래그 선검증 -> 캐시 미스 및 패널 강제
+    const m3Cases = [
+      {
+        label: "verdict=REQUEST_CHANGES & major=1",
+        pkt: makeValid({
+          sameFamilyAudit: { ...validPacket.sameFamilyAudit, verdict: "REQUEST_CHANGES", major: 1 },
+        }),
+      },
+      {
+        label: "citationVerified=false",
+        pkt: makeValid({
+          sameFamilyAudit: { ...validPacket.sameFamilyAudit, citationVerified: false },
+        }),
+      },
+      {
+        label: "auditedHeadSha 불일치",
+        pkt: makeValid({
+          sameFamilyAudit: { ...validPacket.sameFamilyAudit, auditedHeadSha: "abcd1234" },
+        }),
+      },
+      {
+        label: 'destructiveMigration="true" 비불리언',
+        pkt: makeValid({ destructiveMigration: "true" }),
+      },
+      {
+        label: "auditDisagreement 생략",
+        pkt: makeValid({ auditDisagreement: undefined }),
+      },
+    ];
+    for (const tc of m3Cases) {
+      assert.equal(findCachedAdvisoryDecision(tc.pkt, ledgerDir), null, `M3(${tc.label}) 캐시 미스 필수`);
+      const gateRes = runDecisionGate(tc.pkt, { jevBin: "/nonexistent/jev", ledgerPath: ledgerDir });
+      assert.equal(gateRes.gate.route, "RUN_ADVISORY_PANEL_LOCKED", `M3(${tc.label}) 패널 강제 필수`);
+      assert.equal(gateRes.gate.runBlindPanel, true);
+    }
+    // options 경유 실패 감사 전달 시에도 캐시 미스 및 패널 강제
+    const m3ViaOptions = runDecisionGate(validPacket, {
+      jevBin: "/nonexistent/jev",
+      ledgerPath: ledgerDir,
+      sameFamilyAudit: { ...validPacket.sameFamilyAudit, verdict: "REQUEST_CHANGES", major: 1 },
+    });
+    assert.equal(m3ViaOptions.gate.route, "RUN_ADVISORY_PANEL_LOCKED");
+    assert.equal(m3ViaOptions.gate.runBlindPanel, true);
+
+    // M4: 공백 authorModel=" " 가리기, 양쪽 모델 누락, 상충 모델, 미식별 서브모델, 레거시 접미형(gemini-pro-orchestrator-high) 차단
+    const m4Cases = [
+      {
+        label: '공백 authorModel=" " + 최상위 carbon authorAgent vs carbon reviewer',
+        pkt: makeValid({
+          authorAgent: "antigravity|gemini-4-carbon-high",
+          sameFamilyAudit: {
+            ...validPacket.sameFamilyAudit,
+            authorModel: " ",
+            reviewerModel: "gemini-4-carbon-high",
+          },
+        }),
+      },
+      {
+        label: "authorModel·reviewerModel 모두 누락",
+        pkt: makeValid({
+          sameFamilyAudit: {
+            reviewerFamily: "google",
+            verdict: "PASS",
+            blocker: 0,
+            major: 0,
+            auditedHeadSha: fixedSha,
+            citationVerified: true,
+          },
+        }),
+      },
+      {
+        label: "최상위 authorAgent와 audit.authorModel 상충",
+        pkt: makeValid({
+          authorAgent: "antigravity|gemini-4-carbon-high",
+          sameFamilyAudit: {
+            ...validPacket.sameFamilyAudit,
+            authorModel: "gemini-4-neon-xhigh",
+            reviewerModel: "gemini-4-carbon-high",
+          },
+        }),
+      },
+      {
+        label: "레거시 접미형 gemini-pro-orchestrator-high vs carbon",
+        pkt: makeValid({
+          sameFamilyAudit: {
+            ...validPacket.sameFamilyAudit,
+            authorModel: "gemini-pro-orchestrator-high",
+            reviewerModel: "gemini-4-carbon-high",
+          },
+        }),
+      },
+      {
+        label: "서브모델 판별 불가(gemini-4-custom)",
+        pkt: makeValid({
+          sameFamilyAudit: {
+            ...validPacket.sameFamilyAudit,
+            authorModel: "gemini-4-custom",
+            reviewerModel: "gemini-4-carbon-high",
+          },
+        }),
+      },
+    ];
+    for (const tc of m4Cases) {
+      const gateRes = runDecisionGate(tc.pkt, { jevBin: "/nonexistent/jev" });
+      assert.equal(gateRes.gate.route, "RUN_ADVISORY_PANEL_LOCKED", `M4(${tc.label}) 패널 강제 필수`);
+      assert.equal(gateRes.gate.runBlindPanel, true);
+    }
+
+    // M5: citationVerified 생략 + citationStatus="waived_by_policy" + 대체 긍정 필드(evidenceCitation.verified / evidenceCitationsSatisfied) 무조건 거부
+    const m5Cases = [
+      {
+        label: "citationVerified 생략 + waived_by_policy + evidenceCitation.verified=true",
+        audit: {
+          reviewerFamily: "google",
+          authorModel: "antigravity|gemini-4-neon-xhigh",
+          reviewerModel: "gemini-4-carbon-high",
+          verdict: "PASS",
+          blocker: 0,
+          major: 0,
+          auditedHeadSha: fixedSha,
+          citationStatus: "waived_by_policy",
+          evidenceCitation: { verified: true, missingFields: [] },
+        },
+      },
+      {
+        label: "citationVerified 생략 + waived_by_policy + evidenceCitationsSatisfied=true",
+        audit: {
+          reviewerFamily: "google",
+          authorModel: "antigravity|gemini-4-neon-xhigh",
+          reviewerModel: "gemini-4-carbon-high",
+          verdict: "PASS",
+          blocker: 0,
+          major: 0,
+          auditedHeadSha: fixedSha,
+          citationStatus: "waived_by_policy",
+          evidenceCitationsSatisfied: true,
+        },
+      },
+      {
+        label: "citationVerified=true + citationStatus=waived_by_policy 모순",
+        audit: {
+          ...validPacket.sameFamilyAudit,
+          citationStatus: "waived_by_policy",
+        },
+      },
+      {
+        label: "citationVerified 생략 + evidenceCitation.verified=true 단독",
+        audit: {
+          reviewerFamily: "google",
+          authorModel: "antigravity|gemini-4-neon-xhigh",
+          reviewerModel: "gemini-4-carbon-high",
+          verdict: "PASS",
+          blocker: 0,
+          major: 0,
+          auditedHeadSha: fixedSha,
+          evidenceCitation: { verified: true, missingFields: [] },
+        },
+      },
+    ];
+    for (const tc of m5Cases) {
+      const gateRes = runDecisionGate(makeValid({ sameFamilyAudit: tc.audit }), {
+        jevBin: "/nonexistent/jev",
+      });
+      assert.equal(gateRes.gate.route, "RUN_ADVISORY_PANEL_LOCKED", `M5(${tc.label}) 패널 강제 필수`);
+      assert.equal(gateRes.gate.runBlindPanel, true);
+    }
+
+    // M6 & Minor 1: 모순된 원장 행 및 손상된 warningTag / counterargumentChecklist 원장 행 격리(캐시 미스 null)
+    const baseLogged = JSON.parse((await readFile(recorded.appendResult.filePath, "utf8")).trim());
+
+    const corruptedRows = [
+      {
+        label: "M6-a: degraded route/fallback + stage3=LOCK_OWNER_APPROVAL_ONLY/UNANIMOUS_2 (회복 요청 false)",
+        row: {
+          ...baseLogged,
+          stage3: {
+            ...baseLogged.stage3,
+            verdict: "LOCK_OWNER_APPROVAL_ONLY",
+            consensus: "UNANIMOUS_2",
+          },
+        },
+        query: makeValid({ sameFamilyFallback: false }),
+      },
+      {
+        label: "M6-b: degraded route/fallback + stage3=ESCALATE_OWNER_SPLIT/DISAGREE_2 (fallback true)",
+        row: {
+          ...baseLogged,
+          stage3: {
+            ...baseLogged.stage3,
+            verdict: "ESCALATE_OWNER_SPLIT",
+            consensus: "DISAGREE_2",
+          },
+        },
+        query: validPacket,
+      },
+      {
+        label: "Minor 1-a: 최상위 warningTag 손상(OK)",
+        row: {
+          ...baseLogged,
+          warningTag: "OK",
+        },
+        query: validPacket,
+      },
+      {
+        label: "Minor 1-b: gate.counterargumentChecklist 손상(['x'])",
+        row: {
+          ...baseLogged,
+          gate: {
+            ...baseLogged.gate,
+            counterargumentChecklist: ["x"],
+          },
+        },
+        query: validPacket,
+      },
+    ];
+    for (let idx = 0; idx < corruptedRows.length; idx += 1) {
+      const tc = corruptedRows[idx];
+      const badLedgerFile = path.join(tmpDir, `corrupt-${idx}.jsonl`);
+      await writeFile(badLedgerFile, `${JSON.stringify(tc.row)}\n`, "utf8");
+      assert.equal(
+        findCachedAdvisoryDecision(tc.query, badLedgerFile),
+        null,
+        `${tc.label} -> 캐시 미스(null) 필수`
+      );
+      const gateRes = runDecisionGate(tc.query, {
+        jevBin: "/nonexistent/jev",
+        ledgerPath: badLedgerFile,
+      });
+      assert.notEqual(gateRes.gate.route, "CACHED_ADVISORY_LOCKED", `${tc.label} -> 캐시 적중 금지`);
+    }
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }

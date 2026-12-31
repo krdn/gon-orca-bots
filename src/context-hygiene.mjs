@@ -2353,9 +2353,215 @@ function analyzeTriageRouterStatic(rawText) {
     return sawExplicitClaudePrimary && !sawNonClaudeOrUnresolvedPrimary;
   };
 
-  const drMatch = /\bfunction\s+decideRoute\s*\([^)]*\)\s*\{/.exec(stripped);
-  if (drMatch) {
-    const drOpen = drMatch.index + drMatch[0].length - 1;
+  /**
+   * 문자열·템플릿 리터럴·정규식 리터럴과 매개변수 중첩 괄호(`x = make()`, `x = ') { fake }'`)를
+   * 구분해 실제 `function <fnName>(...) {` 본문의 여는 중괄호 인덱스를 찾는다(Minor 4).
+   * @param {string} src - 주석이 공백 치환된 JS 소스
+   * @param {string} fnName
+   * @returns {number}
+   */
+  const findFunctionBodyOpenBrace = (src, fnName) => {
+    const REGEX_PRE_WORDS = new Set([
+      "return",
+      "throw",
+      "case",
+      "in",
+      "of",
+      "typeof",
+      "void",
+      "delete",
+      "new",
+      "yield",
+      "await",
+      "else",
+      "do",
+    ]);
+    const REGEX_PRE_CHARS = new Set([
+      "",
+      "(",
+      "=",
+      ",",
+      ":",
+      ";",
+      "[",
+      "!",
+      "&",
+      "|",
+      "?",
+      "{",
+      "}",
+      "~",
+      "+",
+      "-",
+      "*",
+      "%",
+      "^",
+      "<",
+      ">",
+    ]);
+    const skipString = (startIdx) => {
+      const q = src[startIdx];
+      let j = startIdx + 1;
+      if (q !== "`") {
+        while (j < src.length) {
+          if (src[j] === "\\") {
+            j += 2;
+            continue;
+          }
+          if (src[j] === q) return j + 1;
+          j += 1;
+        }
+        return src.length;
+      }
+      // 템플릿 리터럴: 중첩 `${ ... }` 블록까지 안전하게 건너뛴다.
+      while (j < src.length) {
+        if (src[j] === "\\") {
+          j += 2;
+          continue;
+        }
+        if (src[j] === "`") return j + 1;
+        if (src[j] === "$" && src[j + 1] === "{") {
+          let depth = 1;
+          j += 2;
+          while (j < src.length && depth > 0) {
+            if (src[j] === "'" || src[j] === '"' || src[j] === "`") {
+              j = skipString(j);
+              continue;
+            }
+            if (src[j] === "{") depth += 1;
+            else if (src[j] === "}") depth -= 1;
+            j += 1;
+          }
+          continue;
+        }
+        j += 1;
+      }
+      return src.length;
+    };
+    const skipRegexLiteral = (startIdx) => {
+      let j = startIdx + 1;
+      let inClass = false;
+      while (j < src.length) {
+        const c = src[j];
+        if (c === "\\") {
+          j += 2;
+          continue;
+        }
+        if (c === "\n") return startIdx + 1;
+        if (c === "[") inClass = true;
+        else if (c === "]") inClass = false;
+        else if (c === "/" && !inClass) {
+          j += 1;
+          while (j < src.length && /[A-Za-z]/.test(src[j])) j += 1;
+          return j;
+        }
+        j += 1;
+      }
+      return src.length;
+    };
+
+    let i = 0;
+    let lastSigChar = "";
+    let lastSigWord = "";
+    while (i < src.length) {
+      const ch = src[i];
+      if (ch === "'" || ch === '"' || ch === "`") {
+        i = skipString(i);
+        lastSigChar = ch;
+        lastSigWord = "";
+        continue;
+      }
+      if (
+        ch === "/" &&
+        src[i + 1] !== "/" &&
+        src[i + 1] !== "*" &&
+        (REGEX_PRE_CHARS.has(lastSigChar) || REGEX_PRE_WORDS.has(lastSigWord))
+      ) {
+        i = skipRegexLiteral(i);
+        lastSigChar = "/";
+        lastSigWord = "";
+        continue;
+      }
+      if (/[A-Za-z_$]/.test(ch)) {
+        const wordStart = i;
+        while (i < src.length && /[A-Za-z0-9_$]/.test(src[i])) i += 1;
+        const word = src.slice(wordStart, i);
+        if (word === "function" && lastSigChar !== ".") {
+          let k = i;
+          while (k < src.length && /\s/.test(src[k])) k += 1;
+          if (src[k] === "*") {
+            k += 1;
+            while (k < src.length && /\s/.test(src[k])) k += 1;
+          }
+          const nameStart = k;
+          while (k < src.length && /[A-Za-z0-9_$]/.test(src[k])) k += 1;
+          const name = src.slice(nameStart, k);
+          if (name === fnName) {
+            while (k < src.length && /\s/.test(src[k])) k += 1;
+            if (src[k] === "(") {
+              // 매개변수 목록 괄호 깊이 추적(문자열·템플릿·중첩 호출 괄호 안전 구분)
+              let parenDepth = 1;
+              let pLastChar = "(";
+              let pLastWord = "";
+              k += 1;
+              while (k < src.length && parenDepth > 0) {
+                const pc = src[k];
+                if (pc === "'" || pc === '"' || pc === "`") {
+                  k = skipString(k);
+                  pLastChar = pc;
+                  pLastWord = "";
+                  continue;
+                }
+                if (
+                  pc === "/" &&
+                  src[k + 1] !== "/" &&
+                  src[k + 1] !== "*" &&
+                  (REGEX_PRE_CHARS.has(pLastChar) || REGEX_PRE_WORDS.has(pLastWord))
+                ) {
+                  k = skipRegexLiteral(k);
+                  pLastChar = "/";
+                  pLastWord = "";
+                  continue;
+                }
+                if (/[A-Za-z_$]/.test(pc)) {
+                  const ws = k;
+                  while (k < src.length && /[A-Za-z0-9_$]/.test(src[k])) k += 1;
+                  pLastWord = src.slice(ws, k);
+                  pLastChar = pLastWord[pLastWord.length - 1];
+                  continue;
+                }
+                if (pc === "(") parenDepth += 1;
+                else if (pc === ")") parenDepth -= 1;
+                if (!/\s/.test(pc)) {
+                  pLastChar = pc;
+                  pLastWord = "";
+                }
+                k += 1;
+              }
+              if (parenDepth === 0) {
+                while (k < src.length && /\s/.test(src[k])) k += 1;
+                if (src[k] === "{") {
+                  return k;
+                }
+              }
+            }
+          }
+        }
+        lastSigWord = word;
+        lastSigChar = word[word.length - 1];
+        continue;
+      }
+      if (!/\s/.test(ch)) {
+        lastSigChar = ch;
+        lastSigWord = "";
+      }
+      i += 1;
+    }
+    return -1;
+  };
+
+  const drOpen = findFunctionBodyOpenBrace(stripped, "decideRoute");
+  if (drOpen >= 0) {
     const drBlock = extractBracedBlock(stripped, drOpen);
     if (drBlock) {
       decideRouteFound = true;

@@ -7434,3 +7434,75 @@ test("ch-54. [Wave 1B-1] DEFAULT_POLICY(2026-12-31, ui:bot:dev-core) 기준선�
     await rm(tmp, { recursive: true, force: true });
   }
 });
+
+test("ch-55. [PR #47 1R 감사 Minor 4 회귀] decideRoute 본문 탐색은 매개변수 중첩 호출(make()), 문자열 내 닫는 괄호(') { fake }'), 선행 가짜 함수 문자열을 안전하게 구분한다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "gon-ch-55-minor4-"));
+  const Q4_HEADER =
+    "export const BUILTIN_PROFILES = Object.freeze({ 'gon-stock03': Object.freeze({ bots: Object.freeze({ orchestrator: 'bot:dev-orchestrator', core: 'bot:dev-core', ui: 'bot:dev-core', reviewer: 'bot:dev-reviewer', ops: 'bot:dev-core' }) }) });";
+  try {
+    const cases = [
+      {
+        tag: "nested-call-default",
+        src: [
+          Q4_HEADER,
+          "export function decideRoute(x = make()) {",
+          '  return { reviewWorker: { agent: "claude", model: "claude-opus-5-5", effort: "high" } };',
+          "}",
+        ].join("\n"),
+        expectDrift: true,
+      },
+      {
+        tag: "string-with-close-paren-brace",
+        src: [
+          Q4_HEADER,
+          "export function decideRoute(x = ') { fake }') {",
+          '  return { reviewWorker: { agent: "claude", model: "claude-opus-5-5", effort: "high" } };',
+          "}",
+        ].join("\n"),
+        expectDrift: true,
+      },
+      {
+        tag: "leading-fake-function-string",
+        src: [
+          Q4_HEADER,
+          'const decoy = "function decideRoute() { return { reviewWorker: { agent: \'codex\', model: \'gpt-6.3-astra\', effort: \'high\', sameFamilyFallback: false } }; }";',
+          "export function decideRoute(a, b, opts = {}) {",
+          '  return { reviewWorker: { agent: "claude", model: "claude-opus-5-5", effort: "high" } };',
+          "}",
+        ].join("\n"),
+        expectDrift: true,
+      },
+      {
+        tag: "valid-complex-signature",
+        src: [
+          Q4_HEADER,
+          'const decoy = "function decideRoute() { return { reviewWorker: { agent: \'claude\', model: \'claude-opus-5-5\' } }; }";',
+          "export function decideRoute(x = make(), y = ') { fake }', z = {}) {",
+          '  return { reviewWorker: { agent: "codex", model: "gpt-6.3-astra", effort: "high", sameFamilyFallback: false } };',
+          "}",
+        ].join("\n"),
+        expectDrift: false,
+      },
+    ];
+
+    for (const tc of cases) {
+      const ws = await createSyntheticWorkspace(path.join(tmp, tc.tag), {
+        q4Compliant: true,
+        triageRouterText: tc.src,
+      });
+      const col = collectSources({ homeDir: ws.homeDir, repoRoot: ws.repoRoot, layers: ["docs"] });
+      const scan = scanDocuments({ documents: col.documents, asOfMs: AS_OF_MS });
+      const status = scan.analyzerStatuses.find((a) => a.id === "analyzer:triage-router-review-worker");
+      assert.equal(status?.status, "ok", `${tc.tag}: 본문 정적 파싱 ok 필수 (actual=${JSON.stringify(status)})`);
+      const ch002 = scan.findings.filter((f) => f.ruleId === "CH002" && f.layer === "routing");
+      if (tc.expectDrift) {
+        assert.equal(ch002.length, 1, `${tc.tag}: 실제 본문의 로컬 claude 드리프트 CH002 1건 탐지 필수`);
+        assert.equal(ch002[0].messageKey, "UNSUBSCRIBED_LOCAL_CLAUDE_PRIMARY");
+      } else {
+        assert.equal(ch002.length, 0, `${tc.tag}: 정상 본문 CH002 0건 필수`);
+      }
+    }
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});

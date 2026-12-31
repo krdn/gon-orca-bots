@@ -523,7 +523,7 @@ function loadCriticalProfileRules(profileName, options = {}) {
       const parsed = JSON.parse(readFileSync(realFile, "utf8"));
       const rawPatterns = parsed?.pathRules?.critical;
       if (!Array.isArray(rawPatterns) || rawPatterns.length === 0) continue;
-      const regexes = rawPatterns.map((p) => new RegExp(String(p)));
+      const regexes = rawPatterns.map((p) => new RegExp(String(p), "i"));
       const criticalDomainKey =
         typeof parsed.criticalDomainKey === "string" && parsed.criticalDomainKey.trim()
           ? parsed.criticalDomainKey.trim().toLowerCase()
@@ -537,7 +537,7 @@ function loadCriticalProfileRules(profileName, options = {}) {
   return {
     profileName,
     criticalDomainKey: embedded.criticalDomainKey,
-    regexes: embedded.critical.map((p) => new RegExp(p)),
+    regexes: embedded.critical.map((p) => new RegExp(p, "i")),
     source: "embedded_fallback",
   };
 }
@@ -588,18 +588,20 @@ export function deriveRiskClassFromFiles(files, options = {}) {
     };
   }
 
-  const canonicalProject = normalizeCanonicalProjectKey({
+  const projectInfo = resolveStrictCanonicalProjectKey({
     project: options?.project,
     repo: options?.repo,
     canonicalRepoKey: options?.canonicalRepoKey,
+    repoNamespace: options?.repoNamespace,
   });
+  const canonicalProject = projectInfo.ok ? projectInfo.key : "";
   const isStock03 = canonicalProject === "krdn/gon-stock03";
-  // 보안 홀 봉쇄: project/repo 누락(!canonicalProject) 시에도 gon-stock03 + standard-web-docker 합집합 규칙을 모두 검사한다.
-  const useUnionRules = isStock03 || !canonicalProject;
+  // 보안 홀 봉쇄(M1): project/repo 누락·형식 오류·충돌(!projectInfo.ok) 시에도 gon-stock03 + standard-web-docker 합집합 규칙을 모두 검사한다.
+  const useUnionRules = isStock03 || !projectInfo.ok;
   const primaryCriticalDomain = isStock03 ? "kis_order_ledger" : "security_infra_db";
   const primaryProfileName = isStock03
     ? "gon-stock03"
-    : !canonicalProject
+    : !projectInfo.ok
       ? "union(gon-stock03+standard-web-docker)"
       : "standard-web-docker";
 
@@ -657,6 +659,13 @@ export function deriveRiskClassFromFiles(files, options = {}) {
       if (raw.length > MAX_GATE_PATH_LENGTH) {
         return buildFailClosedElevation("MAX_GATE_PATH_LENGTH_EXCEEDED", `<len:${raw.length}>`);
       }
+      // M2: 제어 문자(NUL 포함) 및 URL 퍼센트 인코딩(%2F, %2e, %5C, %252e 등) 경로 표기 변형 즉시 Fail-Closed 차단
+      if (/[\x00-\x1f\x7f]/.test(raw)) {
+        return buildFailClosedElevation("INVALID_PATH_CONTROL_CHAR", "<ctrl>");
+      }
+      if (/%[0-9a-f]{2}/i.test(raw)) {
+        return buildFailClosedElevation("ENCODED_PATH_BLOCKED", raw);
+      }
       const cleaned = raw
         .trim()
         .replace(/\\/g, "/")
@@ -664,6 +673,9 @@ export function deriveRiskClassFromFiles(files, options = {}) {
         .replace(/^\/+/, "");
       if (!cleaned) {
         return buildFailClosedElevation("EMPTY_FILE_PATH", "<empty>");
+      }
+      if (/^[a-z]:/i.test(cleaned)) {
+        return buildFailClosedElevation("ABSOLUTE_PATH_BLOCKED", cleaned);
       }
       if (cleaned.split("/").includes("..")) {
         return buildFailClosedElevation("PATH_TRAVERSAL_BLOCKED", cleaned);
@@ -692,8 +704,9 @@ export function deriveRiskClassFromFiles(files, options = {}) {
   let matchedDomain = null;
 
   for (const p of normalizedPaths) {
+    const pLower = p.toLowerCase();
     for (const grp of ruleGroups) {
-      if (grp.regexes.some((re) => re.test(p))) {
+      if (grp.regexes.some((re) => re.test(p) || re.test(pLower))) {
         if (!matchedCriticalFiles.includes(p)) matchedCriticalFiles.push(p);
         // gon-stock03 금융 경로(kis_order_ledger) 우선 유지
         if (!matchedDomain || grp.criticalDomainKey === "kis_order_ledger") {
@@ -1146,12 +1159,14 @@ export function evaluateAdvisoryFastTrackEligibility(params) {
 
 /**
  * 모델 식별 문자열에서 Gemini 서브모델 패밀리(`"carbon"` | `"neon"` | `"helium"` | `"hydrogen"` | `"argon"` | `null`)를 추출한다.
+ * - 레거시 접미형(`gemini-pro-orchestrator-high` 등)을 `audit-dispatch.mjs`와 동일하게 `carbon`으로 판별한다.
+ * - 비Google 모델 키워드 포함 또는 복수 서브모델 동시 매칭 모순 문자열은 `submodel: null`로 Fail-Closed 반환한다.
  * @param {unknown} rawModel
- * @returns {{ normalizedModel: string, submodel: "carbon" | "neon" | "helium" | "hydrogen" | "argon" | null }}
+ * @returns {{ normalizedModel: string, submodel: "carbon" | "neon" | "helium" | "hydrogen" | "argon" | null, nonGoogle: boolean }}
  */
 function parseGateGeminiModel(rawModel) {
   if (typeof rawModel !== "string") {
-    return { normalizedModel: "", submodel: null };
+    return { normalizedModel: "", submodel: null, nonGoogle: false };
   }
   const stripped = rawModel
     .trim()
@@ -1159,33 +1174,89 @@ function parseGateGeminiModel(rawModel) {
     .trim()
     .toLowerCase();
   if (!stripped) {
-    return { normalizedModel: "", submodel: null };
+    return { normalizedModel: "", submodel: null, nonGoogle: false };
   }
   const pipeIdx = stripped.lastIndexOf("|");
   const modelPart = (pipeIdx >= 0 ? stripped.slice(pipeIdx + 1) : stripped).trim();
   if (!modelPart) {
-    return { normalizedModel: "", submodel: null };
+    return { normalizedModel: "", submodel: null, nonGoogle: false };
   }
-  if (modelPart === "gemini-pro-orchestrator" || modelPart.includes("carbon")) {
-    return { normalizedModel: modelPart, submodel: "carbon" };
+  const nonGoogle = /\b(?:claude|anthropic|codex|openai|gpt-|astra)\b/i.test(modelPart);
+  if (nonGoogle) {
+    return { normalizedModel: modelPart, submodel: null, nonGoogle: true };
+  }
+  /** @type {Array<"carbon" | "neon" | "helium" | "hydrogen" | "argon">} */
+  const matched = [];
+  if (modelPart.includes("gemini-pro-orchestrator") || modelPart.includes("carbon")) {
+    matched.push("carbon");
   }
   if (modelPart.includes("neon")) {
-    return { normalizedModel: modelPart, submodel: "neon" };
+    matched.push("neon");
   }
   if (/(?:^|[-_\s(])helium(?:$|[-_\s)])/i.test(modelPart)) {
-    return { normalizedModel: modelPart, submodel: "helium" };
+    matched.push("helium");
   }
   if (modelPart.includes("hydrogen")) {
-    return { normalizedModel: modelPart, submodel: "hydrogen" };
+    matched.push("hydrogen");
   }
   if (modelPart.includes("argon")) {
-    return { normalizedModel: modelPart, submodel: "argon" };
+    matched.push("argon");
   }
-  return { normalizedModel: modelPart, submodel: null };
+  return {
+    normalizedModel: modelPart,
+    submodel: matched.length === 1 ? matched[0] : null,
+    nonGoogle: false,
+  };
 }
 
 /**
- * 작성자 모델과 감사자 모델이 모두 제공되었을 때 동일 Gemini 서브모델 셀프 리뷰 여부를 판별한다.
+ * 여러 후보 필드에서 유효한(trim 후 비어 있지 않은) 모델 식별자를 엄격 선별하고 상충 여부를 검사한다(M4).
+ * - 공백 문자열(`" "`)은 유효 값으로 채택하지 않고 건너뛰어 후속 유효 필드가 가려지지 않도록 한다.
+ * - 문자열이 아닌 손상 값 또는 서로 다른 모델/서브모델 간 상충이 있으면 `ok: false`로 Fail-Closed 거부한다.
+ * @param {unknown[]} candidates
+ * @returns {{
+ *   ok: boolean,
+ *   model: string | null,
+ *   parsed: ReturnType<typeof parseGateGeminiModel> | null,
+ *   reason: string | null,
+ * }}
+ */
+function resolveStrictGeminiModelCandidates(candidates) {
+  /** @type {Array<{ raw: string, parsed: ReturnType<typeof parseGateGeminiModel> }>} */
+  const valid = [];
+  for (const cand of candidates) {
+    if (cand === undefined || cand === null) continue;
+    if (typeof cand !== "string") {
+      return { ok: false, model: null, parsed: null, reason: "invalid_model_type" };
+    }
+    const trimmed = cand.trim();
+    if (!trimmed) continue;
+    valid.push({ raw: trimmed, parsed: parseGateGeminiModel(trimmed) });
+  }
+  if (valid.length === 0) {
+    return { ok: false, model: null, parsed: null, reason: "missing_model" };
+  }
+  const primary = valid[0];
+  if (primary.parsed.nonGoogle || !primary.parsed.submodel) {
+    return { ok: false, model: primary.raw, parsed: primary.parsed, reason: "unidentifiable_submodel" };
+  }
+  for (let i = 1; i < valid.length; i += 1) {
+    const cur = valid[i];
+    if (cur.parsed.nonGoogle || !cur.parsed.submodel) {
+      return { ok: false, model: cur.raw, parsed: cur.parsed, reason: "unidentifiable_submodel" };
+    }
+    if (
+      cur.parsed.submodel !== primary.parsed.submodel ||
+      cur.parsed.normalizedModel !== primary.parsed.normalizedModel
+    ) {
+      return { ok: false, model: primary.raw, parsed: primary.parsed, reason: "conflicting_model_metadata" };
+    }
+  }
+  return { ok: true, model: primary.raw, parsed: primary.parsed, reason: null };
+}
+
+/**
+ * 작성자 모델과 감사자 모델이 동일 Gemini 서브모델 셀프 리뷰인지 판별한다.
  * @param {unknown} authorModel
  * @param {unknown} reviewerModel
  * @returns {boolean}
@@ -1196,6 +1267,19 @@ function isSameGeminiSubmodelReview(authorModel, reviewerModel) {
   if (!a.normalizedModel || !r.normalizedModel) return false;
   if (a.submodel && r.submodel && a.submodel === r.submodel) return true;
   return a.normalizedModel === r.normalizedModel;
+}
+
+/**
+ * 동일 가문 경보 직행 체크리스트가 표준 4항목 상수와 바이트 단위로 일치하는지 검증한다(Minor 1).
+ * @param {unknown} list
+ * @returns {boolean}
+ */
+function isExactDegradedChecklist(list) {
+  return (
+    Array.isArray(list) &&
+    list.length === DEGRADED_SAME_FAMILY_COUNTERARGUMENT_CHECKLIST.length &&
+    list.every((item, idx) => item === DEGRADED_SAME_FAMILY_COUNTERARGUMENT_CHECKLIST[idx])
+  );
 }
 
 /**
@@ -1265,16 +1349,18 @@ export function evaluateDegradedSameFamilyFastTrackEligibility(params) {
     return baseFail({ citationStatus: "invalid", rejectReason: "invalid_params" });
   }
 
-  const canonicalProject = normalizeCanonicalProjectKey({
+  const projectInfo = resolveStrictCanonicalProjectKey({
     project: params.project,
     repo: params.repo,
     canonicalRepoKey: params.canonicalRepoKey,
+    repoNamespace: params.repoNamespace,
   });
 
   const pathRisk = deriveRiskClassFromFiles(params.files, {
     project: params.project,
     repo: params.repo,
     canonicalRepoKey: params.canonicalRepoKey,
+    repoNamespace: params.repoNamespace,
     callerRiskClass: params.riskClass,
     profilesDir: params.profilesDir,
   });
@@ -1310,7 +1396,7 @@ export function evaluateDegradedSameFamilyFastTrackEligibility(params) {
     return baseFail({ ...riskMetaFields, rejectReason: "audit_not_passed" });
   }
 
-  // 조건 3: files[] 필수 제공 및 금융·보안 핵심 경로 0건 (미제공/빈배열/비배열/트래버설/상한 초과 100% 거부)
+  // 조건 3: files[] 필수 제공 및 금융·보안 핵심 경로 0건 (미제공/빈배열/비배열/트래버설/인코딩/대소문자 변형/상한 초과 100% 거부)
   if (
     pathRisk.provided !== true ||
     pathRisk.matchedCritical !== false ||
@@ -1319,9 +1405,10 @@ export function evaluateDegradedSameFamilyFastTrackEligibility(params) {
     return baseFail({ ...riskMetaFields, rejectReason: "files_missing_or_critical" });
   }
 
-  // 조건 4: 정규 프로젝트 키 명시 필수 및 비차단 실효 위험 등급 (고위험 riskClass 하향 금지 유지)
+  // 조건 4: 정규 프로젝트 키 엄격 확정(충돌·형식 오류·미해석 거부) 및 비차단 실효 위험 등급 (고위험 riskClass 하향 금지 유지)
   if (
-    !canonicalProject ||
+    !projectInfo.ok ||
+    !projectInfo.key ||
     !pathRisk.effectiveRiskClass ||
     FAST_TRACK_BLOCKED_RISK_CLASSES.has(pathRisk.effectiveRiskClass)
   ) {
@@ -1351,26 +1438,61 @@ export function evaluateDegradedSameFamilyFastTrackEligibility(params) {
   const reviewerFamily =
     typeof auditRec.reviewerFamily === "string" ? auditRec.reviewerFamily.trim().toLowerCase() : "";
   const verdict = typeof auditRec.verdict === "string" ? auditRec.verdict.trim().toUpperCase() : "";
-  const authorModelRaw =
-    auditRec.authorModel ?? auditRec.authorAgent ?? params.authorModel ?? params.authorAgent ?? null;
-  const reviewerModelRaw =
-    auditRec.reviewerModel ?? auditRec.model ?? params.reviewerModel ?? null;
-  const authorModel = typeof authorModelRaw === "string" && authorModelRaw.trim() ? authorModelRaw.trim() : null;
-  const reviewerModel =
-    typeof reviewerModelRaw === "string" && reviewerModelRaw.trim() ? reviewerModelRaw.trim() : null;
 
-  // 근거 인용 검증은 정책 면제(waived_by_policy) 불허 — citationVerified === true 필수
+  // M4: 공백 문자열을 건너뛰고 유효한 작성자/감사자 모델 식별자를 선별하며, 누락·상충·서브모델 판별 불가 시 패널 회부
+  const authorModelInfo = resolveStrictGeminiModelCandidates([
+    auditRec.authorModel,
+    auditRec.authorAgent,
+    params.authorModel,
+    params.authorAgent,
+  ]);
+  const reviewerModelInfo = resolveStrictGeminiModelCandidates([
+    auditRec.reviewerModel,
+    auditRec.model,
+    params.reviewerModel,
+  ]);
+  const authorModel = authorModelInfo.model;
+  const reviewerModel = reviewerModelInfo.model;
+
+  // M5: 동일 가문 경보 직행에서는 원본 citationVerified === true가 필수이며 waived_by_policy·면제 힌트는 대체 필드 유무와 무관하게 무조건 거부
+  const rawCitationStatus = auditRec.citationStatus;
+  const normalizedRawCitationStatus =
+    typeof rawCitationStatus === "string" ? rawCitationStatus.trim().toLowerCase() : null;
+  const hasInvalidOrWaivedCitationStatus =
+    rawCitationStatus !== undefined &&
+    (typeof rawCitationStatus !== "string" || normalizedRawCitationStatus !== "verified");
+  const hasWaiverHint =
+    auditRec.citationRequired === false ||
+    auditRec.citationsRequired === false ||
+    auditRec.waiveEvidenceCitation === true;
+  const hasExplicitTopCitationVerified = auditRec.citationVerified === true;
+
   const citationEval = evaluateHeteroAuditCitation(auditRec, { requireEvidenceCitation: true });
+  const strictCitationVerified =
+    !hasInvalidOrWaivedCitationStatus &&
+    !hasWaiverHint &&
+    hasExplicitTopCitationVerified &&
+    citationEval.satisfied === true &&
+    citationEval.citationVerified === true;
   const citationFields = {
-    citationVerified: citationEval.citationVerified,
+    citationVerified: strictCitationVerified,
     citationRequired: true,
-    citationStatus: citationEval.citationStatus,
+    citationStatus: hasInvalidOrWaivedCitationStatus
+      ? normalizedRawCitationStatus === "waived_by_policy"
+        ? "waived_by_policy"
+        : "contradictory"
+      : hasWaiverHint
+        ? "contradictory"
+        : !hasExplicitTopCitationVerified
+          ? citationEval.citationStatus === "contradictory"
+            ? "contradictory"
+            : "missing"
+          : citationEval.citationStatus,
   };
 
   if (
     reviewerFamily !== "google" ||
-    (auditRec.sameFamilyFallback !== undefined && auditRec.sameFamilyFallback !== true) ||
-    (reviewerModel && /\b(?:claude|anthropic|codex|openai|gpt-|astra)\b/i.test(reviewerModel))
+    (auditRec.sameFamilyFallback !== undefined && auditRec.sameFamilyFallback !== true)
   ) {
     return baseFail({
       ...riskMetaFields,
@@ -1383,7 +1505,23 @@ export function evaluateDegradedSameFamilyFastTrackEligibility(params) {
     });
   }
 
-  if (authorModel && reviewerModel && isSameGeminiSubmodelReview(authorModel, reviewerModel)) {
+  if (!authorModelInfo.ok || !reviewerModelInfo.ok) {
+    return baseFail({
+      ...riskMetaFields,
+      prCount: entries.length,
+      reviewerFamily,
+      authorModel,
+      reviewerModel,
+      ...citationFields,
+      rejectReason:
+        authorModelInfo.reason === "conflicting_model_metadata" ||
+        reviewerModelInfo.reason === "conflicting_model_metadata"
+          ? "conflicting_model_metadata"
+          : "missing_or_unidentifiable_model_metadata",
+    });
+  }
+
+  if (isSameGeminiSubmodelReview(authorModel, reviewerModel)) {
     return baseFail({
       ...riskMetaFields,
       prCount: entries.length,
@@ -1399,8 +1537,7 @@ export function evaluateDegradedSameFamilyFastTrackEligibility(params) {
     verdict !== "PASS" ||
     auditRec.blocker !== 0 ||
     auditRec.major !== 0 ||
-    !citationEval.satisfied ||
-    citationEval.citationVerified !== true
+    !strictCitationVerified
   ) {
     return baseFail({
       ...riskMetaFields,
@@ -1543,6 +1680,7 @@ export function decideGate(answers, options = {}) {
       project: options?.project,
       repo: options?.repo,
       canonicalRepoKey: options?.canonicalRepoKey,
+      repoNamespace: options?.repoNamespace,
       profilesDir: options?.profilesDir,
       heteroAudit: options?.heteroAudit,
       entries,
@@ -1587,6 +1725,7 @@ export function decideGate(answers, options = {}) {
       project: options?.project,
       repo: options?.repo,
       canonicalRepoKey: options?.canonicalRepoKey,
+      repoNamespace: options?.repoNamespace,
       profilesDir: options?.profilesDir,
       sameFamilyAudit: options?.sameFamilyAudit,
       heteroAudit: options?.heteroAudit,
@@ -1745,22 +1884,87 @@ const KNOWN_PROJECT_ALIASES = Object.freeze({
   "krdn/ai-dev-atlas": "krdn/ai-dev-atlas",
 });
 
+/** 정규 `owner/repo` 저장소 키 엄격 패턴 */
+const STRICT_CANONICAL_REPO_KEY_RE =
+  /^[a-z0-9][a-z0-9._-]{0,63}\/[a-z0-9][a-z0-9._-]{0,63}$/;
+
 /**
- * 레코드의 프로젝트·저장소 식별자를 정규 소문자 네임스페이스 키로 변환한다.
- * @param {Record<string, any>} rec
- * @returns {string}
+ * 단일 프로젝트/저장소 필드를 엄격 검증해 정규 `owner/repo` 키로 해석한다(M1).
+ * @param {unknown} rawVal
+ * @returns {{ ok: true, key: string } | { ok: false, reason: string }}
  */
-export function normalizeCanonicalProjectKey(rec) {
-  if (!rec || typeof rec !== "object") return "";
-  const raw = String(
-    rec.canonicalRepoKey || rec.project || rec.repo || rec.repoNamespace || ""
-  )
+function parseStrictCanonicalProjectField(rawVal) {
+  if (typeof rawVal !== "string") {
+    return { ok: false, reason: "invalid_project_type" };
+  }
+  const trimmed = rawVal
     .trim()
     .toLowerCase()
     .replace(/^github:/, "")
     .replace(/\.git$/, "");
-  if (!raw) return "";
-  return KNOWN_PROJECT_ALIASES[raw] || raw;
+  if (!trimmed) {
+    return { ok: false, reason: "empty_project_key" };
+  }
+  if (Object.hasOwn(KNOWN_PROJECT_ALIASES, trimmed)) {
+    return { ok: true, key: KNOWN_PROJECT_ALIASES[trimmed] };
+  }
+  if (trimmed.includes("..") || !STRICT_CANONICAL_REPO_KEY_RE.test(trimmed)) {
+    return { ok: false, reason: "malformed_project_key" };
+  }
+  return { ok: true, key: trimmed };
+}
+
+/**
+ * 레코드의 모든 프로젝트·저장소 필드(`canonicalRepoKey`, `project`, `repo`, `repoNamespace`)를
+ * 엄격 검증하고 상호 충돌·형식 오류·미해석을 Fail-Closed 판별한다(M1).
+ * @param {unknown} rec
+ * @returns {{ ok: boolean, key: string, conflict: boolean, invalid: boolean, missing: boolean, reason: string | null }}
+ */
+export function resolveStrictCanonicalProjectKey(rec) {
+  if (!rec || typeof rec !== "object" || Array.isArray(rec)) {
+    return { ok: false, key: "", conflict: false, invalid: true, missing: false, reason: "invalid_record" };
+  }
+  const obj = /** @type {Record<string, unknown>} */ (rec);
+  const fields = ["canonicalRepoKey", "project", "repo", "repoNamespace"];
+  /** @type {string[]} */
+  const resolvedKeys = [];
+  for (const field of fields) {
+    const val = obj[field];
+    if (val === undefined || val === null) continue;
+    const parsed = parseStrictCanonicalProjectField(val);
+    if (!parsed.ok) {
+      return { ok: false, key: "", conflict: false, invalid: true, missing: false, reason: parsed.reason };
+    }
+    resolvedKeys.push(parsed.key);
+  }
+  if (resolvedKeys.length === 0) {
+    return { ok: false, key: "", conflict: false, invalid: false, missing: true, reason: "missing_project_key" };
+  }
+  const first = resolvedKeys[0];
+  for (let i = 1; i < resolvedKeys.length; i += 1) {
+    if (resolvedKeys[i] !== first) {
+      return {
+        ok: false,
+        key: "",
+        conflict: true,
+        invalid: false,
+        missing: false,
+        reason: "conflicting_project_keys",
+      };
+    }
+  }
+  return { ok: true, key: first, conflict: false, invalid: false, missing: false, reason: null };
+}
+
+/**
+ * 레코드의 프로젝트·저장소 식별자를 정규 소문자 `owner/repo` 네임스페이스 키로 변환한다.
+ * 비문자열·URL·후행 슬래시·상호 충돌 등 미확정 키는 빈 문자열(`""`)을 반환한다(M1 Fail-Closed).
+ * @param {Record<string, any>} rec
+ * @returns {string}
+ */
+export function normalizeCanonicalProjectKey(rec) {
+  const resolved = resolveStrictCanonicalProjectKey(rec);
+  return resolved.ok ? resolved.key : "";
 }
 
 /**
@@ -1922,31 +2126,136 @@ export function findCachedAdvisoryDecision(inputState, ledgerPath, options = {})
       }
 
       const stage3 = rec.stage3 && typeof rec.stage3 === "object" ? rec.stage3 : rec;
-      const verdict = stage3.verdict ?? rec.finalVerdict ?? rec.verdict;
-      const consensus = stage3.consensus ?? rec.consensus;
+      const verdict = stage3.verdict ?? rec.finalVerdict ?? rec.verdict ?? null;
+      const consensus = stage3.consensus ?? rec.consensus ?? null;
       const route = rec.route ?? rec.gate?.route ?? null;
+      const gateRoute = rec.gate?.route ?? null;
+
+      // M6: 원장 행에 동일 가문 직행 표시가 하나라도 있으면 절대 일반 만장일치/이종 캐시로 폴백하지 않고
+      // 행 내부 판정·경보·체크리스트 정합성(Minor 1)과 현재 요청 적격성(M3)을 일괄 엄격 검증한다.
+      const hasDegradedIndicator =
+        rec.sameFamilyFallback === true ||
+        rec.degradedSameFamilyAudit === true ||
+        stage3.degradedSameFamilyAudit === true ||
+        rec.gate?.degradedSameFamilyAudit === true ||
+        verdict === "DEGRADED_SAME_FAMILY_OWNER_APPROVAL_LOCKED" ||
+        route === "DEGRADED_SAME_FAMILY_OWNER_APPROVAL_LOCKED" ||
+        gateRoute === "DEGRADED_SAME_FAMILY_OWNER_APPROVAL_LOCKED" ||
+        consensus === "DEGRADED_SAME_FAMILY_AUDIT_PASS";
+
+      if (hasDegradedIndicator) {
+        const recordConsistent =
+          verdict === "DEGRADED_SAME_FAMILY_OWNER_APPROVAL_LOCKED" &&
+          (route === null || route === "DEGRADED_SAME_FAMILY_OWNER_APPROVAL_LOCKED") &&
+          (gateRoute === null || gateRoute === "DEGRADED_SAME_FAMILY_OWNER_APPROVAL_LOCKED") &&
+          (consensus === null || consensus === "DEGRADED_SAME_FAMILY_AUDIT_PASS") &&
+          rec.sameFamilyFallback === true &&
+          rec.degradedSameFamilyAudit !== false &&
+          stage3.degradedSameFamilyAudit !== false &&
+          rec.gate?.degradedSameFamilyAudit !== false &&
+          !FAST_TRACK_BLOCKED_RISK_CLASSES.has(String(rec.riskClass ?? "").trim().toLowerCase());
+        if (!recordConsistent) {
+          return null;
+        }
+
+        // Minor 1: 원장에 기록된 모든 warningTag·counterargumentChecklist 사본이 고정 상수·4항목과 일치할 때만 적중
+        const presentTags = [rec.warningTag, rec.gate?.warningTag, stage3.warningTag].filter(
+          (v) => v !== undefined
+        );
+        if (
+          presentTags.length === 0 ||
+          presentTags.some((t) => t !== DEGRADED_SAME_FAMILY_WARNING_TAG)
+        ) {
+          return null;
+        }
+        const presentChecklists = [
+          rec.gate?.counterargumentChecklist,
+          rec.counterargumentChecklist,
+          stage3.counterarguments,
+        ].filter((v) => v !== undefined);
+        if (
+          presentChecklists.length === 0 ||
+          presentChecklists.some((list) => !isExactDegradedChecklist(list))
+        ) {
+          return null;
+        }
+
+        // M3: 캐시 적중 전 현재 요청 자체의 8대 Fail-Closed 적격성을 선검증(실패한 감사·손상 플래그·쿼터 회복 시 미스)
+        const curDegradedCheck = evaluateDegradedSameFamilyFastTrackEligibility({
+          ...(inputState && typeof inputState === "object" ? inputState : {}),
+          entries: target.entries,
+          profilesDir: options?.profilesDir,
+        });
+        if (!curDegradedCheck.eligible) {
+          return null;
+        }
+
+        return {
+          cachedFromCaseId: rec.caseId || rec.case_id || null,
+          cachedFromRoute: "DEGRADED_SAME_FAMILY_OWNER_APPROVAL_LOCKED",
+          loggedAtKst: rec.loggedAtKst || null,
+          recommendedChoice: stage3.recommendedChoice ?? rec.recommendedChoice ?? null,
+          mustHaveConditions: stage3.mustHaveConditions ?? rec.mustHaveConditions ?? [],
+          counterarguments: [...DEGRADED_SAME_FAMILY_COUNTERARGUMENT_CHECKLIST],
+          evidenceGaps: stage3.evidenceGaps ?? rec.evidenceGaps ?? [],
+          degradedSameFamilyAudit: true,
+          warningTag: DEGRADED_SAME_FAMILY_WARNING_TAG,
+          counterargumentChecklist: [...DEGRADED_SAME_FAMILY_COUNTERARGUMENT_CHECKLIST],
+        };
+      }
 
       const isUnanimousLocked =
-        verdict === "LOCK_OWNER_APPROVAL_ONLY" && consensus === "UNANIMOUS_2";
+        verdict === "LOCK_OWNER_APPROVAL_ONLY" &&
+        consensus === "UNANIMOUS_2" &&
+        route !== "FAST_TRACK_OWNER_APPROVAL_LOCKED" &&
+        gateRoute !== "FAST_TRACK_OWNER_APPROVAL_LOCKED";
 
-      // FAST_TRACK_OWNER_APPROVAL_LOCKED 기록도 동일 PR·지문 캐시 적중으로 인정한다(단, 현재 요청이 고위험 경로·sameFamilyFallback이면 미스).
+      // FAST_TRACK_OWNER_APPROVAL_LOCKED 기록도 동일 PR·지문 캐시 적중으로 인정(모순 원장 행·손상 플래그·실패 감사·고위험 경로 시 미스).
       let isFastTrackLocked =
-        (verdict === "FAST_TRACK_OWNER_APPROVAL_LOCKED" ||
-          route === "FAST_TRACK_OWNER_APPROVAL_LOCKED") &&
+        verdict === "FAST_TRACK_OWNER_APPROVAL_LOCKED" &&
+        (route === null || route === "FAST_TRACK_OWNER_APPROVAL_LOCKED") &&
+        (gateRoute === null || gateRoute === "FAST_TRACK_OWNER_APPROVAL_LOCKED") &&
         rec.sameFamilyFallback !== true &&
         !FAST_TRACK_BLOCKED_RISK_CLASSES.has(String(rec.riskClass ?? "").trim().toLowerCase());
 
       if (isFastTrackLocked) {
-        if (
+        const hasUnsafeOrCorruptFastTrackFlag =
           inputState?.sameFamilyFallback === true ||
+          (inputState?.sameFamilyFallback !== undefined &&
+            typeof inputState.sameFamilyFallback !== "boolean") ||
           inputState?.destructiveMigration === true ||
+          (inputState?.destructiveMigration !== undefined &&
+            typeof inputState.destructiveMigration !== "boolean") ||
           inputState?.multiPrStackConflict === true ||
-          inputState?.auditDisagreement === true
-        ) {
+          (inputState?.multiPrStackConflict !== undefined &&
+            typeof inputState.multiPrStackConflict !== "boolean") ||
+          inputState?.auditDisagreement === true ||
+          (inputState?.auditDisagreement !== undefined &&
+            typeof inputState.auditDisagreement !== "boolean") ||
+          inputState?.independentHeteroAuditPassed === false;
+
+        const curHeteroAudit = inputState?.heteroAudit;
+        const hasFailingHeteroAudit =
+          curHeteroAudit !== undefined &&
+          curHeteroAudit !== null &&
+          (!curHeteroAudit ||
+            typeof curHeteroAudit !== "object" ||
+            Array.isArray(curHeteroAudit) ||
+            String(/** @type {any} */ (curHeteroAudit).verdict ?? "")
+              .trim()
+              .toUpperCase() !== "PASS" ||
+            /** @type {any} */ (curHeteroAudit).blocker !== 0 ||
+            /** @type {any} */ (curHeteroAudit).major !== 0 ||
+            !evaluateHeteroAuditCitation(/** @type {any} */ (curHeteroAudit)).satisfied);
+
+        if (hasUnsafeOrCorruptFastTrackFlag || hasFailingHeteroAudit) {
           isFastTrackLocked = false;
         } else {
           const curPathRisk = deriveRiskClassFromFiles(inputState?.files, {
-            project: target.project,
+            project: inputState?.project,
+            repo: inputState?.repo,
+            canonicalRepoKey: inputState?.canonicalRepoKey ?? target.project,
+            repoNamespace: inputState?.repoNamespace,
             callerRiskClass: inputState?.riskClass,
             profilesDir: options?.profilesDir,
           });
@@ -1960,83 +2269,20 @@ export function findCachedAdvisoryDecision(inputState, ledgerPath, options = {})
         }
       }
 
-      // DEGRADED_SAME_FAMILY_OWNER_APPROVAL_LOCKED 캐시 격리:
-      // 현재 요청도 sameFamilyFallback === true이고 files[] 비핵심 재검증을 통과할 때만 적중한다.
-      // 이종 쿼터 회복 후 일반 요청(sameFamilyFallback !== true)에는 절대 캐시 적중시키지 않는다.
-      let isDegradedSameFamilyLocked =
-        (verdict === "DEGRADED_SAME_FAMILY_OWNER_APPROVAL_LOCKED" ||
-          route === "DEGRADED_SAME_FAMILY_OWNER_APPROVAL_LOCKED") &&
-        rec.sameFamilyFallback !== false &&
-        (rec.sameFamilyFallback === true || rec.degradedSameFamilyAudit === true) &&
-        !FAST_TRACK_BLOCKED_RISK_CLASSES.has(String(rec.riskClass ?? "").trim().toLowerCase());
-
-      if (isDegradedSameFamilyLocked) {
-        if (
-          inputState?.sameFamilyFallback !== true ||
-          inputState?.sameFamilyAuditPassed === false ||
-          inputState?.destructiveMigration === true ||
-          inputState?.multiPrStackConflict === true ||
-          inputState?.auditDisagreement === true
-        ) {
-          isDegradedSameFamilyLocked = false;
-        } else {
-          const curPathRisk = deriveRiskClassFromFiles(inputState?.files, {
-            project: target.project,
-            callerRiskClass: inputState?.riskClass,
-            profilesDir: options?.profilesDir,
-          });
-          if (
-            curPathRisk.provided !== true ||
-            curPathRisk.matchedCritical ||
-            curPathRisk.matchedCriticalFiles.length > 0 ||
-            !curPathRisk.effectiveRiskClass ||
-            FAST_TRACK_BLOCKED_RISK_CLASSES.has(curPathRisk.effectiveRiskClass)
-          ) {
-            isDegradedSameFamilyLocked = false;
-          }
-        }
-      }
-
-      if (!isUnanimousLocked && !isFastTrackLocked && !isDegradedSameFamilyLocked) {
+      if (!isUnanimousLocked && !isFastTrackLocked) {
         return null;
       }
 
-      const restoredWarningTag = isDegradedSameFamilyLocked
-        ? (typeof rec.warningTag === "string" && rec.warningTag.trim()) ||
-          (typeof rec.gate?.warningTag === "string" && rec.gate.warningTag.trim()) ||
-          (typeof stage3.warningTag === "string" && stage3.warningTag.trim()) ||
-          DEGRADED_SAME_FAMILY_WARNING_TAG
-        : undefined;
-      const restoredChecklist = isDegradedSameFamilyLocked
-        ? Array.isArray(rec.gate?.counterargumentChecklist) &&
-          rec.gate.counterargumentChecklist.length > 0
-          ? [...rec.gate.counterargumentChecklist]
-          : Array.isArray(rec.counterargumentChecklist) && rec.counterargumentChecklist.length > 0
-            ? [...rec.counterargumentChecklist]
-            : Array.isArray(stage3.counterarguments) && stage3.counterarguments.length > 0
-              ? [...stage3.counterarguments]
-              : [...DEGRADED_SAME_FAMILY_COUNTERARGUMENT_CHECKLIST]
-        : undefined;
-
       return {
         cachedFromCaseId: rec.caseId || rec.case_id || null,
-        cachedFromRoute: isDegradedSameFamilyLocked
-          ? "DEGRADED_SAME_FAMILY_OWNER_APPROVAL_LOCKED"
-          : isFastTrackLocked
-            ? "FAST_TRACK_OWNER_APPROVAL_LOCKED"
-            : "LOCK_OWNER_APPROVAL_ONLY",
+        cachedFromRoute: isFastTrackLocked
+          ? "FAST_TRACK_OWNER_APPROVAL_LOCKED"
+          : "LOCK_OWNER_APPROVAL_ONLY",
         loggedAtKst: rec.loggedAtKst || null,
         recommendedChoice: stage3.recommendedChoice ?? rec.recommendedChoice ?? null,
         mustHaveConditions: stage3.mustHaveConditions ?? rec.mustHaveConditions ?? [],
         counterarguments: stage3.counterarguments ?? rec.counterarguments ?? [],
         evidenceGaps: stage3.evidenceGaps ?? rec.evidenceGaps ?? [],
-        ...(isDegradedSameFamilyLocked
-          ? {
-              degradedSameFamilyAudit: true,
-              warningTag: restoredWarningTag,
-              counterargumentChecklist: restoredChecklist,
-            }
-          : {}),
       };
     }
   }
@@ -2106,6 +2352,15 @@ export function runDecisionGate(inputState, options = {}) {
       ...inputState,
       ...(options.files !== undefined ? { files: options.files } : {}),
       ...(options.riskClass !== undefined ? { riskClass: options.riskClass } : {}),
+      ...(options.project !== undefined ? { project: options.project } : {}),
+      ...(options.repo !== undefined ? { repo: options.repo } : {}),
+      ...(options.canonicalRepoKey !== undefined
+        ? { canonicalRepoKey: options.canonicalRepoKey }
+        : {}),
+      ...(options.repoNamespace !== undefined ? { repoNamespace: options.repoNamespace } : {}),
+      ...(options.independentHeteroAuditPassed !== undefined
+        ? { independentHeteroAuditPassed: options.independentHeteroAuditPassed }
+        : {}),
       ...(options.sameFamilyFallback !== undefined
         ? { sameFamilyFallback: options.sameFamilyFallback }
         : {}),
@@ -2121,6 +2376,13 @@ export function runDecisionGate(inputState, options = {}) {
       ...(options.auditDisagreement !== undefined
         ? { auditDisagreement: options.auditDisagreement }
         : {}),
+      ...(options.sameFamilyAudit !== undefined
+        ? { sameFamilyAudit: options.sameFamilyAudit }
+        : {}),
+      ...(options.heteroAudit !== undefined ? { heteroAudit: options.heteroAudit } : {}),
+      ...(options.authorModel !== undefined ? { authorModel: options.authorModel } : {}),
+      ...(options.authorAgent !== undefined ? { authorAgent: options.authorAgent } : {}),
+      ...(options.reviewerModel !== undefined ? { reviewerModel: options.reviewerModel } : {}),
     };
 
     // --append-log만 지정한 경우에도 동일 디렉터리 원장을 먼저 조회해 중복 기록(duplicatePrShaCount)을 원천 차단한다.
@@ -2132,14 +2394,9 @@ export function runDecisionGate(inputState, options = {}) {
       if (cached) {
         const isCachedDegraded =
           cached.cachedFromRoute === "DEGRADED_SAME_FAMILY_OWNER_APPROVAL_LOCKED";
-        const cachedWarningTag = isCachedDegraded
-          ? cached.warningTag || DEGRADED_SAME_FAMILY_WARNING_TAG
-          : null;
+        const cachedWarningTag = isCachedDegraded ? DEGRADED_SAME_FAMILY_WARNING_TAG : null;
         const cachedChecklist = isCachedDegraded
-          ? Array.isArray(cached.counterargumentChecklist) &&
-            cached.counterargumentChecklist.length > 0
-            ? [...cached.counterargumentChecklist]
-            : [...DEGRADED_SAME_FAMILY_COUNTERARGUMENT_CHECKLIST]
+          ? [...DEGRADED_SAME_FAMILY_COUNTERARGUMENT_CHECKLIST]
           : null;
         return {
           ok: true,
@@ -2201,9 +2458,10 @@ export function runDecisionGate(inputState, options = {}) {
       auditDisagreement: readOptOrInput("auditDisagreement"),
       riskClass,
       files,
-      project: inputState.project,
-      repo: inputState.repo,
-      canonicalRepoKey: inputState.canonicalRepoKey,
+      project: readOptOrInput("project"),
+      repo: readOptOrInput("repo"),
+      canonicalRepoKey: readOptOrInput("canonicalRepoKey"),
+      repoNamespace: readOptOrInput("repoNamespace"),
       profilesDir: options.profilesDir,
       heteroAudit: readOptOrInput("heteroAudit"),
       sameFamilyAudit: readOptOrInput("sameFamilyAudit"),
