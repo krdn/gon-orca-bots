@@ -7506,3 +7506,88 @@ test("ch-55. [PR #47 1R 감사 Minor 4 회귀] decideRoute 본문 탐색은 매�
     await rm(tmp, { recursive: true, force: true });
   }
 });
+
+test("ch-56. [PR #47 R2 감사 Minor 2 회귀] 제어문(if/while/for/with) 닫는 괄호 뒤 정규식 리터럴 내 가짜 function decideRoute()가 본문 탐색을 교란하지 않는다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "gon-ch-56-minor2-"));
+  const Q4_HEADER =
+    "export const BUILTIN_PROFILES = Object.freeze({ 'gon-stock03': Object.freeze({ bots: Object.freeze({ orchestrator: 'bot:dev-orchestrator', core: 'bot:dev-core', ui: 'bot:dev-core', reviewer: 'bot:dev-reviewer', ops: 'bot:dev-core' }) }) });";
+  try {
+    const cases = [
+      {
+        tag: "if-cond-regex-drift",
+        src: [
+          Q4_HEADER,
+          "if (ok) /function decideRoute() {bad}/.test(s);",
+          "export function decideRoute() {",
+          '  return { reviewWorker: { agent: "claude", model: "claude-opus-5-5", effort: "high" } };',
+          "}",
+        ].join("\n"),
+        expectDrift: true,
+      },
+      {
+        tag: "while-cond-regex-drift",
+        src: [
+          Q4_HEADER,
+          "while (check(a, b)) /function decideRoute() { return { reviewWorker: { agent: 'codex', model: 'gpt-6.3-astra', effort: 'high' } }; }/.test(s);",
+          "export function decideRoute(x = 1) {",
+          '  return { reviewWorker: { agent: "claude", model: "claude-opus-5-5", effort: "high" } };',
+          "}",
+        ].join("\n"),
+        expectDrift: true,
+      },
+      {
+        tag: "for-cond-regex-drift",
+        src: [
+          Q4_HEADER,
+          "for (let i = 0; i < 1; i++) /function decideRoute() {bad}/.test(s);",
+          "export function decideRoute() {",
+          '  return { reviewWorker: { agent: "claude", model: "claude-opus-5-5", effort: "high" } };',
+          "}",
+        ].join("\n"),
+        expectDrift: true,
+      },
+      {
+        tag: "with-cond-regex-drift",
+        src: [
+          Q4_HEADER,
+          "with (ctx) /function decideRoute() {bad}/.test(s);",
+          "export function decideRoute() {",
+          '  return { reviewWorker: { agent: "claude", model: "claude-opus-5-5", effort: "high" } };',
+          "}",
+        ].join("\n"),
+        expectDrift: true,
+      },
+      {
+        tag: "if-cond-regex-clean",
+        src: [
+          Q4_HEADER,
+          "if (ok) /function decideRoute() { return { reviewWorker: { agent: 'claude', model: 'claude-opus-5-5' } }; }/.test(s);",
+          "export function decideRoute() {",
+          '  return { reviewWorker: { agent: "codex", model: "gpt-6.3-astra", effort: "high", sameFamilyFallback: false } };',
+          "}",
+        ].join("\n"),
+        expectDrift: false,
+      },
+    ];
+
+    for (const tc of cases) {
+      const ws = await createSyntheticWorkspace(path.join(tmp, tc.tag), {
+        q4Compliant: true,
+        triageRouterText: tc.src,
+      });
+      const col = collectSources({ homeDir: ws.homeDir, repoRoot: ws.repoRoot, layers: ["docs"] });
+      const scan = scanDocuments({ documents: col.documents, asOfMs: AS_OF_MS });
+      const status = scan.analyzerStatuses.find((a) => a.id === "analyzer:triage-router-review-worker");
+      assert.equal(status?.status, "ok", `${tc.tag}: 정적 파싱 ok 필수 (actual=${JSON.stringify(status)})`);
+      const ch002 = scan.findings.filter((f) => f.ruleId === "CH002" && f.layer === "routing");
+      if (tc.expectDrift) {
+        assert.equal(ch002.length, 1, `${tc.tag}: 실제 본문의 드리프트 CH002 1건 탐지 필수`);
+        assert.equal(ch002[0].messageKey, "UNSUBSCRIBED_LOCAL_CLAUDE_PRIMARY");
+      } else {
+        assert.equal(ch002.length, 0, `${tc.tag}: 정규식 내 가짜 claude 무시 및 정상 본문 CH002 0건 필수`);
+      }
+    }
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});

@@ -1503,10 +1503,10 @@ export function stripJsCommentsPreserveLines(src) {
   let quote = null;
   let lastSigChar = "";
   let lastSigWord = "";
-  /** 괄호 중첩 스택: 해당 `(`가 `if`/`while`/`for` 조건문 시작이면 `true` */
+  /** 괄호 중첩 스택: 해당 `(`가 `if`/`while`/`for`/`with` 조건문 시작이면 `true` */
   const parenStack = [];
   let lastParenWasCond = false;
-  const COND_PAREN_WORDS = new Set(["if", "while", "for"]);
+  const COND_PAREN_WORDS = new Set(["if", "while", "for", "with"]);
   const REGEX_PRE_WORDS = new Set([
     "return",
     "throw",
@@ -2361,6 +2361,7 @@ function analyzeTriageRouterStatic(rawText) {
    * @returns {number}
    */
   const findFunctionBodyOpenBrace = (src, fnName) => {
+    const COND_PAREN_WORDS = new Set(["if", "while", "for", "with"]);
     const REGEX_PRE_WORDS = new Set([
       "return",
       "throw",
@@ -2463,23 +2464,37 @@ function analyzeTriageRouterStatic(rawText) {
     let i = 0;
     let lastSigChar = "";
     let lastSigWord = "";
+    /** 괄호 중첩 스택: 해당 `(`가 `if`/`while`/`for`/`with` 조건문 시작이면 `true` (Minor 2) */
+    const outerParenStack = [];
+    let lastParenWasCond = false;
     while (i < src.length) {
       const ch = src[i];
       if (ch === "'" || ch === '"' || ch === "`") {
         i = skipString(i);
         lastSigChar = ch;
         lastSigWord = "";
+        lastParenWasCond = false;
+        continue;
+      }
+      if ((ch === "+" && src[i + 1] === "+") || (ch === "-" && src[i + 1] === "-")) {
+        lastSigChar = ch + src[i + 1];
+        lastSigWord = "";
+        lastParenWasCond = false;
+        i += 2;
         continue;
       }
       if (
         ch === "/" &&
         src[i + 1] !== "/" &&
         src[i + 1] !== "*" &&
-        (REGEX_PRE_CHARS.has(lastSigChar) || REGEX_PRE_WORDS.has(lastSigWord))
+        (REGEX_PRE_CHARS.has(lastSigChar) ||
+          REGEX_PRE_WORDS.has(lastSigWord) ||
+          (lastSigChar === ")" && lastParenWasCond))
       ) {
         i = skipRegexLiteral(i);
         lastSigChar = "/";
         lastSigWord = "";
+        lastParenWasCond = false;
         continue;
       }
       if (/[A-Za-z_$]/.test(ch)) {
@@ -2499,10 +2514,12 @@ function analyzeTriageRouterStatic(rawText) {
           if (name === fnName) {
             while (k < src.length && /\s/.test(src[k])) k += 1;
             if (src[k] === "(") {
-              // 매개변수 목록 괄호 깊이 추적(문자열·템플릿·중첩 호출 괄호 안전 구분)
+              // 매개변수 목록 괄호 깊이 추적(문자열·템플릿·정규식·중첩 호출 괄호 안전 구분)
               let parenDepth = 1;
               let pLastChar = "(";
               let pLastWord = "";
+              const pParenStack = [];
+              let pLastParenWasCond = false;
               k += 1;
               while (k < src.length && parenDepth > 0) {
                 const pc = src[k];
@@ -2510,28 +2527,49 @@ function analyzeTriageRouterStatic(rawText) {
                   k = skipString(k);
                   pLastChar = pc;
                   pLastWord = "";
+                  pLastParenWasCond = false;
+                  continue;
+                }
+                if ((pc === "+" && src[k + 1] === "+") || (pc === "-" && src[k + 1] === "-")) {
+                  pLastChar = pc + src[k + 1];
+                  pLastWord = "";
+                  pLastParenWasCond = false;
+                  k += 2;
                   continue;
                 }
                 if (
                   pc === "/" &&
                   src[k + 1] !== "/" &&
                   src[k + 1] !== "*" &&
-                  (REGEX_PRE_CHARS.has(pLastChar) || REGEX_PRE_WORDS.has(pLastWord))
+                  (REGEX_PRE_CHARS.has(pLastChar) ||
+                    REGEX_PRE_WORDS.has(pLastWord) ||
+                    (pLastChar === ")" && pLastParenWasCond))
                 ) {
                   k = skipRegexLiteral(k);
                   pLastChar = "/";
                   pLastWord = "";
+                  pLastParenWasCond = false;
                   continue;
                 }
                 if (/[A-Za-z_$]/.test(pc)) {
                   const ws = k;
                   while (k < src.length && /[A-Za-z0-9_$]/.test(src[k])) k += 1;
-                  pLastWord = src.slice(ws, k);
-                  pLastChar = pLastWord[pLastWord.length - 1];
+                  const pWord = src.slice(ws, k);
+                  pLastWord = pLastChar === "." ? "" : pWord;
+                  pLastChar = pWord[pWord.length - 1];
+                  pLastParenWasCond = false;
                   continue;
                 }
-                if (pc === "(") parenDepth += 1;
-                else if (pc === ")") parenDepth -= 1;
+                if (pc === "(") {
+                  parenDepth += 1;
+                  pParenStack.push(COND_PAREN_WORDS.has(pLastWord));
+                  pLastParenWasCond = false;
+                } else if (pc === ")") {
+                  parenDepth -= 1;
+                  pLastParenWasCond = pParenStack.length > 0 ? Boolean(pParenStack.pop()) : false;
+                } else if (!/\s/.test(pc)) {
+                  pLastParenWasCond = false;
+                }
                 if (!/\s/.test(pc)) {
                   pLastChar = pc;
                   pLastWord = "";
@@ -2547,11 +2585,20 @@ function analyzeTriageRouterStatic(rawText) {
             }
           }
         }
-        lastSigWord = word;
+        lastSigWord = lastSigChar === "." ? "" : word;
         lastSigChar = word[word.length - 1];
+        lastParenWasCond = false;
         continue;
       }
       if (!/\s/.test(ch)) {
+        if (ch === "(") {
+          outerParenStack.push(COND_PAREN_WORDS.has(lastSigWord));
+          lastParenWasCond = false;
+        } else if (ch === ")") {
+          lastParenWasCond = outerParenStack.length > 0 ? Boolean(outerParenStack.pop()) : false;
+        } else {
+          lastParenWasCond = false;
+        }
         lastSigChar = ch;
         lastSigWord = "";
       }

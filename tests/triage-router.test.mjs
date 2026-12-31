@@ -2953,3 +2953,95 @@ test("43. [PR #47 1R 감사 M7 · Minor 2·3 · Nit 1 회귀] 백슬래시 인�
   assert.equal(validE2eOntology.ok, true);
   assert.equal(validE2eOntology.decision.targetBot, "bot:twin-steward");
 });
+
+test("44. [PR #47 R2 감사 Major G · Minor 1 회귀] 내부 /./ · 중복 // · 백슬래시 인증 온톨로지 경로의 security_infra_db 일관 분류(bot:dev-core) 및 구현 단계 decepticon-defense 스킬 파일 security-warden 차단을 검증한다", () => {
+  // Major G: classifyFilesByPath와 specialist(isPureOntologyPath)가 동일한 정규화 경로로 critical을 판정해 twin-steward 오배정 0건 보장
+  const dotSlashBypassPaths = [
+    "src/./auth/ontology.json",
+    "src//auth/ontology.json",
+    "src/./auth/ontology.css",
+    "src\\auth\\ontology.ts",
+  ];
+  for (const p of dotSlashBypassPaths) {
+    const classified = classifyFilesByPath([p], "standard-web-docker");
+    assert.equal(classified?.domain, "security_infra_db", `Major G classify(${p}) -> security_infra_db 필수`);
+
+    for (const repo of ["krdn/gon-orca-bots", "krdn/ai-dev-atlas"]) {
+      const res = runTriage(
+        { repo, event: "pr_opened", files: [p] },
+        { jevBin: "/nonexistent/jev", useModelAdvisor: false }
+      );
+      assert.equal(res.ok, true, `${repo}:${p}`);
+      assert.equal(
+        res.fileClassification?.domain,
+        "security_infra_db",
+        `Major G runTriage(${repo}, ${p}) domain=security_infra_db 필수`
+      );
+      assert.equal(
+        res.decision.targetBot,
+        "bot:dev-core",
+        `Major G runTriage(${repo}, ${p}) targetBot=bot:dev-core 필수 (twin-steward 금지)`
+      );
+    }
+
+    // decideRoute 직접 호출 시에도 specialistMatchesCritical이 동일하게 twin-steward 차단
+    const directRes = decideRoute(
+      makeAnswers({
+        work_stage: { choice: "feature_impl" },
+        risk_domain: { choice: "ui_ux_frontend" },
+        touches_hard_gate: { noul: 0.05 },
+      }),
+      "standard-web-docker",
+      { files: [p] }
+    );
+    assert.equal(directRes.targetBot, "bot:standard-web-docker-ui");
+    assert.notEqual(directRes.targetBot, "bot:twin-steward");
+  }
+
+  // Minor 1: feature_impl / bug_ci_debug 구현·디버깅 단계에서는 decepticon-defense 스킬 파일 경로도 읽기 전용 security-warden으로 보내지 않고 bot:dev-core 유지
+  for (const implStage of ["feature_impl", "bug_ci_debug"]) {
+    const skillImplRes = decideRoute(
+      makeAnswers({
+        work_stage: { choice: implStage },
+        risk_domain: { choice: "backend_general" },
+        touches_hard_gate: { noul: 0.05 },
+      }),
+      "gon-stock03",
+      { event: "security_audit", files: ["skills/decepticon-defense/SKILL.md"] }
+    );
+    assert.equal(
+      skillImplRes.targetBot,
+      "bot:dev-core",
+      `Minor 1(${implStage} + skills/decepticon-defense/SKILL.md) -> bot:dev-core 필수`
+    );
+
+    const skillOnlyImplRes = decideRoute(
+      makeAnswers({
+        work_stage: { choice: implStage },
+        risk_domain: { choice: "docs_chore" },
+        touches_hard_gate: { noul: 0.05 },
+      }),
+      "gon-stock03",
+      { files: [".agents/skills/decepticon-defense/SKILL.md"] }
+    );
+    assert.equal(
+      skillOnlyImplRes.targetBot,
+      "bot:dev-core",
+      `Minor 1(${implStage} + .agents/skills/decepticon-defense/SKILL.md) -> bot:dev-core 필수`
+    );
+  }
+
+  // review_verify / maintenance_ops 단계에서는 기존대로 bot:security-warden 유지
+  for (const auditStage of ["review_verify", "maintenance_ops"]) {
+    const auditRes = decideRoute(
+      makeAnswers({
+        work_stage: { choice: auditStage },
+        risk_domain: { choice: "docs_chore" },
+        touches_hard_gate: { noul: 0.05 },
+      }),
+      "gon-stock03",
+      { files: ["skills/decepticon-defense/SKILL.md"] }
+    );
+    assert.equal(auditRes.targetBot, "bot:security-warden", `Minor 1(${auditStage}) -> bot:security-warden 유지`);
+  }
+});

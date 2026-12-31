@@ -988,15 +988,19 @@ export function classifyFilesByPath(rawFiles, profileInput) {
   const matchesAny = (regexList, target) => regexList.some((re) => re.test(target));
 
   for (const p of paths) {
-    if (matchesAny(auditRules, p)) {
+    // Major G: 선행 ./, 내부 /./, 중복 //, 백슬래시 \ 를 단일 함수로 정규화해 critical/designAudit 규칙과 전문 봇 판정이 동일한 경로를 보도록 통일한다.
+    const normP = normalizeTriageRepoPath(p);
+    const matchesAudit = matchesAny(auditRules, p) || (normP !== null && matchesAny(auditRules, normP));
+    const matchesCritical = matchesAny(critical, p) || (normP !== null && matchesAny(critical, normP));
+    if (matchesAudit) {
       designAudit = true;
-      if (PLAN_DOC_PATH_PATTERN.test(p)) {
+      if (PLAN_DOC_PATH_PATTERN.test(p) && (!normP || PLAN_DOC_PATH_PATTERN.test(normP))) {
         hasPlanDocDesignAudit = true;
       } else {
         hasCodeDesignAudit = true;
       }
     }
-    if (matchesAny(critical, p)) {
+    if (matchesCritical) {
       highest = criticalKey;
       continue;
     }
@@ -1777,8 +1781,91 @@ const PURE_ONTOLOGY_PATH_RE =
   /^(?:src\/(?:.+\/)?ontology[^/]*(?:\/.*)?|ontology\/.+|(?:(?:apps|packages)\/[^/]+\/)?(?:tests\/(?:browser|e2e)|__e2e__|e2e)\/(?:.*(?:\/|[-_.]))?ontology(?:[-_./].*|$))$/i;
 
 /**
- * 전문 봇 라우팅 판별용 파일 경로를 정규화한다.
- * - M7: 백슬래시(`\`)·URL 인코딩(`%XX`)·제어 문자·경로 탈출(`..`)·Windows 드라이브 경로는 Fail-Closed 거부한다.
+ * 라우팅·분류 공통 경로 정규화 함수(Major G).
+ * - 백슬래시(`\`), 중복 슬래시(`//`), 선행·내부 `.` 세그먼트(`./`, `/./`)를 단일 POSIX 경로로 정규화한다.
+ * - 길이 상한 초과, 제어 문자, 경로 탈출(`..`), Windows 드라이브 경로는 `null`로 거부한다.
+ * @param {unknown} rawPath
+ * @returns {string | null}
+ */
+export function normalizeTriageRepoPath(rawPath) {
+  if (typeof rawPath !== "string") return null;
+  if (rawPath.length > MAX_TRIAGE_PATH_LENGTH) return null;
+  if (/[\x00-\x1f\x7f]/.test(rawPath)) return null;
+  const unified = rawPath.trim().replace(/\\/g, "/");
+  if (!unified) return null;
+  if (/^[a-z]:/i.test(unified)) return null;
+  const rawSegs = unified.replace(/^\/+/, "").split("/");
+  /** @type {string[]} */
+  const cleanSegs = [];
+  for (const seg of rawSegs) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") return null;
+    cleanSegs.push(seg);
+  }
+  if (cleanSegs.length === 0) return null;
+  return cleanSegs.join("/");
+}
+
+/** 대소문자 경화 탐색에서 음수 lookahead 면제를 보호할 제외 폴더 집합 */
+const TRIAGE_CASE_EXCLUSION_DIRS = new Set([
+  "docs",
+  "components",
+  "tests",
+  "browser",
+  "e2e",
+  "__e2e__",
+  "apps",
+  "packages",
+  "web",
+  "ui",
+  "frontend",
+  "portal",
+  "client",
+  "admin",
+  "dashboard",
+  "storefront",
+  "console",
+]);
+
+const TRIAGE_EXACT_DOC_FILENAME_RE =
+  /^(?:(?:README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing)(?:\.(?:mdx?|txt|rst|MDX?|TXT|RST))?|(?:LICENSE|license|NOTICE|notice|AUTHORS|authors)(?:\.(?:mdx?|rst|MDX?|RST))?)$/;
+const TRIAGE_CI_DOC_FILENAME_RE =
+  /^(?:(?:readme|changelog|contributing)(?:\.(?:mdx?|txt|rst))?|(?:license|notice|authors)(?:\.(?:mdx?|rst))?)$/i;
+
+/**
+ * 대소문자 무시 critical 검사 시 대문자 변형 제외 폴더(`DOCS/`, `Components/` 등)가 면제되지 않도록
+ * 보수적 탐색 경로를 생성한다.
+ * @param {string} normPath
+ * @returns {string}
+ */
+function buildCaseHardenedTriageProbePath(normPath) {
+  const segs = normPath.split("/");
+  const lastIdx = segs.length - 1;
+  return segs
+    .map((seg, idx) => {
+      const lower = seg.toLowerCase();
+      if (idx < lastIdx) {
+        const isExclusionDir =
+          TRIAGE_CASE_EXCLUSION_DIRS.has(lower) ||
+          lower.startsWith("design-") ||
+          /-(?:web|ui|frontend|portal)$/.test(lower);
+        if (isExclusionDir && seg !== lower) {
+          return `__upper_${lower}__`;
+        }
+        return lower;
+      }
+      if (!TRIAGE_EXACT_DOC_FILENAME_RE.test(seg) && TRIAGE_CI_DOC_FILENAME_RE.test(seg)) {
+        return `__upper_${lower}`;
+      }
+      return lower;
+    })
+    .join("/");
+}
+
+/**
+ * 전문 봇 라우팅 판별용 파일 경로를 정규화한다(Major G).
+ * - 백슬래시(`\`)·URL 인코딩(`%XX`)·제어 문자·`..` 트래버설은 Fail-Closed 거부하고,
+ *   나머지 경로는 `classifyFilesByPath`와 동일한 `normalizeTriageRepoPath`로 정규화한다.
  * @param {unknown} rawPath
  * @returns {string | null}
  */
@@ -1789,14 +1876,7 @@ function normalizeSpecialistPath(rawPath) {
   if (/[\x00-\x1f\x7f]/.test(rawPath)) return null;
   if (rawPath.includes("\\")) return null;
   if (/%[0-9a-f]{2}/i.test(rawPath)) return null;
-  const cleaned = rawPath
-    .trim()
-    .replace(/^(?:\.\/)+/, "")
-    .replace(/^\/+/, "");
-  if (!cleaned) return null;
-  if (/^[a-z]:/i.test(cleaned)) return null;
-  if (cleaned.split("/").includes("..")) return null;
-  return cleaned;
+  return normalizeTriageRepoPath(rawPath);
 }
 
 /**
@@ -1989,7 +2069,7 @@ export function decideRoute(answers, profileInput, routingContext) {
   const isCodePrEvent = eventNorm === "pr_opened" || eventNorm === "pr_pushed";
   const isImplOrDebugStage = workStage === "feature_impl" || workStage === "bug_ci_debug";
 
-  // M7: 전문 봇 후보 경로에 대해 대소문자 무시 critical 규칙을 재검증해 변형 표기 우회를 차단한다.
+  // M7 · Major G: 전문 봇 후보 경로에 대해 원본(대소문자 구분) + 대소문자 경화(case-hardened) + 대소문자 무시 critical 규칙을 단조 합집합으로 재검증한다.
   const criticalCaseInsensitiveRegexes =
     Array.isArray(profile.compiledRules?.criticalCaseInsensitive)
       ? profile.compiledRules.criticalCaseInsensitive
@@ -2000,10 +2080,10 @@ export function decideRoute(answers, profileInput, routingContext) {
     (!isCriticalDomain &&
       extractedPaths.length > 0 &&
       extractedPaths.some((p) => {
-        const lower = p.toLowerCase();
+        const caseHardened = buildCaseHardenedTriageProbePath(p);
         return (
-          profile.compiledRules.critical.some((re) => re.test(p) || re.test(lower)) ||
-          criticalCaseInsensitiveRegexes.some((re) => re.test(p) || re.test(lower))
+          profile.compiledRules.critical.some((re) => re.test(p)) ||
+          criticalCaseInsensitiveRegexes.some((re) => re.test(caseHardened))
         );
       }));
 
@@ -2018,12 +2098,12 @@ export function decideRoute(answers, profileInput, routingContext) {
       (!isCodePrEvent && SECURITY_WARDEN_EVENTS.has(workloadNorm)));
   const hasNonDecepticonCodeFiles =
     extractedPaths === null || (extractedPaths.length > 0 && !allDecepticonSkillFiles);
-  // Minor 3: 구현·디버깅 단계(feature_impl/bug_ci_debug)는 파일 생략 여부와 무관하게 읽기 전용 security-warden 배정에서 제외한다.
+  // Minor 3 · R2 Minor 1: 구현·디버깅 단계(feature_impl/bug_ci_debug)는 이벤트·스킬 파일 경로 분기 모두에서 읽기 전용 security-warden 배정을 제외한다.
   const isSecurityWardenEligible =
     Boolean(securityBot) &&
+    !isImplOrDebugStage &&
     (allDecepticonSkillFiles ||
       (isSecurityWardenEvent &&
-        !isImplOrDebugStage &&
         extractedPaths !== null &&
         !(hasNonDecepticonCodeFiles && isCodePrEvent)));
 

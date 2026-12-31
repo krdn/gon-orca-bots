@@ -2127,3 +2127,380 @@ test("28. [PR #47 1R 감사 M1~M6 · Minor 1 회귀] 프로젝트 키 충돌/형
     await rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("29. [PR #47 R2 감사 Major A~F 회귀] options/repoNamespace 프로젝트 충돌 차단, 대소문자 제외 lookahead 경화, 이종 캐시 선검증, 복수·비Google 모델 파이프 거부, 모순 원장 행 영구 차단을 검증한다", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "decision-gate-pr47-r3-"));
+  const fixedSha = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+
+  const makeValidDegraded = (overrides = {}) => ({
+    caseId: "pr47-r3-s-pr950",
+    project: "krdn/gon-stock03",
+    advisoryOnly: true,
+    prNumber: 950,
+    headSha: fixedSha,
+    files: ["docs/STATE.md"],
+    sameFamilyFallback: true,
+    sameFamilyAuditPassed: true,
+    destructiveMigration: false,
+    multiPrStackConflict: false,
+    auditDisagreement: false,
+    sameFamilyAudit: {
+      reviewerFamily: "google",
+      authorModel: "antigravity|gemini-4-neon-xhigh",
+      reviewerModel: "gemini-4-carbon-high",
+      verdict: "PASS",
+      blocker: 0,
+      major: 0,
+      auditedHeadSha: fixedSha,
+      citationVerified: true,
+      evidenceCitation: { verified: true, missingFields: [] },
+    },
+    ...overrides,
+  });
+
+  const makeValidHetero = (overrides = {}) => ({
+    caseId: "pr47-r3-h-pr951",
+    project: "krdn/gon-orca-bots",
+    advisoryOnly: true,
+    prNumber: 951,
+    headSha: fixedSha,
+    riskClass: "standard",
+    files: ["docs/README.md"],
+    independentHeteroAuditPassed: true,
+    sameFamilyFallback: false,
+    destructiveMigration: false,
+    multiPrStackConflict: false,
+    auditDisagreement: false,
+    heteroAudit: {
+      reviewerFamily: "openai",
+      verdict: "PASS",
+      blocker: 0,
+      major: 0,
+      auditedHeadSha: fixedSha,
+      citationVerified: true,
+      evidenceCitation: { verified: true, missingFields: [] },
+    },
+    ...overrides,
+  });
+
+  try {
+    // ── Major A: options.project 덮어쓰기 충돌 은폐 차단 + 타 저장소 캐시 격리 + 비충돌 options.project 원장 기록 ──
+    const orcaCacheDir = path.join(tmpDir, "major-a-orca-cache");
+    await appendDecisionLog(
+      orcaCacheDir,
+      {
+        caseId: "orca-pr950-cached",
+        project: "krdn/gon-orca-bots",
+        advisoryOnly: true,
+        prNumber: 950,
+        headSha: fixedSha,
+        stage3: {
+          verdict: "LOCK_OWNER_APPROVAL_ONLY",
+          consensus: "UNANIMOUS_2",
+          recommendedChoice: "other-choice",
+          mustHaveConditions: [],
+          counterarguments: [],
+          evidenceGaps: [],
+        },
+      },
+      new Date("2026-12-31T01:00:00Z")
+    );
+
+    const majorAS = runDecisionGate(
+      makeValidDegraded({ files: ["server/kis.ts"] }),
+      { jevBin: "/nonexistent/jev", ledgerPath: orcaCacheDir, project: "krdn/gon-orca-bots" }
+    );
+    assert.equal(majorAS.gate.route, "RUN_ADVISORY_PANEL_LOCKED");
+    assert.equal(majorAS.derivedRiskClass, "kis_order_ledger");
+    assert.equal(majorAS.riskClassOverridden, true);
+    assert.equal(majorAS.cachedAdvisory, undefined);
+
+    const majorAH = runDecisionGate(
+      makeValidHetero({
+        project: "krdn/gon-stock03",
+        prNumber: 950,
+        files: ["server/kis.ts"],
+      }),
+      { jevBin: "/nonexistent/jev", ledgerPath: orcaCacheDir, project: "krdn/gon-orca-bots" }
+    );
+    assert.equal(majorAH.gate.route, "RUN_ADVISORY_PANEL_LOCKED");
+    assert.equal(majorAH.derivedRiskClass, "kis_order_ledger");
+    assert.equal(majorAH.riskClassOverridden, true);
+
+    // 비핵심 파일이어도 inputState.project vs options.project 충돌 시 직행·타 저장소 캐시 모두 차단
+    const majorADocsConflict = runDecisionGate(
+      makeValidDegraded({ files: ["docs/STATE.md"] }),
+      { jevBin: "/nonexistent/jev", ledgerPath: orcaCacheDir, project: "krdn/gon-orca-bots" }
+    );
+    assert.equal(majorADocsConflict.gate.route, "RUN_ADVISORY_PANEL_LOCKED");
+    assert.equal(majorADocsConflict.cachedAdvisory, undefined);
+
+    // inputState.project 생략 + 유효 options.project 제공 시 원장에 정규 project 기록 및 재조회 캐시 적중
+    const optOnlyLedgerDir = path.join(tmpDir, "major-a-opt-only");
+    const optOnlyPacket = makeValidDegraded({ project: undefined, prNumber: 952 });
+    const optOnlyRecorded = runDecisionGate(optOnlyPacket, {
+      jevBin: "/nonexistent/jev",
+      appendLogDir: optOnlyLedgerDir,
+      project: "krdn/gon-stock03",
+    });
+    assert.equal(optOnlyRecorded.gate.route, "DEGRADED_SAME_FAMILY_OWNER_APPROVAL_LOCKED");
+    assert.equal(optOnlyRecorded.appendResult?.written, true);
+    const optOnlyLogged = JSON.parse((await readFile(optOnlyRecorded.appendResult.filePath, "utf8")).trim());
+    assert.equal(optOnlyLogged.project, "krdn/gon-stock03");
+    assert.equal(optOnlyLogged.canonicalRepoKey, "krdn/gon-stock03");
+
+    const optOnlyCacheHit = runDecisionGate(optOnlyPacket, {
+      jevBin: "/nonexistent/jev",
+      ledgerPath: optOnlyLedgerDir,
+      project: "krdn/gon-stock03",
+    });
+    assert.equal(optOnlyCacheHit.gate.route, "CACHED_ADVISORY_LOCKED");
+
+    // ── Major B: evaluateAdvisoryFastTrackEligibility에서도 repoNamespace 충돌을 탐지해 KIS 승격·차단 ──
+    const majorBDirect = evaluateAdvisoryFastTrackEligibility({
+      ...makeValidHetero({
+        project: "krdn/gon-orca-bots",
+        repoNamespace: "krdn/gon-stock03",
+        files: ["server/kis.ts"],
+      }),
+      entries: [{ prNumber: 951, headSha: fixedSha, patchId: "" }],
+    });
+    assert.equal(majorBDirect.eligible, false);
+    assert.equal(majorBDirect.derivedRiskClass, "kis_order_ledger");
+    assert.equal(majorBDirect.riskClassOverridden, true);
+
+    const majorBGate = runDecisionGate(
+      makeValidHetero({
+        project: "krdn/gon-orca-bots",
+        repoNamespace: "krdn/gon-stock03",
+        files: ["server/kis.ts"],
+      }),
+      { jevBin: "/nonexistent/jev" }
+    );
+    assert.equal(majorBGate.gate.route, "RUN_ADVISORY_PANEL_LOCKED");
+    assert.equal(majorBGate.derivedRiskClass, "kis_order_ledger");
+    assert.equal(majorBGate.riskClassOverridden, true);
+
+    // ── Major C: 대소문자 제외 lookahead 약화 차단(DOCS/auth/login.ts, src/Components/auth/Login.tsx 등) + 소문자 정상 유지 ──
+    const sLedgerDir = path.join(tmpDir, "major-c-s-ledger");
+    const sRec = runDecisionGate(makeValidDegraded(), {
+      jevBin: "/nonexistent/jev",
+      appendLogDir: sLedgerDir,
+    });
+    assert.equal(sRec.gate.route, "DEGRADED_SAME_FAMILY_OWNER_APPROVAL_LOCKED");
+
+    const criticalCasePaths = [
+      "DOCS/auth/login.ts",
+      "DOCS/AUTH/LOGIN.TS",
+      "src/Components/auth/Login.tsx",
+      "SRC/COMPONENTS/AUTH/LOGIN.TSX",
+      "SERVER/KIS.ts",
+      "DOCKERFILE",
+      "src/auth/Readme.md",
+    ];
+    for (const p of criticalCasePaths) {
+      const risk = deriveRiskClassFromFiles([p], { project: "krdn/gon-orca-bots", callerRiskClass: "standard" });
+      const stockRisk = deriveRiskClassFromFiles([p], { project: "krdn/gon-stock03", callerRiskClass: "standard" });
+      assert.equal(stockRisk.matchedCritical, true, `Major C stock(${p}) matchedCritical=true 필수`);
+      if (p !== "SERVER/KIS.ts") {
+        assert.equal(risk.matchedCritical, true, `Major C web(${p}) matchedCritical=true 필수`);
+      }
+
+      const sProbe = makeValidDegraded({ files: [p] });
+      assert.equal(findCachedAdvisoryDecision(sProbe, sLedgerDir), null, `Major C S(${p}) 캐시 미스 필수`);
+      const sGate = runDecisionGate(sProbe, { jevBin: "/nonexistent/jev", ledgerPath: sLedgerDir });
+      assert.equal(sGate.gate.route, "RUN_ADVISORY_PANEL_LOCKED", `Major C S(${p}) 패널 강제 필수`);
+
+      const hGate = runDecisionGate(
+        makeValidHetero({ project: "krdn/gon-stock03", files: [p] }),
+        { jevBin: "/nonexistent/jev" }
+      );
+      assert.equal(hGate.gate.route, "RUN_ADVISORY_PANEL_LOCKED", `Major C H(${p}) 패널 강제 필수`);
+    }
+
+    for (const safeLowerPath of [
+      "docs/README.md",
+      "docs/STATE.md",
+      "src/components/Button.tsx",
+      "src/components/auth/Login.tsx",
+    ]) {
+      const safeRisk = deriveRiskClassFromFiles([safeLowerPath], {
+        project: "krdn/gon-orca-bots",
+        callerRiskClass: "standard",
+      });
+      assert.equal(safeRisk.matchedCritical, false, `Major C 정상 소문자(${safeLowerPath}) matchedCritical=false 유지`);
+    }
+
+    // ── Major D: 이종 캐시(FAST_TRACK_OWNER_APPROVAL_LOCKED) 현재 요청 선검증 ──
+    const hLedgerDir = path.join(tmpDir, "major-d-h-ledger");
+    const validH = makeValidHetero();
+    const hRecorded = runDecisionGate(validH, {
+      jevBin: "/nonexistent/jev",
+      appendLogDir: hLedgerDir,
+    });
+    assert.equal(hRecorded.gate.route, "FAST_TRACK_OWNER_APPROVAL_LOCKED");
+    assert.equal(hRecorded.appendResult?.written, true);
+
+    // 정상 동일 요청은 캐시 적중 유지
+    const hValidHit = runDecisionGate(validH, {
+      jevBin: "/nonexistent/jev",
+      ledgerPath: hLedgerDir,
+    });
+    assert.equal(hValidHit.gate.route, "CACHED_ADVISORY_LOCKED");
+    assert.equal(hValidHit.cachedAdvisory?.cachedFromRoute, "FAST_TRACK_OWNER_APPROVAL_LOCKED");
+
+    const majorDCases = [
+      {
+        label: "heteroAudit.auditedHeadSha 불일치",
+        pkt: makeValidHetero({
+          heteroAudit: { ...validH.heteroAudit, auditedHeadSha: "abcd1234" },
+        }),
+      },
+      {
+        label: "heteroAudit.reviewerFamily=google",
+        pkt: makeValidHetero({
+          heteroAudit: { ...validH.heteroAudit, reviewerFamily: "google" },
+        }),
+      },
+      {
+        label: 'independentHeteroAuditPassed="false" 비불리언',
+        pkt: makeValidHetero({ independentHeteroAuditPassed: "false" }),
+      },
+      {
+        label: "heteroAudit.verdict=REQUEST_CHANGES & major=1",
+        pkt: makeValidHetero({
+          heteroAudit: { ...validH.heteroAudit, verdict: "REQUEST_CHANGES", major: 1 },
+        }),
+      },
+      {
+        label: "heteroAudit.citationVerified=false",
+        pkt: makeValidHetero({
+          heteroAudit: { ...validH.heteroAudit, citationVerified: false },
+        }),
+      },
+      {
+        label: "inputState.trackAPolicy 위조 면제 시도(citationVerified 누락)",
+        pkt: makeValidHetero({
+          trackAPolicy: { requireEvidenceCitation: false },
+          heteroAudit: {
+            reviewerFamily: "openai",
+            verdict: "PASS",
+            blocker: 0,
+            major: 0,
+            auditedHeadSha: fixedSha,
+          },
+        }),
+      },
+    ];
+    for (const tc of majorDCases) {
+      assert.equal(findCachedAdvisoryDecision(tc.pkt, hLedgerDir), null, `Major D(${tc.label}) 캐시 미스 필수`);
+      const res = runDecisionGate(tc.pkt, { jevBin: "/nonexistent/jev", ledgerPath: hLedgerDir });
+      assert.equal(res.gate.route, "RUN_ADVISORY_PANEL_LOCKED", `Major D(${tc.label}) 패널 강제 필수`);
+      assert.equal(res.gate.runBlindPanel, true);
+    }
+
+    // ── Major E: 모델 파이프 세그먼트(3개 이상 / 비Google 프로바이더) 전면 거부 ──
+    const badPipeModels = [
+      "codex|gemini-4-carbon-high",
+      "claude|gemini-4-carbon-high",
+      "openai|gemini-4-carbon-high",
+      "anthropic|gemini-4-carbon-high",
+      "antigravity|gemini-4-neon-xhigh|gemini-4-carbon-high",
+      "foo|gemini-4-carbon-high",
+      "|gemini-4-carbon-high",
+    ];
+    for (const badModel of badPipeModels) {
+      const badReviewerPkt = makeValidDegraded({
+        sameFamilyAudit: {
+          ...makeValidDegraded().sameFamilyAudit,
+          reviewerModel: badModel,
+        },
+      });
+      assert.equal(findCachedAdvisoryDecision(badReviewerPkt, sLedgerDir), null, `Major E reviewer(${badModel}) 캐시 미스`);
+      const rGate = runDecisionGate(badReviewerPkt, { jevBin: "/nonexistent/jev", ledgerPath: sLedgerDir });
+      assert.equal(rGate.gate.route, "RUN_ADVISORY_PANEL_LOCKED", `Major E reviewer(${badModel}) 패널 강제`);
+
+      const badAuthorPkt = makeValidDegraded({
+        sameFamilyAudit: {
+          ...makeValidDegraded().sameFamilyAudit,
+          authorModel: badModel,
+        },
+      });
+      const aGate = runDecisionGate(badAuthorPkt, { jevBin: "/nonexistent/jev" });
+      assert.equal(aGate.gate.route, "RUN_ADVISORY_PANEL_LOCKED", `Major E author(${badModel}) 패널 강제`);
+    }
+
+    // ── Major F: 최상위(finalVerdict/verdict/consensus/route) vs stage3.* 모순·분열 원장 행 영구 차단 ──
+    const sLogged = JSON.parse((await readFile(sRec.appendResult.filePath, "utf8")).trim());
+    const hLogged = JSON.parse((await readFile(hRecorded.appendResult.filePath, "utf8")).trim());
+    const majorFRows = [
+      {
+        label: "F1: S행 + 최상위 finalVerdict=ESCALATE_OWNER_SPLIT, consensus=DISAGREE_2",
+        row: {
+          ...sLogged,
+          finalVerdict: "ESCALATE_OWNER_SPLIT",
+          consensus: "DISAGREE_2",
+        },
+        query: makeValidDegraded(),
+      },
+      {
+        label: "F2: H행 + stage3.consensus=DISAGREE_2",
+        row: {
+          ...hLogged,
+          stage3: { ...hLogged.stage3, consensus: "DISAGREE_2" },
+        },
+        query: validH,
+      },
+      {
+        label: "F3: route=ESCALATE_OWNER_SPLIT + stage3=LOCK_OWNER_APPROVAL_ONLY/UNANIMOUS_2",
+        row: {
+          caseId: "major-f-split-route",
+          project: "krdn/gon-orca-bots",
+          advisoryOnly: true,
+          prNumber: 951,
+          headSha: fixedSha,
+          route: "ESCALATE_OWNER_SPLIT",
+          stage3: {
+            verdict: "LOCK_OWNER_APPROVAL_ONLY",
+            consensus: "UNANIMOUS_2",
+            recommendedChoice: "opt1",
+            mustHaveConditions: [],
+            counterarguments: [],
+            evidenceGaps: [],
+          },
+        },
+        query: validH,
+      },
+      {
+        label: "F4: 최상위 finalVerdict=ESCALATE_OWNER_SPLIT + stage3=LOCK_OWNER_APPROVAL_ONLY/UNANIMOUS_2",
+        row: {
+          caseId: "major-f-split-final-verdict",
+          project: "krdn/gon-orca-bots",
+          advisoryOnly: true,
+          prNumber: 951,
+          headSha: fixedSha,
+          finalVerdict: "ESCALATE_OWNER_SPLIT",
+          stage3: {
+            verdict: "LOCK_OWNER_APPROVAL_ONLY",
+            consensus: "UNANIMOUS_2",
+            recommendedChoice: "opt1",
+            mustHaveConditions: [],
+            counterarguments: [],
+            evidenceGaps: [],
+          },
+        },
+        query: validH,
+      },
+    ];
+    for (let idx = 0; idx < majorFRows.length; idx += 1) {
+      const tc = majorFRows[idx];
+      const fLedger = path.join(tmpDir, `major-f-${idx}.jsonl`);
+      await writeFile(fLedger, `${JSON.stringify(tc.row)}\n`, "utf8");
+      assert.equal(findCachedAdvisoryDecision(tc.query, fLedger), null, `Major F(${tc.label}) 캐시 미스 필수`);
+      const res = runDecisionGate(tc.query, { jevBin: "/nonexistent/jev", ledgerPath: fLedger });
+      assert.notEqual(res.gate.route, "CACHED_ADVISORY_LOCKED", `Major F(${tc.label}) 캐시 적중 금지`);
+    }
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});

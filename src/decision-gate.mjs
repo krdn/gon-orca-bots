@@ -495,10 +495,82 @@ const GATE_UI_ONTOLOGY_PATH_RE =
   /^(?:src\/|tests\/browser\/|e2e\/|__e2e__\/|ontology\/)|\/ontology(?:\/|$)/i;
 
 /**
+ * 대소문자 무시 critical 검사 시 대문자 변형 제외 폴더(`DOCS/`, `Components/`, `Tests/`, `E2E/` 등)가
+ * negative lookahead로 면제되지 않도록 보호할 폴더 집합(Major C).
+ */
+const GATE_CASE_EXCLUSION_DIRS = new Set([
+  "docs",
+  "components",
+  "tests",
+  "browser",
+  "e2e",
+  "__e2e__",
+  "apps",
+  "packages",
+  "web",
+  "ui",
+  "frontend",
+  "portal",
+  "client",
+  "admin",
+  "dashboard",
+  "storefront",
+  "console",
+]);
+
+/** standard-web-docker critical 규칙의 원본 대소문자 구분 문서 파일명 제외 패턴 */
+const GATE_EXACT_DOC_FILENAME_RE =
+  /^(?:(?:README|readme|CHANGELOG|changelog|CONTRIBUTING|contributing)(?:\.(?:mdx?|txt|rst|MDX?|TXT|RST))?|(?:LICENSE|license|NOTICE|notice|AUTHORS|authors)(?:\.(?:mdx?|rst|MDX?|RST))?)$/;
+
+/** standard-web-docker critical 규칙의 대소문자 무시 문서 파일명 제외 패턴 */
+const GATE_CI_DOC_FILENAME_RE =
+  /^(?:(?:readme|changelog|contributing)(?:\.(?:mdx?|txt|rst))?|(?:license|notice|authors)(?:\.(?:mdx?|rst))?)$/i;
+
+/**
+ * 대소문자 변형 우회(`SERVER/KIS.ts`, `DOCKERFILE`, `DOCS/auth/login.ts`, `src/Components/auth/Login.tsx`)를
+ * 차단하되 소문자 정상 경로(`docs/README.md`, `src/components/Button.tsx`)의 기존 동작을 보존하는
+ * 대소문자 경화 탐색 경로를 생성한다(Major C).
+ * @param {string} normPath
+ * @returns {string}
+ */
+function buildCaseHardenedCriticalProbePath(normPath) {
+  const segs = normPath.split("/");
+  const lastIdx = segs.length - 1;
+  return segs
+    .map((seg, idx) => {
+      const lower = seg.toLowerCase();
+      if (idx < lastIdx) {
+        const isExclusionDir =
+          GATE_CASE_EXCLUSION_DIRS.has(lower) ||
+          lower.startsWith("design-") ||
+          /-(?:web|ui|frontend|portal)$/.test(lower);
+        if (isExclusionDir && seg !== lower) {
+          return `__upper_${lower}__`;
+        }
+        return lower;
+      }
+      if (!GATE_EXACT_DOC_FILENAME_RE.test(seg) && GATE_CI_DOC_FILENAME_RE.test(seg)) {
+        return `__upper_${lower}`;
+      }
+      return lower;
+    })
+    .join("/");
+}
+
+/**
  * 프로젝트 프로파일 JSON에서 `pathRules.critical` 정규식 목록을 안전하게 로드한다(심볼릭 링크·경로 탈출 차단, 내장 폴백 보장).
+ * 원본 대소문자 구분 정규식(`exactRegexes`)과 대소문자 무시 정규식(`ciRegexes`)을 함께 컴파일해
+ * 대소문자 변형 우회와 negative lookahead 약화를 동시에 차단한다(Major C).
  * @param {"gon-stock03" | "standard-web-docker"} profileName
  * @param {{ profilesDir?: string }} [options]
- * @returns {{ profileName: string, criticalDomainKey: string, regexes: RegExp[], source: "file" | "embedded_fallback" }}
+ * @returns {{
+ *   profileName: string,
+ *   criticalDomainKey: string,
+ *   exactRegexes: RegExp[],
+ *   ciRegexes: RegExp[],
+ *   regexes: RegExp[],
+ *   source: "file" | "embedded_fallback",
+ * }}
  */
 function loadCriticalProfileRules(profileName, options = {}) {
   const embedded = EMBEDDED_CRITICAL_PATH_PROFILES[profileName];
@@ -523,21 +595,33 @@ function loadCriticalProfileRules(profileName, options = {}) {
       const parsed = JSON.parse(readFileSync(realFile, "utf8"));
       const rawPatterns = parsed?.pathRules?.critical;
       if (!Array.isArray(rawPatterns) || rawPatterns.length === 0) continue;
-      const regexes = rawPatterns.map((p) => new RegExp(String(p), "i"));
+      const exactRegexes = rawPatterns.map((p) => new RegExp(String(p)));
+      const ciRegexes = rawPatterns.map((p) => new RegExp(String(p), "i"));
       const criticalDomainKey =
         typeof parsed.criticalDomainKey === "string" && parsed.criticalDomainKey.trim()
           ? parsed.criticalDomainKey.trim().toLowerCase()
           : embedded.criticalDomainKey;
-      return { profileName, criticalDomainKey, regexes, source: "file" };
+      return {
+        profileName,
+        criticalDomainKey,
+        exactRegexes,
+        ciRegexes,
+        regexes: ciRegexes,
+        source: "file",
+      };
     } catch {
       // 손상된 프로파일은 다음 후보 또는 내장 폴백으로 넘긴다.
     }
   }
 
+  const exactRegexes = embedded.critical.map((p) => new RegExp(p));
+  const ciRegexes = embedded.critical.map((p) => new RegExp(p, "i"));
   return {
     profileName,
     criticalDomainKey: embedded.criticalDomainKey,
-    regexes: embedded.critical.map((p) => new RegExp(p, "i")),
+    exactRegexes,
+    ciRegexes,
+    regexes: ciRegexes,
     source: "embedded_fallback",
   };
 }
@@ -588,12 +672,15 @@ export function deriveRiskClassFromFiles(files, options = {}) {
     };
   }
 
-  const projectInfo = resolveStrictCanonicalProjectKey({
-    project: options?.project,
-    repo: options?.repo,
-    canonicalRepoKey: options?.canonicalRepoKey,
-    repoNamespace: options?.repoNamespace,
-  });
+  const projectInfo = resolveStrictCanonicalProjectKey(
+    {
+      project: options?.project,
+      repo: options?.repo,
+      canonicalRepoKey: options?.canonicalRepoKey,
+      repoNamespace: options?.repoNamespace,
+    },
+    options?.extraProjectSources
+  );
   const canonicalProject = projectInfo.ok ? projectInfo.key : "";
   const isStock03 = canonicalProject === "krdn/gon-stock03";
   // 보안 홀 봉쇄(M1): project/repo 누락·형식 오류·충돌(!projectInfo.ok) 시에도 gon-stock03 + standard-web-docker 합집합 규칙을 모두 검사한다.
@@ -704,9 +791,12 @@ export function deriveRiskClassFromFiles(files, options = {}) {
   let matchedDomain = null;
 
   for (const p of normalizedPaths) {
-    const pLower = p.toLowerCase();
+    const caseHardened = buildCaseHardenedCriticalProbePath(p);
     for (const grp of ruleGroups) {
-      if (grp.regexes.some((re) => re.test(p) || re.test(pLower))) {
+      if (
+        grp.exactRegexes.some((re) => re.test(p)) ||
+        grp.ciRegexes.some((re) => re.test(caseHardened))
+      ) {
         if (!matchedCriticalFiles.includes(p)) matchedCriticalFiles.push(p);
         // gon-stock03 금융 경로(kis_order_ledger) 우선 유지
         if (!matchedDomain || grp.criticalDomainKey === "kis_order_ledger") {
@@ -978,11 +1068,22 @@ export function evaluateAdvisoryFastTrackEligibility(params) {
     };
   }
 
-  // 0) 선택 필드 files가 제공된 경우 프로젝트 프로파일 pathRules.critical과 대조해 Fail-Closed 승격 여부를 먼저 산출
+  // 0) 프로젝트 키 후보 합집합 검증(Major A·B) 및 선택 필드 files의 프로젝트 프로파일 pathRules.critical 대조
+  const projectInfo = resolveStrictCanonicalProjectKey(
+    {
+      project: params.project,
+      repo: params.repo,
+      canonicalRepoKey: params.canonicalRepoKey,
+      repoNamespace: params.repoNamespace,
+    },
+    params.extraProjectSources
+  );
   const pathRisk = deriveRiskClassFromFiles(params.files, {
     project: params.project,
     repo: params.repo,
     canonicalRepoKey: params.canonicalRepoKey,
+    repoNamespace: params.repoNamespace,
+    extraProjectSources: params.extraProjectSources,
     callerRiskClass: params.riskClass,
     profilesDir: params.profilesDir,
   });
@@ -991,6 +1092,19 @@ export function evaluateAdvisoryFastTrackEligibility(params) {
     riskClassOverridden: pathRisk.riskClassOverridden,
     matchedCriticalFiles: pathRisk.matchedCriticalFiles,
   };
+
+  // 프로젝트·저장소 키가 서로 충돌하거나 비정규 형식이면 Fail-Closed 단락 차단(미제공은 기존 하위 호환 유지)
+  if (projectInfo.conflict || projectInfo.invalid) {
+    return {
+      eligible: false,
+      prCount: 0,
+      riskClass: pathRisk.effectiveRiskClass,
+      ...riskMetaFields,
+      citationVerified: false,
+      citationRequired: defaultCitationRequired,
+      citationStatus: defaultCitationRequired ? "missing" : "waived_by_policy",
+    };
+  }
 
   // 1) 이종 독립 감사 통과 명시 및 4종 안전 플래그 엄격한 명시적 false 확인 (Fail-Closed — sameFamilyFallback===true 2인 패널 계약 100% 유지)
   if (
@@ -1157,10 +1271,15 @@ export function evaluateAdvisoryFastTrackEligibility(params) {
   };
 }
 
+/** 동일 가문 Google 모델 식별자의 `provider|model` 표기에서 허용되는 프로바이더 집합(Major E) */
+const ALLOWED_GOOGLE_MODEL_PROVIDERS = Object.freeze(new Set(["antigravity", "google"]));
+
 /**
  * 모델 식별 문자열에서 Gemini 서브모델 패밀리(`"carbon"` | `"neon"` | `"helium"` | `"hydrogen"` | `"argon"` | `null`)를 추출한다.
  * - 레거시 접미형(`gemini-pro-orchestrator-high` 등)을 `audit-dispatch.mjs`와 동일하게 `carbon`으로 판별한다.
- * - 비Google 모델 키워드 포함 또는 복수 서브모델 동시 매칭 모순 문자열은 `submodel: null`로 Fail-Closed 반환한다.
+ * - `"|"` 분할 세그먼트가 3개 이상이거나, 빈 세그먼트가 포함되거나, 2개 세그먼트에서 프로바이더가
+ *   `antigravity`/`google` 외 값(예: `codex|gemini-4-carbon-high`, `claude|gemini-4-carbon-high`)이거나,
+ *   전체 문자열에 비Google 모델 키워드가 섞이거나, 복수 서브모델이 동시 매칭되면 `submodel: null`로 Fail-Closed 거부한다(Major E).
  * @param {unknown} rawModel
  * @returns {{ normalizedModel: string, submodel: "carbon" | "neon" | "helium" | "hydrogen" | "argon" | null, nonGoogle: boolean }}
  */
@@ -1176,13 +1295,16 @@ function parseGateGeminiModel(rawModel) {
   if (!stripped) {
     return { normalizedModel: "", submodel: null, nonGoogle: false };
   }
-  const pipeIdx = stripped.lastIndexOf("|");
-  const modelPart = (pipeIdx >= 0 ? stripped.slice(pipeIdx + 1) : stripped).trim();
-  if (!modelPart) {
-    return { normalizedModel: "", submodel: null, nonGoogle: false };
+  const wholeNonGoogle = /\b(?:claude|anthropic|codex|openai|gpt-|astra)\b/i.test(stripped);
+  const segments = stripped.split("|").map((seg) => seg.trim());
+  if (segments.length > 2 || segments.some((seg) => !seg)) {
+    return { normalizedModel: "", submodel: null, nonGoogle: wholeNonGoogle };
   }
-  const nonGoogle = /\b(?:claude|anthropic|codex|openai|gpt-|astra)\b/i.test(modelPart);
-  if (nonGoogle) {
+  if (segments.length === 2 && !ALLOWED_GOOGLE_MODEL_PROVIDERS.has(segments[0])) {
+    return { normalizedModel: "", submodel: null, nonGoogle: wholeNonGoogle || true };
+  }
+  const modelPart = segments.length === 2 ? segments[1] : segments[0];
+  if (wholeNonGoogle) {
     return { normalizedModel: modelPart, submodel: null, nonGoogle: true };
   }
   /** @type {Array<"carbon" | "neon" | "helium" | "hydrogen" | "argon">} */
@@ -1349,18 +1471,22 @@ export function evaluateDegradedSameFamilyFastTrackEligibility(params) {
     return baseFail({ citationStatus: "invalid", rejectReason: "invalid_params" });
   }
 
-  const projectInfo = resolveStrictCanonicalProjectKey({
-    project: params.project,
-    repo: params.repo,
-    canonicalRepoKey: params.canonicalRepoKey,
-    repoNamespace: params.repoNamespace,
-  });
+  const projectInfo = resolveStrictCanonicalProjectKey(
+    {
+      project: params.project,
+      repo: params.repo,
+      canonicalRepoKey: params.canonicalRepoKey,
+      repoNamespace: params.repoNamespace,
+    },
+    params.extraProjectSources
+  );
 
   const pathRisk = deriveRiskClassFromFiles(params.files, {
     project: params.project,
     repo: params.repo,
     canonicalRepoKey: params.canonicalRepoKey,
     repoNamespace: params.repoNamespace,
+    extraProjectSources: params.extraProjectSources,
     callerRiskClass: params.riskClass,
     profilesDir: params.profilesDir,
   });
@@ -1681,6 +1807,7 @@ export function decideGate(answers, options = {}) {
       repo: options?.repo,
       canonicalRepoKey: options?.canonicalRepoKey,
       repoNamespace: options?.repoNamespace,
+      extraProjectSources: options?.extraProjectSources,
       profilesDir: options?.profilesDir,
       heteroAudit: options?.heteroAudit,
       entries,
@@ -1726,6 +1853,7 @@ export function decideGate(answers, options = {}) {
       repo: options?.repo,
       canonicalRepoKey: options?.canonicalRepoKey,
       repoNamespace: options?.repoNamespace,
+      extraProjectSources: options?.extraProjectSources,
       profilesDir: options?.profilesDir,
       sameFamilyAudit: options?.sameFamilyAudit,
       heteroAudit: options?.heteroAudit,
@@ -1915,27 +2043,40 @@ function parseStrictCanonicalProjectField(rawVal) {
 }
 
 /**
- * 레코드의 모든 프로젝트·저장소 필드(`canonicalRepoKey`, `project`, `repo`, `repoNamespace`)를
- * 엄격 검증하고 상호 충돌·형식 오류·미해석을 Fail-Closed 판별한다(M1).
+ * 레코드(및 선택적 추가 소스 배열)의 모든 프로젝트·저장소 필드(`canonicalRepoKey`, `project`, `repo`, `repoNamespace`)를
+ * 덮어쓰기 없이 합집합으로 수집해 엄격 검증하고 상호 충돌·형식 오류·미해석을 Fail-Closed 판별한다(M1 · Major A).
  * @param {unknown} rec
+ * @param {unknown[]} [extraSources]
  * @returns {{ ok: boolean, key: string, conflict: boolean, invalid: boolean, missing: boolean, reason: string | null }}
  */
-export function resolveStrictCanonicalProjectKey(rec) {
+export function resolveStrictCanonicalProjectKey(rec, extraSources = []) {
   if (!rec || typeof rec !== "object" || Array.isArray(rec)) {
     return { ok: false, key: "", conflict: false, invalid: true, missing: false, reason: "invalid_record" };
   }
-  const obj = /** @type {Record<string, unknown>} */ (rec);
   const fields = ["canonicalRepoKey", "project", "repo", "repoNamespace"];
+  /** @type {Array<Record<string, unknown>>} */
+  const sources = [/** @type {Record<string, unknown>} */ (rec)];
+  if (Array.isArray(extraSources)) {
+    for (const src of extraSources) {
+      if (src === undefined || src === null) continue;
+      if (typeof src !== "object" || Array.isArray(src)) {
+        return { ok: false, key: "", conflict: false, invalid: true, missing: false, reason: "invalid_record" };
+      }
+      sources.push(/** @type {Record<string, unknown>} */ (src));
+    }
+  }
   /** @type {string[]} */
   const resolvedKeys = [];
-  for (const field of fields) {
-    const val = obj[field];
-    if (val === undefined || val === null) continue;
-    const parsed = parseStrictCanonicalProjectField(val);
-    if (!parsed.ok) {
-      return { ok: false, key: "", conflict: false, invalid: true, missing: false, reason: parsed.reason };
+  for (const obj of sources) {
+    for (const field of fields) {
+      const val = obj[field];
+      if (val === undefined || val === null) continue;
+      const parsed = parseStrictCanonicalProjectField(val);
+      if (!parsed.ok) {
+        return { ok: false, key: "", conflict: false, invalid: true, missing: false, reason: parsed.reason };
+      }
+      resolvedKeys.push(parsed.key);
     }
-    resolvedKeys.push(parsed.key);
   }
   if (resolvedKeys.length === 0) {
     return { ok: false, key: "", conflict: false, invalid: false, missing: true, reason: "missing_project_key" };
@@ -1979,12 +2120,13 @@ export function normalizeCanonicalProjectKey(rec) {
  *   hasLegacyPrTextHint: boolean,
  * }}
  */
-export function normalizeAdvisoryPrRefs(obj) {
+export function normalizeAdvisoryPrRefs(obj, extraProjectSources = []) {
   if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
     return { project: "", entries: [], hasLegacyPrTextHint: false };
   }
   const rec = /** @type {Record<string, any>} */ (obj);
-  const project = normalizeCanonicalProjectKey(rec);
+  const projectInfo = resolveStrictCanonicalProjectKey(rec, extraProjectSources);
+  const project = projectInfo.ok ? projectInfo.key : "";
   /** @type {Map<number, { prNumber: number, headSha: string, patchId: string }>} */
   const map = new Map();
 
@@ -2072,6 +2214,68 @@ function matchesExactPrEntries(targetEntries, candidateEntries) {
   return true;
 }
 
+/** 원장 행의 최상위·stage3·gate 어느 사본에서도 캐시 적중을 영구 금지할 분열·오류 판정 값 집합(Major F) */
+const CACHE_FORBIDDEN_SPLIT_OR_ERROR_VALUES = Object.freeze(
+  new Set([
+    "ESCALATE_OWNER_SPLIT",
+    "DISAGREE_2",
+    "MAJORITY_2_OF_3",
+    "THREE_WAY_SPLIT",
+    "SPLIT_3",
+    "ERROR_FALLBACK_MANUAL",
+    "NEED_FACT_CHECK",
+    "FAST_PATH_SINGLE",
+    "CACHED_ADVISORY_LOCKED",
+  ])
+);
+
+/**
+ * 원장 행의 복수 사본 문자열 필드를 전수 대조해 타입 손상·금지값·상호 모순이 없는 단일 값을 반환한다(Major F).
+ * @param {unknown[]} rawValues
+ * @returns {{ ok: boolean, unique: string | null }}
+ */
+function collectStrictLedgerStringCopies(rawValues) {
+  /** @type {string[]} */
+  const seen = [];
+  for (const val of rawValues) {
+    if (val === undefined || val === null) continue;
+    if (typeof val !== "string") return { ok: false, unique: null };
+    const trimmed = val.trim();
+    if (!trimmed) return { ok: false, unique: null };
+    if (CACHE_FORBIDDEN_SPLIT_OR_ERROR_VALUES.has(trimmed)) {
+      return { ok: false, unique: null };
+    }
+    seen.push(trimmed);
+  }
+  if (seen.length === 0) return { ok: true, unique: null };
+  const first = seen[0];
+  for (let i = 1; i < seen.length; i += 1) {
+    if (seen[i] !== first) return { ok: false, unique: null };
+  }
+  return { ok: true, unique: first };
+}
+
+/**
+ * 원장 행의 복수 사본 불리언 필드를 전수 대조해 타입 손상·상호 모순이 없는 단일 불리언을 반환한다(Major F).
+ * @param {unknown[]} rawValues
+ * @returns {{ ok: boolean, unique: boolean | null }}
+ */
+function collectStrictLedgerBooleanCopies(rawValues) {
+  /** @type {boolean[]} */
+  const seen = [];
+  for (const val of rawValues) {
+    if (val === undefined || val === null) continue;
+    if (typeof val !== "boolean") return { ok: false, unique: null };
+    seen.push(val);
+  }
+  if (seen.length === 0) return { ok: true, unique: null };
+  const first = seen[0];
+  for (let i = 1; i < seen.length; i += 1) {
+    if (seen[i] !== first) return { ok: false, unique: null };
+  }
+  return { ok: true, unique: first };
+}
+
 /**
  * 결정 원장(파일 또는 디렉터리)에서 동일 PR(스택) + 버전 지문의 완료된 만장일치 Track A 판정을 조회한다.
  * `ESCALATE_OWNER_SPLIT`, `degradedPanel`, 불일치·오류 행은 절대 캐시 적중시키지 않는다.
@@ -2080,11 +2284,35 @@ function matchesExactPrEntries(targetEntries, candidateEntries) {
  *
  * @param {Record<string, unknown>} inputState
  * @param {string} ledgerPath
- * @param {{ profilesDir?: string }} [options]
+ * @param {{
+ *   profilesDir?: string,
+ *   extraProjectSources?: unknown[],
+ *   project?: unknown,
+ *   repo?: unknown,
+ *   canonicalRepoKey?: unknown,
+ *   repoNamespace?: unknown,
+ * }} [options]
  */
 export function findCachedAdvisoryDecision(inputState, ledgerPath, options = {}) {
   if (!ledgerPath || !existsSync(ledgerPath)) return null;
-  const target = normalizeAdvisoryPrRefs(inputState);
+  const extraProjectSources = [
+    ...(Array.isArray(options?.extraProjectSources) ? options.extraProjectSources : []),
+    ...(options &&
+    (options.project !== undefined ||
+      options.repo !== undefined ||
+      options.canonicalRepoKey !== undefined ||
+      options.repoNamespace !== undefined)
+      ? [
+          {
+            project: options.project,
+            repo: options.repo,
+            canonicalRepoKey: options.canonicalRepoKey,
+            repoNamespace: options.repoNamespace,
+          },
+        ]
+      : []),
+  ];
+  const target = normalizeAdvisoryPrRefs(inputState, extraProjectSources);
   if (
     target.entries.length === 0 ||
     target.entries.some((e) => e.patchId.length < 7 && e.headSha.length < 7)
@@ -2114,52 +2342,99 @@ export function findCachedAdvisoryDecision(inputState, ledgerPath, options = {})
       } catch {
         continue;
       }
+      if (!rec || typeof rec !== "object" || Array.isArray(rec)) continue;
       const cand = normalizeAdvisoryPrRefs(rec);
       // 멀티프로젝트 격리: 양쪽 모두 정규 프로젝트 키가 명시되어 있고 정확히 일치할 때만 캐시 후보로 인정
       if (!target.project || !cand.project || target.project !== cand.project) continue;
       if (!matchesExactPrEntries(target.entries, cand.entries)) continue;
 
-      // Fail-Closed: 동일 PR·지문의 가장 최신 판정이 degradedPanel이거나 비만장일치(DISAGREE_2 등)면
-      // 과거 만장일치 행으로 건너뛰지 않고 즉시 캐시 미스(null)를 반환해 분열 회부 은폐를 차단한다.
-      if (rec.degradedPanel === true) {
+      // Fail-Closed: 구조 손상 또는 degradedPanel=true 최신 행은 과거 만장일치로 건너뛰지 않고 즉시 캐시 미스(null) 반환
+      if (rec.stage3 !== undefined && rec.stage3 !== null && (typeof rec.stage3 !== "object" || Array.isArray(rec.stage3))) {
+        return null;
+      }
+      if (rec.gate !== undefined && rec.gate !== null && (typeof rec.gate !== "object" || Array.isArray(rec.gate))) {
+        return null;
+      }
+      const stage3Obj = rec.stage3 && typeof rec.stage3 === "object" ? rec.stage3 : null;
+      const gateObj = rec.gate && typeof rec.gate === "object" ? rec.gate : null;
+      const stage3 = stage3Obj ?? rec;
+
+      const degradedPanelCopies = collectStrictLedgerBooleanCopies([
+        rec.degradedPanel,
+        stage3Obj?.degradedPanel,
+      ]);
+      if (!degradedPanelCopies.ok || degradedPanelCopies.unique === true) {
         return null;
       }
 
-      const stage3 = rec.stage3 && typeof rec.stage3 === "object" ? rec.stage3 : rec;
-      const verdict = stage3.verdict ?? rec.finalVerdict ?? rec.verdict ?? null;
-      const consensus = stage3.consensus ?? rec.consensus ?? null;
-      const route = rec.route ?? rec.gate?.route ?? null;
-      const gateRoute = rec.gate?.route ?? null;
+      // Major F: 최상위 필드(finalVerdict, verdict, consensus, route, sameFamilyFallback, degradedSameFamilyAudit)와
+      // stage3.* / gate.* 사본을 전수 대조해 모순·분열·오류 값이 하나라도 존재하면 캐시 적중을 영구 차단한다.
+      const verdictCopies = collectStrictLedgerStringCopies([
+        stage3Obj?.verdict,
+        rec.finalVerdict,
+        rec.verdict,
+      ]);
+      const consensusCopies = collectStrictLedgerStringCopies([
+        stage3Obj?.consensus,
+        rec.consensus,
+      ]);
+      const routeCopies = collectStrictLedgerStringCopies([
+        rec.route,
+        gateObj?.route,
+        stage3Obj?.route,
+      ]);
+      const sameFamilyFallbackCopies = collectStrictLedgerBooleanCopies([
+        rec.sameFamilyFallback,
+        stage3Obj?.sameFamilyFallback,
+        gateObj?.sameFamilyFallback,
+      ]);
+      const degradedAuditCopies = collectStrictLedgerBooleanCopies([
+        rec.degradedSameFamilyAudit,
+        stage3Obj?.degradedSameFamilyAudit,
+        gateObj?.degradedSameFamilyAudit,
+      ]);
+      if (
+        !verdictCopies.ok ||
+        !consensusCopies.ok ||
+        !routeCopies.ok ||
+        !sameFamilyFallbackCopies.ok ||
+        !degradedAuditCopies.ok
+      ) {
+        return null;
+      }
+
+      const verdict = verdictCopies.unique;
+      const consensus = consensusCopies.unique;
+      const route = routeCopies.unique;
+      const recSameFamilyFallback = sameFamilyFallbackCopies.unique;
+      const recDegradedAudit = degradedAuditCopies.unique;
+      const recBlockedRisk =
+        FAST_TRACK_BLOCKED_RISK_CLASSES.has(String(rec.riskClass ?? "").trim().toLowerCase()) ||
+        FAST_TRACK_BLOCKED_RISK_CLASSES.has(String(rec.derivedRiskClass ?? "").trim().toLowerCase());
 
       // M6: 원장 행에 동일 가문 직행 표시가 하나라도 있으면 절대 일반 만장일치/이종 캐시로 폴백하지 않고
       // 행 내부 판정·경보·체크리스트 정합성(Minor 1)과 현재 요청 적격성(M3)을 일괄 엄격 검증한다.
       const hasDegradedIndicator =
-        rec.sameFamilyFallback === true ||
-        rec.degradedSameFamilyAudit === true ||
-        stage3.degradedSameFamilyAudit === true ||
-        rec.gate?.degradedSameFamilyAudit === true ||
+        recSameFamilyFallback === true ||
+        recDegradedAudit === true ||
         verdict === "DEGRADED_SAME_FAMILY_OWNER_APPROVAL_LOCKED" ||
         route === "DEGRADED_SAME_FAMILY_OWNER_APPROVAL_LOCKED" ||
-        gateRoute === "DEGRADED_SAME_FAMILY_OWNER_APPROVAL_LOCKED" ||
         consensus === "DEGRADED_SAME_FAMILY_AUDIT_PASS";
 
       if (hasDegradedIndicator) {
         const recordConsistent =
           verdict === "DEGRADED_SAME_FAMILY_OWNER_APPROVAL_LOCKED" &&
           (route === null || route === "DEGRADED_SAME_FAMILY_OWNER_APPROVAL_LOCKED") &&
-          (gateRoute === null || gateRoute === "DEGRADED_SAME_FAMILY_OWNER_APPROVAL_LOCKED") &&
           (consensus === null || consensus === "DEGRADED_SAME_FAMILY_AUDIT_PASS") &&
-          rec.sameFamilyFallback === true &&
-          rec.degradedSameFamilyAudit !== false &&
-          stage3.degradedSameFamilyAudit !== false &&
-          rec.gate?.degradedSameFamilyAudit !== false &&
-          !FAST_TRACK_BLOCKED_RISK_CLASSES.has(String(rec.riskClass ?? "").trim().toLowerCase());
+          recSameFamilyFallback === true &&
+          recDegradedAudit !== false &&
+          !recBlockedRisk;
         if (!recordConsistent) {
           return null;
         }
 
         // Minor 1: 원장에 기록된 모든 warningTag·counterargumentChecklist 사본이 고정 상수·4항목과 일치할 때만 적중
-        const presentTags = [rec.warningTag, rec.gate?.warningTag, stage3.warningTag].filter(
+        const presentTags = [rec.warningTag, gateObj?.warningTag, stage3Obj?.warningTag].filter(
           (v) => v !== undefined
         );
         if (
@@ -2169,9 +2444,9 @@ export function findCachedAdvisoryDecision(inputState, ledgerPath, options = {})
           return null;
         }
         const presentChecklists = [
-          rec.gate?.counterargumentChecklist,
+          gateObj?.counterargumentChecklist,
           rec.counterargumentChecklist,
-          stage3.counterarguments,
+          stage3Obj?.counterarguments,
         ].filter((v) => v !== undefined);
         if (
           presentChecklists.length === 0 ||
@@ -2185,6 +2460,7 @@ export function findCachedAdvisoryDecision(inputState, ledgerPath, options = {})
           ...(inputState && typeof inputState === "object" ? inputState : {}),
           entries: target.entries,
           profilesDir: options?.profilesDir,
+          extraProjectSources,
         });
         if (!curDegradedCheck.eligible) {
           return null;
@@ -2204,80 +2480,60 @@ export function findCachedAdvisoryDecision(inputState, ledgerPath, options = {})
         };
       }
 
+      // Major D · Major F: 이종 단락(FAST_TRACK_OWNER_APPROVAL_LOCKED) 원장 행은 행 내부 정합성과
+      // 현재 요청 자체의 이종 단락 적격성(evaluateAdvisoryFastTrackEligibility)을 모두 통과할 때만 캐시 적중한다.
+      const hasFastTrackIndicator =
+        verdict === "FAST_TRACK_OWNER_APPROVAL_LOCKED" ||
+        route === "FAST_TRACK_OWNER_APPROVAL_LOCKED" ||
+        consensus === "FAST_TRACK_HETERO_AUDIT_PASS";
+
+      if (hasFastTrackIndicator) {
+        const fastTrackRecordConsistent =
+          verdict === "FAST_TRACK_OWNER_APPROVAL_LOCKED" &&
+          (route === null || route === "FAST_TRACK_OWNER_APPROVAL_LOCKED") &&
+          (consensus === null || consensus === "FAST_TRACK_HETERO_AUDIT_PASS") &&
+          recSameFamilyFallback !== true &&
+          recDegradedAudit !== true &&
+          !recBlockedRisk;
+        if (!fastTrackRecordConsistent) {
+          return null;
+        }
+
+        const curFastTrackCheck = evaluateAdvisoryFastTrackEligibility({
+          ...(inputState && typeof inputState === "object" ? inputState : {}),
+          // Fail-Closed: 요청 본문(inputState)에 포함된 임의 trackAPolicy로 기본 인용 검증 정책을 우회하지 못하도록 차단한다.
+          trackAPolicy: undefined,
+          entries: target.entries,
+          profilesDir: options?.profilesDir,
+          extraProjectSources,
+        });
+        if (!curFastTrackCheck.eligible) {
+          return null;
+        }
+
+        return {
+          cachedFromCaseId: rec.caseId || rec.case_id || null,
+          cachedFromRoute: "FAST_TRACK_OWNER_APPROVAL_LOCKED",
+          loggedAtKst: rec.loggedAtKst || null,
+          recommendedChoice: stage3.recommendedChoice ?? rec.recommendedChoice ?? null,
+          mustHaveConditions: stage3.mustHaveConditions ?? rec.mustHaveConditions ?? [],
+          counterarguments: stage3.counterarguments ?? rec.counterarguments ?? [],
+          evidenceGaps: stage3.evidenceGaps ?? rec.evidenceGaps ?? [],
+        };
+      }
+
       const isUnanimousLocked =
         verdict === "LOCK_OWNER_APPROVAL_ONLY" &&
         consensus === "UNANIMOUS_2" &&
-        route !== "FAST_TRACK_OWNER_APPROVAL_LOCKED" &&
-        gateRoute !== "FAST_TRACK_OWNER_APPROVAL_LOCKED";
+        (route === null || route === "LOCK_OWNER_APPROVAL_ONLY" || route === "RUN_ADVISORY_PANEL_LOCKED");
 
-      // FAST_TRACK_OWNER_APPROVAL_LOCKED 기록도 동일 PR·지문 캐시 적중으로 인정(모순 원장 행·손상 플래그·실패 감사·고위험 경로 시 미스).
-      let isFastTrackLocked =
-        verdict === "FAST_TRACK_OWNER_APPROVAL_LOCKED" &&
-        (route === null || route === "FAST_TRACK_OWNER_APPROVAL_LOCKED") &&
-        (gateRoute === null || gateRoute === "FAST_TRACK_OWNER_APPROVAL_LOCKED") &&
-        rec.sameFamilyFallback !== true &&
-        !FAST_TRACK_BLOCKED_RISK_CLASSES.has(String(rec.riskClass ?? "").trim().toLowerCase());
-
-      if (isFastTrackLocked) {
-        const hasUnsafeOrCorruptFastTrackFlag =
-          inputState?.sameFamilyFallback === true ||
-          (inputState?.sameFamilyFallback !== undefined &&
-            typeof inputState.sameFamilyFallback !== "boolean") ||
-          inputState?.destructiveMigration === true ||
-          (inputState?.destructiveMigration !== undefined &&
-            typeof inputState.destructiveMigration !== "boolean") ||
-          inputState?.multiPrStackConflict === true ||
-          (inputState?.multiPrStackConflict !== undefined &&
-            typeof inputState.multiPrStackConflict !== "boolean") ||
-          inputState?.auditDisagreement === true ||
-          (inputState?.auditDisagreement !== undefined &&
-            typeof inputState.auditDisagreement !== "boolean") ||
-          inputState?.independentHeteroAuditPassed === false;
-
-        const curHeteroAudit = inputState?.heteroAudit;
-        const hasFailingHeteroAudit =
-          curHeteroAudit !== undefined &&
-          curHeteroAudit !== null &&
-          (!curHeteroAudit ||
-            typeof curHeteroAudit !== "object" ||
-            Array.isArray(curHeteroAudit) ||
-            String(/** @type {any} */ (curHeteroAudit).verdict ?? "")
-              .trim()
-              .toUpperCase() !== "PASS" ||
-            /** @type {any} */ (curHeteroAudit).blocker !== 0 ||
-            /** @type {any} */ (curHeteroAudit).major !== 0 ||
-            !evaluateHeteroAuditCitation(/** @type {any} */ (curHeteroAudit)).satisfied);
-
-        if (hasUnsafeOrCorruptFastTrackFlag || hasFailingHeteroAudit) {
-          isFastTrackLocked = false;
-        } else {
-          const curPathRisk = deriveRiskClassFromFiles(inputState?.files, {
-            project: inputState?.project,
-            repo: inputState?.repo,
-            canonicalRepoKey: inputState?.canonicalRepoKey ?? target.project,
-            repoNamespace: inputState?.repoNamespace,
-            callerRiskClass: inputState?.riskClass,
-            profilesDir: options?.profilesDir,
-          });
-          if (
-            curPathRisk.matchedCritical ||
-            (curPathRisk.effectiveRiskClass &&
-              FAST_TRACK_BLOCKED_RISK_CLASSES.has(curPathRisk.effectiveRiskClass))
-          ) {
-            isFastTrackLocked = false;
-          }
-        }
-      }
-
-      if (!isUnanimousLocked && !isFastTrackLocked) {
+      if (!isUnanimousLocked) {
         return null;
       }
 
       return {
         cachedFromCaseId: rec.caseId || rec.case_id || null,
-        cachedFromRoute: isFastTrackLocked
-          ? "FAST_TRACK_OWNER_APPROVAL_LOCKED"
-          : "LOCK_OWNER_APPROVAL_ONLY",
+        cachedFromRoute: "LOCK_OWNER_APPROVAL_ONLY",
         loggedAtKst: rec.loggedAtKst || null,
         recommendedChoice: stage3.recommendedChoice ?? rec.recommendedChoice ?? null,
         mustHaveConditions: stage3.mustHaveConditions ?? rec.mustHaveConditions ?? [],
@@ -2334,7 +2590,16 @@ export function runDecisionGate(inputState, options = {}) {
         "입력 검증 오류: advisoryOnly(Track A)는 PR 식별자(prNumber 또는 prs)가 포함된 객체 패킷이어야 합니다."
       );
     }
-    const prRefs = normalizeAdvisoryPrRefs(inputState);
+    // Major A: options 프로젝트 후보 키가 inputState 프로젝트 필드를 덮어써 충돌을 숨기지 않도록 합집합으로 병합 검증한다.
+    const optionProjectSource = {
+      project: options.project,
+      repo: options.repo,
+      canonicalRepoKey: options.canonicalRepoKey,
+      repoNamespace: options.repoNamespace,
+    };
+    const extraProjectSources = [optionProjectSource];
+    const mergedProjectInfo = resolveStrictCanonicalProjectKey(inputState, extraProjectSources);
+    const prRefs = normalizeAdvisoryPrRefs(inputState, extraProjectSources);
     if (prRefs.entries.length === 0 && !prRefs.hasLegacyPrTextHint) {
       return buildFailClosed(
         "입력 검증 오류: advisoryOnly(Track A)는 PR 병합 사전 심사 전용입니다. 선행 설계(TIER_1) 질의에는 advisoryOnly를 제거하십시오."
@@ -2352,12 +2617,6 @@ export function runDecisionGate(inputState, options = {}) {
       ...inputState,
       ...(options.files !== undefined ? { files: options.files } : {}),
       ...(options.riskClass !== undefined ? { riskClass: options.riskClass } : {}),
-      ...(options.project !== undefined ? { project: options.project } : {}),
-      ...(options.repo !== undefined ? { repo: options.repo } : {}),
-      ...(options.canonicalRepoKey !== undefined
-        ? { canonicalRepoKey: options.canonicalRepoKey }
-        : {}),
-      ...(options.repoNamespace !== undefined ? { repoNamespace: options.repoNamespace } : {}),
       ...(options.independentHeteroAuditPassed !== undefined
         ? { independentHeteroAuditPassed: options.independentHeteroAuditPassed }
         : {}),
@@ -2390,6 +2649,7 @@ export function runDecisionGate(inputState, options = {}) {
     if (effectiveLedgerPath) {
       const cached = findCachedAdvisoryDecision(cacheLookupState, effectiveLedgerPath, {
         profilesDir: options.profilesDir,
+        extraProjectSources,
       });
       if (cached) {
         const isCachedDegraded =
@@ -2458,10 +2718,11 @@ export function runDecisionGate(inputState, options = {}) {
       auditDisagreement: readOptOrInput("auditDisagreement"),
       riskClass,
       files,
-      project: readOptOrInput("project"),
-      repo: readOptOrInput("repo"),
-      canonicalRepoKey: readOptOrInput("canonicalRepoKey"),
-      repoNamespace: readOptOrInput("repoNamespace"),
+      project: inputState.project,
+      repo: inputState.repo,
+      canonicalRepoKey: inputState.canonicalRepoKey,
+      repoNamespace: inputState.repoNamespace,
+      extraProjectSources,
       profilesDir: options.profilesDir,
       heteroAudit: readOptOrInput("heteroAudit"),
       sameFamilyAudit: readOptOrInput("sameFamilyAudit"),
@@ -2495,6 +2756,7 @@ export function runDecisionGate(inputState, options = {}) {
           options.ledgerPath && path.resolve(options.ledgerPath) !== path.resolve(appendLogDir)
             ? findCachedAdvisoryDecision(cacheLookupState, appendLogDir, {
                 profilesDir: options.profilesDir,
+                extraProjectSources,
               })
             : null;
         if (alreadyInAppendDir) {
@@ -2504,7 +2766,7 @@ export function runDecisionGate(inputState, options = {}) {
             filePath: null,
           };
         } else {
-          const canonicalProject = prRefs.project || normalizeCanonicalProjectKey(inputState) || undefined;
+          const canonicalProject = mergedProjectInfo.ok ? mergedProjectInfo.key : undefined;
           /** @type {Record<string, unknown>} */
           const logRecord = {
             caseId: inputState.caseId || inputState.case_id || `fast-track-pr${prRefs.entries[0]?.prNumber ?? "unknown"}`,
@@ -2599,6 +2861,7 @@ export function runDecisionGate(inputState, options = {}) {
           options.ledgerPath && path.resolve(options.ledgerPath) !== path.resolve(appendLogDir)
             ? findCachedAdvisoryDecision(cacheLookupState, appendLogDir, {
                 profilesDir: options.profilesDir,
+                extraProjectSources,
               })
             : null;
         if (alreadyInAppendDir) {
@@ -2608,7 +2871,7 @@ export function runDecisionGate(inputState, options = {}) {
             filePath: null,
           };
         } else {
-          const canonicalProject = prRefs.project || normalizeCanonicalProjectKey(inputState) || undefined;
+          const canonicalProject = mergedProjectInfo.ok ? mergedProjectInfo.key : undefined;
           /** @type {Record<string, unknown>} */
           const logRecord = {
             caseId:
