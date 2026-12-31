@@ -1848,23 +1848,29 @@ export function validateExecutableReviewResult(evidence, expectation = {}, optio
       failedChecks.push("expected_file_mismatch");
     }
   }
-  if (exp.expectedLine !== undefined && exp.expectedLine !== null && parsedFromFields.ok) {
-    if (!Number.isSafeInteger(exp.expectedLine) || exp.expectedLine < parsedFromFields.lineStart || exp.expectedLine > parsedFromFields.lineEnd) {
+  // Track A: expectedLine / expectedLineStart / expectedLineEnd 비정수·비양수·null 및 expectedLineEnd 단독 지정 Fail-Closed 차단
+  const isPositiveSafeInt = (v) => typeof v === "number" && Number.isSafeInteger(v) && v >= 1;
+  if (exp.expectedLine !== undefined) {
+    if (
+      !isPositiveSafeInt(exp.expectedLine) ||
+      (parsedFromFields.ok && (exp.expectedLine < parsedFromFields.lineStart || exp.expectedLine > parsedFromFields.lineEnd))
+    ) {
       failedChecks.push("expected_line_mismatch");
     }
   }
-  if (exp.expectedLineStart !== undefined && exp.expectedLineStart !== null && parsedFromFields.ok) {
-    const expStart = exp.expectedLineStart;
-    const expEnd = exp.expectedLineEnd !== undefined && exp.expectedLineEnd !== null ? exp.expectedLineEnd : expStart;
-    if (
-      !Number.isSafeInteger(expStart) ||
-      !Number.isSafeInteger(expEnd) ||
-      expStart < 1 ||
-      expEnd < expStart ||
-      parsedFromFields.lineEnd < expStart ||
-      parsedFromFields.lineStart > expEnd
-    ) {
+  const hasExpLineStart = exp.expectedLineStart !== undefined;
+  const hasExpLineEnd = exp.expectedLineEnd !== undefined;
+  if (hasExpLineStart || hasExpLineEnd) {
+    if (!hasExpLineStart || !isPositiveSafeInt(exp.expectedLineStart)) {
       failedChecks.push("expected_line_range_mismatch");
+    } else if (hasExpLineEnd && !isPositiveSafeInt(exp.expectedLineEnd)) {
+      failedChecks.push("expected_line_range_mismatch");
+    } else if (parsedFromFields.ok) {
+      const expStart = exp.expectedLineStart;
+      const expEnd = hasExpLineEnd ? exp.expectedLineEnd : expStart;
+      if (expEnd < expStart || parsedFromFields.lineEnd < expStart || parsedFromFields.lineStart > expEnd) {
+        failedChecks.push("expected_line_range_mismatch");
+      }
     }
   }
 

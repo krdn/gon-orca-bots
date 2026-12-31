@@ -3554,15 +3554,22 @@ export function main(argv = process.argv.slice(2), options = {}) {
     const { payload, compact } = loadJsonPayloadArg(argv.slice(1));
     let result;
     if (sub === "prepare") {
-      // R7: 단일 엄격 CLI 엔벨로프 파서로 prepare 계층 분리·금지 내부 키·null 차단 일원화
+      // R7·Track A: 단일 엄격 CLI 엔벨로프 파서로 prepare 계층 분리·금지 내부 키·null 차단 및 repo/headRefOid 충돌 차단 일원화
       const env = parseStrictCliEnvelope(payload, {
         innerKey: "request",
         optionKeys: ["worktreePath", "evidenceSnapshots", "policyPath", "allowedRepositories"],
         allowNullOptionKeys: ["allowedRepositories"],
         forbiddenInnerKeys: [...CLI_FORBIDDEN_INNER_TRUSTED_OPTIONS, "options"],
+        contextKeys: ["repo", "headRefOid"],
         invalidCode: "INVALID_CLI_OPTIONS",
         innerInvalidCode: "INVALID_REQUEST",
         conflictCode: "INVALID_CLI_OPTIONS",
+        contextConflictCode: "CLI_OPTION_CONFLICT",
+        normalizeKey: (k, v) => {
+          if (k === "repo" && typeof v === "string") return normalizeFactRepoKey(v);
+          if (k === "headRefOid" && typeof v === "string") return v.trim().toLowerCase();
+          return v;
+        },
       });
       if (!env.ok) {
         result = redactDeep({
@@ -3576,7 +3583,7 @@ export function main(argv = process.argv.slice(2), options = {}) {
           prompt: null,
         });
       } else {
-        const reqObj = env.hasInner && isPlainObject(env.target) ? { ...env.target } : env.target;
+        const reqObj = isPlainObject(env.target) ? { ...env.target, ...env.mergedContext } : env.target;
         let priorConflict = null;
         if (isPlainObject(reqObj) && isPlainObject(payload)) {
           const optObj = isPlainObject(payload.options) ? payload.options : {};

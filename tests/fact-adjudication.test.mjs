@@ -2512,3 +2512,94 @@ test("fa-13. [R8 A3·Minor 2·Minor 3 회귀] repoPath↔worktreePath 별칭 경
     await rm(repoB, { recursive: true, force: true });
   }
 });
+
+test("fa-14. [Track A 표적 1 회귀] 독립 fact-adjudication prepare CLI의 repo·headRefOid 계층 충돌 6종 차단 및 일치 대조군 통과를 검증한다", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "gon-fa-ta1-"));
+  try {
+    initGitRepo(tmpDir);
+    mkdirSync(path.join(tmpDir, "src"), { recursive: true });
+    writeFileSync(path.join(tmpDir, "src/audit-dispatch.mjs"), "export const A = 1;\n", "utf8");
+    writeFileSync(
+      path.join(tmpDir, "package.json"),
+      '{\n  "name": "ta1-demo",\n  "engines": {\n    "node": ">=20.0.0"\n  }\n}\n',
+      "utf8"
+    );
+    const oid = commitAll(tmpDir, "init ta1");
+    const otherOid = "c".repeat(40);
+
+    const runSync = (argv) => {
+      let stdout = "";
+      const code = factCliMain(argv, { stdout: (s) => { stdout += s; }, stderr: () => {} });
+      return { code, json: JSON.parse(stdout) };
+    };
+
+    const baseReq = {
+      repo: "krdn/gon-orca-bots",
+      headRefOid: oid,
+      disputeId: "D-TA1",
+      reviewerModel: "gpt-6.3-astra",
+      finding: { id: "D-TA1", severity: "Major", claimSummary: "claim A", fileLine: "src/audit-dispatch.mjs:1" },
+      implementationRebuttal: {
+        category: "version_contradiction",
+        reason: "rebuttal A",
+        citedSourceFiles: ["src/audit-dispatch.mjs"],
+        citedLockfiles: ["package.json"],
+        targetPackages: ["node"],
+      },
+      lineRanges: { "src/audit-dispatch.mjs": { start: 1, end: 1 } },
+      antigravityGemini: goodGeminiQuota(0.9, 0.9),
+    };
+
+    // 충돌 6종: {repo, headRefOid} x {outer vs request, options vs request, outer vs options}
+    const conflictCases = [
+      { label: "outer vs request repo", body: { request: baseReq, worktreePath: tmpDir, repo: "krdn/gon-stock03" } },
+      { label: "options vs request repo", body: { request: baseReq, worktreePath: tmpDir, options: { repo: "krdn/gon-stock03" } } },
+      {
+        label: "outer vs options repo",
+        body: {
+          request: { ...baseReq, repo: undefined },
+          worktreePath: tmpDir,
+          repo: "krdn/gon-orca-bots",
+          options: { repo: "krdn/gon-stock03" },
+        },
+      },
+      { label: "outer vs request headRefOid", body: { request: baseReq, worktreePath: tmpDir, headRefOid: otherOid } },
+      { label: "options vs request headRefOid", body: { request: baseReq, worktreePath: tmpDir, options: { headRefOid: otherOid } } },
+      {
+        label: "outer vs options headRefOid",
+        body: {
+          request: { ...baseReq, headRefOid: undefined },
+          worktreePath: tmpDir,
+          headRefOid: oid,
+          options: { headRefOid: otherOid },
+        },
+      },
+    ];
+    for (const tc of conflictCases) {
+      const r = runSync(["prepare", "--json", JSON.stringify(tc.body), "--compact"]);
+      assert.equal(r.code, 1, `${tc.label}: exit=1 필수`);
+      assert.equal(r.json.ok, false);
+      assert.equal(r.json.eligible, false);
+      assert.equal(r.json.code, "CLI_OPTION_CONFLICT");
+    }
+
+    // 일치 대조군: outer·options·request가 모두 같은 repo/headRefOid이면 정상 통과
+    const matchRes = runSync([
+      "prepare",
+      "--json",
+      JSON.stringify({
+        request: baseReq,
+        worktreePath: tmpDir,
+        repo: "krdn/gon-orca-bots",
+        headRefOid: oid.toUpperCase(),
+        options: { repo: "https://github.com/krdn/gon-orca-bots.git", headRefOid: oid },
+      }),
+      "--compact",
+    ]);
+    assert.equal(matchRes.code, 0);
+    assert.equal(matchRes.json.ok, true);
+    assert.equal(matchRes.json.eligible, true);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});

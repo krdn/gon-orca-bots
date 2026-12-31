@@ -2989,3 +2989,113 @@ test("er-16. [R8 A1·A2·Minor 1·2·4 회귀] prepare/executable-gate 계층 �
     await rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("er-17. [Track A 표적 2 회귀] expectedLineEnd 단독 지정 및 expectedLine/Start/End 비숫자·0·음수·소수·객체·불리언·null 입력을 API 및 양 CLI에서 Fail-Closed 거부한다", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "gon-er-17-"));
+  const repoDir = path.join(tmpDir, "repo");
+  mkdirSync(repoDir, { recursive: true });
+  try {
+    initGitRepo(repoDir);
+    writeFileSync(
+      path.join(repoDir, "package.json"),
+      JSON.stringify({ name: "er17-demo", version: "1.0.0" }, null, 2) + "\n",
+      "utf8"
+    );
+    const oid = commitAll(repoDir, "init er-17");
+
+    const runAuditCli = (argv) => {
+      let stdout = "";
+      const code = auditDispatchMain(argv, { stdout: (s) => { stdout += s; }, stderr: () => {} });
+      return { code, json: JSON.parse(stdout) };
+    };
+    const runExecCli = async (argv) => {
+      let stdout = "";
+      const code = await execReviewCliMain(argv, { stdout: (s) => { stdout += s; }, stderr: () => {} });
+      return { code, json: JSON.parse(stdout) };
+    };
+
+    const runRes = await runExecutableReview(
+      {
+        repo: "krdn/gon-orca-bots",
+        repoPath: repoDir,
+        headRefOid: oid,
+        risk: "high",
+        isCrossRepository: false,
+        trustedAuthor: true,
+        target: "package.json:2",
+        argv: [process.execPath, "-e", "console.error('TA2_REPRO'); process.exit(1);"],
+      },
+      { sandboxMode: "chmod-ro" }
+    );
+    assert.equal(runRes.ok, true);
+    const ev = runRes.evidence;
+    const baseExp = {
+      expectedHeadRefOid: oid,
+      expectedRepo: "krdn/gon-orca-bots",
+      isCrossRepository: false,
+      trustedAuthor: true,
+      repoPath: repoDir,
+    };
+
+    // 1) expectedLineEnd 단독 지정(99, 2 모두 시작행 누락으로 Fail-Closed 거부)
+    for (const endVal of [99, 2]) {
+      const apiRes = validateExecutableReviewResult(ev, { ...baseExp, expectedLineEnd: endVal });
+      assert.equal(apiRes.ok, false, `API standalone expectedLineEnd=${endVal} 거부 필수`);
+      assert.equal(apiRes.accepted, false);
+      assert.ok(apiRes.failedChecks.includes("expected_line_range_mismatch"));
+
+      const cliBody = {
+        evidence: ev,
+        expectation: { ...baseExp, expectedLineEnd: endVal },
+        expectedCanonicalDigestSha256: ev.immutability.canonicalDigestSha256,
+      };
+      const eRes = await runExecCli(["verify", "--json", JSON.stringify(cliBody), "--compact"]);
+      assert.equal(eRes.code, 1, `exec verify standalone expectedLineEnd=${endVal}: exit=1 필수`);
+      assert.equal(eRes.json.accepted, false);
+
+      const aRes = runAuditCli(["verify-executable-review", "--json", JSON.stringify(cliBody), "--compact"]);
+      assert.equal(aRes.code, 1, `audit verify-executable-review standalone expectedLineEnd=${endVal}: exit=1 필수`);
+      assert.equal(aRes.json.accepted, false);
+    }
+
+    // 2) expectedLine / expectedLineStart / expectedLineEnd 비숫자·0·음수·소수·객체·불리언·null 거부
+    const invalidLineValues = ["x", "2", 0, -1, 1.5, {}, [], true, null];
+    for (const badVal of invalidLineValues) {
+      const cases = [
+        { label: `expectedLine=${JSON.stringify(badVal)}`, patch: { expectedLine: badVal }, check: "expected_line_mismatch" },
+        { label: `expectedLineStart=${JSON.stringify(badVal)}`, patch: { expectedLineStart: badVal }, check: "expected_line_range_mismatch" },
+        {
+          label: `expectedLineStart=2,expectedLineEnd=${JSON.stringify(badVal)}`,
+          patch: { expectedLineStart: 2, expectedLineEnd: badVal },
+          check: "expected_line_range_mismatch",
+        },
+        { label: `standalone expectedLineEnd=${JSON.stringify(badVal)}`, patch: { expectedLineEnd: badVal }, check: "expected_line_range_mismatch" },
+      ];
+      for (const tc of cases) {
+        const apiRes = validateExecutableReviewResult(ev, { ...baseExp, ...tc.patch });
+        assert.equal(apiRes.ok, false, `API ${tc.label} 거부 필수`);
+        assert.equal(apiRes.accepted, false);
+        assert.ok(apiRes.failedChecks.includes(tc.check), `API ${tc.label}: failedChecks=${JSON.stringify(apiRes.failedChecks)}`);
+
+        const cliBody = {
+          evidence: ev,
+          expectation: { ...baseExp, ...tc.patch },
+          expectedCanonicalDigestSha256: ev.immutability.canonicalDigestSha256,
+        };
+        const eRes = await runExecCli(["verify", "--json", JSON.stringify(cliBody), "--compact"]);
+        assert.equal(eRes.code, 1, `exec verify ${tc.label}: exit=1 필수`);
+        assert.equal(eRes.json.accepted, false);
+
+        const aRes = runAuditCli(["verify-executable-review", "--json", JSON.stringify(cliBody), "--compact"]);
+        assert.equal(aRes.code, 1, `audit verify-executable-review ${tc.label}: exit=1 필수`);
+        assert.equal(aRes.json.accepted, false);
+      }
+    }
+
+    // 긍정 대조군: 유효한 양의 정수 expectedLine=2 및 expectedLineStart=2, expectedLineEnd=2는 통과
+    assert.equal(validateExecutableReviewResult(ev, { ...baseExp, expectedLine: 2 }).accepted, true);
+    assert.equal(validateExecutableReviewResult(ev, { ...baseExp, expectedLineStart: 2, expectedLineEnd: 2 }).accepted, true);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
