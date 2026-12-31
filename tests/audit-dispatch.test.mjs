@@ -178,6 +178,29 @@ test("ad-3. 3단계 할당량 사다리·fail-closed 미확인 소스·3P useG1C
   assert.equal(tier3Default.dispatch.sameFamilyFallback, true);
   assert.equal(tier3Default.dispatch.requiresTrackAOnFallback, true);
   assert.equal(tier3Default.dispatch.requiresOwnerConfirmationOnFallback, true);
+  assert.ok(
+    tier3Default.warnings.some((w) => w.includes("고위험") && w.includes("Track A 2인 블라인드 패널"))
+  );
+
+  // 2-b) Wave 1B-1: tier3_gemini_fallback 비금융·비보안(standard)도 requiresTrackAOnFallback:true 불변, 경고 문구만 경보 직행 구분
+  const tier3Standard = prepareAuditDispatch({
+    repo: "krdn/gon-orca-bots",
+    risk: "standard",
+    authorAgent: "antigravity|gemini-4-neon-xhigh",
+    codex: { planType: "plus", weeklyFraction: 0.1, fiveHourFraction: 0.1 },
+    antigravity3p: { weeklyFraction: 0.1, fiveHourFraction: 0.1 },
+    antigravityGemini: { weeklyFraction: 0.8, fiveHourFraction: 0.8 },
+  });
+  assert.equal(tier3Standard.ok, true);
+  assert.equal(tier3Standard.tier, "tier3_gemini_fallback");
+  assert.equal(tier3Standard.dispatch.sameFamilyFallback, true);
+  assert.equal(tier3Standard.dispatch.requiresTrackAOnFallback, true);
+  assert.equal(tier3Standard.dispatch.requiresOwnerConfirmationOnFallback, true);
+  assert.ok(
+    tier3Standard.warnings.some(
+      (w) => w.includes("비금융·비보안") && w.includes("[DEGRADED_SAME_FAMILY_AUDIT]")
+    )
+  );
 
   // 3) Tier 3 Carbon 작성자 반전: gemini-5h >= 0.35 -> neon-xhigh (--effort 생략), < 0.35 -> neon-high
   const tier3CarbonGreen = prepareAuditDispatch({

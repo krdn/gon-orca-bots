@@ -1138,7 +1138,7 @@ test("mai-9. [PR #30 R1 M1 회귀] exclusiveLockKey: null 프로파일의 securi
       bots: {
         orchestrator: "bot:dev-orchestrator",
         core: "bot:dev-core",
-        ui: "bot:dev-ui",
+        ui: "bot:dev-core",
         reviewer: "bot:dev-reviewer",
         ops: "bot:dev-core",
       },

@@ -1,0 +1,25 @@
+{
+  "id": "evt-pending-wave1b-1-governance-routing",
+  "pr": "pending",
+  "commitSha": null,
+  "date": "2026-12-31",
+  "milestoneId": "m7-project-atlas-pr-a",
+  "type": "feature",
+  "status": "in_progress",
+  "affectedNodes": [
+    "context-hygiene-linter",
+    "decision-committee",
+    "model-advisor",
+    "project-registry",
+    "taste-ledger",
+    "triage-router"
+  ],
+  "decisionRefs": [],
+  "easy": {
+    "oneLine": "Wave 1B-1 거버넌스·전문봇 라우팅·CH003 코어 업그레이드",
+    "why": "비금융 sameFamilyFallback 8대 Fail-Closed 경보 직행과 캐시 격리, taste-ledger Object.hasOwn 수정, dev-ui 일몰 및 twin-steward·security-warden 라우팅과 CH003 기준선 동기화를 수행하기 위함",
+    "impact": "금융·보안 2인 패널 불변과 classifyFilesByPath 4도메인 패리티를 보존한 채 경보 직행·전문 봇 라우팅·CH003 기준선이 정합됩니다."
+  },
+  "before": "sameFamilyFallback 시 비금융 PR도 2인 패널에 회부되고 project 누락 합집합 검사가 없었으며, dev-ui 일몰과 전문 봇 분기가 미통합 상태였습니다.",
+  "after": "전용 경보 직행 라우트·8대 Fail-Closed·캐시 격리·감사 증거 원시 양의 정수 PR 및 별칭 전수 검증·손상 원장 행 스캔 중단·Object.hasOwn·dev-ui→dev-core 통합·동적/표준 프로필 인증 접미사 경화·twin-steward/security-warden 타깃 매핑·CH003 2026-12-31 기준선이 완비되었습니다."
+}

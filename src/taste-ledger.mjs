@@ -599,7 +599,7 @@ export async function recordDecisionOutcome(options) {
     const rawCat = String(rec.domain ?? rec.gate?.category ?? rec.category ?? "").trim();
     if (VALID_TASTE_DOMAINS.has(rawCat)) {
       resolvedDomain = rawCat;
-    } else if (rawCat in DECISION_CATEGORY_TO_TASTE_DOMAIN) {
+    } else if (Object.hasOwn(DECISION_CATEGORY_TO_TASTE_DOMAIN, rawCat)) {
       resolvedDomain = DECISION_CATEGORY_TO_TASTE_DOMAIN[rawCat];
     }
   }

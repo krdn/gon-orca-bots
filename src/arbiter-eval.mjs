@@ -33,7 +33,11 @@ export const DECISION_LOG_META_KEYS = Object.freeze([
   "patchId",
   "prs",
   "riskClass",
+  "derivedRiskClass",
+  "riskClassOverridden",
   "sameFamilyFallback",
+  "degradedSameFamilyAudit",
+  "warningTag",
   "reviewerFamily",
 ]);
 

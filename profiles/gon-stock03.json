@@ -5,7 +5,7 @@
   "bots": {
     "orchestrator": "bot:dev-orchestrator",
     "core": "bot:dev-core",
-    "ui": "bot:dev-ui",
+    "ui": "bot:dev-core",
     "reviewer": "bot:dev-reviewer",
     "ops": "bot:dev-core"
   },

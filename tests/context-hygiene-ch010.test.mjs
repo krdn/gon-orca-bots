@@ -85,7 +85,7 @@ async function createCh010Fixture(rootDir) {
   const profileBots = {
     orchestrator: "bot:dev-orchestrator",
     core: "bot:dev-core",
-    ui: "bot:dev-ui",
+    ui: "bot:dev-core",
     reviewer: "bot:dev-reviewer",
     ops: "bot:dev-core",
   };
@@ -102,7 +102,7 @@ async function createCh010Fixture(rootDir) {
       "    bots: Object.freeze({",
       '      orchestrator: "bot:dev-orchestrator",',
       '      core: "bot:dev-core",',
-      '      ui: "bot:dev-ui",',
+      '      ui: "bot:dev-core",',
       '      reviewer: "bot:dev-reviewer",',
       '      ops: "bot:dev-core",',
       "    }),",
@@ -122,7 +122,7 @@ async function createCh010Fixture(rootDir) {
       "export const GON_STOCK03_FLEET_BOTS = Object.freeze({",
       '  orchestrator: "bot:dev-orchestrator",',
       '  core: "bot:dev-core",',
-      '  ui: "bot:dev-ui",',
+      '  ui: "bot:dev-core",',
       '  reviewer: "bot:dev-reviewer",',
       '  ops: "bot:dev-core",',
       "});",

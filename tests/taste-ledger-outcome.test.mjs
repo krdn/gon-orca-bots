@@ -306,3 +306,43 @@ test("3. [Wave 1A] record-outcome은 미존재 caseId 오류·민감 토큰 차�
     await rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("4. [Wave 1B-1 · PR #46 Nit #1] category가 toString/constructor/__proto__ 등 Object.prototype 키여도 프로토타입 조회 오염 없이 general로 안전 폴백한다", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "taste-outcome-proto-"));
+  const decisionsDir = path.join(tmpDir, "decisions");
+  const ledgerPath = path.join(tmpDir, "taste-ledger.jsonl");
+
+  try {
+    for (const protoCat of ["toString", "constructor", "__proto__", "valueOf", "hasOwnProperty"]) {
+      const caseId = `case-proto-${protoCat}`;
+      await appendDecisionLog(
+        decisionsDir,
+        {
+          caseId,
+          project: "krdn/gon-orca-bots",
+          category: protoCat,
+          stage3: {
+            verdict: "LOCK_OWNER_APPROVAL_ONLY",
+            consensus: "UNANIMOUS_2",
+            recommendedChoice: "approve_merge",
+            effectiveTier: "TIER_2",
+          },
+        },
+        new Date("2026-12-31T01:00:00Z")
+      );
+
+      const res = await recordDecisionOutcome({
+        ledgerPath,
+        decisionsDir,
+        caseId,
+        ownerChoice: "approve_merge",
+        summary: `프로토타입 키(${protoCat}) 안전 폴백 회귀 검증`,
+      });
+      assert.equal(res.ok, true);
+      assert.equal(typeof res.entry.domain, "string");
+      assert.equal(res.entry.domain, "general");
+    }
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});

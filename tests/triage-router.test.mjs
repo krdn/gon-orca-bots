@@ -21,6 +21,7 @@ after(() => {
   rmSync(ISOLATED_ADVISOR_HOME, { recursive: true, force: true });
 });
 import { PURE_DOC_ALLOW_PATTERN as SCORER_PURE_DOC_ALLOW_PATTERN } from "../examples/rsi/pilot-web-profile/eval/score-routing.mjs";
+import { scanProjectDirectory } from "../src/project-registry.mjs";
 import {
   BUILTIN_PROFILES,
   BUNDLED_STANDARD_WEB_DOCKER_STATUS,
@@ -252,7 +253,7 @@ test("6. ui_ux_frontend 이면 단독 Gemini 4 Neon High 구현, Codex GPT-6.3-A
     })
   );
   assert.equal(decision.action, "DISPATCH_ISOLATED_WORKER");
-  assert.equal(decision.targetBot, "bot:dev-ui");
+  assert.equal(decision.targetBot, "bot:dev-core");
   assert.equal(decision.reviewBot, "bot:dev-reviewer");
   assert.deepEqual(decision.primaryWorker, {
     agent: "antigravity",
@@ -2219,7 +2220,7 @@ test("34. [PR #30 R1 M1 & N1 회귀] lock 없는 프로파일 핵심 고위험 �
     bots: {
       orchestrator: "bot:dev-orchestrator",
       core: "bot:dev-core",
-      ui: "bot:dev-ui",
+      ui: "bot:dev-core",
       reviewer: "bot:dev-reviewer",
       ops: "bot:dev-core",
     },
@@ -2716,5 +2717,439 @@ test("38. [R3 Major 7 회귀] static_fallback 3슬롯의 worker.model↔cliArgs 
       "--settings",
       '{"useG1Credits":false}',
     ]);
+  }
+});
+
+test("42. [Wave 1B-1] dev-ui 일몰(bot:dev-core + useOrcaBrowser:true), twin-steward 및 security-warden 전문 봇 정밀 분기와 Hard Gate·일반 보안 코드 bot:dev-core 유지를 검증한다", () => {
+  // 1) gon-stock03 일반 UI -> bot:dev-core + useOrcaBrowser: true (classifyFilesByPath 4도메인 출력 불변)
+  const stockUiPr = runTriage(
+    { repo: "krdn/gon-stock03", event: "pr_opened", files: ["src/components/OrderPanel.tsx"] },
+    { jevBin: "/nonexistent/jev", useModelAdvisor: false }
+  );
+  assert.equal(stockUiPr.ok, true);
+  assert.equal(stockUiPr.fileClassification?.domain, "ui_ux_frontend");
+  assert.equal(stockUiPr.decision.targetBot, "bot:dev-core");
+  assert.equal(stockUiPr.decision.useOrcaBrowser, true);
+
+  // 2) 타 저장소 순수 온톨로지 경로(!isCriticalDomain) -> bot:twin-steward
+  const stockOntologyPr = runTriage(
+    {
+      repo: "krdn/gon-stock03",
+      event: "pr_opened",
+      files: ["src/pages/ontology/Overview.tsx", "tests/browser/ontology.spec.ts"],
+    },
+    { jevBin: "/nonexistent/jev", useModelAdvisor: false }
+  );
+  assert.equal(stockOntologyPr.ok, true);
+  assert.equal(stockOntologyPr.fileClassification?.domain, "ui_ux_frontend");
+  assert.equal(stockOntologyPr.decision.targetBot, "bot:twin-steward");
+  assert.equal(stockOntologyPr.decision.useOrcaBrowser, true);
+
+  const genericOntologyDirPr = runTriage(
+    {
+      repo: "krdn/gon-orca-bots",
+      event: "pr_opened",
+      files: ["ontology/graph.json"],
+    },
+    { jevBin: "/nonexistent/jev", useModelAdvisor: false }
+  );
+  assert.equal(genericOntologyDirPr.ok, true);
+  assert.equal(genericOntologyDirPr.fileClassification?.domain, "backend_general");
+  assert.equal(genericOntologyDirPr.decision.targetBot, "bot:twin-steward");
+
+  // 3) 온톨로지 혼합 변경(비온톨로지 UI·KIS 핵심 경로·auth 핵심 경로) -> bot:dev-core 유지
+  const mixedOntologyUi = runTriage(
+    {
+      repo: "krdn/gon-stock03",
+      event: "pr_opened",
+      files: ["src/pages/ontology/Overview.tsx", "src/pages/Dashboard.tsx"],
+    },
+    { jevBin: "/nonexistent/jev", useModelAdvisor: false }
+  );
+  assert.equal(mixedOntologyUi.decision.targetBot, "bot:dev-core");
+  assert.equal(mixedOntologyUi.decision.useOrcaBrowser, true);
+
+  const ontologyPlusKis = runTriage(
+    {
+      repo: "krdn/gon-stock03",
+      event: "pr_opened",
+      files: ["src/pages/ontology/Overview.tsx", "server/kis/order.ts"],
+    },
+    { jevBin: "/nonexistent/jev", useModelAdvisor: false }
+  );
+  assert.equal(ontologyPlusKis.fileClassification?.domain, "kis_order_ledger");
+  assert.equal(ontologyPlusKis.decision.targetBot, "bot:dev-core");
+
+  const criticalAuthOntology = runTriage(
+    {
+      repo: "krdn/gon-orca-bots",
+      event: "pr_opened",
+      files: ["src/auth/ontology.ts"],
+    },
+    { jevBin: "/nonexistent/jev", useModelAdvisor: false }
+  );
+  assert.equal(criticalAuthOntology.fileClassification?.domain, "security_infra_db");
+  assert.equal(criticalAuthOntology.decision.isCriticalDomain, true);
+  assert.equal(criticalAuthOntology.decision.targetBot, "bot:dev-core");
+
+  // 4) security-warden 경로 분기: 변경 파일 전수가 decepticon-defense 스킬 경로일 때만 bot:security-warden
+  for (const skillFile of [
+    ".agents/skills/decepticon-defense/SKILL.md",
+    ".claude/skills/decepticon-defense/rules.yaml",
+    "skills/decepticon-defense/SKILL.md",
+    "nested/skills/decepticon-defense/audit.sh",
+  ]) {
+    const secSkillPr = runTriage(
+      { repo: "krdn/gon-orca-bots", event: "pr_opened", files: [skillFile] },
+      { jevBin: "/nonexistent/jev", useModelAdvisor: false }
+    );
+    assert.equal(secSkillPr.ok, true, skillFile);
+    assert.equal(secSkillPr.decision.targetBot, "bot:security-warden", `${skillFile} -> bot:security-warden`);
+  }
+
+  // decepticon-defense + 일반 파일 혼합 PR -> bot:dev-core 유지
+  const mixedSecSkillPr = runTriage(
+    {
+      repo: "krdn/gon-orca-bots",
+      event: "pr_opened",
+      files: [".agents/skills/decepticon-defense/SKILL.md", "Dockerfile"],
+    },
+    { jevBin: "/nonexistent/jev", useModelAdvisor: false }
+  );
+  assert.equal(mixedSecSkillPr.decision.targetBot, "bot:dev-core");
+
+  // 5) security-warden 구조화 event/workloadKind 4종 분기 및 Hard Gate 최우선 차단
+  for (const ev of ["security_drift", "security_audit", "decepticon_sync", "host_hardening_audit"]) {
+    const byEvent = decideRoute(
+      makeAnswers({
+        work_stage: { choice: "maintenance_ops" },
+        risk_domain: { choice: "kis_order_ledger" },
+        touches_hard_gate: { noul: 0.05 },
+      }),
+      "gon-stock03",
+      { event: ev }
+    );
+    assert.equal(byEvent.targetBot, "bot:security-warden", `event=${ev}`);
+
+    const byWorkload = decideRoute(
+      makeAnswers({
+        work_stage: { choice: "review_verify" },
+        risk_domain: { choice: "backend_general" },
+        touches_hard_gate: { noul: 0.05 },
+      }),
+      "gon-stock03",
+      { workloadKind: ev }
+    );
+    assert.equal(byWorkload.targetBot, "bot:security-warden", `workloadKind=${ev}`);
+
+    // Hard Gate 접촉 시 security-warden으로 보내지 않고 BLOCK_REQUIRE_USER_APPROVAL(targetBot: null) 유지
+    const blockedHardGate = decideRoute(
+      makeAnswers({
+        work_stage: { choice: "maintenance_ops" },
+        risk_domain: { choice: "kis_order_ledger" },
+        touches_hard_gate: { noul: 0.9 },
+      }),
+      "gon-stock03",
+      { event: ev }
+    );
+    assert.equal(blockedHardGate.action, "BLOCK_REQUIRE_USER_APPROVAL");
+    assert.equal(blockedHardGate.targetBot, null);
+  }
+
+  // 6) 일반 저장소 보안·금융 코드 PR(server/auth/*, Dockerfile, server/kis.ts)은 절대 security-warden으로 가지 않고 bot:dev-core 유지
+  for (const [repo, file] of [
+    ["krdn/gon-orca-bots", "server/auth/login.ts"],
+    ["krdn/gon-orca-bots", "Dockerfile"],
+    ["krdn/gon-stock03", "server/kis.ts"],
+  ]) {
+    const codePr = runTriage(
+      { repo, event: "pr_opened", workloadKind: "security_audit", files: [file] },
+      { jevBin: "/nonexistent/jev", useModelAdvisor: false }
+    );
+    assert.equal(codePr.ok, true, `${repo}:${file}`);
+    assert.equal(codePr.decision.targetBot, "bot:dev-core", `${repo}:${file} 코드 PR은 bot:dev-core 유지 필수`);
+  }
+});
+
+test("43. [PR #47 1R 감사 M7 · Minor 2·3 · Nit 1 회귀] 백슬래시 인증 경로 우회 차단, 비정상 파일 항목(null/{}) 전문 봇 차단, 구현 단계 security_audit 차단 및 paleontology 오매칭 방지를 검증한다", () => {
+  // M7: 백슬래시·대문자 변형 인증 온톨로지 경로가 security_infra_db를 우회해 twin-steward로 빠지지 않고 bot:dev-core 유지
+  for (const authOntologyPath of ["src/auth/ontology.ts", "src\\auth\\ontology.ts", "SRC/AUTH/ONTOLOGY.TS"]) {
+    const res = runTriage(
+      { repo: "krdn/gon-orca-bots", event: "pr_opened", files: [authOntologyPath] },
+      { jevBin: "/nonexistent/jev", useModelAdvisor: false }
+    );
+    assert.equal(res.ok, true, authOntologyPath);
+    assert.equal(res.decision.targetBot, "bot:dev-core", `M7(${authOntologyPath}) -> bot:dev-core 필수`);
+  }
+
+  // Minor 2: 원본 files 배열에 null / {} 등 비정상 항목이 섞여 있으면 전문 봇 분기 차단(bot:dev-core 유지)
+  const badSecFiles = runTriage(
+    {
+      repo: "krdn/gon-orca-bots",
+      event: "pr_opened",
+      files: ["skills/decepticon-defense/SKILL.md", null],
+    },
+    { jevBin: "/nonexistent/jev", useModelAdvisor: false }
+  );
+  assert.equal(badSecFiles.ok, true);
+  assert.equal(badSecFiles.decision.targetBot, "bot:dev-core");
+
+  const badTwinFiles = runTriage(
+    {
+      repo: "krdn/gon-orca-bots",
+      event: "pr_opened",
+      files: ["src/ontology/model.ts", {}],
+    },
+    { jevBin: "/nonexistent/jev", useModelAdvisor: false }
+  );
+  assert.equal(badTwinFiles.ok, true);
+  assert.equal(badTwinFiles.decision.targetBot, "bot:dev-core");
+
+  // Minor 3: files 생략 + event=security_audit + workStage=feature_impl/bug_ci_debug -> bot:dev-core (읽기 감사 단계만 security-warden)
+  for (const implStage of ["feature_impl", "bug_ci_debug"]) {
+    const implRes = decideRoute(
+      makeAnswers({
+        work_stage: { choice: implStage },
+        risk_domain: { choice: "backend_general" },
+        touches_hard_gate: { noul: 0.05 },
+      }),
+      "gon-stock03",
+      { event: "security_audit" }
+    );
+    assert.equal(implRes.targetBot, "bot:dev-core", `Minor 3(${implStage}) -> bot:dev-core 필수`);
+  }
+  const readOnlyAuditRes = decideRoute(
+    makeAnswers({
+      work_stage: { choice: "maintenance_ops" },
+      risk_domain: { choice: "backend_general" },
+      touches_hard_gate: { noul: 0.05 },
+    }),
+    "gon-stock03",
+    { event: "security_audit" }
+  );
+  assert.equal(readOnlyAuditRes.targetBot, "bot:security-warden");
+
+  // Nit 1: E2E 온톨로지 단어 경계 매칭 (paleontology.spec.ts 오매칭 차단 vs 3d-ontology.spec.ts 정상 매칭)
+  const paleoRes = runTriage(
+    {
+      repo: "krdn/gon-stock03",
+      event: "pr_opened",
+      files: ["tests/browser/paleontology.spec.ts"],
+    },
+    { jevBin: "/nonexistent/jev", useModelAdvisor: false }
+  );
+  assert.equal(paleoRes.ok, true);
+  assert.equal(paleoRes.fileClassification?.domain, "ui_ux_frontend");
+  assert.equal(paleoRes.decision.targetBot, "bot:dev-core");
+  assert.equal(paleoRes.decision.useOrcaBrowser, true);
+
+  const validE2eOntology = runTriage(
+    {
+      repo: "krdn/gon-stock03",
+      event: "pr_opened",
+      files: ["tests/browser/3d-ontology.spec.ts"],
+    },
+    { jevBin: "/nonexistent/jev", useModelAdvisor: false }
+  );
+  assert.equal(validE2eOntology.ok, true);
+  assert.equal(validE2eOntology.decision.targetBot, "bot:twin-steward");
+});
+
+test("44. [PR #47 R2 감사 Major G · Minor 1 회귀] 내부 /./ · 중복 // · 백슬래시 인증 온톨로지 경로의 security_infra_db 일관 분류(bot:dev-core) 및 구현 단계 decepticon-defense 스킬 파일 security-warden 차단을 검증한다", () => {
+  // Major G: classifyFilesByPath와 specialist(isPureOntologyPath)가 동일한 정규화 경로로 critical을 판정해 twin-steward 오배정 0건 보장
+  const dotSlashBypassPaths = [
+    "src/./auth/ontology.json",
+    "src//auth/ontology.json",
+    "src/./auth/ontology.css",
+    "src\\auth\\ontology.ts",
+  ];
+  for (const p of dotSlashBypassPaths) {
+    const classified = classifyFilesByPath([p], "standard-web-docker");
+    assert.equal(classified?.domain, "security_infra_db", `Major G classify(${p}) -> security_infra_db 필수`);
+
+    for (const repo of ["krdn/gon-orca-bots", "krdn/ai-dev-atlas"]) {
+      const res = runTriage(
+        { repo, event: "pr_opened", files: [p] },
+        { jevBin: "/nonexistent/jev", useModelAdvisor: false }
+      );
+      assert.equal(res.ok, true, `${repo}:${p}`);
+      assert.equal(
+        res.fileClassification?.domain,
+        "security_infra_db",
+        `Major G runTriage(${repo}, ${p}) domain=security_infra_db 필수`
+      );
+      assert.equal(
+        res.decision.targetBot,
+        "bot:dev-core",
+        `Major G runTriage(${repo}, ${p}) targetBot=bot:dev-core 필수 (twin-steward 금지)`
+      );
+    }
+
+    // decideRoute 직접 호출 시에도 specialistMatchesCritical이 동일하게 twin-steward 차단
+    const directRes = decideRoute(
+      makeAnswers({
+        work_stage: { choice: "feature_impl" },
+        risk_domain: { choice: "ui_ux_frontend" },
+        touches_hard_gate: { noul: 0.05 },
+      }),
+      "standard-web-docker",
+      { files: [p] }
+    );
+    assert.equal(directRes.targetBot, "bot:standard-web-docker-ui");
+    assert.notEqual(directRes.targetBot, "bot:twin-steward");
+  }
+
+  // Minor 1: feature_impl / bug_ci_debug 구현·디버깅 단계에서는 decepticon-defense 스킬 파일 경로도 읽기 전용 security-warden으로 보내지 않고 bot:dev-core 유지
+  for (const implStage of ["feature_impl", "bug_ci_debug"]) {
+    const skillImplRes = decideRoute(
+      makeAnswers({
+        work_stage: { choice: implStage },
+        risk_domain: { choice: "backend_general" },
+        touches_hard_gate: { noul: 0.05 },
+      }),
+      "gon-stock03",
+      { event: "security_audit", files: ["skills/decepticon-defense/SKILL.md"] }
+    );
+    assert.equal(
+      skillImplRes.targetBot,
+      "bot:dev-core",
+      `Minor 1(${implStage} + skills/decepticon-defense/SKILL.md) -> bot:dev-core 필수`
+    );
+
+    const skillOnlyImplRes = decideRoute(
+      makeAnswers({
+        work_stage: { choice: implStage },
+        risk_domain: { choice: "docs_chore" },
+        touches_hard_gate: { noul: 0.05 },
+      }),
+      "gon-stock03",
+      { files: [".agents/skills/decepticon-defense/SKILL.md"] }
+    );
+    assert.equal(
+      skillOnlyImplRes.targetBot,
+      "bot:dev-core",
+      `Minor 1(${implStage} + .agents/skills/decepticon-defense/SKILL.md) -> bot:dev-core 필수`
+    );
+  }
+
+  // review_verify / maintenance_ops 단계에서는 기존대로 bot:security-warden 유지
+  for (const auditStage of ["review_verify", "maintenance_ops"]) {
+    const auditRes = decideRoute(
+      makeAnswers({
+        work_stage: { choice: auditStage },
+        risk_domain: { choice: "docs_chore" },
+        touches_hard_gate: { noul: 0.05 },
+      }),
+      "gon-stock03",
+      { files: ["skills/decepticon-defense/SKILL.md"] }
+    );
+    assert.equal(auditRes.targetBot, "bot:security-warden", `Minor 1(${auditStage}) -> bot:security-warden 유지`);
+  }
+});
+
+test("45. [PR #47 R3 감사 Major 2 회귀] -Web/-UI 접미사 포함 대소문자 변형 인증 온톨로지 경로(Auth-Web/AUTH-UI/./AUTH-Web)가 security_infra_db → bot:dev-core로 일관 분류된다", () => {
+  const stdBase = loadProfile("standard-web-docker");
+  const stdDevCoreProfile = {
+    ...stdBase,
+    bots: { ...stdBase.bots, core: "bot:dev-core", ui: "bot:dev-core" },
+  };
+  const authWebPaths = [
+    "src/Auth-Web/ontology.ts",
+    "src/AUTH-UI/ontology.ts",
+    "src/./AUTH-Web/ontology.ts",
+  ];
+  for (const p of authWebPaths) {
+    const classified = classifyFilesByPath([p], "standard-web-docker");
+    assert.equal(
+      classified?.domain,
+      "security_infra_db",
+      `R3 Major 2 classify(${p}) -> security_infra_db 필수`
+    );
+
+    const stdRes = runTriage(
+      { event: "pr_opened", files: [p] },
+      { profile: stdDevCoreProfile, jevBin: "/nonexistent/jev", useModelAdvisor: false }
+    );
+    assert.equal(stdRes.ok, true, `standard-web-docker:${p}`);
+    assert.equal(
+      stdRes.fileClassification?.domain,
+      "security_infra_db",
+      `R3 Major 2 runTriage(standard-web-docker, ${p}) -> security_infra_db 필수`
+    );
+    assert.equal(
+      stdRes.decision.targetBot,
+      "bot:dev-core",
+      `R3 Major 2 runTriage(standard-web-docker, ${p}) -> bot:dev-core 필수 (twin-steward 금지)`
+    );
+
+    // decideRoute 직접 호출(risk_domain=backend_general, 검토 단계)에서도 specialistMatchesCritical로 twin-steward 차단
+    const directRes = decideRoute(
+      makeAnswers({
+        work_stage: { choice: "review_verify" },
+        risk_domain: { choice: "backend_general" },
+        touches_hard_gate: { noul: 0.05 },
+      }),
+      stdDevCoreProfile,
+      { event: "pr_opened", files: [p] }
+    );
+    assert.equal(directRes.targetBot, "bot:dev-core", `R3 Major 2 decideRoute(${p}) -> bot:dev-core 필수`);
+  }
+
+  // 동적 스캔 저장소(krdn/gon-orca-bots, krdn/ai-dev-atlas)에서도 대소문자 변형 인증 온톨로지 경로 차단 검증
+  for (const p of ["src/AUTH/ontology.ts", "src/./Auth/ontology.ts", ...authWebPaths]) {
+    for (const repo of ["krdn/gon-orca-bots", "krdn/ai-dev-atlas"]) {
+      const res = runTriage(
+        { repo, event: "pr_opened", files: [p] },
+        { jevBin: "/nonexistent/jev", useModelAdvisor: false }
+      );
+      assert.equal(res.ok, true, `${repo}:${p}`);
+      assert.equal(res.fileClassification?.domain, "security_infra_db", `${repo}:${p} -> security_infra_db`);
+      assert.equal(res.decision.targetBot, "bot:dev-core", `${repo}:${p} -> bot:dev-core`);
+    }
+  }
+});
+
+test("46. [PR #47 R4 감사 Major 1 회귀] scanProjectDirectory 동적 스캔 프로필(node-ts)에서도 Auth-Web/AUTH-UI/./AUTH-Web 3종이 security_infra_db → bot:dev-core로 분류된다", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "triage-r4-dynamic-scan-"));
+  try {
+    await writeFile(path.join(tmpDir, "package.json"), "{}", "utf8");
+    const dynamicProfile = scanProjectDirectory(tmpDir, {
+      projectSlug: "gon-orca-bots",
+      canonicalRepoKey: "krdn/gon-orca-bots",
+    });
+    assert.equal(dynamicProfile.project, "gon-orca-bots");
+
+    const authWebPaths = [
+      "src/Auth-Web/ontology.ts",
+      "src/AUTH-UI/ontology.ts",
+      "src/./AUTH-Web/ontology.ts",
+    ];
+    for (const p of authWebPaths) {
+      const res = runTriage(
+        { event: "pr_opened", files: [p] },
+        { profile: dynamicProfile, jevBin: "/nonexistent/jev", useModelAdvisor: false }
+      );
+      assert.equal(res.ok, true, `dynamic(${p})`);
+      assert.equal(
+        res.fileClassification?.domain,
+        "security_infra_db",
+        `R4 Major 1 dynamic(${p}) -> security_infra_db 필수`
+      );
+      assert.equal(
+        res.decision.targetBot,
+        "bot:dev-core",
+        `R4 Major 1 dynamic(${p}) -> bot:dev-core 필수 (twin-steward 금지)`
+      );
+    }
+
+    // 비인증 일반 단어(author)는 오탐하지 않음
+    const authorRes = runTriage(
+      { event: "pr_opened", files: ["src/author/ontology.ts"] },
+      { profile: dynamicProfile, jevBin: "/nonexistent/jev", useModelAdvisor: false }
+    );
+    assert.equal(authorRes.ok, true);
+    assert.notEqual(authorRes.fileClassification?.domain, "security_infra_db");
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
   }
 });

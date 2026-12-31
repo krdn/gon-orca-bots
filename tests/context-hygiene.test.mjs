@@ -130,7 +130,7 @@ async function createSyntheticWorkspace(baseDir, opts = {}) {
     ? {
         orchestrator: "bot:dev-orchestrator",
         core: "bot:dev-core",
-        ui: "bot:dev-ui",
+        ui: "bot:dev-core",
         reviewer: "bot:dev-reviewer",
         ops: "bot:dev-core",
       }
@@ -334,7 +334,7 @@ test("ch-2. CH002: dev-reviewer SOUL 2곳과 라우터 정적 reviewWorker 드�
         "    bots: Object.freeze({",
         '      orchestrator: "bot:dev-orchestrator",',
         '      core: "bot:dev-core",',
-        '      ui: "bot:dev-ui",',
+        '      ui: "bot:dev-core",',
         '      reviewer: "bot:dev-reviewer",',
         '      ops: "bot:dev-core",',
         "    }),",
@@ -2298,7 +2298,7 @@ test("ch-17. 그룹 C(C1~C2): Fail-Closed complete:false/gate=0(권한·심볼�
     const ws7 = await createSyntheticWorkspace(path.join(tmp, "static-reassign"), {
       q4Compliant: true,
       triageRouterText: [
-        "export const BUILTIN_PROFILES = { 'gon-stock03': { bots: { orchestrator: DEV.o, core: 'bot:dev-core', ui: 'bot:dev-ui', reviewer: 'bot:dev-reviewer', ops: 'bot:dev-core' } } };",
+        "export const BUILTIN_PROFILES = { 'gon-stock03': { bots: { orchestrator: DEV.o, core: 'bot:dev-core', ui: 'bot:dev-core', reviewer: 'bot:dev-reviewer', ops: 'bot:dev-core' } } };",
         "export function decideRoute(a) {",
         "  let reviewWorker = null;",
         "  if (a.x) { reviewWorker = { agent: 'codex', model: 'gpt-6.3-astra', effort: 'max' }; }",
@@ -3639,7 +3639,7 @@ test("ch-26. 2차 감사 R2-12·R2-13·R2-14: 라벨링 큐 전수 레닥션·�
       const wsM2 = await createSyntheticWorkspace(path.join(tmp, `m2-${tag}`), {
         q4Compliant: true,
         triageRouterText: [
-          "export const BUILTIN_PROFILES = { 'gon-stock03': { bots: { orchestrator: 'bot:dev-orchestrator', core: 'bot:dev-core', ui: 'bot:dev-ui', reviewer: 'bot:dev-reviewer', ops: 'bot:dev-core' } } };",
+          "export const BUILTIN_PROFILES = { 'gon-stock03': { bots: { orchestrator: 'bot:dev-orchestrator', core: 'bot:dev-core', ui: 'bot:dev-core', reviewer: 'bot:dev-reviewer', ops: 'bot:dev-core' } } };",
           "export function decideRoute(a) {",
           '  let reviewWorker = { agent: "claude", model: "claude-opus-5-5" };',
           bodyLine,
@@ -4434,7 +4434,7 @@ test("ch-31. 3차 감사 R3-9·R3-10: m1 200KB `*`·`` ` `` 헤딩 O(n) 처리(<
       const ws = await createSyntheticWorkspace(path.join(tmp, `m2-${tag}`), {
         q4Compliant: true,
         triageRouterText: [
-          "export const BUILTIN_PROFILES = { 'gon-stock03': { bots: { orchestrator: 'bot:dev-orchestrator', core: 'bot:dev-core', ui: 'bot:dev-ui', reviewer: 'bot:dev-reviewer', ops: 'bot:dev-core' } } };",
+          "export const BUILTIN_PROFILES = { 'gon-stock03': { bots: { orchestrator: 'bot:dev-orchestrator', core: 'bot:dev-core', ui: 'bot:dev-core', reviewer: 'bot:dev-reviewer', ops: 'bot:dev-core' } } };",
           "export function decideRoute(a) {",
           '  let reviewWorker = { agent: "claude", model: "claude-opus-5-5" };',
           ...bodyLines,
@@ -5677,7 +5677,7 @@ test("ch-44. PR-B CH002: 3P Sonnet 1순위 + Codex gpt-6.2-sol 2순위 + 반전 
         "    bots: Object.freeze({",
         '      orchestrator: "bot:dev-orchestrator",',
         '      core: "bot:dev-core",',
-        '      ui: "bot:dev-ui",',
+        '      ui: "bot:dev-core",',
         '      reviewer: "bot:dev-reviewer",',
         '      ops: "bot:dev-core",',
         "    }),",
@@ -5746,7 +5746,7 @@ test("ch-44. PR-B CH002: 3P Sonnet 1순위 + Codex gpt-6.2-sol 2순위 + 반전 
         "    bots: Object.freeze({",
         '      orchestrator: "bot:dev-orchestrator",',
         '      core: "bot:dev-core",',
-        '      ui: "bot:dev-ui",',
+        '      ui: "bot:dev-core",',
         '      reviewer: "bot:dev-reviewer",',
         '      ops: "bot:dev-core",',
         "    }),",
@@ -5820,7 +5820,7 @@ test("ch-44. PR-B CH002: 3P Sonnet 1순위 + Codex gpt-6.2-sol 2순위 + 반전 
     const wsUnres = await createSyntheticWorkspace(path.join(tmp, "unres"), {
       q4Compliant: true,
       triageRouterText: [
-        "export const BUILTIN_PROFILES = { 'gon-stock03': { bots: { orchestrator: 'bot:dev-orchestrator', core: 'bot:dev-core', ui: 'bot:dev-ui', reviewer: 'bot:dev-reviewer', ops: 'bot:dev-core' } } };",
+        "export const BUILTIN_PROFILES = { 'gon-stock03': { bots: { orchestrator: 'bot:dev-orchestrator', core: 'bot:dev-core', ui: 'bot:dev-core', reviewer: 'bot:dev-reviewer', ops: 'bot:dev-core' } } };",
         "export function decideRoute(a) {",
         "  const reviewWorker = { agent: 'codex', model: 'gpt-6.3-astra', effort: 'high', sameFamilyFallback: false };",
         "  const fallbackReviewWorker = getDynamicFallback(a);",
@@ -5948,7 +5948,7 @@ test("ch-45. PR-B 통합 검증: 임시 HOME에 실제 저장소 프로필·템�
 test("ch-46. PR-B M-2 라우터·폴백·CH003 ops 보강: 우회 패턴 5종(R1/R2/R5/중첩/식별자 primary), fallbackReviewWorker 변이 3종 및 CH003 ops 변이를 탐지한다", async () => {
   const tmp = await mkdtemp(path.join(os.tmpdir(), "gon-ch-46-"));
   const Q4_HEADER =
-    "export const BUILTIN_PROFILES = Object.freeze({ 'gon-stock03': Object.freeze({ bots: Object.freeze({ orchestrator: 'bot:dev-orchestrator', core: 'bot:dev-core', ui: 'bot:dev-ui', reviewer: 'bot:dev-reviewer', ops: 'bot:dev-core' }) }) });";
+    "export const BUILTIN_PROFILES = Object.freeze({ 'gon-stock03': Object.freeze({ bots: Object.freeze({ orchestrator: 'bot:dev-orchestrator', core: 'bot:dev-core', ui: 'bot:dev-core', reviewer: 'bot:dev-reviewer', ops: 'bot:dev-core' }) }) });";
   try {
     // 1) CH002 라우터 우회 패턴 5종(R1 상단 선언+조건부 재대입, R2 별칭 변수, R5 primaryWorker 부재, 중첩 스코프, 식별자 primaryWorker) -> 모두 CH002 탐지
     const routerBypassCases = [
@@ -6130,7 +6130,7 @@ test("ch-46. PR-B M-2 라우터·폴백·CH003 ops 보강: 우회 패턴 5종(R1
     const wsOps = await createSyntheticWorkspace(path.join(tmp, "ops-mut"), {
       q4Compliant: true,
       triageRouterText: [
-        "export const BUILTIN_PROFILES = Object.freeze({ 'gon-stock03': Object.freeze({ bots: Object.freeze({ orchestrator: 'bot:dev-orchestrator', core: 'bot:dev-core', ui: 'bot:dev-ui', reviewer: 'bot:dev-reviewer', ops: 'bot:gon-stock03-ops' }) }) });",
+        "export const BUILTIN_PROFILES = Object.freeze({ 'gon-stock03': Object.freeze({ bots: Object.freeze({ orchestrator: 'bot:dev-orchestrator', core: 'bot:dev-core', ui: 'bot:dev-core', reviewer: 'bot:dev-reviewer', ops: 'bot:gon-stock03-ops' }) }) });",
         "export function decideRoute() {",
         '  return { reviewWorker: { agent: "claude", model: "claude-opus-5-5", effort: "high" } };',
         "}",
@@ -6139,7 +6139,7 @@ test("ch-46. PR-B M-2 라우터·폴백·CH003 ops 보강: 우회 패턴 5종(R1
         "export const GON_STOCK03_FLEET_BOTS = Object.freeze({",
         '  orchestrator: "bot:dev-orchestrator",',
         '  core: "bot:dev-core",',
-        '  ui: "bot:dev-ui",',
+        '  ui: "bot:dev-core",',
         '  reviewer: "bot:dev-reviewer",',
         '  ops: "bot:gon-stock03-ops",',
         "});",
@@ -6152,7 +6152,7 @@ test("ch-46. PR-B M-2 라우터·폴백·CH003 ops 보강: 우회 패턴 5종(R1
         bots: {
           orchestrator: "bot:dev-orchestrator",
           core: "bot:dev-core",
-          ui: "bot:dev-ui",
+          ui: "bot:dev-core",
           reviewer: "bot:dev-reviewer",
           ops: "bot:gon-stock03-ops",
         },
@@ -6175,7 +6175,7 @@ test("ch-46. PR-B M-2 라우터·폴백·CH003 ops 보강: 우회 패턴 5종(R1
           devRoles: {
             orchestrator: "bot:dev-orchestrator",
             core: "bot:dev-core",
-            ui: "bot:dev-ui",
+            ui: "bot:dev-core",
             reviewer: "bot:dev-reviewer",
           },
         },
@@ -6359,7 +6359,7 @@ test("ch-47. PR-B CH002 SOUL(S4 역순 오탐 해소·미탐 4유형 S1/S2/S3/S6
 test("ch-48. 3단계 리뷰 체인(secondaryReviewWorker 정상 1·위반 3·미해석 1 및 CH002-SOUL 3단계 조건부 정상 1·무조건 지정 위반 1)을 검증한다", async () => {
   const tmp = await mkdtemp(path.join(os.tmpdir(), "gon-ch-48-"));
   const Q4_HEADER =
-    "export const BUILTIN_PROFILES = Object.freeze({ 'gon-stock03': Object.freeze({ bots: Object.freeze({ orchestrator: 'bot:dev-orchestrator', core: 'bot:dev-core', ui: 'bot:dev-ui', reviewer: 'bot:dev-reviewer', ops: 'bot:dev-core' }) }) });";
+    "export const BUILTIN_PROFILES = Object.freeze({ 'gon-stock03': Object.freeze({ bots: Object.freeze({ orchestrator: 'bot:dev-orchestrator', core: 'bot:dev-core', ui: 'bot:dev-core', reviewer: 'bot:dev-reviewer', ops: 'bot:dev-core' }) }) });";
   try {
     // 1) secondaryReviewWorker 정상 1건(Codex gpt-6.2-sol/null) + SOUL 3단계 조건부 문구 정상 1건 -> CH002 0건 & complete:true
     const wsOk = await createSyntheticWorkspace(path.join(tmp, "ok"), {
@@ -6598,7 +6598,7 @@ test("ch-49. [#13 CH002-SOUL] 동일 문장 내 1순위 무조건 Antigravity �
 test("ch-50. [#11 Minor-2 CH002 동일 서브모델 폴백] 위반 6종·미해석 Fail-Closed 및 정상 반전·실제 라우터 위양성 0건을 검증한다", async () => {
   const tmp = await mkdtemp(path.join(os.tmpdir(), "gon-ch-50-"));
   const Q4_HEADER =
-    "export const BUILTIN_PROFILES = Object.freeze({ 'gon-stock03': Object.freeze({ bots: Object.freeze({ orchestrator: 'bot:dev-orchestrator', core: 'bot:dev-core', ui: 'bot:dev-ui', reviewer: 'bot:dev-reviewer', ops: 'bot:dev-core' }) }) });";
+    "export const BUILTIN_PROFILES = Object.freeze({ 'gon-stock03': Object.freeze({ bots: Object.freeze({ orchestrator: 'bot:dev-orchestrator', core: 'bot:dev-core', ui: 'bot:dev-core', reviewer: 'bot:dev-reviewer', ops: 'bot:dev-core' }) }) });";
   try {
     // 1) 실제 저장소의 src/triage-router.mjs 정적 스캔 -> CH002 0건 & status: "ok" (위양성 0건 확인)
     const wsReal = await createSyntheticWorkspace(path.join(tmp, "real-router"), {
@@ -6788,7 +6788,7 @@ test("ch-50. [#11 Minor-2 CH002 동일 서브모델 폴백] 위반 6종·미해�
 test("ch-51. [PR #25 R1 Major-1 회귀] 복합 ! 조건·중간 객체 변수·삼항 반환·비단축 자기식별자·모듈 호이스팅 단축 속성 및 if/else 정상 반전을 검증한다", async () => {
   const tmp = await mkdtemp(path.join(os.tmpdir(), "gon-ch-51-"));
   const Q4_HEADER =
-    "export const BUILTIN_PROFILES = Object.freeze({ 'gon-stock03': Object.freeze({ bots: Object.freeze({ orchestrator: 'bot:dev-orchestrator', core: 'bot:dev-core', ui: 'bot:dev-ui', reviewer: 'bot:dev-reviewer', ops: 'bot:dev-core' }) }) });";
+    "export const BUILTIN_PROFILES = Object.freeze({ 'gon-stock03': Object.freeze({ bots: Object.freeze({ orchestrator: 'bot:dev-orchestrator', core: 'bot:dev-core', ui: 'bot:dev-core', reviewer: 'bot:dev-reviewer', ops: 'bot:dev-core' }) }) });";
   const CLAUDE_OPUS = '{ agent: "codex", model: "gpt-6.3-astra", effort: "high", sameFamilyFallback: false }';
   const CARBON = '{ agent: "antigravity", model: "gemini-4-carbon-high", effort: "high" }';
   const NEON = '{ agent: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh" }';
@@ -7075,7 +7075,7 @@ test("ch-51. [PR #25 R1 Major-1 회귀] 복합 ! 조건·중간 객체 변수·�
 test("ch-52. 로컬 Claude 미가입 정렬(3P Sonnet→Codex gpt-6.2-sol→Gemini 4 반전) 드리프트 탐지 및 실제 저장소 0건 통과를 검증한다", async () => {
   const tmp = await mkdtemp(path.join(os.tmpdir(), "gon-ch-52-"));
   const Q4_HEADER =
-    "export const BUILTIN_PROFILES = Object.freeze({ 'gon-stock03': Object.freeze({ bots: Object.freeze({ orchestrator: 'bot:dev-orchestrator', core: 'bot:dev-core', ui: 'bot:dev-ui', reviewer: 'bot:dev-reviewer', ops: 'bot:dev-core' }) }) });";
+    "export const BUILTIN_PROFILES = Object.freeze({ 'gon-stock03': Object.freeze({ bots: Object.freeze({ orchestrator: 'bot:dev-orchestrator', core: 'bot:dev-core', ui: 'bot:dev-core', reviewer: 'bot:dev-reviewer', ops: 'bot:dev-core' }) }) });";
   try {
     // 1) 라우터 드리프트 4종 탐지: 3P Opus, Codex Astra, 미가입 로컬 claude 1순위, 동일 가문 Gemini 1순위
     const routerDriftCases = [
@@ -7368,6 +7368,225 @@ test("ch-48. [Gemini Helium 1-A 회귀] extractGeminiSubmodel helium 분기(-4- 
     const sOk = scanDocuments({ documents: cOk.documents, asOfMs: AS_OF_MS });
     const okRouter = sOk.findings.filter((f) => f.ruleId === "CH002" && f.layer === "routing");
     assert.equal(okRouter.length, 0, `Helium→Carbon 반전 폴백은 CH002 0건 필수: ${JSON.stringify(okRouter)}`);
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ch-54. [Wave 1B-1] DEFAULT_POLICY(2026-12-31, ui:bot:dev-core) 기준선에서 구 ui:bot:dev-ui 잔존 3곳을 CH003으로 탐지하고 신규 기준선에서는 0건 통과한다", async () => {
+  assert.equal(DEFAULT_POLICY.policyVersion, "2026-12-31");
+  assert.equal(DEFAULT_POLICY.q4Baseline.devRoles.ui, "bot:dev-core");
+
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "gon-ch-54-wave1b1-"));
+  try {
+    // 1) 구 ui: "bot:dev-ui" 잔존(profile·triage-router·project-registry 3곳) -> CH003 3건 탐지
+    const wsLegacyUi = await createSyntheticWorkspace(path.join(tmp, "legacy-dev-ui"), {
+      q4Compliant: true,
+      triageRouterText: [
+        "export const BUILTIN_PROFILES = Object.freeze({ 'gon-stock03': Object.freeze({ bots: Object.freeze({ orchestrator: 'bot:dev-orchestrator', core: 'bot:dev-core', ui: 'bot:dev-ui', reviewer: 'bot:dev-reviewer', ops: 'bot:dev-core' }) }) });",
+        "export function decideRoute() {",
+        '  return { reviewWorker: { agent: "codex", model: "gpt-6.3-astra", effort: "high", sameFamilyFallback: false } };',
+        "}",
+      ].join("\n"),
+      projectRegistryText: [
+        "export const GON_STOCK03_FLEET_BOTS = Object.freeze({",
+        '  orchestrator: "bot:dev-orchestrator",',
+        '  core: "bot:dev-core",',
+        '  ui: "bot:dev-ui",',
+        '  reviewer: "bot:dev-reviewer",',
+        '  ops: "bot:dev-core",',
+        "});",
+      ].join("\n"),
+    });
+    await writeFile(
+      path.join(wsLegacyUi.repoRoot, "profiles/gon-stock03.json"),
+      JSON.stringify({
+        project: "gon-stock03",
+        bots: {
+          orchestrator: "bot:dev-orchestrator",
+          core: "bot:dev-core",
+          ui: "bot:dev-ui",
+          reviewer: "bot:dev-reviewer",
+          ops: "bot:dev-core",
+        },
+      }),
+      "utf8"
+    );
+
+    const cLegacy = collectSources({ homeDir: wsLegacyUi.homeDir, repoRoot: wsLegacyUi.repoRoot, layers: ["docs"] });
+    const sLegacy = scanDocuments({ documents: cLegacy.documents, asOfMs: AS_OF_MS });
+    const ch003Legacy = sLegacy.findings.filter((f) => f.ruleId === "CH003");
+    assert.equal(
+      ch003Legacy.length,
+      3,
+      `구 ui:bot:dev-ui 잔존 3곳(profile·router·registry) 모두 CH003 탐지 필수 (실제=${ch003Legacy.length})`
+    );
+    for (const finding of ch003Legacy) {
+      assert.equal(finding.messageKey, "ROUTING_MISMATCH_Q4_BASELINE");
+    }
+
+    // 2) 실제 저장소 라우팅 파일 3종(profiles/gon-stock03.json · src/triage-router.mjs · src/project-registry.mjs) 스캔 -> CH003 0건
+    const wsReal = await createSyntheticWorkspace(path.join(tmp, "real-wave1b1"), { q4Compliant: true });
+    const cReal = collectSources({ homeDir: wsReal.homeDir, repoRoot: REPO_ROOT, layers: ["docs"] });
+    const sReal = scanDocuments({ documents: cReal.documents, asOfMs: AS_OF_MS });
+    assert.equal(sReal.findings.filter((f) => f.ruleId === "CH003").length, 0);
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ch-55. [PR #47 1R 감사 Minor 4 회귀] decideRoute 본문 탐색은 매개변수 중첩 호출(make()), 문자열 내 닫는 괄호(') { fake }'), 선행 가짜 함수 문자열을 안전하게 구분한다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "gon-ch-55-minor4-"));
+  const Q4_HEADER =
+    "export const BUILTIN_PROFILES = Object.freeze({ 'gon-stock03': Object.freeze({ bots: Object.freeze({ orchestrator: 'bot:dev-orchestrator', core: 'bot:dev-core', ui: 'bot:dev-core', reviewer: 'bot:dev-reviewer', ops: 'bot:dev-core' }) }) });";
+  try {
+    const cases = [
+      {
+        tag: "nested-call-default",
+        src: [
+          Q4_HEADER,
+          "export function decideRoute(x = make()) {",
+          '  return { reviewWorker: { agent: "claude", model: "claude-opus-5-5", effort: "high" } };',
+          "}",
+        ].join("\n"),
+        expectDrift: true,
+      },
+      {
+        tag: "string-with-close-paren-brace",
+        src: [
+          Q4_HEADER,
+          "export function decideRoute(x = ') { fake }') {",
+          '  return { reviewWorker: { agent: "claude", model: "claude-opus-5-5", effort: "high" } };',
+          "}",
+        ].join("\n"),
+        expectDrift: true,
+      },
+      {
+        tag: "leading-fake-function-string",
+        src: [
+          Q4_HEADER,
+          'const decoy = "function decideRoute() { return { reviewWorker: { agent: \'codex\', model: \'gpt-6.3-astra\', effort: \'high\', sameFamilyFallback: false } }; }";',
+          "export function decideRoute(a, b, opts = {}) {",
+          '  return { reviewWorker: { agent: "claude", model: "claude-opus-5-5", effort: "high" } };',
+          "}",
+        ].join("\n"),
+        expectDrift: true,
+      },
+      {
+        tag: "valid-complex-signature",
+        src: [
+          Q4_HEADER,
+          'const decoy = "function decideRoute() { return { reviewWorker: { agent: \'claude\', model: \'claude-opus-5-5\' } }; }";',
+          "export function decideRoute(x = make(), y = ') { fake }', z = {}) {",
+          '  return { reviewWorker: { agent: "codex", model: "gpt-6.3-astra", effort: "high", sameFamilyFallback: false } };',
+          "}",
+        ].join("\n"),
+        expectDrift: false,
+      },
+    ];
+
+    for (const tc of cases) {
+      const ws = await createSyntheticWorkspace(path.join(tmp, tc.tag), {
+        q4Compliant: true,
+        triageRouterText: tc.src,
+      });
+      const col = collectSources({ homeDir: ws.homeDir, repoRoot: ws.repoRoot, layers: ["docs"] });
+      const scan = scanDocuments({ documents: col.documents, asOfMs: AS_OF_MS });
+      const status = scan.analyzerStatuses.find((a) => a.id === "analyzer:triage-router-review-worker");
+      assert.equal(status?.status, "ok", `${tc.tag}: 본문 정적 파싱 ok 필수 (actual=${JSON.stringify(status)})`);
+      const ch002 = scan.findings.filter((f) => f.ruleId === "CH002" && f.layer === "routing");
+      if (tc.expectDrift) {
+        assert.equal(ch002.length, 1, `${tc.tag}: 실제 본문의 로컬 claude 드리프트 CH002 1건 탐지 필수`);
+        assert.equal(ch002[0].messageKey, "UNSUBSCRIBED_LOCAL_CLAUDE_PRIMARY");
+      } else {
+        assert.equal(ch002.length, 0, `${tc.tag}: 정상 본문 CH002 0건 필수`);
+      }
+    }
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ch-56. [PR #47 R2 감사 Minor 2 회귀] 제어문(if/while/for/with) 닫는 괄호 뒤 정규식 리터럴 내 가짜 function decideRoute()가 본문 탐색을 교란하지 않는다", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "gon-ch-56-minor2-"));
+  const Q4_HEADER =
+    "export const BUILTIN_PROFILES = Object.freeze({ 'gon-stock03': Object.freeze({ bots: Object.freeze({ orchestrator: 'bot:dev-orchestrator', core: 'bot:dev-core', ui: 'bot:dev-core', reviewer: 'bot:dev-reviewer', ops: 'bot:dev-core' }) }) });";
+  try {
+    const cases = [
+      {
+        tag: "if-cond-regex-drift",
+        src: [
+          Q4_HEADER,
+          "if (ok) /function decideRoute() {bad}/.test(s);",
+          "export function decideRoute() {",
+          '  return { reviewWorker: { agent: "claude", model: "claude-opus-5-5", effort: "high" } };',
+          "}",
+        ].join("\n"),
+        expectDrift: true,
+      },
+      {
+        tag: "while-cond-regex-drift",
+        src: [
+          Q4_HEADER,
+          "while (check(a, b)) /function decideRoute() { return { reviewWorker: { agent: 'codex', model: 'gpt-6.3-astra', effort: 'high' } }; }/.test(s);",
+          "export function decideRoute(x = 1) {",
+          '  return { reviewWorker: { agent: "claude", model: "claude-opus-5-5", effort: "high" } };',
+          "}",
+        ].join("\n"),
+        expectDrift: true,
+      },
+      {
+        tag: "for-cond-regex-drift",
+        src: [
+          Q4_HEADER,
+          "for (let i = 0; i < 1; i++) /function decideRoute() {bad}/.test(s);",
+          "export function decideRoute() {",
+          '  return { reviewWorker: { agent: "claude", model: "claude-opus-5-5", effort: "high" } };',
+          "}",
+        ].join("\n"),
+        expectDrift: true,
+      },
+      {
+        tag: "with-cond-regex-drift",
+        src: [
+          Q4_HEADER,
+          "with (ctx) /function decideRoute() {bad}/.test(s);",
+          "export function decideRoute() {",
+          '  return { reviewWorker: { agent: "claude", model: "claude-opus-5-5", effort: "high" } };',
+          "}",
+        ].join("\n"),
+        expectDrift: true,
+      },
+      {
+        tag: "if-cond-regex-clean",
+        src: [
+          Q4_HEADER,
+          "if (ok) /function decideRoute() { return { reviewWorker: { agent: 'claude', model: 'claude-opus-5-5' } }; }/.test(s);",
+          "export function decideRoute() {",
+          '  return { reviewWorker: { agent: "codex", model: "gpt-6.3-astra", effort: "high", sameFamilyFallback: false } };',
+          "}",
+        ].join("\n"),
+        expectDrift: false,
+      },
+    ];
+
+    for (const tc of cases) {
+      const ws = await createSyntheticWorkspace(path.join(tmp, tc.tag), {
+        q4Compliant: true,
+        triageRouterText: tc.src,
+      });
+      const col = collectSources({ homeDir: ws.homeDir, repoRoot: ws.repoRoot, layers: ["docs"] });
+      const scan = scanDocuments({ documents: col.documents, asOfMs: AS_OF_MS });
+      const status = scan.analyzerStatuses.find((a) => a.id === "analyzer:triage-router-review-worker");
+      assert.equal(status?.status, "ok", `${tc.tag}: 정적 파싱 ok 필수 (actual=${JSON.stringify(status)})`);
+      const ch002 = scan.findings.filter((f) => f.ruleId === "CH002" && f.layer === "routing");
+      if (tc.expectDrift) {
+        assert.equal(ch002.length, 1, `${tc.tag}: 실제 본문의 드리프트 CH002 1건 탐지 필수`);
+        assert.equal(ch002[0].messageKey, "UNSUBSCRIBED_LOCAL_CLAUDE_PRIMARY");
+      } else {
+        assert.equal(ch002.length, 0, `${tc.tag}: 정규식 내 가짜 claude 무시 및 정상 본문 CH002 0건 필수`);
+      }
+    }
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }
