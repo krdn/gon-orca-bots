@@ -1238,10 +1238,151 @@ export function evaluateAdvisoryFastTrackEligibility(params) {
 }
 
 /**
+ * PR 번호 원시 타입을 엄격 검증해 양의 안전한 정수로 파싱한다(R4 Major 2 · Minor 1).
+ * - `typeof raw === "number"`이면서 양의 안전 정수, 또는 `typeof raw === "string"`이면서 `/^[1-9]\d*$/`만 허용한다.
+ * - 배열(`[951]`), 객체(`{ toString: 1 }`), 불리언 등은 `Number()` 강제 변환 없이 `null`을 안전 반환한다(TypeError 방지).
+ * @param {unknown} raw
+ * @returns {number | null}
+ */
+function parseStrictPositivePrNumber(raw) {
+  if (typeof raw === "number") {
+    return Number.isSafeInteger(raw) && raw > 0 ? raw : null;
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!/^[1-9]\d*$/.test(trimmed)) return null;
+    const n = Number(trimmed);
+    return Number.isSafeInteger(n) && n > 0 ? n : null;
+  }
+  return null;
+}
+
+/**
+ * PR 번호 별칭 필드 집합(`prNumber`, `number`, `pr`)을 전수 검증한다(R4 Major 2 · Minor 1).
+ * - 제공된 모든 별칭이 엄격 양의 정수여야 하며, 2개 이상 동시 제공 시 값이 모두 일치해야 한다.
+ * @param {Record<string, unknown>} obj
+ * @param {readonly string[]} keys
+ * @returns {{ ok: boolean, value: number | null, present: boolean, reason: string | null }}
+ */
+function parseStrictPrNumberAliasGroup(obj, keys) {
+  /** @type {number[]} */
+  const seen = [];
+  for (const key of keys) {
+    if (!Object.hasOwn(obj, key) || obj[key] === undefined) continue;
+    const val = obj[key];
+    if (val === null) {
+      return { ok: false, value: null, present: true, reason: "invalid_pr_number" };
+    }
+    const parsed = parseStrictPositivePrNumber(val);
+    if (parsed === null) {
+      return { ok: false, value: null, present: true, reason: "invalid_pr_number" };
+    }
+    seen.push(parsed);
+  }
+  if (seen.length === 0) {
+    return { ok: true, value: null, present: false, reason: null };
+  }
+  for (let i = 1; i < seen.length; i += 1) {
+    if (seen[i] !== seen[0]) {
+      return { ok: false, value: null, present: true, reason: "conflicting_pr_number_aliases" };
+    }
+  }
+  return { ok: true, value: seen[0], present: true, reason: null };
+}
+
+/**
+ * 지문 별칭 필드 집합(`headSha`/`sha`, `patchId`/`patch_id` 등)을 전수 검증한다(R4 Major 2).
+ * - 비문자열 값은 즉시 거부하고, 2개 이상 별칭이 동시 제공되면 정규화 값이 완전히 일치해야 한다.
+ * @param {Record<string, unknown>} obj
+ * @param {readonly string[]} keys
+ * @param {{ allowSingleEmpty?: boolean }} [options]
+ * @returns {{ ok: boolean, value: string, present: boolean, reason: string | null }}
+ */
+function parseStrictFingerprintAliasGroup(obj, keys, options = {}) {
+  const allowSingleEmpty = Boolean(options.allowSingleEmpty);
+  /** @type {string[]} */
+  const seen = [];
+  let providedCount = 0;
+  for (const key of keys) {
+    if (!Object.hasOwn(obj, key) || obj[key] === undefined) continue;
+    const val = obj[key];
+    if (val === null) {
+      if (allowSingleEmpty) {
+        providedCount += 1;
+        seen.push("");
+        continue;
+      }
+      return { ok: false, value: "", present: true, reason: "invalid_fingerprint_type" };
+    }
+    if (typeof val !== "string") {
+      return { ok: false, value: "", present: true, reason: "invalid_fingerprint_type" };
+    }
+    providedCount += 1;
+    const norm = val.trim().toLowerCase();
+    seen.push(norm);
+  }
+  if (providedCount === 0) {
+    return { ok: true, value: "", present: false, reason: null };
+  }
+  if (providedCount === 1 && seen[0] === "") {
+    if (allowSingleEmpty) {
+      return { ok: true, value: "", present: false, reason: null };
+    }
+    return { ok: false, value: "", present: true, reason: "empty_fingerprint" };
+  }
+  if (seen.some((v) => !v)) {
+    return { ok: false, value: "", present: true, reason: "conflicting_fingerprint_aliases" };
+  }
+  for (let i = 1; i < seen.length; i += 1) {
+    if (seen[i] !== seen[0]) {
+      return { ok: false, value: "", present: true, reason: "conflicting_fingerprint_aliases" };
+    }
+  }
+  return { ok: true, value: seen[0], present: true, reason: null };
+}
+
+/**
+ * 단일 PR 항목 객체(`{ prNumber|number|pr, headSha|sha, patchId|patch_id }`)를 별칭 충돌·원시 타입 손상 없이 엄격 파싱한다(R4 Major 2).
+ * @param {unknown} item
+ * @returns {{ ok: boolean, entry: { prNumber: number, headSha: string, patchId: string } | null, reason: string | null }}
+ */
+function parseStrictPrEntryObject(item) {
+  if (!item || typeof item !== "object" || Array.isArray(item)) {
+    return { ok: false, entry: null, reason: "invalid_pr_entry" };
+  }
+  const obj = /** @type {Record<string, unknown>} */ (item);
+  const prInfo = parseStrictPrNumberAliasGroup(obj, ["prNumber", "number", "pr"]);
+  if (!prInfo.ok || !prInfo.present || prInfo.value === null) {
+    return { ok: false, entry: null, reason: prInfo.reason || "missing_pr_number" };
+  }
+  const shaInfo = parseStrictFingerprintAliasGroup(obj, ["headSha", "sha"], { allowSingleEmpty: true });
+  if (!shaInfo.ok) {
+    return { ok: false, entry: null, reason: shaInfo.reason };
+  }
+  const patchInfo = parseStrictFingerprintAliasGroup(obj, ["patchId", "patch_id"], {
+    allowSingleEmpty: true,
+  });
+  if (!patchInfo.ok) {
+    return { ok: false, entry: null, reason: patchInfo.reason };
+  }
+  return {
+    ok: true,
+    entry: {
+      prNumber: prInfo.value,
+      headSha: shaInfo.value,
+      patchId: patchInfo.value,
+    },
+    reason: null,
+  };
+}
+
+/**
  * 감사 증거 객체(`auditRec`)의 `auditedPrs` 배열과 단일 참조(`auditedHeadSha`/`auditedPatchId`/`prNumber`)를
- * 엄격 검증·교차 대조한다(R3 Major 3).
- * - 둘 다 제공된 경우 단일 참조와 배열 대응 항목이 모두 `targetEntries` 및 상호 간에 일치해야 하며, 충돌 시 즉시 거부한다.
- * - `auditedPrs` 내 중복 PR 번호나 비정상 항목이 있으면 덮어쓰기 대신 거부한다.
+ * 엄격 검증·교차 대조한다(R3 Major 3 · R4 Major 2 · Minor 1).
+ * - PR 번호는 엄격 원시 타입(양의 안전 정수 또는 `/^[1-9]\d*$/` 문자열)만 허용해 배열·객체 강제 변환과 `TypeError`를 원천 차단한다.
+ * - `auditedPrs` 항목 및 단일 참조 내 별칭(`prNumber`/`number`/`pr`, `headSha`/`sha`, `patchId`/`patch_id`)이
+ *   2개 이상 동시 제공되면 전수 검사해 타입 무효·값 충돌 시 즉시 거부한다.
+ * - `auditedPrs`와 단일 참조가 모두 제공된 경우 상호 및 `targetEntries`와 모두 일치해야 한다.
  * @param {Record<string, any>} auditRec
  * @param {Array<{ prNumber: number, headSha: string, patchId: string }>} targetEntries
  * @returns {{ ok: boolean, entries: Array<{ prNumber: number, headSha: string, patchId: string }>, reason: string | null }}
@@ -1253,18 +1394,28 @@ function resolveStrictAuditedEntries(auditRec, targetEntries) {
   }
   const hasAuditedPrs = Array.isArray(auditRec.auditedPrs);
 
-  const hasSingleShaProp = auditRec.auditedHeadSha !== undefined && auditRec.auditedHeadSha !== null;
-  const hasSinglePatchProp = auditRec.auditedPatchId !== undefined && auditRec.auditedPatchId !== null;
-  const hasSinglePrNumProp = auditRec.prNumber !== undefined && auditRec.prNumber !== null;
-
-  if (hasSingleShaProp && (typeof auditRec.auditedHeadSha !== "string" || !auditRec.auditedHeadSha.trim())) {
-    return { ok: false, entries: [], reason: "audited_single_ref_invalid" };
+  const singlePrInfo = parseStrictPrNumberAliasGroup(auditRec, ["prNumber", "number", "pr"]);
+  if (!singlePrInfo.ok) {
+    return { ok: false, entries: [], reason: singlePrInfo.reason || "invalid_pr_number" };
   }
-  if (hasSinglePatchProp && (typeof auditRec.auditedPatchId !== "string" || !auditRec.auditedPatchId.trim())) {
-    return { ok: false, entries: [], reason: "audited_single_ref_invalid" };
+  const singleShaInfo = parseStrictFingerprintAliasGroup(
+    auditRec,
+    ["auditedHeadSha", "headSha", "sha"],
+    { allowSingleEmpty: false }
+  );
+  if (!singleShaInfo.ok) {
+    return { ok: false, entries: [], reason: singleShaInfo.reason || "audited_single_ref_invalid" };
   }
-  const hasSingleRef = hasSingleShaProp || hasSinglePatchProp;
+  const singlePatchInfo = parseStrictFingerprintAliasGroup(
+    auditRec,
+    ["auditedPatchId", "patchId", "patch_id"],
+    { allowSingleEmpty: false }
+  );
+  if (!singlePatchInfo.ok) {
+    return { ok: false, entries: [], reason: singlePatchInfo.reason || "audited_single_ref_invalid" };
+  }
 
+  const hasSingleRef = singleShaInfo.present || singlePatchInfo.present;
   if (!hasAuditedPrs && !hasSingleRef) {
     return { ok: false, entries: [], reason: "audited_prs_missing" };
   }
@@ -1272,29 +1423,44 @@ function resolveStrictAuditedEntries(auditRec, targetEntries) {
   /** @type {Array<{ prNumber: number, headSha: string, patchId: string }>} */
   let auditedEntries = [];
   if (hasAuditedPrs) {
-    auditedEntries = normalizeAdvisoryPrRefs({ prs: auditRec.auditedPrs }).entries;
-    if (auditedEntries.length !== auditRec.auditedPrs.length) {
-      return { ok: false, entries: [], reason: "audited_prs_duplicate_or_invalid" };
+    /** @type {Set<number>} */
+    const seenPrNums = new Set();
+    for (const rawItem of auditRec.auditedPrs) {
+      const parsedItem = parseStrictPrEntryObject(rawItem);
+      if (!parsedItem.ok || !parsedItem.entry) {
+        return { ok: false, entries: [], reason: parsedItem.reason || "audited_prs_duplicate_or_invalid" };
+      }
+      if (!parsedItem.entry.headSha && !parsedItem.entry.patchId) {
+        return { ok: false, entries: [], reason: "audited_pr_fingerprint_missing" };
+      }
+      if (seenPrNums.has(parsedItem.entry.prNumber)) {
+        return { ok: false, entries: [], reason: "audited_prs_duplicate_or_invalid" };
+      }
+      seenPrNums.add(parsedItem.entry.prNumber);
+      auditedEntries.push(parsedItem.entry);
     }
+    auditedEntries.sort((a, b) => a.prNumber - b.prNumber);
     if (!matchesExactPrEntries(targetEntries, auditedEntries)) {
       return { ok: false, entries: [], reason: "audited_pr_fingerprint_mismatch" };
     }
   }
 
-  if (hasSingleRef || (hasAuditedPrs && hasSinglePrNumProp)) {
+  if (hasSingleRef || (hasAuditedPrs && singlePrInfo.present)) {
     if (targetEntries.length !== 1) {
       return { ok: false, entries: [], reason: "audited_single_ref_on_multi_pr" };
     }
     const targetPrNum = targetEntries[0].prNumber;
-    if (hasSinglePrNumProp && Number(auditRec.prNumber) !== targetPrNum) {
+    if (singlePrInfo.present && singlePrInfo.value !== targetPrNum) {
       return { ok: false, entries: [], reason: "audited_pr_number_mismatch" };
     }
     if (hasSingleRef) {
-      const singleEntries = normalizeAdvisoryPrRefs({
-        prNumber: targetPrNum,
-        headSha: hasSingleShaProp ? auditRec.auditedHeadSha : "",
-        patchId: hasSinglePatchProp ? auditRec.auditedPatchId : "",
-      }).entries;
+      const singleEntries = [
+        {
+          prNumber: targetPrNum,
+          headSha: singleShaInfo.value,
+          patchId: singlePatchInfo.value,
+        },
+      ];
       if (!matchesExactPrEntries(targetEntries, singleEntries)) {
         return { ok: false, entries: [], reason: "audited_pr_fingerprint_mismatch" };
       }
@@ -2158,30 +2324,50 @@ export function normalizeAdvisoryPrRefs(obj, extraProjectSources = []) {
   const map = new Map();
 
   const upsert = (prNum, sha, patchId) => {
-    const n = Number(prNum);
-    if (!Number.isInteger(n) || n <= 0) return;
+    const n = parseStrictPositivePrNumber(prNum);
+    if (n === null) return false;
     const prev = map.get(n) || { prNumber: n, headSha: "", patchId: "" };
     const cleanSha = typeof sha === "string" ? sha.trim().toLowerCase() : "";
     const cleanPatch = typeof patchId === "string" ? patchId.trim().toLowerCase() : "";
     if (cleanSha) prev.headSha = cleanSha;
     if (cleanPatch) prev.patchId = cleanPatch;
     map.set(n, prev);
+    return true;
   };
 
   if (Array.isArray(rec.prs)) {
     for (const item of rec.prs) {
-      if (item && typeof item === "object") {
-        upsert(item.prNumber ?? item.number ?? item.pr, item.headSha ?? item.sha, item.patchId);
+      const parsedItem = parseStrictPrEntryObject(item);
+      if (!parsedItem.ok || !parsedItem.entry) {
+        return { project, entries: [], hasLegacyPrTextHint: false };
       }
+      upsert(parsedItem.entry.prNumber, parsedItem.entry.headSha, parsedItem.entry.patchId);
     }
   }
   if (rec.prNumber !== undefined) {
-    upsert(rec.prNumber, rec.headSha, rec.patchId);
+    if (rec.prNumber !== null) {
+      const topPrNum = parseStrictPositivePrNumber(rec.prNumber);
+      if (topPrNum === null) {
+        return { project, entries: [], hasLegacyPrTextHint: false };
+      }
+      const topSha = parseStrictFingerprintAliasGroup(rec, ["headSha", "sha"], {
+        allowSingleEmpty: true,
+      });
+      const topPatch = parseStrictFingerprintAliasGroup(rec, ["patchId", "patch_id"], {
+        allowSingleEmpty: true,
+      });
+      if (!topSha.ok || !topPatch.ok) {
+        return { project, entries: [], hasLegacyPrTextHint: false };
+      }
+      upsert(topPrNum, topSha.value, topPatch.value);
+    }
   }
   if (Array.isArray(rec.prNumbers)) {
     const shasObj = rec.headShas && typeof rec.headShas === "object" ? rec.headShas : {};
     const patchesObj = rec.patchIds && typeof rec.patchIds === "object" ? rec.patchIds : {};
-    for (const n of rec.prNumbers) {
+    for (const rawN of rec.prNumbers) {
+      const n = parseStrictPositivePrNumber(rawN);
+      if (n === null) continue;
       const keyStr = String(n);
       upsert(
         n,

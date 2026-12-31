@@ -2753,3 +2753,186 @@ test("30. [PR #47 R3 감사 Major 1·3·4 · Minor 1 회귀] KIS-web/Infisical-W
     await rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("31. [PR #47 R4 감사 Major 2 · Minor 1 회귀] auditedPrs 항목 별칭 충돌(headSha/sha, prNumber/number), 배열 PR 번호([951]), 비원시 객체({toString:1})가 예외 없이 이종·동일 가문 직행 및 캐시 모두 차단된다", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "decision-gate-pr47-r5-"));
+  const fixedSha = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+
+  const makeValidH = (overrides = {}) => ({
+    caseId: "pr47-r5-h-pr951",
+    project: "krdn/gon-orca-bots",
+    advisoryOnly: true,
+    prNumber: 951,
+    headSha: fixedSha,
+    riskClass: "standard",
+    files: ["docs/README.md"],
+    independentHeteroAuditPassed: true,
+    sameFamilyFallback: false,
+    destructiveMigration: false,
+    multiPrStackConflict: false,
+    auditDisagreement: false,
+    heteroAudit: {
+      reviewerFamily: "openai",
+      verdict: "PASS",
+      blocker: 0,
+      major: 0,
+      auditedHeadSha: fixedSha,
+      citationVerified: true,
+      evidenceCitation: { verified: true, missingFields: [] },
+    },
+    ...overrides,
+  });
+
+  const makeValidS = (overrides = {}) => ({
+    caseId: "pr47-r5-s-pr960",
+    project: "krdn/gon-stock03",
+    advisoryOnly: true,
+    prNumber: 960,
+    headSha: fixedSha,
+    files: ["docs/STATE.md"],
+    sameFamilyFallback: true,
+    sameFamilyAuditPassed: true,
+    destructiveMigration: false,
+    multiPrStackConflict: false,
+    auditDisagreement: false,
+    sameFamilyAudit: {
+      reviewerFamily: "google",
+      authorModel: "antigravity|gemini-4-neon-xhigh",
+      reviewerModel: "gemini-4-carbon-high",
+      verdict: "PASS",
+      blocker: 0,
+      major: 0,
+      auditedHeadSha: fixedSha,
+      citationVerified: true,
+      evidenceCitation: { verified: true, missingFields: [] },
+    },
+    ...overrides,
+  });
+
+  try {
+    const hLedgerDir = path.join(tmpDir, "h-ledger");
+    const sLedgerDir = path.join(tmpDir, "s-ledger");
+
+    // 정상 기준 행 원장 기록
+    assert.equal(
+      runDecisionGate(makeValidH(), { jevBin: "/nonexistent/jev", appendLogDir: hLedgerDir }).gate.route,
+      "FAST_TRACK_OWNER_APPROVAL_LOCKED"
+    );
+    assert.equal(
+      runDecisionGate(makeValidS(), { jevBin: "/nonexistent/jev", appendLogDir: sLedgerDir }).gate.route,
+      "DEGRADED_SAME_FAMILY_OWNER_APPROVAL_LOCKED"
+    );
+
+    // 정상 별칭 단일 제공({ number, sha })은 기존대로 허용 및 캐시 적중
+    const validAliasH = makeValidH({
+      heteroAudit: {
+        ...makeValidH().heteroAudit,
+        auditedPrs: [{ number: 951, sha: fixedSha }],
+      },
+    });
+    assert.equal(
+      runDecisionGate(validAliasH, { jevBin: "/nonexistent/jev" }).gate.route,
+      "FAST_TRACK_OWNER_APPROVAL_LOCKED"
+    );
+    assert.equal(
+      runDecisionGate(validAliasH, { jevBin: "/nonexistent/jev", ledgerPath: hLedgerDir }).gate.route,
+      "CACHED_ADVISORY_LOCKED"
+    );
+
+    // R4 Major 2 · Minor 1 4대 반례: 이종(H)·동일 가문(S)·원장 캐시·options 경유 모두 예외 없이 거부
+    const buildCounterexamples = (prNum) => [
+      {
+        label: "headSha/sha 별칭 충돌",
+        auditPatch: { auditedPrs: [{ prNumber: prNum, headSha: fixedSha, sha: "abcd1234" }] },
+      },
+      {
+        label: "prNumber/number 별칭 충돌",
+        auditPatch: { auditedPrs: [{ prNumber: prNum, number: prNum + 1, headSha: fixedSha }] },
+      },
+      {
+        label: "배열 PR 번호([prNum]) 강제 변환 차단",
+        auditPatch: { auditedPrs: [{ prNumber: [prNum], headSha: fixedSha }] },
+      },
+      {
+        label: "비원시 단일 prNumber={toString:1} 예외 없이 차단",
+        auditPatch: {
+          prNumber: { toString: 1 },
+          auditedPrs: [{ prNumber: prNum, headSha: fixedSha }],
+        },
+      },
+      {
+        label: "patchId/patch_id 별칭 충돌",
+        auditPatch: {
+          auditedPrs: [
+            { prNumber: prNum, headSha: fixedSha, patchId: "patch_aaa1111", patch_id: "patch_bbb2222" },
+          ],
+        },
+      },
+    ];
+
+    for (const tc of buildCounterexamples(951)) {
+      const badAuditH = { ...makeValidH().heteroAudit, ...tc.auditPatch };
+      const pktH = makeValidH({ heteroAudit: badAuditH });
+      assert.doesNotThrow(() => {
+        assert.equal(findCachedAdvisoryDecision(pktH, hLedgerDir), null, `H cache(${tc.label}) 미스 필수`);
+        assert.equal(
+          runDecisionGate(pktH, { jevBin: "/nonexistent/jev" }).gate.route,
+          "RUN_ADVISORY_PANEL_LOCKED",
+          `H direct(${tc.label}) 패널 필수`
+        );
+        assert.equal(
+          runDecisionGate(pktH, { jevBin: "/nonexistent/jev", ledgerPath: hLedgerDir }).gate.route,
+          "RUN_ADVISORY_PANEL_LOCKED",
+          `H ledger(${tc.label}) 패널 필수`
+        );
+        assert.equal(
+          runDecisionGate(makeValidH(), {
+            jevBin: "/nonexistent/jev",
+            ledgerPath: hLedgerDir,
+            heteroAudit: badAuditH,
+          }).gate.route,
+          "RUN_ADVISORY_PANEL_LOCKED",
+          `H options(${tc.label}) 패널 필수`
+        );
+      }, `H(${tc.label}) 예외 미발생 필수`);
+    }
+
+    for (const tc of buildCounterexamples(960)) {
+      const badAuditS = { ...makeValidS().sameFamilyAudit, ...tc.auditPatch };
+      const pktS = makeValidS({ sameFamilyAudit: badAuditS });
+      assert.doesNotThrow(() => {
+        assert.equal(findCachedAdvisoryDecision(pktS, sLedgerDir), null, `S cache(${tc.label}) 미스 필수`);
+        assert.equal(
+          runDecisionGate(pktS, { jevBin: "/nonexistent/jev" }).gate.route,
+          "RUN_ADVISORY_PANEL_LOCKED",
+          `S direct(${tc.label}) 패널 필수`
+        );
+        assert.equal(
+          runDecisionGate(pktS, { jevBin: "/nonexistent/jev", ledgerPath: sLedgerDir }).gate.route,
+          "RUN_ADVISORY_PANEL_LOCKED",
+          `S ledger(${tc.label}) 패널 필수`
+        );
+        assert.equal(
+          runDecisionGate(makeValidS(), {
+            jevBin: "/nonexistent/jev",
+            ledgerPath: sLedgerDir,
+            sameFamilyAudit: badAuditS,
+          }).gate.route,
+          "RUN_ADVISORY_PANEL_LOCKED",
+          `S options(${tc.label}) 패널 필수`
+        );
+      }, `S(${tc.label}) 예외 미발생 필수`);
+    }
+
+    // 최상위 inputState에 손상된 PR 번호({toString:1}, [951])를 넣어도 TypeError 없이 안전 차단
+    for (const badTopPr of [{ toString: 1 }, [951]]) {
+      assert.doesNotThrow(() => {
+        const res = runDecisionGate(makeValidH({ prNumber: badTopPr }), { jevBin: "/nonexistent/jev" });
+        assert.equal(res.ok, false);
+        assert.equal(res.gate.route, "ERROR_FALLBACK_MANUAL");
+      });
+    }
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -21,6 +21,7 @@ after(() => {
   rmSync(ISOLATED_ADVISOR_HOME, { recursive: true, force: true });
 });
 import { PURE_DOC_ALLOW_PATTERN as SCORER_PURE_DOC_ALLOW_PATTERN } from "../examples/rsi/pilot-web-profile/eval/score-routing.mjs";
+import { scanProjectDirectory } from "../src/project-registry.mjs";
 import {
   BUILTIN_PROFILES,
   BUNDLED_STANDARD_WEB_DOCKER_STATUS,
@@ -3095,7 +3096,7 @@ test("45. [PR #47 R3 감사 Major 2 회귀] -Web/-UI 접미사 포함 대소문�
   }
 
   // 동적 스캔 저장소(krdn/gon-orca-bots, krdn/ai-dev-atlas)에서도 대소문자 변형 인증 온톨로지 경로 차단 검증
-  for (const p of ["src/AUTH/ontology.ts", "src/./Auth/ontology.ts"]) {
+  for (const p of ["src/AUTH/ontology.ts", "src/./Auth/ontology.ts", ...authWebPaths]) {
     for (const repo of ["krdn/gon-orca-bots", "krdn/ai-dev-atlas"]) {
       const res = runTriage(
         { repo, event: "pr_opened", files: [p] },
@@ -3105,5 +3106,49 @@ test("45. [PR #47 R3 감사 Major 2 회귀] -Web/-UI 접미사 포함 대소문�
       assert.equal(res.fileClassification?.domain, "security_infra_db", `${repo}:${p} -> security_infra_db`);
       assert.equal(res.decision.targetBot, "bot:dev-core", `${repo}:${p} -> bot:dev-core`);
     }
+  }
+});
+
+test("46. [PR #47 R4 감사 Major 1 회귀] scanProjectDirectory 동적 스캔 프로필(node-ts)에서도 Auth-Web/AUTH-UI/./AUTH-Web 3종이 security_infra_db → bot:dev-core로 분류된다", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "triage-r4-dynamic-scan-"));
+  try {
+    await writeFile(path.join(tmpDir, "package.json"), "{}", "utf8");
+    const dynamicProfile = scanProjectDirectory(tmpDir, {
+      project: "gon-orca-bots",
+      canonicalRepoKey: "krdn/gon-orca-bots",
+    });
+
+    const authWebPaths = [
+      "src/Auth-Web/ontology.ts",
+      "src/AUTH-UI/ontology.ts",
+      "src/./AUTH-Web/ontology.ts",
+    ];
+    for (const p of authWebPaths) {
+      const res = runTriage(
+        { event: "pr_opened", files: [p] },
+        { profile: dynamicProfile, jevBin: "/nonexistent/jev", useModelAdvisor: false }
+      );
+      assert.equal(res.ok, true, `dynamic(${p})`);
+      assert.equal(
+        res.fileClassification?.domain,
+        "security_infra_db",
+        `R4 Major 1 dynamic(${p}) -> security_infra_db 필수`
+      );
+      assert.equal(
+        res.decision.targetBot,
+        "bot:dev-core",
+        `R4 Major 1 dynamic(${p}) -> bot:dev-core 필수 (twin-steward 금지)`
+      );
+    }
+
+    // 비인증 일반 단어(author)는 오탐하지 않음
+    const authorRes = runTriage(
+      { event: "pr_opened", files: ["src/author/ontology.ts"] },
+      { profile: dynamicProfile, jevBin: "/nonexistent/jev", useModelAdvisor: false }
+    );
+    assert.equal(authorRes.ok, true);
+    assert.notEqual(authorRes.fileClassification?.domain, "security_infra_db");
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
   }
 });

@@ -653,7 +653,7 @@ export function scanProjectDirectory(repoPath, options = {}) {
     "(^|/)\\.env(?:\\..+)?$",
     "(^|/)\\.secrets(/|$)",
     "(^|/)(?:migrations|prisma|drizzle)(/|$)",
-    "(^|/)(?:src|server|app|api|lib|crates/[^/]+/src)/(?:auth|security|crypto|payment|billing|db|database|ledger)(/|$)",
+    "(^|/)(?:src|server|app|api|lib|crates/[^/]+/src)/(?:auth(?:-[^/]+)?|security|crypto|payments?|billing|db|database|ledger)(/|$)",
   ];
   /** @type {string[]} */
   const backendRules = [
